@@ -90,22 +90,23 @@ export const AVAILABLE_MODELS: readonly {
   // splits on the FIRST slash only, preserving "deepseek/deepseek-v4-pro".
   // Reasoning-effort support varies per open model and is not applied here
   // (supportedEfforts: []), so the Effort dropdown stays hidden for these.
-  // Slugs, context windows and tool support verified 2026-11-19 against
+  // Slugs, context windows and tool support verified 2026-11-30 against
   // https://openrouter.ai/api/v1/models.
   { id: "openrouter/z-ai/glm-5.3",                    displayName: "GLM 5.3 (OpenRouter)",        description: "Z.AI GLM 5.3 — top open-weight model via OpenRouter.", isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_048_576 },
   { id: "openrouter/deepseek/deepseek-v4-pro",        displayName: "DeepSeek V4 Pro (OpenRouter)", description: "DeepSeek V4 Pro reasoning/coding model via OpenRouter.", isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_048_576 },
   { id: "openrouter/deepseek/deepseek-v4.1-flash",    displayName: "DeepSeek V4.1 Flash (OpenRouter)", description: "Fast, efficient DeepSeek V4.1 model via OpenRouter.", isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_048_576 },
 
   // Widely-used open models on OpenRouter (slugs + context windows verified
-  // 2026-11-19 via /api/v1/models). OpenRouter's public API exposes no usage
+  // 2026-11-30 via /api/v1/models). OpenRouter's public API exposes no usage
   // ranking today (the ?order= param is accepted but ignored), so this set is
   // curated by capability tier, not by a live token chart.
   { id: "openrouter/tencent/hy4",                     displayName: "Tencent Hy4 (OpenRouter)",       description: "Tencent Hy4 reasoning model for long-horizon agentic work.", isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_048_576 },
-  { id: "openrouter/xiaomi/mimo-v2.6-flash",          displayName: "MiMo V2.6 Flash (OpenRouter)",   description: "Xiaomi MiMo V2.6 Flash — fast, low-cost open reasoning model.", isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_050_000 },
-  { id: "openrouter/xiaomi/mimo-v2.6-pro",            displayName: "MiMo V2.6 Pro (OpenRouter)",     description: "Xiaomi MiMo V2.6 Pro — stronger MiMo tier for agentic work.", isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_050_000 },
+  { id: "openrouter/tencent/hy4-flash",               displayName: "Tencent Hy4 Flash (OpenRouter)", description: "Tencent Hy4 Flash — fast, low-cost Hy4 tier for code and agent work.", isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_048_576 },
+  { id: "openrouter/xiaomi/mimo-v2.6-flash",          displayName: "MiMo V2.6 Flash (OpenRouter)",   description: "Xiaomi MiMo V2.6 Flash — fast, low-cost open reasoning model.", isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_048_576 },
+  { id: "openrouter/xiaomi/mimo-v2.6-pro",            displayName: "MiMo V2.6 Pro (OpenRouter)",     description: "Xiaomi MiMo V2.6 Pro — stronger MiMo tier for agentic work.", isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_048_576 },
   { id: "openrouter/minimax/minimax-m3",              displayName: "MiniMax M3 (OpenRouter)",        description: "MiniMax M3 open agentic/coding model.",                isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_048_576 },
   { id: "openrouter/nvidia/nemotron-3-ultra-550b-a55b", displayName: "Nemotron 3 Ultra (OpenRouter)", description: "NVIDIA Nemotron 3 Ultra 550B MoE — strongest open Nemotron.", isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 262_144 },
-  { id: "openrouter/stepfun/step-3.7-flash",          displayName: "Step 3.7 Flash (OpenRouter)",    description: "StepFun Step 3.7 Flash — fast open model for routine work.", isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 262_144 },
+  { id: "openrouter/stepfun/step-3.7-flash",          displayName: "Step 3.7 Flash (OpenRouter)",    description: "StepFun Step 3.7 Flash — fast open model for routine work.", isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 256_000 },
   { id: "openrouter/qwen/qwen4-max",                  displayName: "Qwen4 Max (OpenRouter)",         description: "Alibaba Qwen4 Max — flagship of the Qwen4 series.",     isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_000_000 },
   { id: "openrouter/z-ai/glm-5.3-flashx",             displayName: "GLM 5.3 FlashX (OpenRouter)",    description: "Z.AI GLM 5.3 FlashX — fast, low-cost GLM tier.",       isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_048_576 },
   { id: "openrouter/x-ai/grok-4.7",                   displayName: "Grok 4.7 (OpenRouter)",          description: "xAI Grok 4.7 reasoning model.",                        isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 500_000 },
@@ -115,13 +116,14 @@ export const AVAILABLE_MODELS: readonly {
   { id: "openrouter/meta/muse-wonder",                displayName: "Muse Wonder (OpenRouter)",       description: "Meta Muse Wonder — frontier reasoning model for agentic tasks.", isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_048_576 },
   { id: "openrouter/moonshotai/kimi-k3.1-pro",        displayName: "Kimi K3.1 Pro (OpenRouter)",     description: "Moonshot Kimi K3.1 Pro — flagship open-weight reasoning model.", isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_048_576 },
   { id: "openrouter/minimax/minimax-m3.1-flash",      displayName: "MiniMax M3.1 Flash (OpenRouter)", description: "MiniMax M3.1 Flash — fast, low-cost successor tier to M3.", isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_048_576 },
-  { id: "openrouter/stepfun/step-5-preview",          displayName: "Step 5 Preview (OpenRouter)",    description: "StepFun Step 5 (preview) — flagship model for agentic work.", isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_048_576 },
+  { id: "openrouter/stepfun/step-5",                  displayName: "Step 5 (OpenRouter)",            description: "StepFun Step 5 — flagship model for agentic work.",   isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_000_000 },
   { id: "openrouter/thinkingmachines/inkling-2-small", displayName: "Inkling 2 Small (OpenRouter)", description: "Thinking Machines Inkling 2 Small — open-weight MoE reasoning model.", isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_048_576 },
+  { id: "openrouter/thinkingmachines/inkling-2-mini", displayName: "Inkling 2 Mini (OpenRouter)",  description: "Thinking Machines Inkling 2 Mini — small, low-cost open-weight MoE model.", isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_048_576 },
 
   // OpenRouter free tier (":free" slugs) — for testing without spend. Routes
   // rotate: OpenRouter retires a free variant without notice (the slug then
   // 404s), so every entry here was confirmed live AND tool-calling-capable on
-  // 2026-11-19, and each pairs with a paid slug elsewhere in the catalog or a
+  // 2026-11-30, and each pairs with a paid slug elsewhere in the catalog or a
   // vendor equivalent. Tool support matters: a model with no `tools` parameter
   // cannot drive the agent loop at all.
   { id: "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free", displayName: "Nemotron 3 Ultra (free)",   description: "Free NVIDIA Nemotron 3 Ultra for testing.",           isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_000_000 },

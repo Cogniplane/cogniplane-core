@@ -160,14 +160,13 @@ const PRICING: Record<string, ModelPricing> = {
   // Keys are the bare VENDOR model id (catalog id with its first namespace
   // segment stripped — inner slashes and the `:free` suffix preserved), which
   // is exactly what resolveModelConstruction().vendorModel yields.
-  // The Gemini 4 rows are taken from Google's own pricing page (2026-11-19);
+  // The Gemini 4 rows are taken from Google's own pricing page (2026-11-30);
   // they are newer than the OpenRouter-sourced rows. Google's introductory
-  // rates end on a set date, and this table holds one rate per model: Carbon
-  // and Argon double to $4.00/$0.20/$20.00 on 2026-12-01, and 3.8 Flash
-  // doubles to $1.50/$0.15/$7.50 on 2027-01-01. Update these rows on those
-  // dates.
+  // rates end on a set date, and this table holds one rate per model. Carbon
+  // and Argon show the rates that start on 2026-12-01. 3.8 Flash doubles to
+  // $1.50/$0.15/$7.50 on 2027-01-01. Update that row on that date.
   "gemini-4-carbon": {
-    short: { input: 2.00, cachedInput: 0.10,   output: 10.00 },
+    short: { input: 4.00, cachedInput: 0.20,   output: 20.00 },
     long:  null
   },
   "gemini-4-neon": {
@@ -179,7 +178,7 @@ const PRICING: Record<string, ModelPricing> = {
     long:  null
   },
   "gemini-4-argon": {
-    short: { input: 2.00, cachedInput: 0.10,   output: 10.00 },
+    short: { input: 4.00, cachedInput: 0.20,   output: 20.00 },
     long:  null
   },
   "gemini-3.8-flash": {
@@ -213,6 +212,10 @@ const PRICING: Record<string, ModelPricing> = {
     short: { input: 0.834, cachedInput: 0.042,  output: 2.501 },
     long:  null
   },
+  "tencent/hy4-flash": {
+    short: { input: 0.07,  cachedInput: 0.003,  output: 0.281 },
+    long:  null
+  },
   "qwen/qwen4-max": {
     short: { input: 1.50,  cachedInput: 0.075,  output: 4.50 },
     long:  null
@@ -223,6 +226,10 @@ const PRICING: Record<string, ModelPricing> = {
   },
   "thinkingmachines/inkling-2-small": {
     short: { input: 0.30,  cachedInput: 0.03,   output: 1.00 },
+    long:  null
+  },
+  "thinkingmachines/inkling-2-mini": {
+    short: { input: 0.075, cachedInput: 0.015,  output: 0.30 },
     long:  null
   },
   "xiaomi/mimo-v2.6-flash": {
@@ -273,7 +280,7 @@ const PRICING: Record<string, ModelPricing> = {
     short: { input: 0.15,  cachedInput: 0.015,  output: 0.60 },
     long:  null
   },
-  "stepfun/step-5-preview": {
+  "stepfun/step-5": {
     short: { input: 1.00,  cachedInput: 0.10,   output: 2.70 },
     long:  null
   },
@@ -306,6 +313,10 @@ const PRICING: Record<string, ModelPricing> = {
     long:  null
   },
   // Retired routes, kept for billing history on past messages.
+  "stepfun/step-5-preview": {
+    short: { input: 1.00,  cachedInput: 0.10,   output: 2.70 },
+    long:  null
+  },
   "tencent/hy3": {
     short: { input: 0.132, cachedInput: 0.033,  output: 0.528 },
     long:  null
