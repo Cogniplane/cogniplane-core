@@ -1,36 +1,23 @@
 import { GITHUB_INTEGRATION_DESCRIPTOR } from "./github/github-connector.js";
-import {
-  getIntegrationDescriptor,
-  registerIntegration
-} from "./integration-registry.js";
+import { IntegrationRegistry } from "./integration-registry.js";
 import { NOTION_INTEGRATION_DESCRIPTOR } from "./notion/notion-connector.js";
 import { JIRA_INTEGRATION_DESCRIPTOR } from "./pipedream/jira-connector.js";
 
-// The static catalog of built-in integrations. It holds data only: each app
-// attaches its own live hooks through the connector modules
-// (`services/connectors/builtin-connectors.ts`).
-//
-// Keep this order: it is the order of the integration lists. A connector
-// module also registers its own descriptor when it is absent, the same as an
-// overlay, so a module works without this function.
-export function registerBuiltinIntegrations(): void {
+// The integration list displays descriptors in registration order.
+export function createBuiltinIntegrationRegistry(): IntegrationRegistry {
+  const registry = new IntegrationRegistry();
   for (const descriptor of [
     NOTION_INTEGRATION_DESCRIPTOR,
     GITHUB_INTEGRATION_DESCRIPTOR,
     JIRA_INTEGRATION_DESCRIPTOR
   ]) {
-    registerIntegrationIfAbsent(descriptor);
+    registry.register(descriptor);
   }
-  registerComingSoonIntegrations();
+  registerComingSoonIntegrations(registry);
+  return registry;
 }
 
-// Registry-state guard: the static catalog is process-wide, and each
-// `buildAppDependencies()` calls this again.
-function registerIntegrationIfAbsent(descriptor: Parameters<typeof registerIntegration>[0]): void {
-  if (!getIntegrationDescriptor(descriptor.id)) registerIntegration(descriptor);
-}
-
-function registerComingSoonIntegrations(): void {
+function registerComingSoonIntegrations(registry: IntegrationRegistry): void {
   const comingSoon: Array<{
     id: string;
     name: string;
@@ -116,7 +103,7 @@ function registerComingSoonIntegrations(): void {
   ];
 
   for (const entry of comingSoon) {
-    registerIntegrationIfAbsent({
+    registry.register({
       ...entry,
       status: "coming_soon",
       readToolIds: [],

@@ -1,8 +1,7 @@
-import { IntegrationRegistry } from "./integration-registry.js";
 import type { AppConfig } from "../../config.js";
 import { IntegrationOAuthStateStore } from "./integration-oauth-state-store.js";
 import { IntegrationRegistryService } from "./integration-registry-service.js";
-import { registerBuiltinIntegrations } from "./register-builtin-integrations.js";
+import { createBuiltinIntegrationRegistry } from "./register-builtin-integrations.js";
 
 import type { Stores } from "../build-stores.js";
 import type { Redis } from "ioredis";
@@ -17,9 +16,8 @@ export function buildIntegrationServices(
 ) {
   const oauthStates = new IntegrationOAuthStateStore(redis);
 
-  registerBuiltinIntegrations();
-  const integrationDescriptors = new IntegrationRegistry();
-  const integrationRegistry = new IntegrationRegistryService(config, stores.integrationStates, {}, integrationDescriptors);
+  const integrationDescriptors = createBuiltinIntegrationRegistry();
+  const integrationRegistry = new IntegrationRegistryService(config, stores.integrationStates, integrationDescriptors);
 
   return {
     integrationDescriptors,

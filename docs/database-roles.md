@@ -6,7 +6,7 @@ the startup checks. Deployment steps are in
 
 | Variable | Role | Authority | Used by |
 |---|---|---|---|
-| `DATABASE_URL` | `app_user` | Explicit runtime DML grants under tenant RLS, plus user/event operations and [checkpoint tables](architecture/runtime.md#checkpointer). No migration metadata or tenant deletion. | Backend (`db`) |
+| `DATABASE_URL` | `app_user` | Explicit runtime DML grants under tenant RLS, plus user/event operations and [checkpoint tables](architecture/runtime.md#checkpointer). Read-only access to applied migration filenames. | Backend (`db`) |
 | `MAINTENANCE_DATABASE_URL` | `maintenance_user` | BYPASSRLS with explicit DML grants | Backend (`privilegedDb`) |
 | `MIGRATION_DATABASE_URL` | Superuser | Schema changes, role provisioning | Migration job and operator commands only |
 
@@ -45,7 +45,8 @@ New tables and sequences receive no automatic grant.
   the migration role.
 - `schema_migrations`, deep_agents.checkpoint_migrations,
   `tenant_deletion_receipts` and `tenant_deletion_cleanup` have no application
-  grant. The checkpointer has access only to its three runtime tables.
+  grant. At startup, `app_user` reads filenames through the
+  `applied_migration_versions` view. The checkpointer has access only to its three runtime tables.
 - The application can enqueue storage cleanup work. Only the maintenance role
   reads and drains the queues. Retention DELETE operations stay on that role.
 - Sequence USAGE permits generated ids without permission to reset a sequence.

@@ -1,3 +1,4 @@
+import type { IntegrationRegistry } from "./integration-registry.js";
 import type { AppConfig } from "../../config.js";
 import { getPlatformStatus } from "./integration-registry-service.js";
 import type { IntegrationStateStore } from "./integration-state-store.js";
@@ -15,13 +16,14 @@ export type IntegrationEnablement = {
 };
 
 export async function loadIntegrationEnablement(
+  descriptors: Pick<IntegrationRegistry, "get">,
   integrationStates: Pick<IntegrationStateStore, "get">,
   config: AppConfig,
   tenantId: string,
   integrationId: string
 ): Promise<IntegrationEnablement> {
   const state = await integrationStates.get(tenantId, integrationId);
-  const platform = getPlatformStatus(integrationId, config);
+  const platform = getPlatformStatus(descriptors.get(integrationId), config);
   const reads = state?.readsEnabled ?? false;
   const writes = state?.writesEnabled ?? false;
   return {

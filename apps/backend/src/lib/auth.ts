@@ -18,6 +18,7 @@ function matchesDevAuthKey(expected: string, provided: string | undefined): bool
 }
 
 export function localDevAuth(config: AppConfig, oauthCallbackPaths: readonly string[]) {
+  if (!oauthCallbackPaths) throw new Error("Local authentication requires the app OAuth callback paths.");
   const isProduction = process.env.NODE_ENV === "production";
   const publicAuthPaths = new Set(oauthCallbackPaths);
   // Set only when the operator disabled the loopback bind guard. Boot refuses

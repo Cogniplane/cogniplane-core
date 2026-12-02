@@ -65,8 +65,7 @@ export function attachJiraConnector(input: BuiltinConnectorInput): BuiltinConnec
   return {
     attachRoutes: (app) => registerJiraConnectionRoutes(app, {
       jiraConnections: connections,
-      integrationStates: input.stores.integrationStates,
-      config: input.config
+      loadIntegrationEnablement: input.loadIntegrationEnablement
     })
   };
 }

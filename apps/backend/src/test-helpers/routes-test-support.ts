@@ -1,3 +1,4 @@
+import { skipUploadScan } from "./composition-stubs.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -918,6 +919,7 @@ export async function createTestApp(
     auditEvents
   } satisfies SessionRouteStores);
   await registerArtifactRoutes(app, {
+    piiScanEnqueuer: skipUploadScan,
     sessions,
     artifacts,
     storage: artifactStorage,

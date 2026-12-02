@@ -1,3 +1,4 @@
+import { disabledDraftPii, skipUploadScan } from "../test-helpers/composition-stubs.js";
 import { createSessionTools } from "../services/managed-tools/session-tools.js";
 import type { ToolExecutionContext } from "../services/auth/tool-execution-context-store.js";
 import Fastify from "fastify";
@@ -25,7 +26,7 @@ async function setup() {
   const tenantId = await seedTenant(), userId = await seedUser();
   await seedMembership(tenantId, userId);
   const projects = new ProjectStore(appPool());
-  const projectFiles = new ProjectFileStore(appPool(), { warn() {} });
+  const projectFiles = new ProjectFileStore(appPool(), { warn() {} }, disabledDraftPii);
   const project = await projects.create(tenantId, userId, "Shared research");
   const actor = { tenantId, userId, projectId: project.projectId };
   const members = new ProjectMemberStore(appPool());
@@ -51,7 +52,8 @@ async function setup() {
   app.addHook("preHandler", async request => { request.auth = auth; });
   const openReadStream = vi.fn(async (_key: string) => ({ stream: Readable.from(["data"]), fileSizeBytes: 4 }));
   const extractArtifactText = vi.fn(async () => "PDF text");
-  await registerArtifactRoutes(app, { sessions, artifacts,
+  await registerArtifactRoutes(app, {
+    piiScanEnqueuer: skipUploadScan, sessions, artifacts,
     storage: { openReadStream, put: vi.fn(), delete: vi.fn() }, processor: { extractArtifactText },
     limits: { consumeRateLimit: async () => null } });
   await registerSessionCapabilityRoutes(app, {

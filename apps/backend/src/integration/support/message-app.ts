@@ -1,3 +1,4 @@
+import { testTurnControls } from "../../test-helpers/composition-stubs.js";
 // A message app on real stores: the message, approval and session routes over
 // the application pool, a Deep Agents runtime adapter, and a fake provider key.
 // The model comes from the test file's own `vi.mock("langchain")`, because
@@ -134,8 +135,11 @@ export async function buildMessageApp(options: MessageAppOptions) {
         isAdmin: Boolean(options.auth.admin)
       };
     });
+    const activeTurns = new ActiveTurnsRegistry();
     const runtimeAdapter = new DeepAgentsRuntimeAdapter(config, dynamicConfig, app.log, {
+      ...testTurnControls,
       ...stores,
+      activeTurns,
       conversationMessages: stores.messages,
       runtimeSessions: new RuntimeSessionStore(appPool()),
       checkpointer: options.checkpointer,
@@ -143,7 +147,6 @@ export async function buildMessageApp(options: MessageAppOptions) {
     }, {
       hasKey: async () => true, resolveKey: async () => "fake-provider-key", platformProviders: new Set()
     }, runtimeFactory, options.managedToolCatalog);
-    const activeTurns = new ActiveTurnsRegistry();
     await registerMessageRoutes(app, { ...routeStores, runtimeAdapter, activeTurns });
     await registerApprovalRoutes(app, { approvals: stores.approvals, sessions: stores.sessions, runtimeAdapter });
     await registerSessionRoutes(app, {

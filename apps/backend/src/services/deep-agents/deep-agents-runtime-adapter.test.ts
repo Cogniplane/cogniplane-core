@@ -1,3 +1,4 @@
+import { testTurnControls } from "../../test-helpers/composition-stubs.js";
 import { createSilentLogger } from "../../test-helpers/silent-logger.js";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -336,7 +337,7 @@ function makeAdapter(input: {
   checkpointer?: { deleteThread: (threadId: string) => Promise<void>; end?: () => Promise<void> };
   conversationMessages?: unknown;
   messages?: unknown;
-  modelSpending?: unknown;
+  modelSpending?: Partial<ConstructorParameters<typeof DeepAgentsRuntimeAdapter>[3]["modelSpending"]>;
   executions?: Pick<import("../session-execution-store.js").SessionExecutionStore, "isCurrent" | "bindRuntime"> &
     Partial<Pick<import("../session-execution-store.js").SessionExecutionStore,
       "sandboxBinding" | "bindSandboxId" | "releaseSandboxId">>;
@@ -373,6 +374,7 @@ function makeAdapter(input: {
     input.dynamicConfig ?? makeDynamicConfig(),
     input.log ?? fakeLog,
     {
+      policyService: testTurnControls.policyService,
       approvals: fakeApprovalStore,
       auditEvents: fakeAuditEventStore,
       activationTracker: input.activationTracker,
@@ -380,19 +382,29 @@ function makeAdapter(input: {
       memories: input.memories as never,
       checkpointer: input.checkpointer,
       messages: input.messages as never,
-      modelSpending: input.modelSpending as never,
+      modelSpending: { ...testTurnControls.modelSpending, ...input.modelSpending },
       executions: input.executions ?? unusedExecutions,
       conversationMessages: input.conversationMessages as never,
       sessions: input.sessions ?? fakeSessionAccess,
       tenantMembers: (input.tenantMembers ?? fakeTenantMemberStore) as never,
-      activeTurns: input.activeTurns,
-      toolContexts: input.toolContexts,
+      activeTurns: input.activeTurns ?? testTurnControls.activeTurns,
+      toolContexts: input.toolContexts ?? testTurnControls.toolContexts,
       sandboxDisposal: input.sandboxDisposal
     },
     credentials,
     input.factory
   );
 }
+
+it.each(["policyService", "modelSpending", "activeTurns", "toolContexts"] as const)(
+  "the adapter requires %s at construction",
+  name => {
+    const stores = { ...testTurnControls, [name]: undefined };
+    // Exercise a caller outside TypeScript.
+    expect(() => new DeepAgentsRuntimeAdapter(testConfig, makeDynamicConfig(), fakeLog, stores as never))
+      .toThrow(`DeepAgentsRuntimeAdapter requires ${name}`);
+  }
+);
 
 async function collect<T>(iterable: AsyncIterable<T>): Promise<T[]> {
   const events: T[] = [];
@@ -1127,7 +1139,7 @@ describe("DeepAgentsRuntimeAdapter", () => {
       } finally { await adapter.close(); }
     });
 
-    it("a turn without a tool context reads nothing; an adapter without the store gets no check", async () => {
+    it("a turn without a tool context skips the liveness read", async () => {
       const runtime = twoStepRuntime();
       const stores = toolContexts("ended");
       const adapter = makeAdapter({ factory: runtime.factory, toolContexts: stores });
@@ -1140,12 +1152,6 @@ describe("DeepAgentsRuntimeAdapter", () => {
         expect(text(events)).toContain("second step");
       } finally { await adapter.close(); }
 
-      const bare = makeRuntimeFactory(() => scriptedChatStream());
-      const withoutStore = makeAdapter({ factory: bare.factory });
-      try {
-        await withoutStore.createSession(sessionInput);
-        expect(bare.factoryCalls[0]!.requireLiveToolContext).toBeUndefined();
-      } finally { await withoutStore.close(); }
     });
 
     it("a read that keeps failing stops the call after three tries, as an unverified state, not a stop reason", async () => {
@@ -2043,6 +2049,7 @@ describe("DeepAgentsRuntimeAdapter runMessageAGUI (AG-UI)", () => {
       makeDynamicConfig(),
       fakeLog,
       {
+        ...testTurnControls,
         sessions: fakeSessionAccess,
         executions: unusedExecutions,
         approvals: approvals as never,
@@ -2097,6 +2104,7 @@ describe("DeepAgentsRuntimeAdapter runMessageAGUI (AG-UI)", () => {
       });
       const approvals = createInMemoryApprovalStore();
       const adapter = new DeepAgentsRuntimeAdapter(testConfig, makeDynamicConfig(), fakeLog, {
+        ...testTurnControls,
         sessions: fakeSessionAccess, executions: unusedExecutions, approvals: approvals as never,
         auditEvents: { create: async () => {} } as never, tenantMembers: fakeTenantMemberStore
       }, undefined, factory);
@@ -2144,6 +2152,7 @@ describe("DeepAgentsRuntimeAdapter runMessageAGUI (AG-UI)", () => {
     const log = createSilentLogger();
     const warn = vi.spyOn(log, "warn");
     const adapter = new DeepAgentsRuntimeAdapter(testConfig, makeDynamicConfig(), log, {
+      ...testTurnControls,
       sessions: fakeSessionAccess, executions: unusedExecutions, approvals: approvals as never,
       auditEvents: { create: async () => {} } as never, tenantMembers: fakeTenantMemberStore,
       toolContexts: { extend, liveness: readLiveness }
@@ -2181,6 +2190,7 @@ describe("DeepAgentsRuntimeAdapter runMessageAGUI (AG-UI)", () => {
     const { factory, resumes } = makeInterruptingFactory({ rounds: [[action], [action], []] });
     const approvals = createInMemoryApprovalStore();
     const adapter = new DeepAgentsRuntimeAdapter(testConfig, makeDynamicConfig(), fakeLog, {
+      ...testTurnControls,
       sessions: fakeSessionAccess, executions: unusedExecutions, approvals: approvals as never,
       auditEvents: { create: async () => {} } as never, tenantMembers: fakeTenantMemberStore
     }, undefined, factory);
@@ -2237,6 +2247,7 @@ describe("DeepAgentsRuntimeAdapter runMessageAGUI (AG-UI)", () => {
       makeDynamicConfig(),
       fakeLog,
       {
+        ...testTurnControls,
         sessions: fakeSessionAccess,
         executions: unusedExecutions,
         approvals: approvals as never,
@@ -3118,6 +3129,7 @@ describe("approval bookkeeping failures (R10, R56)", () => {
       makeDynamicConfig(),
       fakeLog,
       {
+        ...testTurnControls,
         sessions: fakeSessionAccess,
         executions: unusedExecutions,
         approvals: { create, async resolve() { return null; } } as never,
@@ -3153,6 +3165,7 @@ describe("approval bookkeeping failures (R10, R56)", () => {
       makeDynamicConfig(),
       fakeLog,
       {
+        ...testTurnControls,
         sessions: fakeSessionAccess,
         executions: unusedExecutions,
         approvals: {
@@ -3212,6 +3225,7 @@ describe("approval bookkeeping failures (R10, R56)", () => {
       makeDynamicConfig(),
       fakeLog,
       {
+        ...testTurnControls,
         sessions: fakeSessionAccess,
         executions: unusedExecutions,
         approvals: {
@@ -3255,6 +3269,7 @@ describe("approval bookkeeping failures (R10, R56)", () => {
       makeDynamicConfig(),
       fakeLog,
       {
+        ...testTurnControls,
         sessions: fakeSessionAccess,
         executions: unusedExecutions,
         approvals: {
@@ -4199,6 +4214,7 @@ describe("approval decisions: ownership, durability, and edge outcomes", () => {
     config?: typeof testConfig;
   }) {
     return new DeepAgentsRuntimeAdapter(input.config ?? testConfig, makeDynamicConfig(), fakeLog, {
+      ...testTurnControls,
       sessions: fakeSessionAccess,
       executions: unusedExecutions,
       approvals: input.approvals as never,
@@ -4576,6 +4592,7 @@ describe("approval decisions: ownership, durability, and edge outcomes", () => {
       bindRuntime: vi.fn(async () => {})
     };
     const adapter = new DeepAgentsRuntimeAdapter(testConfig, makeDynamicConfig(), fakeLog, {
+      ...testTurnControls,
       approvals: approvals as never, auditEvents: fakeAuditEventStore as never,
       executions, tenantMembers: fakeTenantMemberStore,
       sessions: {
@@ -4686,6 +4703,7 @@ describe("artifact approval presentation boundary", () => {
         id: "selected-server", mode: context === "proxy" ? "proxy" : "managed", description: "Selected server",
         routePath: "/mcp/selected-server", upstreamUrl: null, transportKind: "http", version: 1, hash: "server-hash"
       }] }), fakeLog, {
+        ...testTurnControls,
         sessions: { getReadable: async (...input) => ({ ...await fakeSessionAccess.getReadable(...input), projectId }) },
         executions: { isCurrent: async () => true, bindRuntime: async () => {} } as never,
         approvals: approvals as never, auditEvents: fakeAuditEventStore as never, tenantMembers: fakeTenantMemberStore
@@ -4748,6 +4766,7 @@ describe("memory_save approval presentation and refusal", () => {
     } : null;
     const adapter = new DeepAgentsRuntimeAdapter(testConfig,
       makeDynamicConfig({}, { mcpServers: [{ ...memoryServer, mode: input.serverMode ?? "managed" }] }), fakeLog, {
+        ...testTurnControls,
         sessions: project?.sessions ?? fakeSessionAccess, executions: project?.executions ?? unusedExecutions,
         ...(project ? { conversationMessages: project.conversationMessages as never } : {}),
         approvals: approvals as never,

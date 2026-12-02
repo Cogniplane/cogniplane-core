@@ -94,6 +94,7 @@ async function registerTestAdminRoutes(
   stores: AdminTestRouteStores
 ): Promise<void> {
   const flat: AdminRouteStores = {
+    integrationDescriptors: { get: () => null },
     dataRoutes: devDataRoutes(),
     config: createTestConfig({}),
     managedToolCatalog: {

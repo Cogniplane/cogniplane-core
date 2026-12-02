@@ -13,7 +13,7 @@ import { apiError } from "../../lib/http-errors.js";
 import { serialize } from "../../lib/serialize-response.js";
 import type { AuditEventStore } from "../../services/audit-event-store.js";
 import {
-  getIntegrationDescriptor,
+  type IntegrationRegistry,
   type IntegrationDescriptor
 } from "../../services/integrations/integration-registry.js";
 import type { IntegrationRegistryService } from "../../services/integrations/integration-registry-service.js";
@@ -27,6 +27,7 @@ import type { AppDependencies } from "../../app-dependencies.js";
 
 export type AdminIntegrationsRouteStores = {
   config: AppConfig;
+  integrationDescriptors: Pick<IntegrationRegistry, "get">;
   integrationRegistry: Pick<
     IntegrationRegistryService,
     "getIntegrationsForAdmin" | "isReadyToEnable"
@@ -108,11 +109,12 @@ async function invalidateAndAudit(
 
 /** The integration routes' dependencies, taken from the app dependencies they use. */
 export function buildAdminIntegrationsRouteStores(
-  deps: Pick<AppDependencies, "integrationRegistry" | "integrationStates" | "auditEvents" | "runtimeAdapter">,
+  deps: Pick<AppDependencies, "integrationDescriptors" | "integrationRegistry" | "integrationStates" | "auditEvents" | "runtimeAdapter">,
   controls: Pick<AdminIntegrationsRouteStores, "config" | "dataRoutes">
 ): AdminIntegrationsRouteStores {
   return {
     config: controls.config,
+    integrationDescriptors: deps.integrationDescriptors,
     integrationRegistry: deps.integrationRegistry,
     integrationStates: deps.integrationStates,
     auditEvents: deps.auditEvents,
@@ -125,6 +127,8 @@ export async function registerAdminIntegrationsRoutes(
   app: FastifyInstance,
   stores: AdminIntegrationsRouteStores
 ): Promise<void> {
+  if (!stores.integrationDescriptors) throw new Error("Admin integration routes require the app integration registry.");
+
   app.get(
     "/admin/integrations",
     withAdmin(app, async (request, _reply) => {
@@ -145,7 +149,7 @@ export async function registerAdminIntegrationsRoutes(
       if (!bodyResult.ok) return bodyResult.response;
 
       const { integrationId } = paramsResult.value;
-      const descriptor = getIntegrationDescriptor(integrationId);
+      const descriptor = stores.integrationDescriptors.get(integrationId);
       if (!descriptor) {
         return respondAdminNotFound(reply, "integration_not_found");
       }
@@ -252,7 +256,7 @@ export async function registerAdminIntegrationsRoutes(
       if (!paramsResult.ok) return paramsResult.response;
 
       const { integrationId } = paramsResult.value;
-      const descriptor = getIntegrationDescriptor(integrationId);
+      const descriptor = stores.integrationDescriptors.get(integrationId);
       if (!descriptor) {
         return respondAdminNotFound(reply, "integration_not_found");
       }

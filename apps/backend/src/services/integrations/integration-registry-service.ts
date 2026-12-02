@@ -1,7 +1,6 @@
 import type { AppConfig } from "../../config.js";
 import {
-  getIntegrationDescriptor,
-  IntegrationRegistry,
+  type IntegrationRegistry,
   type IntegrationConnectionProbe,
   type IntegrationDescriptor,
   type IntegrationConfigField,
@@ -54,8 +53,7 @@ export type UserIntegrationView = {
 // Public so the same checks can power the /me/*-connection status endpoints.
 // Coming-soon and unregistered descriptors are treated as "configured at the
 // platform level" so the admin view doesn't surface noise for stubs.
-export function getPlatformStatus(integrationId: string, config: AppConfig): IntegrationPlatformStatus {
-  const descriptor = getIntegrationDescriptor(integrationId);
+export function getPlatformStatus(descriptor: IntegrationDescriptor | null, config: AppConfig): IntegrationPlatformStatus {
   if (!descriptor || !descriptor.platformStatus) {
     return { configured: true, message: null };
   }
@@ -100,9 +98,11 @@ export class IntegrationRegistryService {
   constructor(
     private readonly config: AppConfig,
     private readonly stateStore: Pick<IntegrationStateStore, "get" | "list">,
-    private readonly probeOverrides: IntegrationConnectionProbes = {},
-    private readonly descriptors: IntegrationRegistry = new IntegrationRegistry()
-  ) {}
+    private readonly descriptors: IntegrationRegistry,
+    private readonly probeOverrides: IntegrationConnectionProbes = {}
+  ) {
+    if (!descriptors) throw new Error("IntegrationRegistryService requires the app integration registry.");
+  }
 
   private resolveProbe(descriptor: IntegrationDescriptor): IntegrationConnectionProbe | null {
     return this.probeOverrides[descriptor.id] ?? descriptor.connectionProbe ?? null;
@@ -134,7 +134,7 @@ export class IntegrationRegistryService {
     return this.descriptors.list().map((descriptor) => {
       const state = stateById.get(descriptor.id);
       const config = state?.config ?? {};
-      const platform = getPlatformStatus(descriptor.id, this.config);
+      const platform = getPlatformStatus(descriptor, this.config);
       const isAvailable = descriptor.status === "available";
 
       return {

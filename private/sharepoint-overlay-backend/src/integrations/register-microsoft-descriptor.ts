@@ -1,9 +1,7 @@
 import type { AttachOverlaysInput } from "../../../../apps/backend/src/overlay-contracts.js";
 import {
-  getIntegrationDescriptor,
   type IntegrationConnectionProbe,
-  type IntegrationOAuthRoutes,
-  registerIntegration
+  type IntegrationOAuthRoutes
 } from "../../../../apps/backend/src/overlay-sdk.js";
 import type { MicrosoftConnectionService } from "../services/microsoft-connection-service.js";
 import { loadOverlayConfig } from "../config.js";
@@ -16,8 +14,8 @@ import {
 // bootstrap so the OSS subset (no Microsoft) can ship without dragging the
 // connection service into core.
 
-export function registerMicrosoftDescriptor(): void {
-  registerIntegration({
+export function registerMicrosoftDescriptor(registry: AttachOverlaysInput["integrationDescriptors"]): void {
+  registry.register({
     id: "microsoft",
     name: "Microsoft 365",
     description: "Browse SharePoint sites, OneDrive files, search across tenant content.",
@@ -78,9 +76,6 @@ export function attachMicrosoftRuntimeWiring(registry: AttachOverlaysInput["inte
   oauthCallback: MicrosoftConnectionService;
   limits?: AttachOverlaysInput["limits"];
 }): void {
-  const descriptor = getIntegrationDescriptor("microsoft");
-  if (!descriptor) throw new Error("Microsoft descriptor must be registered before attaching its hooks");
-  if (!registry.get("microsoft")) registry.register(descriptor);
   registry.setRuntimeWiring("microsoft", {
     connectionProbe: input.probe,
     oauthRoutes: buildMicrosoftOAuthRoutes(input.oauthCallback, input.limits)

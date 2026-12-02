@@ -1,3 +1,4 @@
+import { noIntegrationTools } from "../test-helpers/composition-stubs.js";
 import { Response, type fetch as undiciFetch } from "undici";
 import os from "node:os";
 import path from "node:path";
@@ -92,7 +93,7 @@ test("session config reads persisted selections and fails closed when that read 
       if (fail) throw new Error("capabilities unavailable");
       return { skillIds: [], connectorIds: [] };
     } }
-  }, { storeBundle: async () => { throw new Error("unused"); }, deleteBundle: async () => {} }, makeManagedToolCatalog());
+  }, { storeBundle: async () => { throw new Error("unused"); }, deleteBundle: async () => {} }, makeManagedToolCatalog(), noIntegrationTools);
   service.getRuntimePolicy = async () => testRuntimePolicy;
   await service.compileRuntimeConfig("tenant", false);
   expect(calls).toBe(0);
@@ -120,7 +121,7 @@ test("personal skills require a trusted standalone session audience", async () =
     personalSkills: {
       async listRuntimeSkills(_tenantId, userId) { reads.push(userId); return [personal]; }
     }
-  }, unusedSkillBundleStorage, makeManagedToolCatalog());
+  }, unusedSkillBundleStorage, makeManagedToolCatalog(), noIntegrationTools);
   service.getRuntimePolicy = async () => testRuntimePolicy;
 
   expect((await service.compileRuntimeConfig("tenant", false)).skills).toEqual([]);
@@ -132,7 +133,7 @@ test("personal skills require a trusted standalone session audience", async () =
   expect(reads).toEqual(["owner", "owner"]);
   const noAudience = new DynamicConfigService(createTestConfig(), {
     ...makeStores(), personalSkills: { async listRuntimeSkills() { return [personal]; } }
-  }, unusedSkillBundleStorage, makeManagedToolCatalog());
+  }, unusedSkillBundleStorage, makeManagedToolCatalog(), noIntegrationTools);
   await expect(noAudience.compileRuntimeConfig("tenant", false, { sessionId: "s", userId: "owner" }))
     .rejects.toThrow("Session audience is unavailable");
 });
@@ -157,7 +158,7 @@ test("project skills come only from the session's current project for an executi
     projectSkills: { async listRuntimeSkills(_tenantId, projectId, userId, forExecution) {
       reads.push(JSON.stringify([projectId, userId, Boolean(forExecution)])); return [projectSkill];
     } }
-  }, unusedSkillBundleStorage, makeManagedToolCatalog());
+  }, unusedSkillBundleStorage, makeManagedToolCatalog(), noIntegrationTools);
   service.getRuntimePolicy = async () => testRuntimePolicy;
   const session = { sessionId: "s", userId: "editor" };
 
@@ -175,7 +176,7 @@ test("project skills come only from the session's current project for an executi
   ]);
   const noAudience = new DynamicConfigService(createTestConfig(), {
     ...makeStores(), projectSkills: { async listRuntimeSkills() { return [projectSkill]; } }
-  }, unusedSkillBundleStorage, makeManagedToolCatalog());
+  }, unusedSkillBundleStorage, makeManagedToolCatalog(), noIntegrationTools);
   await expect(noAudience.compileRuntimeConfig("tenant", false, session)).rejects.toThrow("Session audience is unavailable");
 });
 
@@ -305,7 +306,7 @@ test("DynamicConfigService imports a public GitHub skill bundle", async () => {
     }),
     storage,
     makeManagedToolCatalog(),
-    (async (url: string | URL) => {
+    noIntegrationTools, (async (url: string | URL) => {
       const value = url.toString();
       if (value.includes("/repos/example-org/skills") && !value.includes("zipball")) {
         return new Response(JSON.stringify({ default_branch: "main" }), {
@@ -352,7 +353,8 @@ test("DynamicConfigService rejects oversized zip uploads before extraction", asy
     }),
     makeStores(),
     new LocalSkillBundleStorage(path.join(root, "cache")),
-    makeManagedToolCatalog()
+    makeManagedToolCatalog(),
+    noIntegrationTools
   );
 
   await expect(service.importSkillBundleFromZip("test-tenant", {
@@ -402,7 +404,8 @@ test("DynamicConfigService imports zip bundles from nested archive wrappers", as
       }
     }),
     new LocalSkillBundleStorage(path.join(root, "cache")),
-    makeManagedToolCatalog()
+    makeManagedToolCatalog(),
+    noIntegrationTools
   );
 
   const imported = await service.importSkillBundleFromZip("test-tenant", {
@@ -433,7 +436,8 @@ test("DynamicConfigService rejects inline edits of inherited (system) skills fro
       }
     }),
     new LocalSkillBundleStorage(path.join(root, "cache")),
-    makeManagedToolCatalog()
+    makeManagedToolCatalog(),
+    noIntegrationTools
   );
 
   await expect(service.importSkillBundleFromInline("acme-tenant", {
@@ -469,7 +473,8 @@ test("DynamicConfigService allows inline edits when the tenant owns the skill", 
       }
     }),
     new LocalSkillBundleStorage(path.join(root, "cache")),
-    makeManagedToolCatalog()
+    makeManagedToolCatalog(),
+    noIntegrationTools
   );
 
   await service.importSkillBundleFromInline("acme-tenant", {
@@ -619,7 +624,8 @@ test("DynamicConfigService cleans up inactive skill revisions after the retentio
         throw new Error("cleanup deletes bundles through the storage queue");
       }
     },
-    makeManagedToolCatalog()
+    makeManagedToolCatalog(),
+    noIntegrationTools
   );
 
   const report = await service.cleanupInactiveSkillRevisions("test-tenant", {});
@@ -670,7 +676,8 @@ test("DynamicConfigService rejects unknown tenant tool IDs before persisting set
       }
     }),
     unusedSkillBundleStorage,
-    makeManagedToolCatalog()
+    makeManagedToolCatalog(),
+    noIntegrationTools
   );
 
   await expect(() => service.updateTenantSettings("tenant-1", {
@@ -720,7 +727,8 @@ test("DynamicConfigService rejects unknown tenant MCP server IDs before persisti
       }
     }),
     unusedSkillBundleStorage,
-    makeManagedToolCatalog()
+    makeManagedToolCatalog(),
+    noIntegrationTools
   );
 
   await expect(() => service.updateTenantSettings("tenant-1", {
@@ -751,14 +759,14 @@ test("compileRuntimeConfig takes integration tools from the toggles, not tenant 
       }
     }),
     unusedSkillBundleStorage,
-    makeManagedToolCatalog()
-  );
-  service.setIntegrationToolSource({
-    async resolveSessionIntegrations(tenantId, userId) {
-      resolved.push([tenantId, userId]);
-      return { toolIds: ["github_read_file"], accounts: { github: "12345" } };
+    makeManagedToolCatalog(),
+    {
+      async resolveSessionIntegrations(tenantId, userId) {
+        resolved.push([tenantId, userId]);
+        return { toolIds: ["github_read_file"], accounts: { github: "12345" } };
+      }
     }
-  });
+  );
 
   // No session means no user connection to check: no integration tools.
   const catalog = await service.compileRuntimeConfig("tenant-1", false);
@@ -788,7 +796,8 @@ test("DynamicConfigService rejects new integration tool IDs but keeps stored one
       }
     }),
     unusedSkillBundleStorage,
-    makeManagedToolCatalog()
+    makeManagedToolCatalog(),
+    noIntegrationTools
   );
 
   await expect(() => service.updateTenantSettings("tenant-1", {
@@ -832,7 +841,7 @@ test("resolves only the acting member's current personal MCP credential", async 
         return secret ? { auth: { type: "bearer", secret }, version: 1 } : null;
       }
     }
-  }, { storeBundle: async () => { throw new Error("unused"); }, deleteBundle: async () => {} }, makeManagedToolCatalog());
+  }, { storeBundle: async () => { throw new Error("unused"); }, deleteBundle: async () => {} }, makeManagedToolCatalog(), noIntegrationTools);
   service.getRuntimePolicy = async () => ({ ...testRuntimePolicy, enabledMcpServers: allow ? ["docs"] : [] });
   expect((await service.getMcpServerForUser("tenant", "docs", "alice")).upstreamAuth).toEqual({ type: "bearer", secret: "alice-secret" });
   expect((await service.getMcpServerForUser("tenant", "docs", "bob")).upstreamAuth).toEqual({ type: "bearer", secret: "bob-secret" });
@@ -879,17 +888,16 @@ test("a project session compiles without memories, own chats, personal connectio
       },
       async getRuntimeCredential() { throw new Error("unused"); }
     }
-  }, unusedSkillBundleStorage, makeManagedToolCatalog());
-  service.getRuntimePolicy = async () => ({ ...testRuntimePolicy,
-    enabledToolIds: ["write_artifact", "memory_search", "memory_save", "memory_delete", "read_skill_corpus"],
-    enabledMcpServers: ["docs", "org-docs"] });
-  service.setIntegrationToolSource({
+  }, unusedSkillBundleStorage, makeManagedToolCatalog(), {
     async resolveSessionIntegrations(_tenantId, _userId, options): Promise<{ toolIds: string[]; accounts: Record<string, string> }> {
       integrationReads.push(options);
       return options?.personalConnections === false
         ? { toolIds: [], accounts: {} } : { toolIds: ["github_read_file"], accounts: { github: "gh-1" } };
     }
   });
+  service.getRuntimePolicy = async () => ({ ...testRuntimePolicy,
+    enabledToolIds: ["write_artifact", "memory_search", "memory_save", "memory_delete", "read_skill_corpus"],
+    enabledMcpServers: ["docs", "org-docs"] });
   const session = { sessionId: "s", userId: "member" };
 
   const own = await service.compileRuntimeConfig("tenant", false, session);

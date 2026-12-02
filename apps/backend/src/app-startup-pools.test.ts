@@ -13,12 +13,14 @@ vi.mock("./lib/db.js", async (original) => ({
   ...await original<typeof import("./lib/db.js")>(),
   createDatabase: vi.fn(), createMaintenanceDatabase: vi.fn(), createTurnControlDatabase: vi.fn()
 }));
+vi.mock("./schema-version.js", () => ({ assertSchemaCurrent: vi.fn() }));
 vi.mock("./lib/maintenance-db.js", () => ({ assertApplicationRole: vi.fn(), assertMaintenanceRole: vi.fn() }));
 vi.mock("./lib/redis.js", () => ({ getRedis: vi.fn(() => null), closeRedis: vi.fn(), REDIS_COMMAND_TIMEOUT_MS: 2_000 }));
 vi.mock("./app-bootstrap.js", async (original) => ({
   ...await original<typeof import("./app-bootstrap.js")>(), registerAppLifecycle: vi.fn()
 }));
 
+import { assertSchemaCurrent } from "./schema-version.js";
 import { buildApp } from "./app.js";
 import { registerAppLifecycle } from "./app-bootstrap.js";
 import { loadConfig } from "./config.js";
@@ -51,6 +53,7 @@ test("both app_user pools pass the role check, and the lifecycle gets the turn c
   const app = await buildApp();
   try {
     expect(vi.mocked(assertApplicationRole).mock.calls.map(([pool]) => pool)).toEqual([appPool, control]);
+    expect(assertSchemaCurrent).toHaveBeenCalledWith(appPool);
     const lifecycle = vi.mocked(registerAppLifecycle).mock.calls[0]![0];
     expect(lifecycle.turnControlDb).toBe(control);
   } finally {
@@ -65,5 +68,14 @@ test("a failed role check closes all three pools", async () => {
     if (pool === (control as unknown as Pool)) throw new Error("not an application role");
   });
   await expect(buildApp()).rejects.toThrow("not an application role");
+  expect(ended.sort()).toEqual(["app", "maintenance", "turn control"]);
+});
+
+test("a missing migration stops boot and closes the pools before workers start", async () => {
+  vi.mocked(loadConfig).mockReturnValue(createTestConfig({ MAINTENANCE_DATABASE_URL: "postgres://unused", LOG_LEVEL: "silent" }));
+  const { ended } = pools();
+  vi.mocked(assertSchemaCurrent).mockRejectedValueOnce(new Error("missing migration"));
+  await expect(buildApp()).rejects.toThrow("missing migration");
+  expect(registerAppLifecycle).not.toHaveBeenCalled();
   expect(ended.sort()).toEqual(["app", "maintenance", "turn control"]);
 });

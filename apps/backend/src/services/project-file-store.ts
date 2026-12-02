@@ -224,14 +224,15 @@ const fileFolderPathJoin = `LEFT JOIN LATERAL (
 ) folder_path ON TRUE`;
 
 export class ProjectFileStore {
-  private piiProtection: Pick<PiiProtectionService, "evaluateArtifact"> | undefined;
-  private extractPdfText: PdfTextExtractor | undefined;
-
   constructor(
     private readonly db: Pool,
     private readonly logger: Pick<FastifyBaseLogger, "warn">,
+    private readonly piiProtection: Pick<PiiProtectionService, "evaluateArtifact">,
     private readonly maintenanceDb: Pool = db,
-  ) {}
+    private readonly extractPdfText?: PdfTextExtractor,
+  ) {
+    if (!piiProtection) throw new Error("ProjectFileStore requires PII protection.");
+  }
 
   /**
    * Remove expired Trash and superseded promotion rows, then retry storage
@@ -397,13 +398,6 @@ export class ProjectFileStore {
     return { deletedFiles: result.deletedFiles, deletedObjects };
   }
 
-  setPiiProtection(
-    piiProtection: Pick<PiiProtectionService, "evaluateArtifact">,
-    extractPdfText?: PdfTextExtractor,
-  ): void {
-    this.piiProtection = piiProtection;
-    this.extractPdfText = extractPdfText;
-  }
   private async scoped<T>(
     actor: ProjectFileActor,
     mutate: boolean,
@@ -896,18 +890,7 @@ export class ProjectFileStore {
       if (mode === "create-only" && input.targetFileId)
         throw new ProjectFileError("project_agent_create_only", "Create-only mode cannot update an existing project file.");
     });
-    // The PII service decides, also when the tenant policy is off. A store
-    // without the service refuses the draft: a wiring fault must not skip the
-    // scan.
-    const piiProtection = this.piiProtection;
-    if (!piiProtection) {
-      throw new ProjectFileError(
-        "pii_protection_unavailable",
-        "Project drafts are unavailable. Contact your administrator.",
-        503,
-      );
-    }
-    const decision = await piiProtection.evaluateArtifact({
+    const decision = await this.piiProtection.evaluateArtifact({
       tenantId: actor.tenantId,
       artifact: {
         artifactId: `project-draft:${uuidv7()}`,

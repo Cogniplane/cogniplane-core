@@ -1,3 +1,4 @@
+import { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 // A security change of an account takes the sandboxes that the account's chats saved, in
 // the transaction that changes the security version, and the handler kills them after
 // the commit (services/auth/security-change.ts). The same transaction stops the lease of
@@ -137,6 +138,7 @@ async function tenantRoutes(t: Fixture, afterSecurityChange: AfterSecurityChange
     mfa: { hasSecondFactor: async () => false }
   } as unknown as LocalAuth;
   await registerTenantRoutes(app, {
+    integrationDescriptors: new IntegrationRegistry(),
     db: appPool(), tenantOrgSettings: new TenantOrgSettingsStore(appPool(), SECRET), afterSecurityChange, localAuth: stepUp,
     dataRoutes: devDataRoutes()
   });

@@ -5,10 +5,7 @@ import type {
   OverlayHandles,
   OverlayRouteControls
 } from "../../../apps/backend/src/overlay-contracts.js";
-import {
-  getIntegrationDescriptor,
-  type ManagedToolCatalogEntry
-} from "../../../apps/backend/src/overlay-sdk.js";
+import type { ManagedToolCatalogEntry } from "../../../apps/backend/src/overlay-sdk.js";
 
 import {
   attachMicrosoftRuntimeWiring,
@@ -56,9 +53,7 @@ export function bootstrap(input: AttachOverlaysInput): OverlayHandles {
   // Microsoft imports have their own toggle in the tenant PII policy.
   input.piiImportScopes.register(MICROSOFT_IMPORT_PII_SCOPE);
 
-  if (!getIntegrationDescriptor("microsoft")) {
-    registerMicrosoftDescriptor();
-  }
+  registerMicrosoftDescriptor(input.integrationDescriptors);
   attachMicrosoftRuntimeWiring(input.integrationDescriptors, {
     probe: microsoftConnectionService,
     oauthCallback: microsoftConnectionService,

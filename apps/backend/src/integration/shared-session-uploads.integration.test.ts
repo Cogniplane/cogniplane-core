@@ -1,3 +1,4 @@
+import { disabledDraftPii } from "../test-helpers/composition-stubs.js";
 import Fastify from "fastify";
 import multipart from "@fastify/multipart";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -97,7 +98,7 @@ async function setup(mode: PiiProtectionSettings["mode"] = "off") {
     piiScanEnqueuer: enqueuer, limits: { consumeRateLimit: async () => null } });
   // These routes publish uploads and read versions; neither needs the PII service.
   await registerProjectFileRoutes(app, { artifactStorage: storage, artifactProcessor: processor,
-    limits: { consumeRateLimit: async () => null } as never, projectFiles: new ProjectFileStore(appPool(), app.log) });
+    limits: { consumeRateLimit: async () => null } as never, projectFiles: new ProjectFileStore(appPool(), app.log, disabledDraftPii) });
   onTestFinished(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
   const upload = async (target = project.referenceSessionId, text = "Shared report", mime = "text/plain") => {
     const form = new FormData();

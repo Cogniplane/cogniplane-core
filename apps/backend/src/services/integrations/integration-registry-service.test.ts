@@ -7,53 +7,49 @@ import {
   type IntegrationConnectionProbes
 } from "./integration-registry-service.js";
 import {
-  getIntegrationDescriptor,
   IntegrationRegistry,
-  registerIntegration,
   type IntegrationConnectionProbe
 } from "./integration-registry.js";
-import { registerBuiltinIntegrations } from "./register-builtin-integrations.js";
+import { createBuiltinIntegrationRegistry } from "./register-builtin-integrations.js";
 import type { IntegrationStateRecord, IntegrationStateStore } from "./integration-state-store.js";
 
 // Tests use the built-in registry but inject probes via the service's
 // override map per test, so nothing here depends on the descriptor-attached
 // probes from production wiring.
-registerBuiltinIntegrations();
+const integrationDescriptors = createBuiltinIntegrationRegistry();
 // Microsoft 365 ships from the SharePoint private overlay package — its
-// descriptor is not registered by `registerBuiltinIntegrations` in core.
+// descriptor is not registered by `createBuiltinIntegrationRegistry` in core.
 // The tests below use Microsoft as a worked example for the registry
 // resolution mechanism, so register the descriptor here directly. The
 // shape mirrors the overlay's `registerMicrosoftDescriptor`.
-if (!getIntegrationDescriptor("microsoft")) {
-  registerIntegration({
-    id: "microsoft",
-    name: "Microsoft 365",
-    description: "",
-    longDescription: "",
-    logoSlug: "microsoft",
-    status: "available",
-    category: "Productivity",
-    readToolIds: [
-      "sharepoint_list_sites",
-      "sharepoint_list_files",
-      "sharepoint_read_file",
-      "sharepoint_search"
-    ],
-    writeToolIds: [
-      "sharepoint_upload_file",
-      "sharepoint_create_folder",
-      "sharepoint_import_file_to_session"
-    ],
-    configMode: "oauth_app",
-    configFields: [
-      { key: "clientId", label: "Application (client) ID", type: "text", required: true },
-      { key: "clientSecret", label: "Client secret", type: "password", required: true },
-      { key: "entraTenantId", label: "Directory (tenant) ID", type: "text", required: true }
-    ],
-    setupHelp: "Copy the credentials from the app registration.",
-    platformStatus: () => ({ configured: true, message: null })
-  });
-}
+integrationDescriptors.register({
+  id: "microsoft",
+  name: "Microsoft 365",
+  description: "",
+  longDescription: "",
+  logoSlug: "microsoft",
+  status: "available",
+  category: "Productivity",
+  readToolIds: [
+    "sharepoint_list_sites",
+    "sharepoint_list_files",
+    "sharepoint_read_file",
+    "sharepoint_search"
+  ],
+  writeToolIds: [
+    "sharepoint_upload_file",
+    "sharepoint_create_folder",
+    "sharepoint_import_file_to_session"
+  ],
+  configMode: "oauth_app",
+  configFields: [
+    { key: "clientId", label: "Application (client) ID", type: "text", required: true },
+    { key: "clientSecret", label: "Client secret", type: "password", required: true },
+    { key: "entraTenantId", label: "Directory (tenant) ID", type: "text", required: true }
+  ],
+  setupHelp: "Copy the credentials from the app registration.",
+  platformStatus: () => ({ configured: true, message: null })
+});
 
 function buildConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   return {
@@ -113,7 +109,7 @@ const probes: IntegrationConnectionProbes = {
 
 test("resolveSessionToolIds returns empty when no toggles are enabled", async () => {
   const store = new FakeStateStore([]);
-  const service = new IntegrationRegistryService(buildConfig(), store, probes);
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, probes);
 
   const ids = await service.resolveSessionToolIds("tenant-1", "user-1");
   expect(ids).toEqual([]);
@@ -123,7 +119,7 @@ test("resolveSessionToolIds returns only readToolIds when reads enabled and writ
   const store = new FakeStateStore([
     makeState({ tenantId: "tenant-1", integrationId: "notion", readsEnabled: true })
   ]);
-  const service = new IntegrationRegistryService(buildConfig(), store, probes);
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, probes);
 
   const ids = await service.resolveSessionToolIds("tenant-1", "user-1");
   expect(ids.sort()).toEqual(["notion_fetch_page", "notion_query_database", "notion_search"].sort());
@@ -138,7 +134,7 @@ test("resolveSessionToolIds returns reads + writes when both enabled", async () 
       writesEnabled: true
     })
   ]);
-  const service = new IntegrationRegistryService(buildConfig(), store, probes);
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, probes);
 
   const ids = await service.resolveSessionToolIds("tenant-1", "user-1");
   expect(ids.length).toBe(6);
@@ -150,7 +146,7 @@ test("resolveSessionToolIds skips integrations without a user connection", async
   const store = new FakeStateStore([
     makeState({ tenantId: "tenant-1", integrationId: "notion", readsEnabled: true })
   ]);
-  const service = new IntegrationRegistryService(buildConfig(), store, {
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, {
     ...probes,
     notion: probe(false)
   });
@@ -163,7 +159,7 @@ test("resolveSessionToolIds excludes coming-soon integrations even if a state ro
   const store = new FakeStateStore([
     makeState({ tenantId: "tenant-1", integrationId: "linear", readsEnabled: true })
   ]);
-  const service = new IntegrationRegistryService(buildConfig(), store, probes);
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, probes);
 
   const ids = await service.resolveSessionToolIds("tenant-1", "user-1");
   expect(ids).toEqual([]);
@@ -174,7 +170,7 @@ test("resolveSessionToolIds combines multiple integrations and deduplicates", as
     makeState({ tenantId: "tenant-1", integrationId: "notion", readsEnabled: true }),
     makeState({ tenantId: "tenant-1", integrationId: "github", writesEnabled: true })
   ]);
-  const service = new IntegrationRegistryService(buildConfig(), store, probes);
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, probes);
 
   const ids = await service.resolveSessionToolIds("tenant-1", "user-1");
   expect(ids.includes("notion_search")).toBe(true);
@@ -192,7 +188,7 @@ test("getIntegrationsForAdmin returns one row per descriptor with platform statu
       updatedBy: "user-99"
     })
   ]);
-  const service = new IntegrationRegistryService(buildConfig(), store, probes);
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, probes);
 
   const views = await service.getIntegrationsForAdmin("tenant-1");
   const notion = views.find((v) => v.id === "notion");
@@ -214,7 +210,7 @@ test("getIntegrationsForAdmin reports platform unconfigured when env vars are mi
   const service = new IntegrationRegistryService(
     buildConfig({ NOTION_OAUTH_CLIENT_ID: undefined } as unknown as AppConfig),
     store,
-    probes
+    integrationDescriptors, probes
   );
 
   const views = await service.getIntegrationsForAdmin("tenant-1");
@@ -232,7 +228,7 @@ test("getIntegrationsForAdmin hasConfig is true only when all required fields ar
       // entraTenantId missing → hasConfig should be false
     })
   ]);
-  const service = new IntegrationRegistryService(buildConfig(), store, probes);
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, probes);
 
   const views = await service.getIntegrationsForAdmin("tenant-1");
   const ms = views.find((v) => v.id === "microsoft")!;
@@ -256,7 +252,7 @@ test("getIntegrationsForAdmin configSummary excludes password fields", async () 
       config: { clientId: "abc", clientSecret: "encrypted-blob", entraTenantId: "xyz" }
     })
   ]);
-  const service = new IntegrationRegistryService(buildConfig(), store, probes);
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, probes);
 
   const ms = (await service.getIntegrationsForAdmin("tenant-1")).find((v) => v.id === "microsoft")!;
   expect(ms.configSummary).toEqual({ clientId: "abc", entraTenantId: "xyz" });
@@ -264,7 +260,7 @@ test("getIntegrationsForAdmin configSummary excludes password fields", async () 
 });
 
 test("getIntegrationsForAdmin copies the descriptor setup help, and leaves it out when absent", async () => {
-  const service = new IntegrationRegistryService(buildConfig(), new FakeStateStore([]), probes);
+  const service = new IntegrationRegistryService(buildConfig(), new FakeStateStore([]), integrationDescriptors, probes);
 
   const views = await service.getIntegrationsForAdmin("tenant-1");
   expect(views.find((v) => v.id === "microsoft")!.setupHelp).toBe(
@@ -279,7 +275,7 @@ test("getIntegrationsForUser only returns enabled, available integrations", asyn
     makeState({ tenantId: "tenant-1", integrationId: "github", readsEnabled: false, writesEnabled: false }),
     makeState({ tenantId: "tenant-1", integrationId: "linear", readsEnabled: true })
   ]);
-  const service = new IntegrationRegistryService(buildConfig(), store, probes);
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, probes);
 
   const views = await service.getIntegrationsForUser("tenant-1", "user-1");
   expect(views.map((v) => v.id).sort()).toEqual(["notion"]);
@@ -288,13 +284,13 @@ test("getIntegrationsForUser only returns enabled, available integrations", asyn
 
 test("isReadyToEnable for github (configMode=none) is always true regardless of probe state", async () => {
   const store = new FakeStateStore([]);
-  const service = new IntegrationRegistryService(buildConfig(), store, probes);
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, probes);
   expect(await service.isReadyToEnable("tenant-1", "github")).toBe(true);
 });
 
 test("isReadyToEnable for oauth_app honors prospectiveConfig", async () => {
   const store = new FakeStateStore([]);
-  const service = new IntegrationRegistryService(buildConfig(), store, probes);
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, probes);
 
   // Without prospective config and no row → not ready.
   expect(await service.isReadyToEnable("tenant-1", "microsoft")).toBe(false);
@@ -312,7 +308,7 @@ test("isReadyToEnable for oauth_app honors prospectiveConfig", async () => {
 
 test("isReadyToEnable for configMode=none always returns true", async () => {
   const store = new FakeStateStore([]);
-  const service = new IntegrationRegistryService(buildConfig(), store, probes);
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, probes);
   expect(await service.isReadyToEnable("tenant-1", "notion")).toBe(true);
 });
 
@@ -325,7 +321,7 @@ test("resolveSessionToolIds with sharepoint reads-only excludes sharepoint_impor
       writesEnabled: false
     })
   ]);
-  const service = new IntegrationRegistryService(buildConfig(), store, probes);
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, probes);
 
   const ids = await service.resolveSessionToolIds("tenant-1", "user-1");
   expect(ids.includes("sharepoint_search")).toBe(true);
@@ -342,7 +338,7 @@ test("resolveSessionToolIds with sharepoint writes enabled includes sharepoint_i
       writesEnabled: true
     })
   ]);
-  const service = new IntegrationRegistryService(buildConfig(), store, probes);
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, probes);
 
   const ids = await service.resolveSessionToolIds("tenant-1", "user-1");
   expect(ids.includes("sharepoint_import_file_to_session")).toBe(true);
@@ -363,7 +359,7 @@ test("resolveSessionIntegrations records the account of each integration that gr
     // Off: no tools and no account.
     makeState({ tenantId: "tenant-1", integrationId: "microsoft" })
   ]);
-  const service = new IntegrationRegistryService(buildConfig(), store, {
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, {
     github: accountProbe("gh-1"),
     notion: accountProbe(null),
     microsoft: accountProbe("ms-1")
@@ -376,7 +372,7 @@ test("resolveSessionIntegrations records the account of each integration that gr
 test("resolveSessionIntegrations grants no tools when a binding probe names no account", async () => {
   const store = new FakeStateStore([makeState({ tenantId: "tenant-1", integrationId: "github", readsEnabled: true })]);
   // The connection disappears between the presence check and the account read.
-  const service = new IntegrationRegistryService(buildConfig(), store, {
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, {
     github: { async hasConnection() { return true; }, async connectedAccountId() { return null; } }
   });
 
@@ -387,7 +383,7 @@ test("resolveSessionIntegrations grants no tools when a binding probe names no a
 const personal = async () => true;
 
 test("checkToolCall allows a tool that belongs to no integration", async () => {
-  const service = new IntegrationRegistryService(buildConfig(), new FakeStateStore([]), probes);
+  const service = new IntegrationRegistryService(buildConfig(), new FakeStateStore([]), integrationDescriptors, probes);
 
   await expect(service.checkToolCall({ tenantId: "tenant-1", userId: "user-1", toolName: "write_artifact",
     boundAccounts: {}, personalConnectionsAllowed: personal })).resolves.toBeNull();
@@ -398,14 +394,14 @@ test.each([
   ["only reads are on", { readsEnabled: true, writesEnabled: false }, "github_write_file", "GitHub writes are disabled for this organization."]
 ])("checkToolCall refuses a call when %s now", async (_name, toggles, toolName, message) => {
   const store = new FakeStateStore([makeState({ tenantId: "tenant-1", integrationId: "github", ...toggles })]);
-  const service = new IntegrationRegistryService(buildConfig(), store, { github: accountProbe("gh-1") });
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, { github: accountProbe("gh-1") });
 
   await expect(service.checkToolCall({ tenantId: "tenant-1", userId: "user-1", toolName,
     boundAccounts: { github: "gh-1" }, personalConnectionsAllowed: personal })).resolves.toBe(message);
 });
 
 test("checkToolCall refuses a call when the integration state row is gone", async () => {
-  const service = new IntegrationRegistryService(buildConfig(), new FakeStateStore([]), { github: accountProbe("gh-1") });
+  const service = new IntegrationRegistryService(buildConfig(), new FakeStateStore([]), integrationDescriptors, { github: accountProbe("gh-1") });
 
   await expect(service.checkToolCall({ tenantId: "tenant-1", userId: "user-1", toolName: "github_read_file",
     boundAccounts: { github: "gh-1" }, personalConnectionsAllowed: personal })).resolves.toMatch(/disabled/);
@@ -417,7 +413,7 @@ test.each([
   ["no account", null, "Your GitHub account changed during this turn. Send a new message to use the connected account."]
 ])("checkToolCall compares the turn's account with %s", async (_name, current, expected) => {
   const store = new FakeStateStore([makeState({ tenantId: "tenant-1", integrationId: "github", readsEnabled: true })]);
-  const service = new IntegrationRegistryService(buildConfig(), store, { github: accountProbe(current) });
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, { github: accountProbe(current) });
 
   await expect(service.checkToolCall({ tenantId: "tenant-1", userId: "user-1", toolName: "github_read_file",
     boundAccounts: { github: "gh-1" }, personalConnectionsAllowed: personal })).resolves.toBe(expected);
@@ -425,7 +421,7 @@ test.each([
 
 test("checkToolCall skips the account comparison for a context without a record", async () => {
   const store = new FakeStateStore([makeState({ tenantId: "tenant-1", integrationId: "github", readsEnabled: true })]);
-  const service = new IntegrationRegistryService(buildConfig(), store, { github: accountProbe("gh-2") });
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, { github: accountProbe("gh-2") });
 
   await expect(service.checkToolCall({ tenantId: "tenant-1", userId: "user-1", toolName: "github_read_file",
     boundAccounts: undefined, personalConnectionsAllowed: personal })).resolves.toBeNull();
@@ -433,7 +429,7 @@ test("checkToolCall skips the account comparison for a context without a record"
 
 test("checkToolCall refuses a turn that recorded accounts but none for the integration", async () => {
   const store = new FakeStateStore([makeState({ tenantId: "tenant-1", integrationId: "github", readsEnabled: true })]);
-  const service = new IntegrationRegistryService(buildConfig(), store, { github: accountProbe("gh-1") });
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, { github: accountProbe("gh-1") });
 
   await expect(service.checkToolCall({ tenantId: "tenant-1", userId: "user-1", toolName: "github_read_file",
     boundAccounts: { notion: "n-1" }, personalConnectionsAllowed: personal })).resolves.toMatch(/account changed/);
@@ -441,7 +437,7 @@ test("checkToolCall refuses a turn that recorded accounts but none for the integ
 
 test("checkToolCall does not compare accounts for a probe that cannot name one", async () => {
   const store = new FakeStateStore([makeState({ tenantId: "tenant-1", integrationId: "github", readsEnabled: true })]);
-  const service = new IntegrationRegistryService(buildConfig(), store, { github: probe(true) });
+  const service = new IntegrationRegistryService(buildConfig(), store, integrationDescriptors, { github: probe(true) });
 
   await expect(service.checkToolCall({ tenantId: "tenant-1", userId: "user-1", toolName: "github_read_file",
     boundAccounts: {}, personalConnectionsAllowed: personal })).resolves.toBeNull();
@@ -458,7 +454,7 @@ test.each([["first", ["shared-on", "shared-off"]], ["second", ["shared-off", "sh
       makeState({ tenantId: "tenant-1", integrationId: "shared-on", readsEnabled: true }),
       makeState({ tenantId: "tenant-1", integrationId: "shared-off" })
     ]);
-    const service = new IntegrationRegistryService(buildConfig(), store, {}, registry);
+    const service = new IntegrationRegistryService(buildConfig(), store, registry);
 
     await expect(service.checkToolCall({ tenantId: "tenant-1", userId: "user-1", toolName: "shared_tool",
       boundAccounts: undefined, personalConnectionsAllowed: personal })).resolves.toBe("shared-off reads are disabled for this organization.");
@@ -478,7 +474,7 @@ function projectBoundaryService() {
     makeState({ tenantId: "tenant-1", integrationId: "personal-docs", readsEnabled: true }),
     makeState({ tenantId: "tenant-1", integrationId: "org-docs", readsEnabled: true })
   ]);
-  return new IntegrationRegistryService(buildConfig(), store, {}, registry);
+  return new IntegrationRegistryService(buildConfig(), store, registry);
 }
 
 test("resolveSessionIntegrations leaves out personal connections for a project session", async () => {

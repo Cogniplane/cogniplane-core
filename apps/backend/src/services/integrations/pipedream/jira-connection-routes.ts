@@ -12,15 +12,13 @@ import {
   JiraUserConnectionSchema
 } from "@cogniplane/shared-types";
 
-import type { AppConfig } from "../../../config.js";
+import type { AttachOverlaysInput } from "../../../overlay-contracts.js";
 import { ensureUser } from "../../../lib/db.js";
 import { apiError } from "../../../lib/http-errors.js";
 import { parseRequestInput } from "../../../lib/route-validation.js";
 import { serialize } from "../../../lib/serialize-response.js";
 import { withAdmin } from "../../../lib/admin-guard.js";
 import { connectionSaverVersion } from "../../auth/security-change.js";
-import { loadIntegrationEnablement } from "../integration-enablement.js";
-import type { IntegrationStateStore } from "../integration-state-store.js";
 import { JIRA_INTEGRATION_ID, JiraConnectionError, type JiraConnectionService } from "./jira-connection-service.js";
 
 export type JiraConnectionRouteDeps = {
@@ -29,8 +27,7 @@ export type JiraConnectionRouteDeps = {
     | "getConnectionStatus" | "getAuthorizationUrl" | "listCandidates" | "listAccountSites"
     | "selectConnection" | "disconnect" | "listPendingCleanups" | "retryCleanup"
   >;
-  integrationStates: Pick<IntegrationStateStore, "get">;
-  config: AppConfig;
+  loadIntegrationEnablement: AttachOverlaysInput["loadIntegrationEnablement"];
 };
 
 const ERROR_STATUS: Record<JiraConnectionError["code"], number> = {
@@ -58,7 +55,7 @@ function sendConnectionError(reply: FastifyReply, error: unknown) {
 // supplies only the account and site it chose, and the service verifies both.
 export async function registerJiraConnectionRoutes(app: FastifyInstance, deps: JiraConnectionRouteDeps): Promise<void> {
   async function requireReadsEnabled(tenantId: string, reply: FastifyReply) {
-    const enablement = await loadIntegrationEnablement(deps.integrationStates, deps.config, tenantId, JIRA_INTEGRATION_ID);
+    const enablement = await deps.loadIntegrationEnablement(tenantId, JIRA_INTEGRATION_ID);
     if (enablement.tenantReadsEnabled) return null;
     reply.code(403);
     return apiError("jira_integration_disabled", "Your organization has not enabled Jira.");
@@ -69,7 +66,7 @@ export async function registerJiraConnectionRoutes(app: FastifyInstance, deps: J
     await ensureUser(app.db, userId);
     const [status, enablement] = await Promise.all([
       deps.jiraConnections.getConnectionStatus(tenantId, userId),
-      loadIntegrationEnablement(deps.integrationStates, deps.config, tenantId, JIRA_INTEGRATION_ID)
+      deps.loadIntegrationEnablement(tenantId, JIRA_INTEGRATION_ID)
     ]);
     return serialize(JiraConnectionStatusSchema, { ...status, ...enablement });
   });

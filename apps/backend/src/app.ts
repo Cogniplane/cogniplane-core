@@ -21,6 +21,7 @@ import { DataRouteControl } from "./services/data-route-control.js";
 import { createRefreshTokenRotationService } from "./routes/auth-session.js";
 import { CORS_ALLOWED_METHODS, isCorsOriginAllowed } from "./lib/cors.js";
 import { createDatabase, createMaintenanceDatabase, createTurnControlDatabase } from "./lib/db.js";
+import { assertSchemaCurrent } from "./schema-version.js";
 import { assertApplicationRole, assertMaintenanceRole } from "./lib/maintenance-db.js";
 import { getRedis } from "./lib/redis.js";
 import { sanitizeUrl } from "./lib/sanitize-url.js";
@@ -232,6 +233,7 @@ export async function buildApp() {
     await assertApplicationRole(app.db);
     await assertApplicationRole(turnControlDb);
     await assertMaintenanceRole(privilegedDb);
+    await assertSchemaCurrent(app.db);
   } catch (error) {
     await Promise.all([privilegedDb.end(), turnControlDb.end(), app.db.end()]);
     throw error;

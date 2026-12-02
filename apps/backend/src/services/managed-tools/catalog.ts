@@ -33,7 +33,14 @@ export type ManagedToolCatalogEntry = {
 export class ManagedToolCatalog {
   private readonly entries = new Map<string, ManagedToolCatalogEntry>();
 
+  private frozen = false;
+
+  freeze(): void {
+    this.frozen = true;
+  }
+
   register(entries: readonly ManagedToolCatalogEntry[]): void {
+    if (this.frozen) throw new Error("Managed tool catalog frozen. Register tools during bootstrap.");
     for (const entry of entries) {
       if (this.entries.has(entry.name)) {
         throw new Error(`Managed tool already registered: ${entry.name}`);

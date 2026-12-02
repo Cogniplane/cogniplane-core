@@ -1,3 +1,4 @@
+import { disabledDraftPii } from "../test-helpers/composition-stubs.js";
 // Row-Level Security through the production write paths, for every tenant
 // table.
 //
@@ -367,7 +368,7 @@ const projectSession = once(async () => {
 const artifact = once(async () => generateArtifact(await projectSession()));
 
 async function copyIntoProject(artifactId: string) {
-  return new ProjectFileStore(appPool(), createSilentLogger()).createFromArtifact(
+  return new ProjectFileStore(appPool(), createSilentLogger(), disabledDraftPii).createFromArtifact(
     await projectActor(),
     { artifactId, kind: "published", name: `${randomUUID()}.txt`, folderId: null, targetFileId: null, baseVersionId: null },
     await storage(),
@@ -557,7 +558,7 @@ const sessionCleanup = once(async () => {
 const expiredProjectFile = once(async () => {
   const actor = await projectActor();
   const file = await copyIntoProject((await generateArtifact(await projectSession())).artifactId);
-  await new ProjectFileStore(appPool(), createSilentLogger()).trash(actor, file.fileId);
+  await new ProjectFileStore(appPool(), createSilentLogger(), disabledDraftPii).trash(actor, file.fileId);
   await superuserPool().query(
     "UPDATE project_files SET trashed_at = NOW() - INTERVAL '31 days' WHERE tenant_id = $1 AND project_id = $2 AND file_id = $3",
     [actor.tenantId, actor.projectId, file.fileId]
@@ -572,7 +573,7 @@ const expiredProjectFile = once(async () => {
 
 const projectFileCleanup = once(async () => {
   const expired = await expiredProjectFile();
-  await new ProjectFileStore(appPool(), createSilentLogger(), maintenancePool()).cleanupExpired(await storage(), 10_000);
+  await new ProjectFileStore(appPool(), createSilentLogger(), disabledDraftPii, maintenancePool()).cleanupExpired(await storage(), 10_000);
   return expired;
 });
 
@@ -952,7 +953,7 @@ const WRITE_PATHS: Record<string, WritePath> = {
     writer: "app",
     write: async () => {
       const actor = await projectActor();
-      const folder = await new ProjectFileStore(appPool(), createSilentLogger()).createFolder(actor, "Reports", null);
+      const folder = await new ProjectFileStore(appPool(), createSilentLogger(), disabledDraftPii).createFolder(actor, "Reports", null);
       return { project_id: actor.projectId, folder_id: folder.folderId };
     }
   },
@@ -1590,7 +1591,7 @@ describe.skipIf(!adminDatabaseUrl())("RLS through production write paths", () =>
     test("project file cleanup refuses the application pool", async () => {
       const actor = await projectActor();
       const { fileId } = await expiredProjectFile();
-      await expect(new ProjectFileStore(appPool(), createSilentLogger()).cleanupExpired(await storage(), 10_000))
+      await expect(new ProjectFileStore(appPool(), createSilentLogger(), disabledDraftPii).cleanupExpired(await storage(), 10_000))
         .rejects.toMatchObject({ code: INSUFFICIENT_PRIVILEGE });
       expect(
         await countRows(superuserPool(), "project_files", {

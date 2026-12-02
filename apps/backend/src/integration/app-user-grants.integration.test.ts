@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { describe, expect, test } from "vitest";
 
+import { assertSchemaCurrent } from "../schema-version.js";
 import { withTenantScope } from "../lib/db.js";
 import { ensureAppUserRole } from "../scripts/migrate-lib.js";
 import { PlatformEventStore } from "../services/platform-event-store.js";
@@ -11,6 +12,24 @@ import { seedTenantGraph } from "./support/fixtures.js";
 const denied = { code: "42501" };
 
 describe.skipIf(!adminDatabaseUrl())("application database privileges", () => {
+  test("startup accepts current and newer schemas and refuses a missing migration", async () => {
+    await assertSchemaCurrent(appPool());
+    const client = await superuserPool().connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("INSERT INTO schema_migrations (version) VALUES ('999_future.sql')");
+      await client.query(`SET LOCAL ROLE ${runRoleName()}`);
+      await assertSchemaCurrent(client);
+      await client.query("RESET ROLE");
+      await client.query("DELETE FROM schema_migrations WHERE version = '097_applied_migration_versions.sql'");
+      await client.query(`SET LOCAL ROLE ${runRoleName()}`);
+      await expect(assertSchemaCurrent(client)).rejects.toThrow("097_applied_migration_versions.sql is missing");
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+  });
+
   test("runtime user creation, event append/read and tenant updates remain allowed", async () => {
     const userId = `grants-${randomUUID()}`;
     await appPool().query("INSERT INTO users (user_id) VALUES ($1) ON CONFLICT DO NOTHING", [userId]);
@@ -34,6 +53,7 @@ describe.skipIf(!adminDatabaseUrl())("application database privileges", () => {
 
   test.each([
     "SELECT * FROM schema_migrations",
+    "DELETE FROM applied_migration_versions",
     "INSERT INTO schema_migrations (version) VALUES ('grants_test')",
     "UPDATE schema_migrations SET checksum = NULL",
     "DELETE FROM schema_migrations",

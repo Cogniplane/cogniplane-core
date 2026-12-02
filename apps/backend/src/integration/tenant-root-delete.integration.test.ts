@@ -1,3 +1,4 @@
+import { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 // The application role cannot delete a tenant.
 //
 // Every tenant table cascades from `tenants` (migration 038), and foreign-key
@@ -221,6 +222,7 @@ describe.skipIf(!adminDatabaseUrl())("the application role cannot delete a tenan
       };
     });
     await registerTenantRoutes(app, {
+      integrationDescriptors: new IntegrationRegistry(),
       db: appPool(),
       tenantOrgSettings: new TenantOrgSettingsStore(appPool(), SECRET),
       afterSecurityChange: IGNORE_SECURITY_CHANGE,

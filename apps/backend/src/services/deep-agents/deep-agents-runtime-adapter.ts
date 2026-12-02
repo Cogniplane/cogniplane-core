@@ -202,7 +202,7 @@ export class DeepAgentsRuntimeAdapter implements RuntimeAdapter {
       activationTracker?: Pick<ActivationTracker, "recordMaterialization">;
       runtimeSessions?: RuntimeSessionStore;
       memories?: MemoryStore;
-      policyService?: Pick<PolicyService, "evaluate">;
+      policyService: Pick<PolicyService, "evaluate">;
       /**
        * Shared durable checkpointer (PostgresSaver). The adapter owns its
        * lifecycle: threads it into every session runtime, deletes threads on
@@ -217,7 +217,7 @@ export class DeepAgentsRuntimeAdapter implements RuntimeAdapter {
        * methods. Optional so unit tests can opt out.
        */
       messages?: Pick<MessageStore, "addTokenUsage">;
-      modelSpending?: ModelSpendingStore;
+      modelSpending: Pick<ModelSpendingStore, "reserve" | "startCall" | "completeCall" | "failCall" | "finish">;
       /**
        * Skill bundle storage for materializing companion files into the
        * /skills/ library at session start. Optional: without it, bundle-backed
@@ -229,18 +229,12 @@ export class DeepAgentsRuntimeAdapter implements RuntimeAdapter {
       /**
        * Pushes a live tool context's expiry out on each approval round, and
        * checks the context at each model start and before each native tool.
-       * Optional: without it the TTL stays wall-clock, a turn parked on
-       * several approvals loses managed MCP tool access mid-turn, and a turn
-       * whose context ended runs on until its next approval round or its
-       * timeout.
        */
-      toolContexts?: Pick<ToolExecutionContextStore, "extend" | "liveness">;
+      toolContexts: Pick<ToolExecutionContextStore, "extend" | "liveness">;
       /**
        * Refreshes the active-turn entry's liveness on each approval round.
-       * Optional: without it a turn parked on several approvals is stale-evicted
-       * while still live, letting a second turn start on the same session.
        */
-      activeTurns?: Pick<ActiveTurnsRegistry, "keepAlive" | "snapshot">;
+      activeTurns: Pick<ActiveTurnsRegistry, "keepAlive" | "snapshot">;
       /** Test-only: the kill of a sandbox that a session gave up. Built from E2B_API_KEY otherwise. */
       sandboxDisposal?: Pick<E2bSandboxDisposal, "destroy">;
     },
@@ -249,6 +243,9 @@ export class DeepAgentsRuntimeAdapter implements RuntimeAdapter {
     /** Read-only tool classification for autoApproveReadOnlyTools. Optional in unit tests. */
     private readonly managedToolCatalog?: Pick<ManagedToolCatalog, "listIds" | "listReadOnlyIds" | "get">
   ) {
+    for (const name of ["policyService", "modelSpending", "toolContexts", "activeTurns"] as const) {
+      if (!stores[name]) throw new Error(`DeepAgentsRuntimeAdapter requires ${name}.`);
+    }
     this.approvalCoordinator = new ApprovalCoordinator({
       approvals: stores.approvals, auditEvents: stores.auditEvents, logger: log,
       ttlMs: config.APPROVAL_REQUEST_TTL_MS
@@ -519,10 +516,8 @@ export class DeepAgentsRuntimeAdapter implements RuntimeAdapter {
     await this.requireRuntimeSessionAccess(input);
 
     const runtime = this.runtimeFactory({
-      ...(this.stores.modelSpending ? {
-        requireSpendingAllowance: () => this.spending.get(runtimeId)?.assertAllowance(),
-        hasSpendingReservation: () => this.spending.has(runtimeId)
-      } : {}),
+      requireSpendingAllowance: () => this.spending.get(runtimeId)?.assertAllowance(),
+      hasSpendingReservation: () => this.spending.has(runtimeId),
       ...(input.execution ? { requireExecution: async () => {
         const current = this.sessions.get(sessionId);
         if (!current || current.runtimeId !== runtimeId || !current.execution)
@@ -537,9 +532,7 @@ export class DeepAgentsRuntimeAdapter implements RuntimeAdapter {
           throw new SessionExecutionError("execution_stopped", 403);
         }
       } } : {}),
-      ...(this.stores.toolContexts ? {
-        requireLiveToolContext: () => this.requireLiveToolContext(sessionId, runtimeId)
-      } : {}),
+      requireLiveToolContext: () => this.requireLiveToolContext(sessionId, runtimeId),
       tenantId,
       sessionId,
       userId,
@@ -821,7 +814,7 @@ export class DeepAgentsRuntimeAdapter implements RuntimeAdapter {
     // Checked at each model start of the turn, on every path that calls the
     // model (ModelStartCheck). With a spending reservation the check runs in
     // the spending callback, before its ledger write.
-    const checkModelStart = this.stores.toolContexts && input.toolContextId
+    const checkModelStart = input.toolContextId
       ? () => this.requireLiveToolContext(state.sessionId, state.runtimeId) : undefined;
 
     // From here the turn holds the session slot. Every exit, also a setup
@@ -848,12 +841,12 @@ export class DeepAgentsRuntimeAdapter implements RuntimeAdapter {
         turnAbort.abort(reason);
       };
       armWatchdog();
-      const reservation = await this.stores.modelSpending?.reserve({
+      const reservation = await this.stores.modelSpending.reserve({
         tenantId: state.tenantId, userId: state.userId, sessionId: state.sessionId,
         reservationId: responseId, turnContext: input.turnContext ?? "interactive", modelName: vendorModel
       });
       this.spending.delete(state.runtimeId);
-      if (reservation && this.stores.modelSpending) {
+      if (reservation) {
         spending = new ModelSpendingCallback(this.stores.modelSpending, reservation,
           vendorModel, turnAbort.signal, checkModelStart);
         this.spending.set(state.runtimeId, spending);
@@ -1149,8 +1142,8 @@ export class DeepAgentsRuntimeAdapter implements RuntimeAdapter {
         // kill it.
         onApprovalRound: async (signal) => {
           if (signal?.aborted) return;
-          this.stores.activeTurns?.keepAlive(state.sessionId);
-          if (!input.toolContextId || !this.stores.toolContexts) return;
+          this.stores.activeTurns.keepAlive(state.sessionId);
+          if (!input.toolContextId) return;
           if (signal?.aborted) return;
           try {
             const extended = await this.stores.toolContexts.extend(
@@ -1599,9 +1592,9 @@ export class DeepAgentsRuntimeAdapter implements RuntimeAdapter {
     const owned = [...this.sessions.values()].filter(
       (state) => state.tenantId === tenantId && state.userId === userId
     );
-    const admittedTurns = this.stores.activeTurns?.snapshot();
+    const admittedTurns = this.stores.activeTurns.snapshot();
     for (const state of owned) {
-      if (this.activeTurns.has(state.sessionId) || admittedTurns?.has(state.sessionId)) {
+      if (this.activeTurns.has(state.sessionId) || admittedTurns.has(state.sessionId)) {
         this.pendingIntegrationInvalidations.add(state.sessionId);
       }
     }
@@ -1814,9 +1807,7 @@ export class DeepAgentsRuntimeAdapter implements RuntimeAdapter {
       tenantId: state.tenantId,
       userId: state.userId,
       enabledToolIds: runtimePolicy.enabledToolIds,
-      readPolicy: this.stores.policyService
-        ? { policy: this.stores.policyService, enforcementMode: runtimePolicy.policyEnforcementMode }
-        : undefined
+      readPolicy: { policy: this.stores.policyService, enforcementMode: runtimePolicy.policyEnforcementMode }
     }, this.log);
     return buildMemoryDataContext(memories, runtimePolicy.enabledToolIds);
   }
@@ -1898,7 +1889,7 @@ export class DeepAgentsRuntimeAdapter implements RuntimeAdapter {
     const state = this.sessions.get(sessionId);
     const toolContextId = state?.runtimeId === runtimeId ? state.toolContextRef.current : null;
     // No turn context to check. A disposed or replaced runtime has aborted its turn.
-    if (!state || !toolContextId || !this.stores.toolContexts) return;
+    if (!state || !toolContextId) return;
     const liveness = await this.readLiveness(state.tenantId, sessionId, toolContextId);
     if (liveness === "live") return;
     // A turn with an execution whose access already ended keeps its own
@@ -1935,7 +1926,7 @@ export class DeepAgentsRuntimeAdapter implements RuntimeAdapter {
     for (let attempt = 0; attempt <= LIVENESS_READ_RETRY_DELAYS_MS.length; attempt++) {
       if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, LIVENESS_READ_RETRY_DELAYS_MS[attempt - 1]));
       try {
-        return await this.stores.toolContexts!.liveness(tenantId, toolContextId);
+        return await this.stores.toolContexts.liveness(tenantId, toolContextId);
       } catch (err) {
         lastError = err;
         this.log.warn({ err, sessionId, toolContextId, attempt: attempt + 1 }, "Failed to read the tool context");
@@ -1951,7 +1942,7 @@ export class DeepAgentsRuntimeAdapter implements RuntimeAdapter {
   /** The stop reason of a turn whose tool context renews no more. */
   private async endedToolContextReason(tenantId: string, toolContextId: string): Promise<TurnStopReason> {
     try {
-      const liveness = await this.stores.toolContexts!.liveness(tenantId, toolContextId);
+      const liveness = await this.stores.toolContexts.liveness(tenantId, toolContextId);
       return turnStopReasonForEndedContext(liveness);
     } catch (err) {
       this.log.error({ err, toolContextId }, "Failed to read why the tool context ended");
@@ -1987,7 +1978,7 @@ export class DeepAgentsRuntimeAdapter implements RuntimeAdapter {
       // The reuse path of createSession awaits configuration before the turn
       // clears the timer, and the request registry admits a turn before that.
       deferWhile: () => this.pendingSessionCreations.has(state.sessionId) ||
-        (this.stores.activeTurns?.snapshot().has(state.sessionId) ?? false),
+        this.stores.activeTurns.snapshot().has(state.sessionId),
       onIdle: () => {
         this.log.info(
           { sessionId: state.sessionId, runtimeId: state.runtimeId },

@@ -1,3 +1,4 @@
+import { skipUploadScan } from "../test-helpers/composition-stubs.js";
 import multipart from "@fastify/multipart";
 import Fastify from "fastify";
 import { describe, test, expect, vi } from "vitest";
@@ -69,6 +70,7 @@ function buildApp(opts: {
   const audit = new InMemoryAuditEventStore();
 
   const stores = {
+    piiScanEnqueuer: skipUploadScan,
     sessions: { async getOwned() { return null; }, async getReadable() { return null; } },
     messages: { async getOwned() { return null; } },
     artifacts: {
@@ -327,6 +329,7 @@ function buildBrowseApp(opts: {
   onListForUser?: (tenantId: string, userId: string, listOpts: Record<string, unknown>) => unknown;
 }) {
   const stores = {
+    piiScanEnqueuer: skipUploadScan,
     sessions: { async getOwned() { return null; }, async getReadable() { return null; } },
     messages: { async getOwned() { return null; } },
     artifacts: {
@@ -520,6 +523,7 @@ describe("POST /artifacts/:artifactId/download-token", () => {
   async function issue(artifact: { status: string; detail: Record<string, unknown>; storageKey?: string }) {
     const issued: unknown[] = [];
     const stores = {
+      piiScanEnqueuer: skipUploadScan,
       sessions: { async requireUploadAccess() { return null; }, async getReadable() { return null; } },
       artifacts: {
         async getReadable() {
@@ -610,6 +614,7 @@ describe("GET /artifacts/:artifactId/preview-text", () => {
     let extractions = 0;
     let readCount = 0;
     const stores = {
+      piiScanEnqueuer: skipUploadScan,
       sessions: { async requireUploadAccess() { return null; }, async getReadable() { return null; } },
       artifacts: {
         async getReadable() {
@@ -778,6 +783,7 @@ describe("POST /artifacts upload validation", () => {
     let lastName = "";
     const auditEvents = new InMemoryAuditEventStore();
     const stores = {
+      piiScanEnqueuer: skipUploadScan,
       sessions: {
         async requireUploadAccess() {
           calls.requireUploadAccess += 1;

@@ -1,3 +1,4 @@
+import { skipUploadScan } from "../test-helpers/composition-stubs.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -1818,6 +1819,7 @@ test("GET /artifacts/:id/preview-text returns 422 pdf_extraction_failed when pro
     updatedAt: new Date().toISOString()
   };
   const stubStores = {
+    piiScanEnqueuer: skipUploadScan,
     sessions: { async requireUploadAccess() { return null; }, async getReadable() { return null; } },
     messages: { async getOwned() { return null; } },
     artifacts: {

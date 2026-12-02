@@ -22,13 +22,12 @@ connectors is in [connectors](connectors.md). Security rules for tools are in
 Inside `bootstrap(input)`, in this order:
 
 1. Construct the overlay's stores and services.
-2. Register the static integration descriptor if it is absent, and add it to
-   this app's registry ([Integration descriptor](#integration-descriptor)).
-3. Attach live hooks with `input.integrationDescriptors.setRuntimeWiring(...)`.
-4. Register catalog entries and the tool factory ([Managed
+2. Register the integration descriptor and its live hooks in the app registry
+   ([Integration descriptor](#integration-descriptor)).
+3. Register catalog entries and the tool factory ([Managed
    tools](#managed-tools)) and any PII import scopes ([PII import
    scopes](#pii-import-scopes)).
-5. Return `OverlayHandles`. It holds `attachRoutes(app, controls)`; a value that
+4. Return `OverlayHandles`. It holds `attachRoutes(app, controls)`; a value that
    core must read is an optional field that you add to the type
    ([Routes](#routes)).
 
@@ -43,7 +42,7 @@ An overlay imports host code by relative path, and only from these files:
 | File | Use | Importer |
 |---|---|---|
 | `apps/backend/src/overlay-contracts.ts` | Types of the bootstrap input and handles; `OverlayAuditEventTypes` | Backend overlay |
-| `apps/backend/src/overlay-sdk.ts` | Backend helpers (`withTenantScope`, `requireRole`, `serialize`, OAuth helpers, `registerIntegration`, managed tool schemas) | Backend overlay |
+| `apps/backend/src/overlay-sdk.ts` | Backend helpers (`withTenantScope`, `requireRole`, `serialize`, OAuth helpers, managed tool schemas) | Backend overlay |
 | `apps/backend/src/test-helpers/overlay-testing.ts` | Fakes, and the core classes that build an overlay input | Backend overlay tests |
 | `apps/backend/src/integration/support/overlay-testing.ts` | Throwaway database and fixtures | Backend overlay integration tests |
 | `apps/frontend/src/overlay-sdk/registration.ts` | Registration functions ([Frontend registration](#frontend-registration)) | Frontend overlay |
@@ -70,7 +69,7 @@ An overlay imports host code by relative path, and only from these files:
 ## Managed tools
 
 `input.managedToolCatalog` and `input.managedToolFactoryRegistry` are per-app
-instances. Both throw on a duplicate key.
+instances. Register tools during bootstrap. Both registries reject duplicate keys and reject writes after bootstrap.
 
 ```ts
 input.managedToolCatalog.register([
@@ -89,9 +88,6 @@ input.managedToolFactoryRegistry.register("myint", (coreDeps) =>
 ## Integration descriptor
 
 ```ts
-// Relative path from the overlay package to the host entry point.
-import { getIntegrationDescriptor, registerIntegration } from "../../../apps/backend/src/overlay-sdk.js";
-
 const descriptor = {
   id: "myint", name: "My Integration", description: "Short description",
   longDescription: "Description for the integrations page.", logoSlug: "myint",
@@ -100,9 +96,8 @@ const descriptor = {
   configMode: "none" as const, oauthCallbackPaths: ["/integrations/myint/callback"]
 };
 
-if (!getIntegrationDescriptor(descriptor.id)) registerIntegration(descriptor);
-if (!input.integrationDescriptors.get(descriptor.id)) input.integrationDescriptors.register(descriptor);
-input.integrationDescriptors.setRuntimeWiring(descriptor.id, {
+input.integrationDescriptors.register({
+  ...descriptor,
   connectionProbe: myintConnectionService,
   oauthRoutes: {
     paths: descriptor.oauthCallbackPaths,
@@ -111,9 +106,8 @@ input.integrationDescriptors.setRuntimeWiring(descriptor.id, {
 });
 ```
 
-- `registerIntegration` keeps static metadata only: names, tool ids,
-  configuration fields, callback paths. Probes and handlers go to the per-app
-  registry (`input.integrationDescriptors`).
+- Register metadata, probes and callback handlers in the app registry during
+  bootstrap. The registry is frozen before `attachRoutes` runs.
 - OAuth callback paths join the public auth allowlist. Use exact paths, not
   prefixes, and do not rename a released path.
 - Add the logo as described in `apps/frontend/public/integrations/README.md`.
@@ -217,8 +211,8 @@ these differences:
   the overlay input plus the full `AppConfig` and a logger.
 - `services/connectors/builtin-connectors.ts` runs them in a fixed order
   (`tools/list` order: [tools](architecture/tools.md#mcp-gateway)).
-- `register-builtin-integrations.ts` registers their descriptors before the app
-  takes its catalog snapshot.
+- `register-builtin-integrations.ts` registers their descriptors in display order before each
+  connector attaches its services.
 - A module can return typed services that core routes read (the GitHub module
   does).
 
@@ -230,6 +224,6 @@ these differences:
   and without it: core must register its routes in both cases, and each route
   that an overlay adds must have a step-up classification.
 - Call `bootstrap` with two separate inputs: each app registry must get its own
-  probes and handlers, and the second call must not throw on the static catalog.
+  probes and handlers.
 - Check that every tool id in the descriptor is in the catalog with
   `tenantConfigurable: false` (see `apps/backend/src/app-dependencies.test.ts`).

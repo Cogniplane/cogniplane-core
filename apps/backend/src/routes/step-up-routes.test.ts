@@ -16,7 +16,7 @@ import type { EvaluableRule } from "../services/policy/policy-engine.js";
 import { PolicyRuleConflictError, type PolicyRuleWriteOptions } from "../services/policy/policy-rule-store.js";
 import { weakensPolicy } from "../services/policy/policy-weakening.js";
 import { WeakerChangeError } from "../services/weaker-change-error.js";
-import { getIntegrationDescriptor, registerIntegration } from "../services/integrations/integration-registry.js";
+import { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 import type { DataSettingChange } from "../services/mail/setting-change-notices.js";
 import type { TenantOrgSettingsStore } from "../services/tenant-org-settings-store.js";
 import type { TenantSettingsRecord } from "../services/tenant-settings-store.js";
@@ -314,14 +314,12 @@ const INTEGRATION_VIEW = {
   hasConfig: false, configSummary: {}, updatedAt: null, updatedBy: null, platformConfigured: true, platformConfigMessage: null
 };
 
-// The integration that the integration route changes. The registry is module
-// state, so register it once.
-if (!getIntegrationDescriptor(INTEGRATION_ID)) {
-  registerIntegration({
-    id: INTEGRATION_ID, name: "Census app", description: "", longDescription: "", logoSlug: "census",
-    status: "available", category: "Test", readToolIds: [], writeToolIds: [], configMode: "none"
-  });
-}
+// The integration that the route changes in this fixture.
+const integrationDescriptors = new IntegrationRegistry();
+integrationDescriptors.register({
+  id: INTEGRATION_ID, name: "Census app", description: "", longDescription: "", logoSlug: "census",
+  status: "available", category: "Test", readToolIds: [], writeToolIds: [], configMode: "none"
+});
 
 const SKILL = {
   skillId: SKILL_ID, skillName: "Census skill", description: null, instructions: "Do the census.", version: 4, contentHash: "hash",
@@ -418,7 +416,7 @@ function policyRuleStore(calls: string[]) {
  * Every feature gets the same set, and reads the entries that it owns.
  */
 function adminStores(calls: string[], writes: Array<{ method: string; args: unknown[] }>, dataRoutes: DataRouteControl): AdminRouteFeatures {
-  const fixed: Record<string, unknown> = { config: CONFIG, dataRoutes, policyRules: policyRuleStore(calls) };
+  const fixed: Record<string, unknown> = { config: CONFIG, dataRoutes, integrationDescriptors, policyRules: policyRuleStore(calls) };
   const fakes: Record<string, Fakes> = {
     customModels: { list: async () => [] },
     mcpAdmin: {
@@ -571,6 +569,7 @@ async function buildApp(options: { authSource?: "local" | "workos" } = {}) {
     };
   });
   await registerAuthRoutes(app, {
+    integrationDescriptors,
     db: pool.asPool(),
     appDb: pool.asPool(),
     localAuth,
@@ -579,7 +578,7 @@ async function buildApp(options: { authSource?: "local" | "workos" } = {}) {
     authStates: new PrivilegedAuthStateLookup(pool.asPool()),
     workosAuth: { client: createFakeWorkOS().workos, memberships: { revalidate: vi.fn() } }
   });
-  await registerTenantRoutes(app, { afterSecurityChange: IGNORE_SECURITY_CHANGE,
+  await registerTenantRoutes(app, { integrationDescriptors, afterSecurityChange: IGNORE_SECURITY_CHANGE,
     db: pool.asPool(),
     tenantOrgSettings: recordingStore<TenantOrgSettingsStore>(calls, "tenantOrgSettings", {
       setApiKey: (...args) => commitChange(args, undefined),

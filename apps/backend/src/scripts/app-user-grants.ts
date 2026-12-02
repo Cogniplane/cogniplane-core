@@ -2,6 +2,7 @@
 // setup use the migration role; cross-tenant retention uses maintenance_user.
 // New tables receive no grant until their runtime operations are listed here.
 export const APP_USER_GRANTS = {
+  "SELECT": ["applied_migration_versions"],
   "SELECT, UPDATE": ["tenants"],
   "SELECT, INSERT": [
     "users", "platform_events", "audit_events", "resource_activations", "tool_events",

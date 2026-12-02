@@ -96,7 +96,7 @@ export type ArtifactRouteStores = {
   >;
   storage: Pick<ArtifactStorage, "put" | "openReadStream" | "delete">;
   processor: Pick<ArtifactProcessor, "extractArtifactText">;
-  piiScanEnqueuer?: Pick<PiiArtifactScanEnqueuer, "plan" | "enqueue">;
+  piiScanEnqueuer: Pick<PiiArtifactScanEnqueuer, "plan" | "enqueue">;
   limits: Pick<RequestLimitsInterface, "consumeRateLimit">;
 };
 

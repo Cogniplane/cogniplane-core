@@ -1,3 +1,4 @@
+import { disabledDraftPii, skipUploadScan } from "../test-helpers/composition-stubs.js";
 import Fastify from "fastify";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -50,15 +51,14 @@ async function setup() {
   const root = await mkdtemp(join(tmpdir(), "project-versions-"));
   const storage = new LocalArtifactStorage(root);
   const app = Fastify();
-  const files = new ProjectFileStore(appPool(), app.log, maintenancePool());
   // As in app-dependencies.ts: the PII service reads the stored tenant policy
   // with the privileged pool. The default policy is off.
   const settings = new TenantOrgSettingsStore(appPool(), SETTINGS_SECRET);
-  files.setPiiProtection(new PiiProtectionService({
+  const files = new ProjectFileStore(appPool(), app.log, new PiiProtectionService({
     policyReader: piiPolicyReader(new TenantOrgSettingsStore(maintenancePool(), SETTINGS_SECRET)),
     ruleDetector: new RuleBasedPiiDetector(),
     timeoutMs: 5000,
-  }));
+  }), maintenancePool());
   const config = createTestConfig();
   app.decorate("db", appPool());
   app.decorate("config", config);
@@ -228,8 +228,7 @@ describe.skipIf(!adminDatabaseUrl())("lost file commit acknowledgement", () => {
           };
         }
       });
-      const files = new ProjectFileStore(fileDb, h.app.log, maintenancePool());
-      files.setPiiProtection({ evaluateArtifact: async () => ({ action: "allow", reason: "disabled" }) });
+      const files = new ProjectFileStore(fileDb, h.app.log, disabledDraftPii, maintenancePool());
       const artifacts = new ArtifactStore(fileDb);
       const put = vi.spyOn(storage, "put");
       const publish = async () => {
@@ -242,7 +241,7 @@ describe.skipIf(!adminDatabaseUrl())("lost file commit acknowledgement", () => {
           folderId: null, targetFileId: null, baseVersionId: null, storage, maxBytes: 1000
         });
         if (kind === "upload") {
-          const admission = new UploadAdmission({ sessions: h.sessions, artifacts, storage });
+          const admission = new UploadAdmission({ piiScanEnqueuer: skipUploadScan, sessions: h.sessions, artifacts, storage });
           const ticket = await admission.begin({ ...actor, sessionId });
           return admission.admit(ticket, {
             artifactName: "upload.txt", mimeType: "text/plain", source: "upload", stream: Readable.from(["bytes"])
@@ -543,7 +542,7 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
         connectionTimeoutMillis: 1000,
         statement_timeout: 1000,
       });
-      const files = new ProjectFileStore(pool, h.app.log);
+      const files = new ProjectFileStore(pool, h.app.log, disabledDraftPii);
       let markEntered!: () => void;
       const entered = new Promise<void>((resolve) => {
         markEntered = resolve;
@@ -840,7 +839,7 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
     });
     const results = await Promise.allSettled([
       h.files.promote(h.actor, first.fileId),
-      new ProjectFileStore(appPool(), h.app.log).promote(
+      new ProjectFileStore(appPool(), h.app.log, disabledDraftPii).promote(
         h.actor,
         second.fileId,
       ),
@@ -1613,45 +1612,6 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
       .toEqual(["Clean.txt", "Off.txt", "Out of scope.txt"]);
   });
 
-  test("a store without the PII service refuses an agent draft before storage or a database write", async () => {
-    const h = await setup();
-    await h.projects.setAgentFileMode(h.actor.tenantId, h.actor.userId, h.actor.projectId, "read-write");
-    const put = vi.spyOn(h.storage, "put");
-    // Built as the routes built their own store before: no setPiiProtection call.
-    const unwired = new ProjectFileStore(appPool(), h.app.log);
-
-    await expect(unwired.createAgentDraftFromContent({
-      actor: h.actor,
-      name: "Agent.txt",
-      folderId: null,
-      targetFileId: null,
-      baseVersionId: null,
-      mimeType: "text/plain",
-      content: new TextEncoder().encode("Contact jane.doe@example.com"),
-      storage: h.storage,
-      maxBytes: 10_000,
-      createdByType: "agent",
-    })).rejects.toMatchObject({
-      code: "pii_protection_unavailable",
-      status: 503,
-      message: "Project drafts are unavailable. Contact your administrator.",
-    });
-
-    expect(put).not.toHaveBeenCalled();
-    const [files, events] = await Promise.all([
-      superuserPool().query(
-        "SELECT file_id FROM project_files WHERE tenant_id = $1 AND project_id = $2",
-        [h.actor.tenantId, h.actor.projectId],
-      ),
-      superuserPool().query(
-        "SELECT event_type FROM audit_events WHERE tenant_id = $1 AND event_type LIKE 'project_draft_%'",
-        [h.actor.tenantId],
-      ),
-    ]);
-    expect(files.rows).toEqual([]);
-    expect(events.rows).toEqual([]);
-  });
-
   test("agent drafts enforce the MIME allow-list and PII blocking gate", async () => {
     const h = await setup();
     const put = vi.spyOn(h.storage, "put");
@@ -1662,7 +1622,7 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
       providerType: null,
       providerModel: null
     });
-    h.files.setPiiProtection({ evaluateArtifact });
+    const files = new ProjectFileStore(appPool(), h.app.log, { evaluateArtifact });
     const input = {
       actor: h.actor,
       name: "Agent.txt",
@@ -1674,7 +1634,7 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
       maxBytes: 10000
     };
 
-    await expect(h.files.createAgentDraftFromContent({
+    await expect(files.createAgentDraftFromContent({
       ...input,
       mimeType: "application/octet-stream"
     })).rejects.toMatchObject({ code: "unsupported_media_type", status: 415 });
@@ -1686,7 +1646,7 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
       h.actor.projectId,
       "read-write",
     );
-    await expect(h.files.createAgentDraftFromContent({
+    await expect(files.createAgentDraftFromContent({
       ...input,
       mimeType: "text/plain"
     })).rejects.toMatchObject({ code: "pii_block", status: 422 });

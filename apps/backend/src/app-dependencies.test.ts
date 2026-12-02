@@ -4,14 +4,12 @@ import { afterEach, expect, test, vi } from "vitest";
 import { buildAppDependencies } from "./app-dependencies.js";
 import { Pool } from "./lib/db.js";
 import type { ToolExecutionContext } from "./services/auth/tool-execution-context-store.js";
-import { getIntegrationDescriptor } from "./services/integrations/integration-registry.js";
 import type { ManagedToolFactoryDeps } from "./services/managed-tools/factory.js";
-import { ProjectFileStore } from "./services/project-file-store.js";
+import { FakePool } from "./test-helpers/fake-pool.js";
 import { createSilentLogger } from "./test-helpers/silent-logger.js";
 import { createTestConfig } from "./test-helpers/test-config.js";
 
-// These tests build the real dependency graph. The pools never connect: no
-// test here sends a query.
+// These tests build the real dependency graph. Store queries use a fake pool.
 const pools: Pool[] = [];
 
 afterEach(async () => {
@@ -19,8 +17,7 @@ afterEach(async () => {
   await Promise.all(pools.splice(0).map((pool) => pool.end()));
 });
 
-function build() {
-  const db = new Pool();
+function build(db = new Pool()) {
   pools.push(db);
   return buildAppDependencies({ db, config: createTestConfig(), logger: createSilentLogger() });
 }
@@ -71,17 +68,23 @@ const BUILTIN_CATALOG_ORDER = [
   "session", "skill-corpus", "write-artifact", "project", "memory", "interactive-ui", "github", "notion", "jira"
 ];
 
-test("the app's project file store gets the app's PII service and PDF text extractor", () => {
-  const attach = vi.spyOn(ProjectFileStore.prototype, "setPiiProtection");
-
-  const deps = build();
-
-  // The project file routes and the project tools use `deps.projectFiles`.
-  // Without this service, the store refuses every agent draft.
-  expect(attach).toHaveBeenCalledOnce();
-  expect(attach.mock.contexts[0]).toBe(deps.projectFiles);
-  expect(attach.mock.calls[0]?.[0]).toBe(deps.piiProtection);
-  expect(attach.mock.calls[0]?.[1]).toBeTypeOf("function");
+test("the shared project store scans PDF drafts with the app's PII service and PDF extractor", async () => {
+  const db = new FakePool()
+    .onQuery("FOR UPDATE", () => ({ rows: [{ project_id: "project" }], rowCount: 1 }))
+    .onQuery("AS role", () => ({ rows: [{ role: "editor" }], rowCount: 1 }))
+    .onQuery("SELECT agent_file_mode", () => ({ rows: [{ agent_file_mode: "create-only" }], rowCount: 1 }));
+  const deps = build(db.asPool());
+  vi.spyOn(deps.artifactProcessor, "extractPdfText").mockResolvedValue("draft text");
+  const scan = vi.spyOn(deps.piiProtection, "evaluateArtifact").mockImplementation(async ({ artifact }) => {
+    expect(await artifact.readContent()).toBe("draft text");
+    return { action: "block", blockReason: "detected", findings: [], providerModel: null, providerType: null };
+  });
+  await expect(deps.projectFiles.createAgentDraftFromContent({
+    actor: { tenantId: "tenant", userId: "user", projectId: "project" },
+    name: "draft.pdf", mimeType: "application/pdf", content: Buffer.from("pdf"), maxBytes: 100,
+    folderId: null, targetFileId: null, baseVersionId: null, storage: { put: unused, delete: unused }
+  })).rejects.toMatchObject({ code: "pii_block" });
+  expect(scan).toHaveBeenCalledOnce();
 });
 
 test("built-in connectors put their OAuth callback paths in the app registry that the auth allowlist reads", () => {
@@ -146,8 +149,6 @@ test("two apps built in one process keep their own connector services", async ()
     const firstProbe = first.integrationDescriptors.get(id)?.connectionProbe;
     expect(firstProbe, id).toBeDefined();
     expect(second.integrationDescriptors.get(id)?.connectionProbe, id).not.toBe(firstProbe);
-    // The process-wide catalog holds no app service.
-    expect(getIntegrationDescriptor(id)?.connectionProbe, id).toBeUndefined();
   }
   expect(second.managedToolCatalog).not.toBe(first.managedToolCatalog);
   expect(second.managedToolCatalog.listIds()).toEqual(first.managedToolCatalog.listIds());
@@ -202,8 +203,12 @@ test("each app attaches the real connector routes and OAuth callbacks once", asy
   }
 });
 
-test("the PII import scope registry is frozen once the overlays have registered", () => {
+test("all registries refuse late writes after overlay bootstrap", () => {
   const deps = build();
+  expect(() => deps.managedToolCatalog.register([])).toThrow(/frozen/);
+  expect(() => deps.managedToolFactoryRegistry.register("late", () => [])).toThrow(/frozen/);
+  expect(() => deps.integrationDescriptors.register({ ...deps.integrationDescriptors.get("github")!, id: "late" })).toThrow(/frozen/);
+  expect(() => deps.integrationDescriptors.setRuntimeWiring("github", {})).toThrow(/frozen/);
   expect(() => deps.piiImportScopes.register({ subjectKind: "late_import", scopeKey: "lateImports", defaultOn: true }))
     .toThrow(/frozen/);
 });

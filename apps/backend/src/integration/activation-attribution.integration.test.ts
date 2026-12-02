@@ -1,3 +1,4 @@
+import { testTurnControls } from "../test-helpers/composition-stubs.js";
 import { SessionStore } from "../services/session-store.js";
 import { SessionExecutionStore } from "../services/session-execution-store.js";
 import { describe, expect, test } from "vitest";
@@ -61,6 +62,7 @@ describe.skipIf(!adminDatabaseUrl())("runtime activation attribution", () => {
       },
       createSilentLogger(),
       {
+        ...testTurnControls,
         sessions: new SessionStore(appPool()), executions: new SessionExecutionStore(appPool()),
         approvals: new ApprovalStore(appPool()), auditEvents: new AuditEventStore(appPool()),
         activationTracker: tracker, tenantMembers: { async isUserBetaTester() { return false; } }

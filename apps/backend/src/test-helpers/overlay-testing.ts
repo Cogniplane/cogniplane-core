@@ -3,6 +3,7 @@
 // Overlay source files import from `overlay-sdk.ts`, not from this file.
 // `overlay-sdk.test.ts` enforces both rules.
 
+export { skipUploadScan } from "./composition-stubs.js";
 export { createTestConfig } from "./test-config.js";
 export { devDataRoutes } from "./data-routes.js";
 export { FakeRefreshTokenRedis } from "./fake-refresh-token-redis.js";
@@ -11,10 +12,7 @@ export { InMemoryAuditEventStore } from "./in-memory-audit-events.js";
 // The parts of an overlay input.
 export type { ArtifactStore } from "../services/artifacts/artifact-store.js";
 export { UploadAdmission } from "../services/artifacts/upload-admission.js";
-export {
-  __resetIntegrationRegistryForTesting,
-  IntegrationRegistry
-} from "../services/integrations/integration-registry.js";
+export { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 export {
   IntegrationStateStore,
   type IntegrationStateRecord

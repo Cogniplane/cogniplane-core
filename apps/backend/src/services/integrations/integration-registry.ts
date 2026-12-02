@@ -7,7 +7,7 @@
 // Adding a new integration:
 //   1. Define an IntegrationDescriptor (typically near the connection
 //      service, or in a dedicated module like ./github/github-integration.ts).
-//   2. Register it from a bootstrap module (registerIntegration(...)).
+//   2. Register it from a bootstrap module (registry.register(...)).
 //   3. (If status="available") register the matching tool catalog/factory
 //      via managed-tools/factory.ts and managed-tools/catalog.ts so the
 //      listed read/write tool ids resolve.
@@ -98,35 +98,24 @@ export type IntegrationDescriptor = {
   oauthRoutes?: IntegrationOAuthRoutes;
 };
 
-type IntegrationCatalogDescriptor = Omit<IntegrationDescriptor, "connectionProbe" | "oauthRoutes">;
-const registry = new Map<string, IntegrationCatalogDescriptor>();
-
-export function registerIntegration(descriptor: IntegrationCatalogDescriptor): void {
-  if (registry.has(descriptor.id)) {
-    throw new Error(`Integration already registered: ${descriptor.id}`);
-  }
-  registry.set(descriptor.id, Object.freeze(descriptor));
-}
-
-export function getIntegrationDescriptor(integrationId: string): IntegrationDescriptor | null {
-  return registry.get(integrationId) ?? null;
-}
-
-export function listIntegrationDescriptors(): readonly IntegrationDescriptor[] {
-  return Array.from(registry.values());
-}
-
-/** Live integration hooks belong to one application, never the static catalog. */
+/** Holds the integration descriptors and live hooks for one app. */
 export class IntegrationRegistry {
   private readonly entries: Map<string, IntegrationDescriptor>;
+  private frozen = false;
 
-  constructor(descriptors: readonly IntegrationDescriptor[] = listIntegrationDescriptors()) {
-    this.entries = new Map(descriptors.map((descriptor) => [descriptor.id, descriptor]));
+  constructor(descriptors: readonly IntegrationDescriptor[] = []) {
+    this.entries = new Map();
+    for (const descriptor of descriptors) this.register(descriptor);
+  }
+
+  freeze(): void {
+    this.frozen = true;
   }
 
   register(descriptor: IntegrationDescriptor): void {
+    if (this.frozen) throw new Error("Integration registry frozen. Register integrations during bootstrap.");
     if (this.entries.has(descriptor.id)) throw new Error(`Integration already registered: ${descriptor.id}`);
-    this.entries.set(descriptor.id, descriptor);
+    this.entries.set(descriptor.id, Object.freeze({ ...descriptor }));
   }
 
   get(integrationId: string): IntegrationDescriptor | null {
@@ -141,17 +130,13 @@ export class IntegrationRegistry {
     integrationId: string,
     wiring: Pick<IntegrationDescriptor, "connectionProbe" | "oauthRoutes">
   ): void {
+    if (this.frozen) throw new Error("Integration registry frozen. Attach runtime wiring during bootstrap.");
     const existing = this.entries.get(integrationId);
     if (!existing) throw new Error(`Cannot attach runtime wiring to unregistered integration: ${integrationId}`);
-    this.entries.set(integrationId, { ...existing, ...wiring });
+    this.entries.set(integrationId, Object.freeze({ ...existing, ...wiring }));
   }
 
   oauthCallbackPaths(): readonly string[] {
     return this.list().flatMap((descriptor) => descriptor.oauthRoutes?.paths ?? descriptor.oauthCallbackPaths ?? []);
   }
-}
-
-// Test-only: clear the registry between unit tests that exercise registration.
-export function __resetIntegrationRegistryForTesting(): void {
-  registry.clear();
 }

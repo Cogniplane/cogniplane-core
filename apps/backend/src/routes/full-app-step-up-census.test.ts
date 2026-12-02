@@ -25,6 +25,7 @@ vi.mock("fastify", async (original) => {
 });
 vi.mock("../config.js", async original => ({ ...await original<typeof import("../config.js")>(), loadConfig: vi.fn() }));
 vi.mock("../lib/db.js", async original => ({ ...await original<typeof import("../lib/db.js")>(), createDatabase: vi.fn(), createMaintenanceDatabase: vi.fn(), createTurnControlDatabase: vi.fn() }));
+vi.mock("../schema-version.js", () => ({ assertSchemaCurrent: vi.fn() }));
 vi.mock("../lib/maintenance-db.js", () => ({ assertApplicationRole: vi.fn(), assertMaintenanceRole: vi.fn() }));
 vi.mock("../lib/redis.js", () => ({ getRedis: vi.fn(), closeRedis: vi.fn() }));
 // Keep all route and dependency builders real. Background workers do not register routes.

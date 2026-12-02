@@ -1,3 +1,4 @@
+import { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 import { test, expect, describe, beforeEach, vi } from "vitest";
 import { decodeJwt } from "jose";
 import Fastify, { type FastifyInstance } from "fastify";
@@ -214,6 +215,7 @@ async function buildHarness(opts: {
     });
   }
 
+  const integrationDescriptors = opts.integrationDescriptors ?? new IntegrationRegistry();
   await registerAuthRoutes(app, {
     db: pool.asPool(),
     appDb: pool.asPool(),
@@ -223,9 +225,9 @@ async function buildHarness(opts: {
     limits: opts.limits,
     workosAuth: buildWorkOsAuth({
       workos, lookupDb: pool.asPool(), db: pool.asPool(), afterSecurityChange: async () => {},
-      integrationDescriptors: opts.integrationDescriptors ?? { list: () => [] }, logger: app.log
+      integrationDescriptors, logger: app.log
     }),
-    ...(opts.integrationDescriptors ? { integrationDescriptors: opts.integrationDescriptors } : {})
+    integrationDescriptors
   });
 
   // Browsers send Origin on every POST; most tests are the real frontend.

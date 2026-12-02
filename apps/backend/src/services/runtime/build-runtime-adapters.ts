@@ -20,7 +20,7 @@ export function buildRuntimeAdapter(input: {
   managedToolCatalog: ManagedToolCatalog;
   providerCredentials: ProviderCredentials;
   /** Gates the workspace memory-injection read like a memory_search call. */
-  policyService?: Pick<PolicyService, "evaluate">;
+  policyService: Pick<PolicyService, "evaluate">;
 }) {
   const {
     config,
