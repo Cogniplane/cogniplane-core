@@ -132,11 +132,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup-workspace
-      # Package coverage commands run all backend and frontend unit tests and
-      # enforce their full-source floors. Run the other workspace projects here
-      # so each unit suite runs once. Postgres tests have their own job.
       - name: Workspace tests without a coverage gate
-        run: pnpm test:all --project='!backend' --project='!frontend' --project='!backend-integration'
+        run: >-
+          pnpm test:all --project='!backend' --project='!frontend' --project='!backend-integration'
+          --project='!shared-types' --project='!sharepoint-overlay-*'
+      - name: Shared types and SharePoint full-source coverage
+        run: pnpm test:coverage:packages
       - name: Backend full-source coverage
         run: pnpm test:coverage
       - name: Frontend full-source coverage

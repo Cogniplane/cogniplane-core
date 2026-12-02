@@ -45,6 +45,33 @@ describe.skipIf(!adminDatabaseUrl())("durable session execution", () => {
     await second.bindSandboxId(secondTurn, "sandbox-one", "sandbox-two", "policy-c");
     expect(await second.sandboxBinding(secondTurn)).toEqual({ sandboxId: "sandbox-two", networkPolicyHash: "policy-c" });
   });
+  test("preserves network failures across owners while the session has no bound sandbox", async () => {
+    const tenantId = await seedTenant(), userId = await seedUser();
+    await seedMembership(tenantId, userId);
+    const sessionId = await seedSession(tenantId, userId);
+    const actor = { tenantId, sessionId, userId };
+    const first = new SessionExecutionStore(appPool(), "replica-a");
+    const second = new SessionExecutionStore(appPool(), "replica-b");
+    const a = await first.acquire(actor, 30_000);
+    await first.bindSandboxId(a, null, "first", "policy");
+    const failures = { policyHash: "policy", count: 1, retryAfter: 0 } as const;
+    await first.releaseSandboxId(a, "first", failures);
+    await first.release(a);
+
+    const b = await second.acquire(actor, 30_000);
+    expect(await second.sandboxBinding(b)).toEqual({ sandboxId: null, networkPolicyHash: null, networkFailures: failures });
+    await expect(first.releaseSandboxId(a, null)).rejects.toMatchObject({ code: "execution_stopped" });
+    await second.bindSandboxId(b, null, "replacement", "policy", failures);
+    expect(await second.sandboxBinding(b)).toEqual({ sandboxId: "replacement", networkPolicyHash: "policy", networkFailures: failures });
+    const blocked = { policyHash: "policy", count: 2, retryAfter: Date.now() + 60_000 } as const;
+    await second.releaseSandboxId(b, "replacement", blocked);
+    await second.release(b);
+    const c = await first.acquire(actor, 30_000);
+    expect(await first.sandboxBinding(c)).toEqual({ sandboxId: null, networkPolicyHash: null, networkFailures: blocked });
+    await first.bindSandboxId(c, null, "recovered", "next-policy");
+    expect(await first.sandboxBinding(c)).toEqual({ sandboxId: "recovered", networkPolicyHash: "next-policy" });
+  });
+
   // The runtime saves the sandbox of a session with the same lease that admitted its turn. The unit test
   // of the store uses a fake that repeats these rules, so only this test shows that the SQL itself refuses
   // a replica that does not own the lease, a lease that ran out, and a sandbox that is not the saved one.

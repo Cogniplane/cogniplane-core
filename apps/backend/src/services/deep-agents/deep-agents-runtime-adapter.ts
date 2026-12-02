@@ -589,15 +589,15 @@ export class DeepAgentsRuntimeAdapter implements RuntimeAdapter {
               if (!current) throw new SessionExecutionError("execution_stopped", 403);
               return this.stores.executions.sandboxBinding!(current);
             },
-            save: async (previousId: string | null, sandboxId: string, networkPolicyHash: string) => {
+            save: async (previousId, sandboxId, networkPolicyHash, failures) => {
               const current = this.sessions.get(sessionId)?.execution;
               if (!current) throw new SessionExecutionError("execution_stopped", 403);
-              await this.stores.executions.bindSandboxId!(current, previousId, sandboxId, networkPolicyHash);
+              await this.stores.executions.bindSandboxId!(current, previousId, sandboxId, networkPolicyHash, failures);
             },
-            release: async (sandboxId: string) => {
+            release: async (sandboxId, failures) => {
               const current = this.sessions.get(sessionId)?.execution;
               if (!current) throw new SessionExecutionError("execution_stopped", 403);
-              await this.stores.executions.releaseSandboxId!(current, sandboxId);
+              await this.stores.executions.releaseSandboxId!(current, sandboxId, failures);
             }
           } } : {}),
       // Surface a transparently replaced sandbox: at that moment every file

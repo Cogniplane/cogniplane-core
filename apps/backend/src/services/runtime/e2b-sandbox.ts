@@ -14,8 +14,8 @@ export type E2bCommandResult = {
 
 /**
  * Sandbox network configuration, as the E2B SDK sends it at creation and reads it
- * back (e2b@2.53 `SandboxNetworkOpts`, `SandboxNetworkInfo`). Semantics that this
- * code relies on, from the SDK types and checked live:
+ * back (`SandboxNetworkOpts`, `SandboxNetworkInfo`). The live check recorded in
+ * e2b-sandbox.test.ts established these provider rules:
  * - Egress is open unless `denyOut` says otherwise.
  * - `allowOut` accepts domains, IPs and CIDR blocks and wins over `denyOut`.
  *   The API refuses domains in `allowOut` unless `denyOut` holds `0.0.0.0/0`.
@@ -34,7 +34,7 @@ export type E2bNetworkConfig = {
  * Limits on one control-plane request, as the SDK takes them (`requestTimeoutMs`
  * and `signal` of `SandboxApiOpts`). The SDK default timeout is 60 s. The signal
  * also stops the SDK's own retries of a 429, 502 or 503, which it makes by default
- * (checked against e2b@2.53.1, see e2b-sandbox.test.ts).
+ * (see e2b-sandbox.test.ts).
  */
 export type E2bRequestLimits = {
   requestTimeoutMs?: number;
@@ -42,14 +42,8 @@ export type E2bRequestLimits = {
 };
 
 /**
- * The network of a sandbox as `Sandbox.getInfo` reports it (e2b@2.53 `SandboxNetworkInfo`). The
- * SDK type also has `rules` (transforms of requests, such as added headers), `egressProxy` (a
- * SOCKS5 proxy that the egress is tunneled through), `maskRequestHost` and `httpsPorts`. This
- * code asks for none of them, and for a sandbox that it created the provider reports only
- * `allowOut`, `denyOut` and `allowPublicTraffic` (checked live on 2026-10-14). The SDK object
- * has the other names too, with the value `undefined`, so the check reads values and not key
- * names. The names are kept open on purpose: the check rejects any setting that was not
- * requested and has a value other than `undefined`.
+ * The network from `Sandbox.getInfo`. The SDK can include optional fields with
+ * undefined values. The check rejects every unrequested field that has a value.
  */
 export type E2bReportedNetwork = E2bNetworkConfig & Record<string, unknown>;
 
@@ -58,7 +52,7 @@ export type E2bSandboxInfoLike = {
   network?: E2bReportedNetwork;
 };
 
-// Structural subset of the E2B SDK's Sandbox class (e2b@^2.19), narrowed to
+// Structural subset of the E2B SDK's Sandbox class, narrowed to
 // exactly what the Deep Agents execution backend (the sole consumer) touches.
 // Kept in sync manually — verify against the SDK when upgrading e2b.
 export type E2bSandboxLike = {
@@ -93,7 +87,7 @@ export type E2bSandboxLike = {
   kill: (limits?: E2bRequestLimits) => Promise<void>;
 };
 
-/** The options of `Sandbox.create` that the backend sets (e2b@2.53 `SandboxOpts`). */
+/** The options of `Sandbox.create` that the backend sets (`SandboxOpts`). */
 export type E2bCreateOptions = {
   apiKey: string;
   envs?: Record<string, string>;
@@ -135,7 +129,7 @@ export type E2bSandboxClassLike = {
   getInfo: (sandboxId: string, options: { apiKey: string } & E2bRequestLimits) => Promise<E2bSandboxInfoLike>;
   /**
    * Kills a sandbox by id (`DELETE /sandboxes/{id}`) with no connect. It returns false when
-   * the provider does not have the sandbox (HTTP 404), and throws for any other failure (e2b@2.63).
+   * the provider does not have the sandbox (HTTP 404), and throws for any other failure.
    */
   kill: (sandboxId: string, options: { apiKey: string } & E2bRequestLimits) => Promise<boolean>;
 };

@@ -117,7 +117,12 @@ details):
   - no report in time: the call fails and the sandbox stays, unused, with its
     files; the next call checks again.
 
-  A list change applies at the next turn, not inside a running turn.
+  A list change applies at the next turn. If two consecutive sandboxes fail
+  the same policy, the backend logs an error and suspends creation for one
+  sandbox lifetime (`E2B_SANDBOX_TIMEOUT_MS`). Check the E2B network report
+  if this happens. A successful check on reuse or a different policy clears
+  the count. Normal chats save it under the execution lease so that another
+  replica observes the same limit.
 - No new command or file operation starts in a sandbox that the current turn did
   not confirm, or for a turn that ended, was cancelled, or was replaced. A
   command already running when the turn stops is not cancelled: it runs until it

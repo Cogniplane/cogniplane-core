@@ -635,8 +635,7 @@ export const createDeepAgentsSessionRuntime: DeepAgentsRuntimeFactory = (init) =
         // general-purpose agent (it merges with `appendNew: false`). Supply the
         // guards, the project instructions and the memory context explicitly for
         // delegated work, also when there are no guards. The override still
-        // inherits the root `interruptOn`: deepagents 1.14.2 sets a custom
-        // subagent's `interruptOn` to `defaultInterruptOn` when the spec omits it.
+        // inherits the root `interruptOn` through the SDK's `defaultInterruptOn`.
         subagents: [{
           name: "general-purpose", description: "Delegate a task using the current turn's permissions.",
           systemPrompt: systemPrompt ?? "Complete the delegated task using the available tools.",

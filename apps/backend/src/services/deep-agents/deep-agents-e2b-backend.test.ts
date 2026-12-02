@@ -15,6 +15,7 @@ import {
   SandboxFileTooLargeError,
   type E2bDeepAgentsSandboxOptions
 } from "./deep-agents-e2b-backend.js";
+import type { SandboxNetworkFailures } from "../session-execution-store.js";
 import type { E2bNetworkConfig, E2bRequestLimits, loadE2bSandboxClass } from "../runtime/e2b-sandbox.js";
 import {
   resolveSandboxNetworkPolicy,
@@ -1028,26 +1029,32 @@ describe("E2bDeepAgentsSandbox network policy", () => {
     initial: { sandboxId: string; networkPolicyHash: string | null } | null,
     lease?: { owner: { current: string }; name: string }
   ) {
-    const state = { saved: initial };
+    const state = { saved: initial, failures: undefined as SandboxNetworkFailures | undefined };
     const requireLease = () => {
       if (lease && lease.owner.current !== lease.name) {
         throw Object.assign(new Error("execution_stopped"), { code: "execution_stopped", statusCode: 403 });
       }
     };
     const binding = {
-      load: vi.fn(async () => { requireLease(); return state.saved; }),
-      save: vi.fn(async (previousId: string | null, sandboxId: string, networkPolicyHash: string) => {
+      load: vi.fn(async () => {
+        requireLease();
+        if (!state.failures) return state.saved;
+        return { sandboxId: state.saved?.sandboxId ?? null, networkPolicyHash: state.saved?.networkPolicyHash ?? null, networkFailures: state.failures };
+      }),
+      save: vi.fn(async (previousId: string | null, sandboxId: string, networkPolicyHash: string, failures?: SandboxNetworkFailures) => {
         requireLease();
         expect(previousId).toBe(state.saved?.sandboxId ?? null);
         state.saved = { sandboxId, networkPolicyHash };
+        state.failures = failures;
       }),
       // Under the lease, and only while the record names the sandbox, as the real store does.
-      release: vi.fn(async (sandboxId: string) => {
+      release: vi.fn(async (sandboxId: string | null, failures?: SandboxNetworkFailures) => {
         requireLease();
-        if (state.saved?.sandboxId !== sandboxId) {
+        if ((state.saved?.sandboxId ?? null) !== sandboxId) {
           throw Object.assign(new Error("execution_stopped"), { code: "execution_stopped", statusCode: 403 });
         }
         state.saved = null;
+        state.failures = failures;
       })
     };
     return { state, binding };
@@ -1112,9 +1119,9 @@ describe("E2bDeepAgentsSandbox network policy", () => {
     expect(r.provider.create).toHaveBeenCalledTimes(1);
     expect(r.provider.create.mock.calls[0]![1].network).toEqual(network);
     // The record of the old sandbox is released before its kill, so the new one is saved over no record.
-    expect(r.binding.release).toHaveBeenCalledWith("sbx-old");
+    expect(r.binding.release).toHaveBeenCalledWith("sbx-old", { policyHash: policy.hash, count: 1, retryAfter: 0 });
     expect(r.binding.release.mock.invocationCallOrder[0]).toBeLessThan(r.saved.killed.mock.invocationCallOrder[0]!);
-    expect(r.binding.save).toHaveBeenCalledWith(null, "sbx-new", policy.hash);
+    expect(r.binding.save).toHaveBeenCalledWith(null, "sbx-new", policy.hash, { policyHash: policy.hash, count: 1, retryAfter: 0 });
     expect(r.state.saved).toEqual({ sandboxId: "sbx-new", networkPolicyHash: policy.hash });
     expect(r.replacement.sandbox.reportedNetwork).toEqual(network);
     expect(r.replacement.runCalls.at(-1)?.command).toBe("echo hi");
@@ -1132,7 +1139,7 @@ describe("E2bDeepAgentsSandbox network policy", () => {
     expect(options.network).not.toHaveProperty("allowOut");
     expect(provider.getInfo).toHaveBeenCalledWith("sbx-123", { apiKey: "e2b-key", ...REQUEST_LIMITS });
     // The hash of the policy that it was created under is saved with the id.
-    expect(binding.save).toHaveBeenCalledWith(null, "sbx-123", denyAll.hash);
+    expect(binding.save).toHaveBeenCalledWith(null, "sbx-123", denyAll.hash, undefined);
   });
 
   it("sends the creation request once: the SDK is told not to send it again", async () => {
@@ -1408,6 +1415,95 @@ describe("E2bDeepAgentsSandbox network policy", () => {
     expectReplaced(r, denyAll, DENY_ALL_NETWORK);
   });
 
+  it.each(["tool", "keepalive"])("stops repeated network replacements on the %s path", async (path) => {
+    const logger = createSilentLogger();
+    const logError = vi.spyOn(logger, "error");
+    const r = reconnect({ live: undefined, options: { logger } });
+    await r.backend.execute("first");
+    r.replacement.sandbox.reportedNetwork = undefined;
+    r.backend.beginTurn();
+    if (path === "keepalive") await r.backend.extendTimeout();
+    await expect(r.backend.execute("second")).rejects.toThrow("two consecutive sandboxes failed the same network policy");
+    expect(logError).toHaveBeenCalledWith(expect.objectContaining({ sessionId: "sess-1", sandboxId: "sbx-new" }),
+      "Stopped automatic E2B sandbox replacement. Check the E2B network report");
+    expect(r.replacement.killed).toHaveBeenCalledTimes(1);
+    expect(r.replacement.runCalls.map(call => call.command)).not.toContain("second");
+    r.backend.beginTurn();
+    await expect(r.backend.execute("retry")).rejects.toThrow("Automatic creation can retry after one sandbox lifetime");
+    expect(r.provider.create).toHaveBeenCalledTimes(1);
+
+    r.settings.state.current = approved;
+    await r.backend.execute("after policy change");
+    expect(r.replacement.runCalls.at(-1)?.command).toBe("after policy change");
+  });
+
+  it("keeps the count across replica handoffs and retries after the sandbox lifetime", async () => {
+    const r = reconnect({ live: undefined });
+    await r.backend.execute("first");
+    const nextReplica = () => makeBackend({
+      fake: r.replacement, loader: r.provider.loader,
+      options: { sandboxBinding: r.binding, resolveNetworkPolicy: r.settings.resolve }
+    }).backend;
+    r.replacement.sandbox.reportedNetwork = undefined;
+    await expect(nextReplica().execute("second")).rejects.toThrow("two consecutive sandboxes");
+    const third = nextReplica();
+    await expect(third.execute("retry")).rejects.toThrow("Automatic creation can retry after one sandbox lifetime");
+    expect(r.provider.create).toHaveBeenCalledTimes(1);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(r.state.failures!.retryAfter);
+    try {
+      await third.execute("retry after cooldown");
+      expect(r.replacement.runCalls.at(-1)?.command).toBe("retry after cooldown");
+      expect(r.state.failures).toBeUndefined();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("ends the failure streak when a later turn confirms the replacement", async () => {
+    const r = reconnect({ live: undefined });
+    await r.backend.execute("first");
+    r.backend.beginTurn();
+    await r.backend.execute("confirmed");
+    r.backend.beginTurn();
+    r.replacement.sandbox.reportedNetwork = undefined;
+    await r.backend.execute("after an independent mismatch");
+    expect(r.provider.create).toHaveBeenCalledTimes(2);
+    expect(r.replacement.runCalls.at(-1)?.command).toBe("after an independent mismatch");
+  });
+
+  it("keeps the sandbox and fails the call if the confirmed turn cannot clear the stored failure count", async () => {
+    const r = reconnect({ live: DENY_ALL_NETWORK });
+    r.state.failures = { policyHash: denyAll.hash, count: 1, retryAfter: 0 };
+    const cause = new Error("database write failed");
+    r.binding.save.mockRejectedValueOnce(cause);
+
+    const failure = await r.backend.execute("first").catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(SandboxNetworkPolicyUnconfirmedError);
+    expect(failure).toMatchObject({ cause, message: expect.stringContaining("ownership of the session could not be confirmed") });
+    expect((failure as Error).message).not.toContain(cause.message);
+    expect(r.state.failures?.count).toBe(1);
+    expect(r.saved.runCalls).toEqual([]);
+    expect(r.saved.killed).not.toHaveBeenCalled();
+    expect(r.provider.create).not.toHaveBeenCalled();
+
+    await r.backend.execute("retry");
+    expect(r.state.failures).toBeUndefined();
+    expect(r.saved.runCalls.at(-1)?.command).toBe("retry");
+  });
+
+  it("stops creation when the provider also returns an unexpected field for a fresh sandbox", async () => {
+    const r = reconnect({ live: undefined });
+    r.provider.getInfo.mockImplementation(async id => ({
+      network: { ...r.provider.report(id).network, dnsServers: [] }
+    }));
+    await expect(r.backend.execute("never")).rejects.toThrow("two consecutive sandboxes");
+    await expect(r.backend.execute("retry")).rejects.toThrow("Automatic creation can retry after one sandbox lifetime");
+    expect(r.provider.create).toHaveBeenCalledTimes(1);
+    expect(r.replacement.killed).toHaveBeenCalledTimes(1);
+    expect(r.replacement.runCalls).toEqual([]);
+  });
+
   it("replaces the sandbox at the next turn when the admin changed the list in between, and not before", async () => {
     const r = reconnect({ live: DENY_ALL_NETWORK });
     await r.backend.execute("echo one");
@@ -1464,7 +1560,7 @@ describe("E2bDeepAgentsSandbox network policy", () => {
       const requireOwnership = vi.fn(async () => { order.push("lease"); });
       const r = reconnect({ live: DENY_ALL_NETWORK, policy: approved, options: { requireOwnership } });
       const release = r.binding.release.getMockImplementation()!;
-      r.binding.release.mockImplementation(async (id: string) => { order.push("release"); return release(id); });
+      r.binding.release.mockImplementation(async (id, failures) => { order.push("release"); return release(id, failures); });
       let tries = 0;
       r.saved.killed.mockImplementation(async () => {
         order.push("kill");
@@ -1624,7 +1720,7 @@ describe("E2bDeepAgentsSandbox network policy", () => {
     expect(r.saved.killed).not.toHaveBeenCalled();
     expect(r.onSandboxRecreated).toHaveBeenCalledWith({ previousSandboxId: "sbx-old", reason: "expired" });
     expect(r.backend.id).toBe("sbx-new");
-    expect(r.binding.save).toHaveBeenCalledWith("sbx-old", "sbx-new", denyAll.hash);
+    expect(r.binding.save).toHaveBeenCalledWith("sbx-old", "sbx-new", denyAll.hash, undefined);
   });
 
   it("checks a reconnected sandbox once when operations start at the same time", async () => {
@@ -1791,13 +1887,13 @@ describe("E2bDeepAgentsSandbox network policy", () => {
           if (owner.current !== name) throw Object.assign(new Error("execution_stopped"), { code: "execution_stopped" });
           return binding.load();
         }),
-        save: vi.fn(async (previousId: string | null, sandboxId: string, hash: string) => {
+        save: vi.fn(async (previousId: string | null, sandboxId: string, hash: string, failures?: SandboxNetworkFailures) => {
           if (owner.current !== name) throw Object.assign(new Error("execution_stopped"), { code: "execution_stopped" });
-          return binding.save(previousId, sandboxId, hash);
+          return binding.save(previousId, sandboxId, hash, failures);
         }),
-        release: vi.fn(async (sandboxId: string) => {
+        release: vi.fn(async (sandboxId: string | null, failures?: SandboxNetworkFailures) => {
           if (owner.current !== name) throw Object.assign(new Error("execution_stopped"), { code: "execution_stopped" });
-          return binding.release(sandboxId);
+          return binding.release(sandboxId, failures);
         })
       });
       const settings = makeSettings(denyAll);

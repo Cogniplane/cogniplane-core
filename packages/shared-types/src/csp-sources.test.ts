@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CSP_SOURCE_ERROR_CODES, CSP_SOURCE_ERROR_MESSAGES, MCP_APP_CSP_DIRECTIVES } from "@cogniplane/shared-types";
+import { CSP_SOURCE_ERROR_CODES, CSP_SOURCE_ERROR_MESSAGES, MCP_APP_CSP_DIRECTIVES } from "./mcp-app-csp.js";
 import {
   cspSourceCovers,
   describeCspSourceError,
@@ -7,8 +7,8 @@ import {
   intersectCspDeclarations,
   parseCspDeclarations,
   parseCspSource
-} from "@cogniplane/shared-types/csp-sources";
-import { CSP_INTERSECTION_VECTORS, CSP_SOURCE_VECTORS } from "@cogniplane/shared-types/csp-source-vectors";
+} from "./csp-sources.js";
+import { CSP_INTERSECTION_VECTORS, CSP_SOURCE_VECTORS } from "./csp-source-vectors.js";
 
 // The same vectors run in the frontend tests against this file and against the
 // sandbox page, so the two copies of the rules cannot drift apart.
