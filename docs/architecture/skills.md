@@ -205,6 +205,20 @@ the active and accepted rules again under the skill row lock.
   (`services/skills/skill-improvement-corpus.ts`) and passes the PII check
   ([PII](pii.md)).
 
+### Draft versions in the skill editors
+
+The private editor stores its state in `personal-skills-state.ts`. The project
+editor stores its state in `project-skills.logic.ts`. Its controller,
+`use-project-skill-editor.ts`, checks the scope and discards stale responses.
+
+Both editors save an edit with the server version the draft was based on.
+When a list read finds a different version, the editor keeps the local text
+and blocks Save. **Keep my text** accepts the displayed version as the new
+base. **Use the latest version** also loads its content. A later version
+requires another choice. After a project save conflict or a missing-skill
+response, editing waits for a successful list read. If the edited skill was
+deleted, the person can save the retained text as a new draft.
+
 ## Capability resolution
 
 Order (`routes/session-capabilities.ts`):

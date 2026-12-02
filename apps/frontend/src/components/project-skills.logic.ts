@@ -19,7 +19,7 @@ export type EditorDraft = { editor: SkillEditorState; baseline: string };
 export type EditorView =
   | { kind: "list" }
   | { kind: "create"; draft: EditorDraft }
-  | { kind: "edit"; skillId: string; draft: EditorDraft }
+  | { kind: "edit"; skillId: string; baseVersion: number; draft: EditorDraft }
   | { kind: "details"; skillId: string; sourceCandidate: PersonalSkill | null; confirmDelete: boolean }
   | { kind: "copy"; candidate: PersonalSkill | null };
 
@@ -41,8 +41,7 @@ export type ReviewIdentity =
  */
 export type Recovery =
   | { kind: "none" }
-  | { kind: "awaiting-list"; skillId: string; editing: false }
-  | { kind: "awaiting-list"; skillId: string; editing: true; savedDraft?: EditorDraft }
+  | { kind: "awaiting-list"; skillId: string; editing: boolean }
   | { kind: "awaiting-version-choice"; skillId: string };
 
 export type ProjectSkillEditorState = {
@@ -68,8 +67,8 @@ export type ProjectSkillEditorEvent =
   | { type: "sourceSwitched"; kind: SkillEditorState["kind"] }
   | { type: "cancelled" }
   | { type: "listOpened" }
-  | { type: "localTextKept" }
-  | { type: "latestVersionChosen" }
+  | { type: "localTextKept"; skillId: string; version: number }
+  | { type: "latestVersionChosen"; skillId: string; version: number }
   | { type: "copyListLoaded"; skills: PersonalSkill[] }
   | { type: "copyCandidateRequested" }
   | { type: "copyCandidateLoaded"; skill: PersonalSkill }
@@ -140,8 +139,9 @@ export function isDirty(view: EditorView): boolean {
 /** The latest saved skill that the person must compare with their text, if any. */
 export function conflictSkill(state: ProjectSkillEditorState): ProjectSkill | null {
   const selected = selectedSkill(state);
-  return state.view.kind === "edit" && selected && state.recovery.kind === "awaiting-version-choice"
-    && state.recovery.skillId === selected.id ? selected : null;
+  if (state.view.kind !== "edit" || !selected) return null;
+  const choiceRequired = state.recovery.kind === "awaiting-version-choice" && state.recovery.skillId === selected.id;
+  return state.view.baseVersion !== selected.version || choiceRequired ? selected : null;
 }
 
 /**
@@ -219,7 +219,7 @@ function openEdit(state: ProjectSkillEditorState, skillId: string): ProjectSkill
   if (!skill || !canOpenEdit(state)) return state;
   return withFeedback({
     ...state,
-    view: { kind: "edit", skillId, draft: startDraft({ kind: "inline", content: { ...skill.latest.content } }) },
+    view: { kind: "edit", skillId, baseVersion: skill.version, draft: startDraft({ kind: "inline", content: { ...skill.latest.content } }) },
     review: null, history: null, recovery: noRecovery
   }, { error: null, notice: null, fileError: null });
 }
@@ -236,7 +236,7 @@ function reconcileRecovery(state: ProjectSkillEditorState): ProjectSkillEditorSt
       recovery: target.editing ? { kind: "awaiting-version-choice", skillId: target.skillId } : noRecovery
     }, { error: `Project skills were reloaded. Review the current revision before trying again.${target.editing ? " Your unsaved text is still here." : ""}` });
   }
-  const draft = target.editing ? editorDraft(state.view) ?? target.savedDraft : null;
+  const draft = target.editing ? editorDraft(state.view) : null;
   return withFeedback({
     ...state,
     view: draft ? { kind: "create", draft } : { kind: "list" },
@@ -264,8 +264,13 @@ export function projectSkillEditorReducer(state: ProjectSkillEditorState, event:
     case "editOpened":
       return view.kind === "details" && view.skillId === event.skillId ? openEdit(state, event.skillId) : state;
     case "latestVersionChosen":
-      return view.kind === "edit" && state.recovery.kind === "awaiting-version-choice" && state.recovery.skillId === view.skillId
-        ? openEdit(state, view.skillId) : state;
+    case "localTextKept": {
+      const skill = conflictSkill(state);
+      if (view.kind !== "edit" || !canOpenEdit(state) || !skill || skill.id !== event.skillId || skill.version !== event.version) return state;
+      if (event.type === "latestVersionChosen") return openEdit(state, skill.id);
+      const baseline = JSON.stringify({ kind: "inline", content: skill.latest.content });
+      return withFeedback({ ...state, recovery: noRecovery, view: { ...view, baseVersion: skill.version, draft: { ...view.draft, baseline } } }, { error: null });
+    }
     case "detailsOpened":
       if (view.kind !== "list") return state;
       return withFeedback({ ...state, view: details(event.skillId), review: null, history: null }, { error: null, notice: null });
@@ -286,9 +291,6 @@ export function projectSkillEditorReducer(state: ProjectSkillEditorState, event:
     case "listOpened":
       if (view.kind !== "details" && view.kind !== "copy") return state;
       return withFeedback({ ...state, view: { kind: "list" }, review: null, history: null }, { error: null, notice: null });
-    case "localTextKept":
-      if (state.recovery.kind !== "awaiting-version-choice") return state;
-      return withFeedback({ ...state, recovery: noRecovery }, { error: null });
     case "copyListLoaded":
       if (view.kind !== "list") return state;
       return withFeedback({ ...state, view: { kind: "copy", candidate: null }, personal: event.skills.filter(released) }, { error: null });
@@ -313,11 +315,7 @@ export function projectSkillEditorReducer(state: ProjectSkillEditorState, event:
       return view.kind === "details" ? { ...state, view: { ...view, confirmDelete: event.open } } : state;
     case "skillSaved": {
       if (view.kind !== "create" && view.kind !== "edit") return state;
-      // An effect read can leave recovery unresolved through a save. Keep the
-      // saved text and baseline until a reload decides whether the target exists.
-      const recovery: Recovery = state.recovery.kind === "awaiting-list" && state.recovery.editing
-        ? { ...state.recovery, savedDraft: startDraft(view.draft.editor) } : state.recovery;
-      return withFeedback({ ...replaceSkill(state, event.skill), view: details(event.skill.id), recovery },
+      return withFeedback({ ...replaceSkill(state, event.skill), view: details(event.skill.id), recovery: noRecovery },
         { notice: `Draft revision ${event.skill.latest.revision} saved. Release is a separate action.` });
     }
     case "skillCopied":
@@ -365,7 +363,7 @@ export function projectSkillEditorReducer(state: ProjectSkillEditorState, event:
       return { ...state, list: { ...state.list, loading: true } };
     case "listReadAccepted": {
       const accepted = { ...state, list: { ...state.list, skills: event.skills, canEdit: event.canEdit, readFailed: false } };
-      if (event.origin === "effect") return accepted;
+      if (event.origin === "effect") return reconcileRecovery(accepted);
       return reconcileRecovery(withFeedback({
         ...accepted, history: null, review: null,
         view: view.kind === "details" ? { ...view, sourceCandidate: null } : view
