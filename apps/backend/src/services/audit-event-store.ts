@@ -66,6 +66,7 @@ const PROJECT_ACTIVITY_PROJECT_EVENT_TYPES = [
   "project_file_version_restored",
   "project_file_trashed",
   "project_file_restored",
+  "project_file_permanently_deleted",
   "project_file_retention_deleted",
 ] as const satisfies readonly AuditEventType[];
 

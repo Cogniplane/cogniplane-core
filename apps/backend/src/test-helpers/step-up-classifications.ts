@@ -105,6 +105,7 @@ export const CORE_NO_STEP_UP: Record<string, string> = {
   "DELETE /me/skills/:skillId": "deletes own skill at the supplied version",
   "DELETE /projects/:projectId/library/files/:fileId": "project editor soft-deletes a file; adds no data or access",
   "DELETE /projects/:projectId/library/folders/:folderId": "project editor removes a folder; adds no data or access",
+  "DELETE /projects/:projectId/library/trash/:fileId": "project editor removes a trashed file and its versions under the project access check",
   "DELETE /sessions/:sessionId": "moves own session to trash and stops its runtime",
   "PATCH /messages/:messageId/feedback": "saves feedback on an accessible message; not a credential or agent instruction",
   "POST /approvals/:approvalId/decision": "owner-bound approval coordinator checks pending interrupt and one-use decision; approves the current action, creates no reusable credential",

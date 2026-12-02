@@ -10,7 +10,7 @@ import type {
   ProjectFilePickerEntry,
   ProjectFileVersion,
 } from "@cogniplane/shared-types";
-import { isTextReadableArtifact, SESSION_TRASH_RETENTION_DAYS } from "@cogniplane/shared-types";
+import { isTextReadableArtifact, PROJECT_FILE_TRASH_RETENTION_DAYS } from "@cogniplane/shared-types";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -180,6 +180,8 @@ export function ProjectFiles({
   const [task, setTask] = useState<FileTask | null>(null);
   const editing = task?.type === "edit" ? task.edit : null;
   const removing = task?.type === "remove" ? task.file : null;
+  const permanentRemoval = Boolean(removing?.trashedAt);
+  const removalTitle = permanentRemoval ? "Delete permanently" : "Move to Trash";
   const historyFile = task?.type === "history" ? task.file : null;
   const taskFile = task?.type === "edit" ? task.edit.file : task?.file;
   const setEditing = (edit: FileEdit) => setTask({ type: "edit", edit });
@@ -558,7 +560,7 @@ export function ProjectFiles({
         <p className="text-sm text-on-surface-variant">
           {section === "draft"
             ? "Drafts from every folder appear here. Promote a draft to publish it."
-            : "Files and drafts can be recovered for 30 days after removal."}
+            : `You can restore files and drafts for ${PROJECT_FILE_TRASH_RETENTION_DAYS} days. Permanent deletion removes the selected file or draft and all its versions from this project.`}
         </p>
       )}
       {files.query.isSuccess && visible.length === 0 ? (
@@ -603,14 +605,14 @@ export function ProjectFiles({
             </div>
             <div role="group" aria-label={`Actions for ${file.name}`} className="flex flex-wrap items-start gap-2 max-sm:basis-full">
               {file.trashedAt ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={disabled}
-                  onClick={() => edit(file)}
-                >
-                  Restore file
-                </Button>
+                <>
+                  <Button size="sm" variant="outline" disabled={disabled} onClick={() => edit(file)}>
+                    Restore file
+                  </Button>
+                  <Button size="sm" variant="ghost" disabled={disabled} onClick={() => openTask({ type: "remove", file })}>
+                    Delete permanently
+                  </Button>
+                </>
               ) : (
                 <>
                   {fileActions(file, file.version, "preview")}
@@ -725,16 +727,16 @@ export function ProjectFiles({
                   variant="destructive"
                   size="sm"
                   disabled={disabled}
-                  onClick={() =>
-                    mutation.mutate(async () => {
-                      await api.trashProjectFile(
-                        project.projectId,
-                        removing.fileId,
-                      );
-                    }, { onSuccess: closeTask })
-                  }
+                  onClick={() => mutation.mutate(
+                    () => permanentRemoval
+                      ? api.permanentlyDeleteProjectFile(project.projectId, removing.fileId)
+                      : api.trashProjectFile(project.projectId, removing.fileId),
+                    { onSuccess: closeTask },
+                  )}
                 >
-                  {mutation.isPending ? "Moving to Trash..." : "Confirm removal"}
+                  {permanentRemoval
+                    ? (mutation.isPending ? "Deleting..." : "Delete permanently")
+                    : (mutation.isPending ? "Moving to Trash..." : "Confirm removal")}
                 </Button>
                 <Button
                   variant="ghost"
@@ -775,7 +777,7 @@ export function ProjectFiles({
           </div>}
         >
           <DialogHeader>
-            <DialogTitle ref={historyHeadingRef} tabIndex={-1} className="break-words">{removing ? "Move to Trash" : historyFile ? "History of" : editing?.file.trashedAt ? "Restore file" : "Rename or move"} {taskFile.name}</DialogTitle>
+            <DialogTitle ref={historyHeadingRef} tabIndex={-1} className="break-words">{removing ? removalTitle : historyFile ? "History of" : editing?.file.trashedAt ? "Restore file" : "Rename or move"} {taskFile.name}</DialogTitle>
             <DialogDescription>Version {taskFile.version.versionNumber} · {taskFile.kind === "draft" ? "Draft" : "Published file"}</DialogDescription>
           </DialogHeader>
           {removing ? (
@@ -785,9 +787,13 @@ export function ProjectFiles({
               className="flex flex-col gap-2"
             >
               <p className="text-sm">
-                Move {removing.name} to Trash? It can be recovered for {SESSION_TRASH_RETENTION_DAYS} days.
+                {permanentRemoval
+                  ? `This deletes ${removing.name} and all its versions from this project. You cannot undo this.`
+                  : `Move ${removing.name} to Trash? It can be recovered for ${PROJECT_FILE_TRASH_RETENTION_DAYS} days.`}
               </p>
-
+              {permanentRemoval && removing.kind === "published" ? (
+                <p className="text-sm">Drafts that update this file become separate drafts.</p>
+              ) : null}
             </div>
           ) : null}
           {editing ? (

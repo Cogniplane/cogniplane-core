@@ -146,6 +146,11 @@ A long migration keeps its table locks until it commits. Backend queries that
 conflict with those locks wait, and fail after their 30-second statement
 timeout. Run a long migration when traffic is low.
 
+Migration 098 replaces the foreign key from project file versions to files
+and checks all existing versions. It holds locks on both tables until commit.
+On a large installation, schedule it during a quiet period because project
+file reads and writes can wait for validation to finish.
+
 To stop a running migration, cancel it on the server. The migration rolls back:
 
 ```sql

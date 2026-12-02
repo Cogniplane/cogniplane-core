@@ -49,6 +49,8 @@ New tables and sequences receive no automatic grant.
   `applied_migration_versions` view. The checkpointer has access only to its three runtime tables.
 - The application can enqueue storage cleanup work. Only the maintenance role
   reads and drains the queues. Retention DELETE operations stay on that role.
+- For permanent deletion from project Trash, `app_user` can delete a trashed
+  file or draft under RLS. Its versions cascade with the file.
 - Sequence USAGE permits generated ids without permission to reset a sequence.
   A column UPDATE grant on `personal_skill_revisions.tenant_id` permits its
   `FOR SHARE` row lock. RLS refuses a change to another tenant, and no other

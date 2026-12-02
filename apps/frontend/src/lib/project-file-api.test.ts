@@ -6,12 +6,18 @@ import {
   listProjectFilePicker,
   listProjectFolders,
   listProjectLibraryFiles,
+  permanentlyDeleteProjectFile,
 } from "./project-file-api";
 vi.mock("./api-client", async () => (await import("../test-helpers/api-client-mock")).apiClientMock({
   fetchWithAuthRetry: vi.fn(),
   buildErrorMessage: vi.fn(),
 }));
 beforeEach(() => vi.resetAllMocks());
+
+it("deletes the selected Trash entry", async () => {
+  await permanentlyDeleteProjectFile("p/1", "f/2");
+  expect(request).toHaveBeenCalledWith("/projects/p%2F1/library/trash/f%2F2", { method: "DELETE" });
+});
 
 it("encodes page filters and omits empty ones", async () => {
   vi.mocked(request).mockResolvedValue({ items: [], nextCursor: null });

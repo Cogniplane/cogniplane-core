@@ -111,6 +111,9 @@ export async function changeProjectFileLocation(
 export async function trashProjectFile(projectId: string, fileId: string) {
   await requestEmpty(filePath(projectId, fileId), { method: "DELETE" });
 }
+export async function permanentlyDeleteProjectFile(projectId: string, fileId: string) {
+  await requestEmpty(`${path(projectId)}/trash/${encodeURIComponent(fileId)}`, { method: "DELETE" });
+}
 export async function createProjectFolder(
   projectId: string,
   name: string,

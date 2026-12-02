@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { IsoDateSchema } from "./_helpers.js";
 
+export const PROJECT_FILE_TRASH_RETENTION_DAYS = 30;
+
 export const ProjectEntryNameSchema = z
   .string()
   .trim()
