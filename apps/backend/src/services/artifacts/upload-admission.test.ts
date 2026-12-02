@@ -97,6 +97,10 @@ function makeAdmission(opts: {
   return { calls, admit };
 }
 
+test("upload admission requires a scan enqueuer at construction", () => {
+  expect(() => new UploadAdmission({} as never)).toThrow("UploadAdmission requires a PII scan enqueuer");
+});
+
 describe("UploadAdmission.admit file name validation", () => {
   test("admits a valid name (positive control)", async () => {
     const { calls, admit } = makeAdmission();

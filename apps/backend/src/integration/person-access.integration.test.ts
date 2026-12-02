@@ -1,3 +1,4 @@
+import { noIntegrationTools } from "../test-helpers/composition-stubs.js";
 import { randomUUID } from "node:crypto";
 import { describe, expect, test, vi } from "vitest";
 import { AdminPersonAccessResponseSchema, PersonalCapabilitiesSchema, type SessionCapabilitySelection } from "@cogniplane/shared-types";
@@ -84,7 +85,7 @@ function runtime(f: Awaited<ReturnType<typeof setup>>) {
     skillRevisions: new SkillRevisionStore(appPool(), f.stores.skills),
     personalSkills: new PersonalSkillStore(appPool()), projectSkills: new ProjectSkillStore(appPool())
   }, { storeBundle: async () => { throw new Error("Unexpected bundle write"); },
-    deleteBundle: async () => { throw new Error("Unexpected bundle deletion"); } }, new ManagedToolCatalog());
+    deleteBundle: async () => { throw new Error("Unexpected bundle deletion"); } }, new ManagedToolCatalog(), noIntegrationTools);
 }
 async function parity(f: Awaited<ReturnType<typeof setup>>) {
   const preview = AdminPersonAccessResponseSchema.parse(await f.service.explain(f.tenantId, f.userId));

@@ -14,11 +14,7 @@ import type { FastifyBaseLogger, FastifyInstance } from "fastify";
 
 import type { AppConfig } from "../../config.js";
 import type { AttachOverlaysInput } from "../../overlay-contracts.js";
-import {
-  getIntegrationDescriptor,
-  registerIntegration,
-  type IntegrationDescriptor
-} from "../integrations/integration-registry.js";
+import type { IntegrationDescriptor } from "../integrations/integration-registry.js";
 import type { ManagedToolFactory } from "../managed-tools/factory.js";
 import { asCatalogEntries, type RawCatalogEntry } from "../managed-tools/register-builtin-managed-tools.js";
 
@@ -37,16 +33,14 @@ export type BuiltinConnectorHandles = {
 export type BuiltinConnectorModule<THandles extends BuiltinConnectorHandles = BuiltinConnectorHandles> =
   (input: BuiltinConnectorInput) => THandles;
 
-export type ConnectorCatalogDescriptor = Parameters<typeof registerIntegration>[0];
+export type ConnectorCatalogDescriptor = Omit<IntegrationDescriptor, "connectionProbe" | "oauthRoutes">;
 
-// Same steps as an overlay: add the static catalog entry once per process,
-// add it to this app's registry, then attach this app's live hooks.
+// A standalone connector also installs its descriptor in the app registry.
 export function registerConnectorIntegration(
   registry: BuiltinConnectorInput["integrationDescriptors"],
   descriptor: ConnectorCatalogDescriptor,
   wiring: Pick<IntegrationDescriptor, "connectionProbe" | "oauthRoutes">
 ): void {
-  if (!getIntegrationDescriptor(descriptor.id)) registerIntegration(descriptor);
   if (!registry.get(descriptor.id)) registry.register(descriptor);
   registry.setRuntimeWiring(descriptor.id, wiring);
 }

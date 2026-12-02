@@ -117,20 +117,15 @@ export class DynamicConfigService {
     private readonly stores: DynamicConfigStores,
     private readonly skillBundleStorage: DynamicConfigSkillBundleStorage,
     private readonly managedToolCatalog: ManagedToolCatalog,
+    private readonly integrationTools: IntegrationToolSource,
     private readonly fetchFn: typeof undiciFetch = undiciFetch
-  ) {}
-
-  private integrationTools: IntegrationToolSource | null = null;
-
-  // Set after construction: the integration services depend on the runtime
-  // adapter, which depends on this service.
-  setIntegrationToolSource(source: IntegrationToolSource): void {
-    this.integrationTools = source;
+  ) {
+    if (!integrationTools) throw new Error("DynamicConfigService requires an integration tool source.");
   }
 
-  private async resolveIntegrations(source: IntegrationToolSource, tenantId: string, userId: string,
+  private async resolveIntegrations(tenantId: string, userId: string,
     personalConnections: boolean) {
-    const resolved = await source.resolveSessionIntegrations(tenantId, userId, { personalConnections });
+    const resolved = await this.integrationTools.resolveSessionIntegrations(tenantId, userId, { personalConnections });
     return { integrationToolIds: resolved.toolIds, integrationAccounts: resolved.accounts };
   }
 
@@ -289,8 +284,8 @@ export class DynamicConfigService {
       personalCredentialVersions,
       executingSession: Boolean(session),
       personalAuthority,
-      ...(session && this.integrationTools
-        ? await this.resolveIntegrations(this.integrationTools, tenantId, session.userId, personalAuthority)
+      ...(session
+        ? await this.resolveIntegrations(tenantId, session.userId, personalAuthority)
         : { integrationToolIds: [], integrationAccounts: {} })
     });
   }

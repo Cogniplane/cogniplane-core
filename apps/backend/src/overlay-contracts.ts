@@ -48,8 +48,7 @@ export type AttachOverlaysInput = {
     auditEvents: Pick<AuditEventStore, "create">;
     integrationStates: Pick<IntegrationStateStore, "get" | "upsert" | "applyChanges">;
   };
-  // Per-app registry. Attach live probes and OAuth routes here; the static
-  // catalog (`registerIntegration`) stays module-global for auth allowlists.
+  // Each app owns its descriptors, probes and OAuth routes.
   integrationDescriptors: Pick<IntegrationRegistry, "get" | "register" | "setRuntimeWiring">;
   // Tenant toggles plus platform status, resolved with the full core config.
   loadIntegrationEnablement: (tenantId: string, integrationId: string) => Promise<IntegrationEnablement>;

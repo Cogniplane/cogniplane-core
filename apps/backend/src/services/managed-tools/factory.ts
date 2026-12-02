@@ -51,6 +51,11 @@ export type ManagedToolFactory = (deps: ManagedToolFactoryDeps) => ManagedToolDe
 
 export class ManagedToolFactoryRegistry {
   private readonly factories = new Map<string, ManagedToolFactory>();
+  private frozen = false;
+
+  freeze(): void {
+    this.frozen = true;
+  }
 
   // `name` is a domain key (e.g. "session", "github", "sharepoint"), not a
   // tool name — one factory typically produces multiple tool definitions.
@@ -58,6 +63,7 @@ export class ManagedToolFactoryRegistry {
   // misconfigured overlay surfaces at boot rather than producing duplicate
   // tool definitions at runtime.
   register(name: string, factory: ManagedToolFactory): void {
+    if (this.frozen) throw new Error("Managed tool factories frozen. Register tools during bootstrap.");
     if (this.factories.has(name)) {
       throw new Error(`Managed tool factory already registered: ${name}`);
     }

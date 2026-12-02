@@ -1,3 +1,4 @@
+import { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 // An admin repairs a stored PII policy from the Settings form. The form sends
 // back the settings that GET /tenant shows, unchanged, with their revision.
 // This runs the real routes and store, so it also proves the stored row.
@@ -29,7 +30,7 @@ async function adminWithStoredPolicy(stored: unknown) {
   app.addHook("preHandler", async (request) => {
     request.auth = { userId: admin.userId, tenantId: admin.tenantId, role: "admin", isAdmin: true };
   });
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: appPool(), tenantOrgSettings: new TenantOrgSettingsStore(appPool(), ENCRYPTION_SECRET) });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: appPool(), tenantOrgSettings: new TenantOrgSettingsStore(appPool(), ENCRYPTION_SECRET) });
   await app.ready();
   const read = async () => {
     const response = await app.inject({ method: "GET", url: "/tenant" });

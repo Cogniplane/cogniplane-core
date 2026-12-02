@@ -7,6 +7,7 @@ import {
   SessionUploadAccessError
 } from "../../../../apps/backend/src/overlay-sdk.js";
 import {
+  skipUploadScan,
   type ArtifactStore,
   UploadAdmission
 } from "../../../../apps/backend/src/test-helpers/overlay-testing.js";
@@ -25,7 +26,7 @@ import { MicrosoftInvalidIdError } from "./graph-id-validation.js";
 type AdmissionDeps = ConstructorParameters<typeof UploadAdmission>[0];
 // Tests pass the stores; makeService wraps them in the real UploadAdmission.
 type MicrosoftFilesDeps = Omit<ConstructorParameters<typeof MicrosoftFilesService>[0], "uploadAdmission"> &
-  AdmissionDeps & { auditEvents: { create(input: AuditEventInput): Promise<void> } };
+  Omit<AdmissionDeps, "piiScanEnqueuer"> & Partial<Pick<AdmissionDeps, "piiScanEnqueuer">> & { auditEvents: { create(input: AuditEventInput): Promise<void> } };
 
 function makeService(deps: MicrosoftFilesDeps) {
   const { microsoftConnections, fetchImpl, maxImportBytes, auditEvents, artifacts, ...admissionDeps } = deps;
@@ -35,6 +36,7 @@ function makeService(deps: MicrosoftFilesDeps) {
     maxImportBytes,
     uploadAdmission: new UploadAdmission({
       ...admissionDeps,
+      piiScanEnqueuer: admissionDeps.piiScanEnqueuer ?? skipUploadScan,
       artifacts: {
         // The store writes the audit event in the transaction of the row, so
         // a failed event fails the upload.

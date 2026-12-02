@@ -1,3 +1,4 @@
+import { noIntegrationTools } from "../test-helpers/composition-stubs.js";
 import { describe, expect, test } from "vitest";
 
 import { createTestConfig } from "../test-helpers/test-config.js";
@@ -20,7 +21,7 @@ function runtimeConfig(sessions = new SessionStore(appPool())) {
     mcpServers: { async listMcpServers() { return []; } }
   } as unknown as ConstructorParameters<typeof DynamicConfigService>[1];
   const service = new DynamicConfigService(createTestConfig(), stores,
-    { async storeBundle() { throw new Error("unused"); }, async deleteBundle() {} }, new ManagedToolCatalog());
+    { async storeBundle() { throw new Error("unused"); }, async deleteBundle() {} }, new ManagedToolCatalog(), noIntegrationTools);
   service.getRuntimePolicy = async () => testRuntimePolicy;
   return service;
 }

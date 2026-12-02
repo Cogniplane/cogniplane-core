@@ -1,3 +1,4 @@
+import { testTurnControls } from "../../test-helpers/composition-stubs.js";
 // The tool context check must come before every request to the model
 // provider, also the summaries that the deepagents summarization middleware
 // asks from the model directly (a long history, and the emergency summary
@@ -104,6 +105,7 @@ function setup() {
     } as never,
     createSilentLogger(),
     {
+      ...testTurnControls,
       approvals: createInMemoryApprovalStore() as never,
       auditEvents: { create: async () => {} } as never,
       executions: { isCurrent: async () => true, bindRuntime: async () => {} },

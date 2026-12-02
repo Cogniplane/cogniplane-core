@@ -10,51 +10,47 @@ import {
   type IntegrationConnectionProbes
 } from "../../services/integrations/integration-registry-service.js";
 import {
-  getIntegrationDescriptor,
-  registerIntegration,
   type IntegrationConnectionProbe
 } from "../../services/integrations/integration-registry.js";
-import { registerBuiltinIntegrations } from "../../services/integrations/register-builtin-integrations.js";
+import { createBuiltinIntegrationRegistry } from "../../services/integrations/register-builtin-integrations.js";
 import type {
   IntegrationStateRecord,
   IntegrationStateStore
 } from "../../services/integrations/integration-state-store.js";
 import { FakeDatabase } from "../../test-helpers/fake-database.js";
 
-registerBuiltinIntegrations();
+const integrationDescriptors = createBuiltinIntegrationRegistry();
 // Microsoft 365 ships from the SharePoint private overlay package — its
-// descriptor is not registered by `registerBuiltinIntegrations` in core.
+// descriptor is not registered by `createBuiltinIntegrationRegistry` in core.
 // The admin-integration tests below use Microsoft as a worked example for
 // CRUD on `tenant_integrations` rows, so register the descriptor here.
-if (!getIntegrationDescriptor("microsoft")) {
-  registerIntegration({
-    id: "microsoft",
-    name: "Microsoft 365",
-    description: "",
-    longDescription: "",
-    logoSlug: "microsoft",
-    status: "available",
-    category: "Productivity",
-    readToolIds: [
-      "sharepoint_list_sites",
-      "sharepoint_list_files",
-      "sharepoint_read_file",
-      "sharepoint_search"
-    ],
-    writeToolIds: [
-      "sharepoint_upload_file",
-      "sharepoint_create_folder",
-      "sharepoint_import_file_to_session"
-    ],
-    configMode: "oauth_app",
-    configFields: [
-      { key: "clientId", label: "Application (client) ID", type: "text", required: true },
-      { key: "clientSecret", label: "Client secret", type: "password", required: true },
-      { key: "entraTenantId", label: "Directory (tenant) ID", type: "text", required: true }
-    ],
-    platformStatus: () => ({ configured: true, message: null })
-  });
-}
+integrationDescriptors.register({
+  id: "microsoft",
+  name: "Microsoft 365",
+  description: "",
+  longDescription: "",
+  logoSlug: "microsoft",
+  status: "available",
+  category: "Productivity",
+  readToolIds: [
+    "sharepoint_list_sites",
+    "sharepoint_list_files",
+    "sharepoint_read_file",
+    "sharepoint_search"
+  ],
+  writeToolIds: [
+    "sharepoint_upload_file",
+    "sharepoint_create_folder",
+    "sharepoint_import_file_to_session"
+  ],
+  configMode: "oauth_app",
+  configFields: [
+    { key: "clientId", label: "Application (client) ID", type: "text", required: true },
+    { key: "clientSecret", label: "Client secret", type: "password", required: true },
+    { key: "entraTenantId", label: "Directory (tenant) ID", type: "text", required: true }
+  ],
+  platformStatus: () => ({ configured: true, message: null })
+});
 import type { AuditEventInput } from "../../services/audit-event-store.js";
 import { InMemoryAuditEventStore } from "../../test-helpers/in-memory-audit-events.js";
 import { createTestConfig } from "../../test-helpers/test-config.js";
@@ -193,11 +189,12 @@ async function buildApp(opts: {
   const stateStore = new FakeStateStore();
   if (opts.states) stateStore.records = [...opts.states];
 
-  const registry = new IntegrationRegistryService(config, stateStore, buildProbes());
+  const registry = new IntegrationRegistryService(config, stateStore, integrationDescriptors, buildProbes());
   const runtime = new FakeRuntimeManager();
   const auditEvents = new InMemoryAuditEventStore();
 
   await registerAdminIntegrationsRoutes(app, {
+    integrationDescriptors,
     dataRoutes: devDataRoutes(),
     config,
     integrationRegistry: registry,
@@ -466,8 +463,9 @@ test("non-admin requests are rejected with 403", async () => {
   });
 
   const stateStore = new FakeStateStore();
-  const registry = new IntegrationRegistryService(config, stateStore, buildProbes());
+  const registry = new IntegrationRegistryService(config, stateStore, integrationDescriptors, buildProbes());
   await registerAdminIntegrationsRoutes(app, {
+    integrationDescriptors,
     dataRoutes: devDataRoutes(),
     config,
     integrationRegistry: registry,

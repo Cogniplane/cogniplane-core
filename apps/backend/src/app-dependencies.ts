@@ -1,5 +1,7 @@
 import type { FastifyBaseLogger } from "fastify";
 
+import { getRedis } from "./lib/redis.js";
+import { ProjectFileStore } from "./services/project-file-store.js";
 import type { AppConfig } from "./config.js";
 import { type Pool } from "./lib/db.js";
 import type { AttachOverlaysInput, OverlayHandles } from "./overlay-contracts.js";
@@ -45,15 +47,19 @@ export function buildAppDependencies(input: {
     logger
   });
 
+  const redis = getRedis(config, logger);
+  const integrations = buildIntegrationServices(config, stores, redis);
   const bootstrap = buildBootstrapServices({
     config,
     db,
     privilegedDb,
     logger,
     stores,
+    redis,
+    integrationTools: integrations.integrationRegistry,
     managedToolCatalog
   });
-  const turnBus = bootstrap.redis ? new TurnCoordinationBus(bootstrap.redis, logger) : undefined;
+  const turnBus = redis ? new TurnCoordinationBus(redis, logger) : undefined;
   // Policy Center — runtime rule engine. Redis pub/sub evicts cached rule sets
   // across replicas after admin mutations; the short TTL remains a fallback
   // for local deployments and transient Redis disconnects.
@@ -61,8 +67,8 @@ export function buildAppDependencies(input: {
     rules: stores.policyRules,
     decisions: stores.policyDecisions,
     logger,
-    invalidationBus: bootstrap.redis
-      ? new RedisPolicyInvalidationBus(bootstrap.redis, logger)
+    invalidationBus: redis
+      ? new RedisPolicyInvalidationBus(redis, logger)
       : undefined
   });
 
@@ -77,8 +83,6 @@ export function buildAppDependencies(input: {
     policyService
   });
 
-  const integrations = buildIntegrationServices(config, stores, bootstrap.redis);
-  bootstrap.dynamicConfig.setIntegrationToolSource(integrations.integrationRegistry);
   const proxyToolMetadataCache = new ProxyToolMetadataCache(logger);
 
   // PII scans read a PDF through its extracted text.
@@ -95,11 +99,11 @@ export function buildAppDependencies(input: {
     artifactStorage: bootstrap.artifactStorage,
     storageGc: bootstrap.storageGc,
     tenantOrgSettingsPrivileged: bootstrap.tenantOrgSettingsPrivileged,
-    redis: bootstrap.redis,
+    redis,
     extractPdfText,
     importScopes: piiImportScopes
   });
-  stores.projectFiles.setPiiProtection(pii.piiProtection, extractPdfText);
+  const projectFiles = new ProjectFileStore(db, logger, pii.piiProtection, privilegedDb, extractPdfText);
 
   // Built-in connector modules and optional overlays get the same input. Only
   // the config differs: connectors get the full config, overlays a narrow one.
@@ -118,7 +122,7 @@ export function buildAppDependencies(input: {
     },
     integrationDescriptors: integrations.integrationDescriptors,
     loadIntegrationEnablement: (tenantId, integrationId) =>
-      loadIntegrationEnablement(stores.integrationStates, config, tenantId, integrationId),
+      loadIntegrationEnablement(integrations.integrationDescriptors, stores.integrationStates, config, tenantId, integrationId),
     oauthStates: integrations.oauthStates,
     runtimeInvalidator: deepAgentsAdapter,
     managedToolCatalog,
@@ -143,6 +147,9 @@ export function buildAppDependencies(input: {
       ARTIFACT_MAX_UPLOAD_BYTES: config.ARTIFACT_MAX_UPLOAD_BYTES
     }
   });
+  managedToolCatalog.freeze();
+  managedToolFactoryRegistry.freeze();
+  integrations.integrationDescriptors.freeze();
   piiImportScopes.freeze();
 
   return {
@@ -154,7 +161,7 @@ export function buildAppDependencies(input: {
     skillReleaseImpact: stores.skillReleaseImpact,
     projectSkills: stores.projectSkills,
     memberMcpCredentials: stores.memberMcpCredentials,
-    projectFiles: stores.projectFiles,
+    projectFiles,
     projectMembers: stores.projectMembers,
     executions: stores.executions,
     sessions: stores.sessions,

@@ -3,7 +3,6 @@ import { describe, expect, test, vi } from "vitest";
 
 import type { Pool } from "../../../lib/db.js";
 import { FakeDatabase } from "../../../test-helpers/fake-database.js";
-import { createTestConfig } from "../../../test-helpers/test-config.js";
 import { JIRA_AUTHORIZATION_UNAVAILABLE_MESSAGE, JiraConnectionError, type JiraCleanupOutcome } from "./jira-connection-service.js";
 import { registerJiraConnectionRoutes, type JiraConnectionRouteDeps } from "./jira-connection-routes.js";
 
@@ -60,15 +59,10 @@ async function createApp(options: { readsEnabled?: boolean; isAdmin?: boolean } 
   });
   await registerJiraConnectionRoutes(app, {
     jiraConnections,
-    integrationStates: {
-      async get(tenantId: string, integrationId: string) {
-        return {
-          tenantId, integrationId, readsEnabled: options.readsEnabled ?? true, writesEnabled: false,
-          config: {}, createdAt: "x", updatedAt: "x", updatedBy: null
-        };
-      }
-    },
-    config: createTestConfig({})
+    loadIntegrationEnablement: async () => ({
+      tenantEnabled: options.readsEnabled ?? true, tenantReadsEnabled: options.readsEnabled ?? true,
+      tenantWritesEnabled: false, platformConfigured: true
+    })
   });
   return { app, jiraConnections };
 }

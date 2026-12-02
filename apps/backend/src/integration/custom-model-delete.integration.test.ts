@@ -1,3 +1,4 @@
+import { noIntegrationTools } from "../test-helpers/composition-stubs.js";
 import Fastify from "fastify";
 import { describe, expect, onTestFinished, test } from "vitest";
 
@@ -19,7 +20,7 @@ async function setup(options: { failSettingsWrite?: boolean } = {}) {
   const tenantSettings = new TenantSettingsStore(appPool());
   // Model fields need only the settings store; tool and server references are not touched.
   const dynamicConfig = new DynamicConfigService(createTestConfig(), { tenantSettings } as never,
-    {} as never, new ManagedToolCatalog());
+    {} as never, new ManagedToolCatalog(), noIntegrationTools);
   await customModels.create(owner.tenantId, { provider: "openrouter", vendorModelId: "moonshotai/kimi-k3",
     displayName: "Kimi", description: "", contextWindow: 1000, createdBy: owner.userId });
   await tenantSettings.upsert(owner.tenantId, { enabledModelIds: [KIMI, "deepagents/claude-sonnet-5"], defaultModelId: KIMI });

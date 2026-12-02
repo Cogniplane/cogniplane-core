@@ -1,3 +1,4 @@
+import { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 import { test, expect, onTestFinished, vi } from "vitest";
 
 import Fastify, { type FastifyRequest } from "fastify";
@@ -191,7 +192,7 @@ test("tenant member listing runs through the RLS-bound tenant scope", async () =
   onTestFinished(async () => {
     await app.close();
   });
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE,
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE,
     db: db as never,
     tenantOrgSettings: makeFakeOrgSettingsStore().store
   });
@@ -272,7 +273,7 @@ test("tenant role updates reject demoting an owner", async () => {
     };
   });
 
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({
@@ -338,7 +339,7 @@ test("tenant role updates still allow changing a non-owner member", async () => 
     };
   });
 
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({
@@ -512,7 +513,7 @@ test("DELETE member: removing yourself returns 400 cannot_remove_self and never 
   const { db, tracked } = makeMembersDb("member");
   const app = makeMembersApp("admin", "admin-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({ method: "DELETE", url: "/tenant/members/admin-user" });
@@ -527,7 +528,7 @@ test("DELETE member: rejects a malformed userId before opening a transaction", a
   const { db, tracked } = makeMembersDb("member");
   const app = makeMembersApp("admin", "admin-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({ method: "DELETE", url: "/tenant/members/bad!id" });
@@ -541,7 +542,7 @@ test("DELETE member: removing an owner returns 403 cannot_remove_owner and never
   const { db, tracked } = makeMembersDb("owner");
   const app = makeMembersApp("owner", "owner-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({ method: "DELETE", url: "/tenant/members/other-owner" });
@@ -555,7 +556,7 @@ test("DELETE member: an admin cannot remove another admin, but an owner can", as
   const { db, tracked } = makeMembersDb("admin");
   const app = makeMembersApp("admin", "admin-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({ method: "DELETE", url: "/tenant/members/other-admin" });
@@ -569,7 +570,7 @@ test("DELETE member: an admin cannot remove another admin, but an owner can", as
   const owner = makeMembersDb("admin");
   const ownerApp = makeMembersApp("owner", "owner-user");
   onTestFinished(() => ownerApp.close());
-  await registerTenantRoutes(ownerApp, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: owner.db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(ownerApp, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: owner.db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await ownerApp.ready();
 
   const ownerResponse = await ownerApp.inject({ method: "DELETE", url: "/tenant/members/other-admin" });
@@ -582,7 +583,7 @@ test("DELETE member: unknown member returns 404 member_not_found and never issue
   const { db, tracked } = makeMembersDb(null);
   const app = makeMembersApp("admin", "admin-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({ method: "DELETE", url: "/tenant/members/ghost-user" });
@@ -596,7 +597,7 @@ test("DELETE member: happy path returns 200 and fires DELETE scoped to tenant + 
   const { db, tracked } = makeMembersDb("member");
   const app = makeMembersApp("admin", "admin-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({ method: "DELETE", url: "/tenant/members/member-user" });
@@ -622,7 +623,7 @@ test("DELETE member: deletes the member's project roles and records the removal 
   const { db, tracked } = makeMembersDb("admin");
   const app = makeMembersApp("owner", "owner-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({ method: "DELETE", url: "/tenant/members/member-user" });
@@ -641,7 +642,7 @@ test("DELETE member: a refused removal records nothing", async () => {
   const { db, tracked } = makeMembersDb("admin");
   const app = makeMembersApp("admin", "admin-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({ method: "DELETE", url: "/tenant/members/member-user" });
@@ -680,7 +681,7 @@ test.each(["workos", "local"] as const)("DELETE member: a %s member's local acco
   const { db, tracked } = makeMembersDb("member", authSource);
   const app = makeLocalManagerApp("admin", "admin-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: localStepUp(true) });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: localStepUp(true) });
   await app.ready();
 
   const response = await app.inject({ method: "DELETE", url: "/tenant/members/member-user", headers: { "x-step-up": "t".repeat(43) } });
@@ -717,7 +718,7 @@ test.each([
   // Also without a local session: the target's login path decides.
   const app = makeMembersApp("admin", "admin-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: localStepUp(false) });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: localStepUp(false) });
   await app.ready();
 
   const response = await app.inject({
@@ -741,7 +742,7 @@ test.each([
   tracked.actorRoles["admin-user"] = "member";
   const app = makeMembersApp("admin", "admin-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({
@@ -760,7 +761,7 @@ test.each(["pending_setup", "disabled"])("PUT member role: a %s local account ca
   tracked.localStatus = status;
   const app = makeLocalManagerApp("owner", "owner-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: localStepUp(true) });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: localStepUp(true) });
   await app.ready();
 
   const response = await app.inject({
@@ -777,7 +778,7 @@ test("PUT member role: promoting a local member locks the identity first and can
   const { db, tracked } = makeMembersDb("member", "local");
   const app = makeLocalManagerApp("owner", "owner-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: localStepUp(true) });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: localStepUp(true) });
   await app.ready();
 
   const response = await app.inject({
@@ -797,7 +798,7 @@ test("PUT member role: a local member's role changes only with the manager's ste
   const localAuth = localStepUp(true) as unknown as { stepUp: { consume: ReturnType<typeof vi.fn> } };
   const app = makeLocalManagerApp("owner", "owner-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: localAuth as never });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: localAuth as never });
   await app.ready();
 
   const response = await app.inject({
@@ -821,7 +822,7 @@ test.each([
   const { db, tracked } = makeMembersDb("member", "local");
   const app = localSession ? makeLocalManagerApp("owner", "owner-user") : makeMembersApp("owner", "owner-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: localStepUp(false) });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: localStepUp(false) });
   await app.ready();
 
   const response = await app.inject({
@@ -843,7 +844,7 @@ test("PUT member role: a WorkOS member's role changes with no step-up, also when
   const localAuth = localStepUp(false) as unknown as { stepUp: { consume: ReturnType<typeof vi.fn> } };
   const app = makeMembersApp("owner", "owner-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: localAuth as never });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: localAuth as never });
   await app.ready();
 
   const response = await app.inject({ method: "PUT", url: "/tenant/members/member-user/role", payload: { role: "admin" } });
@@ -857,7 +858,7 @@ test("PUT member role: a local member's role needs step-up also when local login
   const { db, tracked } = makeMembersDb("member", "local");
   const app = makeMembersApp("owner", "owner-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({ method: "PUT", url: "/tenant/members/member-user/role", payload: { role: "admin" } });
@@ -873,6 +874,7 @@ test("DELETE member: after the commit, stops the removed member's active work (a
   const securityChanges = recordSecurityChanges();
   onTestFinished(() => app.close());
   await registerTenantRoutes(app, {
+    integrationDescriptors: new IntegrationRegistry(),
     dataRoutes: devDataRoutes(),
     afterSecurityChange: securityChanges.after,
     db: db as never,
@@ -893,6 +895,7 @@ test("DELETE member: a refused removal stops nothing", async () => {
   const securityChanges = recordSecurityChanges();
   onTestFinished(() => app.close());
   await registerTenantRoutes(app, {
+    integrationDescriptors: new IntegrationRegistry(),
     dataRoutes: devDataRoutes(),
     afterSecurityChange: securityChanges.after,
     db: db as never,
@@ -910,7 +913,7 @@ test("DELETE member: disables the removed member's scheduled jobs in the same tr
   const { db, tracked } = makeMembersDb("member");
   const app = makeMembersApp("admin", "admin-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({ method: "DELETE", url: "/tenant/members/member-user" });
@@ -935,7 +938,7 @@ test("DELETE member: an owner rejection disables no jobs", async () => {
   const { db, tracked } = makeMembersDb("owner");
   const app = makeMembersApp("owner", "owner-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({ method: "DELETE", url: "/tenant/members/other-owner" });
@@ -952,7 +955,7 @@ test("PUT member role: invalid role value returns 400 invalid_role and never iss
   const { db, tracked } = makeMembersDb("member");
   const app = makeMembersApp("owner", "owner-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({
@@ -970,7 +973,7 @@ test("PUT member role: rejects an oversized userId before opening a transaction"
   const { db, tracked } = makeMembersDb("member");
   const app = makeMembersApp("owner", "owner-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({
@@ -989,7 +992,7 @@ test("SECURITY REGRESSION: PUT member role — a non-owner admin cannot assign o
   // Actor is an admin, NOT an owner — escalating a member to owner is forbidden.
   const app = makeMembersApp("admin", "admin-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({
@@ -1008,7 +1011,7 @@ test("SECURITY REGRESSION: PUT member role — a non-owner admin cannot demote a
   const { db, tracked } = makeMembersDb("admin");
   const app = makeMembersApp("admin", "admin-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({
@@ -1026,7 +1029,7 @@ test("PUT member role: an owner can demote an admin to member", async () => {
   const { db, tracked } = makeMembersDb("admin");
   const app = makeMembersApp("owner", "owner-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({
@@ -1047,7 +1050,7 @@ test("PUT member role: changing your own role returns 400 cannot_change_own_role
   const { db, tracked } = makeMembersDb("owner");
   const app = makeMembersApp("owner", "owner-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({
@@ -1065,7 +1068,7 @@ test("PUT member role: unknown member returns 404 member_not_found and never iss
   const { db, tracked } = makeMembersDb(null);
   const app = makeMembersApp("owner", "owner-user");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store });
   await app.ready();
 
   const response = await app.inject({
@@ -1088,7 +1091,7 @@ test("provider key: a non-empty apiKey is stored for the selected provider", asy
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   const response = await app.inject({
@@ -1114,7 +1117,7 @@ test("provider key: an empty apiKey CLEARS the selected provider's key (R11)", a
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   const response = await app.inject({
@@ -1147,7 +1150,7 @@ test.each([
   const before = { ...state };
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: makeTenantsDb() as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: makeTenantsDb() as never, tenantOrgSettings: store });
 
   const response = await app.inject({ method: "PUT", url: "/tenant/settings", payload });
 
@@ -1160,7 +1163,7 @@ test("tenant responses expose provider presence without compatibility aliases", 
   const { store } = makeFakeOrgSettingsStore({ anthropicApiKey: "sk-ant-existing" });
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: makeTenantsDb() as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: makeTenantsDb() as never, tenantOrgSettings: store });
 
   const details = await app.inject({ method: "GET", url: "/tenant" });
   expect(details.statusCode).toBe(200);
@@ -1187,7 +1190,7 @@ test("marketplace: valid URL is stored and returned", async () => {
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   const response = await app.inject({
@@ -1209,7 +1212,7 @@ test("marketplace: empty string is stored as null", async () => {
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   const response = await app.inject({
@@ -1228,7 +1231,7 @@ test("marketplace: null is stored as null", async () => {
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   const response = await app.inject({
@@ -1247,7 +1250,7 @@ test("marketplace: whitespace-only string is stored as null, not a 400", async (
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   const response = await app.inject({
@@ -1266,7 +1269,7 @@ test("marketplace: invalid URL returns 400 invalid_url", async () => {
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   const response = await app.inject({
@@ -1284,7 +1287,7 @@ test("marketplace: http:// URL returns 400 invalid_url (SSRF protection)", async
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   for (const badUrl of ["http://example.com/manifest.json", "file:///etc/passwd", "ftp://example.com/x"]) {
@@ -1303,7 +1306,7 @@ test("marketplace: private/reserved IP URLs are rejected (SSRF protection)", asy
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   const ssrfUrls = [
@@ -1342,7 +1345,7 @@ test("marketplace: URL longer than 2048 chars returns 400 url_too_long", async (
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   const longUrl = "https://example.com/" + "a".repeat(2048);
@@ -1361,7 +1364,7 @@ test("marketplace: member role returns 403", async () => {
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp("member");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   const response = await app.inject({
@@ -1380,7 +1383,7 @@ test("GET /tenant response includes skillMarketplaceManifestUrl", async () => {
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   const response = await app.inject({ method: "GET", url: "/tenant" });
@@ -1395,7 +1398,7 @@ test("GET /tenant returns default piiProtection when setting is absent", async (
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   const response = await app.inject({ method: "GET", url: "/tenant" });
@@ -1425,7 +1428,7 @@ test("GET /tenant returns stored piiProtection when present and valid", async ()
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   const response = await app.inject({ method: "GET", url: "/tenant" });
@@ -1454,7 +1457,7 @@ async function putPii(options: { payload: Record<string, unknown>; stored?: unkn
   const { store, state } = makeFakeOrgSettingsStore({ pii: options.stored ?? null, piiRevision: options.storedRevision });
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: makeTenantsDb() as never, tenantOrgSettings: store, piiImportScopes: options.piiImportScopes });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: makeTenantsDb() as never, tenantOrgSettings: store, piiImportScopes: options.piiImportScopes });
   await app.ready();
   const response = await app.inject({ method: "PUT", url: "/tenant/settings/pii", payload: options.payload });
   return { response, state };
@@ -1510,7 +1513,7 @@ test("PUT /tenant/settings/pii stores a valid payload", async () => {
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   const response = await app.inject({
@@ -1535,7 +1538,7 @@ test("GET /tenant returns the PII settings revision", async () => {
   const { store } = makeFakeOrgSettingsStore({ piiRevision: 7 });
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: makeTenantsDb() as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: makeTenantsDb() as never, tenantOrgSettings: store });
 
   const response = await app.inject({ method: "GET", url: "/tenant" });
   expect(response.statusCode).toBe(200);
@@ -1547,7 +1550,7 @@ async function piiFormRoundTrip(options: { stored: unknown; storedRevision?: num
   const { store, state } = makeFakeOrgSettingsStore({ pii: options.stored, piiRevision: options.storedRevision });
   const app = makeOrgSettingsApp(options.role ?? "admin");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: makeTenantsDb() as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: makeTenantsDb() as never, tenantOrgSettings: store });
   await app.ready();
   const read = async () => {
     const response = await app.inject({ method: "GET", url: "/tenant" });
@@ -1683,7 +1686,7 @@ async function piiStepUpApp(options: { stored: unknown; storedRevision: number; 
     ? { authSource: "workos", familyId: "family-1" }
     : { authSource: "local", familyId: "family-1", securityVersion: 1 });
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes, afterSecurityChange: IGNORE_SECURITY_CHANGE, db: makeTenantsDb() as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes, afterSecurityChange: IGNORE_SECURITY_CHANGE, db: makeTenantsDb() as never, tenantOrgSettings: store });
   await app.ready();
   const token = async () => (await stepUp.create(
     { userId: "user-1", tenantId: "tenant-1", familyId: "family-1", securityVersion: 1, action: "tenant.pii_settings" }, ["pwd"])).token;
@@ -1795,7 +1798,7 @@ test("PUT /tenant/settings/pii rejects invalid enum", async () => {
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   const response = await app.inject({
@@ -1818,7 +1821,7 @@ test("PUT /tenant/settings/pii rejects enabled+off combination", async () => {
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   const response = await app.inject({
@@ -1836,7 +1839,7 @@ test("PUT /tenant/settings/pii returns 403 for member role", async () => {
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp("member");
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   const response = await app.inject({
@@ -1853,7 +1856,7 @@ test("PUT /tenant/settings/pii rejects missing required fields", async () => {
   const db = makeTenantsDb();
   const app = makeOrgSettingsApp();
   onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: store });
   await app.ready();
 
   const response = await app.inject({
@@ -1893,7 +1896,7 @@ async function renameTenant(role: Role, payload: Record<string, unknown>, previo
   onTestFinished(async () => {
     await app.close();
   });
-  await registerTenantRoutes(app, { dataRoutes, afterSecurityChange: IGNORE_SECURITY_CHANGE, db: pool.asPool(), tenantOrgSettings: makeFakeOrgSettingsStore().store });
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes, afterSecurityChange: IGNORE_SECURITY_CHANGE, db: pool.asPool(), tenantOrgSettings: makeFakeOrgSettingsStore().store });
   const response = await app.inject({ method: "PUT", url: "/tenant", payload });
   const updates = pool.queries.filter((query) => query.text.includes("UPDATE tenants"));
   const audits = pool.queries.filter((query) => query.text.includes("INSERT INTO audit_events"));

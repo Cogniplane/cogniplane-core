@@ -1,3 +1,4 @@
+import { noIntegrationTools } from "../test-helpers/composition-stubs.js";
 import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "vitest";
 
@@ -19,7 +20,7 @@ function runtimeConfig(sessions: SessionStore, personalSkills: PersonalSkillStor
     mcpServers: { async listMcpServers() { return []; } }
   } as unknown as ConstructorParameters<typeof DynamicConfigService>[1];
   const service = new DynamicConfigService(createTestConfig(), stores,
-    { async storeBundle() { throw new Error("unused"); }, async deleteBundle() {} }, new ManagedToolCatalog());
+    { async storeBundle() { throw new Error("unused"); }, async deleteBundle() {} }, new ManagedToolCatalog(), noIntegrationTools);
   service.getRuntimePolicy = async () => testRuntimePolicy;
   return service;
 }

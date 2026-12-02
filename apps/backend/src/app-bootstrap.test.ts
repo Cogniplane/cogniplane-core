@@ -1,3 +1,4 @@
+import { skipUploadScan, testTurnControls } from "./test-helpers/composition-stubs.js";
 import { describe, test, expect, vi, onTestFinished } from "vitest";
 
 import Fastify, { type FastifyServerOptions } from "fastify";
@@ -215,6 +216,8 @@ async function createRouteTestApp(options: FastifyServerOptions = {}) {
   });
 
   const deps = {
+    piiScanEnqueuer: skipUploadScan,
+    integrationDescriptors: { get: () => null },
     sessions: {},
     messages: {},
     artifacts: {},
@@ -479,6 +482,7 @@ async function gatewayFixture(app: Awaited<ReturnType<typeof createRouteTestApp>
     };
   };
   const stores = {
+    ...testTurnControls,
     tenantMembers: { isUserBetaTester: async () => false },
     sessions: { getReadable: async () => ({ sessionId: "session-1", userId: "admin-user", status: "active" }) },
     auditEvents: deps.auditEvents,

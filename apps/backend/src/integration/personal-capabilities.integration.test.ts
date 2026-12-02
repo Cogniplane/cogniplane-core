@@ -1,3 +1,4 @@
+import { noIntegrationTools } from "../test-helpers/composition-stubs.js";
 import { describe, expect, test, vi } from "vitest";
 import { withTenantScope } from "../lib/db.js";
 import { PersonalCapabilityStore } from "../services/personal-capability-store.js";
@@ -43,7 +44,7 @@ describe.skipIf(!adminDatabaseUrl())("personal capability defaults", () => {
       mcpServers: new McpServerStore(appPool(), "personal-runtime-integration-secret"),
       tenantSettings: settings
     }, { async storeBundle() { throw new Error("unused"); }, async deleteBundle() {} },
-    new ManagedToolCatalog());
+    new ManagedToolCatalog(), noIntegrationTools);
     const compile = () => service.compileRuntimeConfig(tenant, false, { sessionId, userId: user });
     expect(await sessions.getCapabilitySelection(tenant, sessionId, user)).toEqual(available);
     const before = await compile();

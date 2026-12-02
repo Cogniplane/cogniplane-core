@@ -17,7 +17,7 @@ import {
   WorkOsOwnerBootstrapError,
   WrongLoginTypeError
 } from "../services/auth/workos-tenant-provisioning.js";
-import { IntegrationRegistry } from "../services/integrations/integration-registry.js";
+import type { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 import { MemberRemovedError } from "../services/tenant-member-removal.js";
 import { clientIpKey, enforceRateLimit } from "../services/rate-limit-reply.js";
 import type { LocalAuth } from "../services/auth/local-auth.js";
@@ -77,7 +77,7 @@ type AuthRouteDeps = {
   config: AppConfig;
   auditEvents: AuditEventStore;
   limits?: RequestLimitsInterface;
-  integrationDescriptors?: IntegrationRegistry;
+  integrationDescriptors: IntegrationRegistry;
   workosAuth?: {
     client: WorkOS;
     memberships: Pick<WorkOsMembershipRevalidation, "revalidate">;
@@ -88,7 +88,7 @@ type AuthRouteDeps = {
 export type AuthRoutes = LocalAuthRoutes;
 
 export async function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDeps): Promise<AuthRoutes> {
-  const { config, integrationDescriptors = new IntegrationRegistry() } = deps;
+  const { config, integrationDescriptors } = deps;
 
   // Register callbacks from this app's integration services.
   for (const descriptor of integrationDescriptors.list()) {

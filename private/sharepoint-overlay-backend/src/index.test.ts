@@ -2,9 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import Fastify, { type FastifyInstance } from "fastify";
 
-import { getIntegrationDescriptor, type Pool } from "../../../apps/backend/src/overlay-sdk.js";
+import type { Pool } from "../../../apps/backend/src/overlay-sdk.js";
 import {
-  __resetIntegrationRegistryForTesting,
   createTestConfig,
   devDataRoutes,
   IntegrationRegistry,
@@ -108,14 +107,12 @@ describe("SharePoint overlay bootstrap", () => {
   const originalRedirectUri = process.env.MICROSOFT_OAUTH_REDIRECT_URI;
 
   beforeEach(() => {
-    __resetIntegrationRegistryForTesting();
     process.env.MICROSOFT_OAUTH_REDIRECT_URI = "https://api.example.com/integrations/microsoft/callback";
   });
 
   afterEach(() => {
     if (originalRedirectUri === undefined) delete process.env.MICROSOFT_OAUTH_REDIRECT_URI;
     else process.env.MICROSOFT_OAUTH_REDIRECT_URI = originalRedirectUri;
-    __resetIntegrationRegistryForTesting();
   });
 
   it("registers the Microsoft import PII scope with the stored names", () => {
@@ -132,7 +129,6 @@ describe("SharePoint overlay bootstrap", () => {
 
     contractBootstrap(app.input);
 
-    expect(getIntegrationDescriptor("microsoft")?.connectionProbe).toBeUndefined();
     const descriptor = app.registry.get("microsoft");
     expect(descriptor?.connectionProbe).toBeDefined();
     expect(descriptor?.oauthRoutes?.paths).toEqual(["/integrations/microsoft/callback"]);
@@ -197,9 +193,8 @@ describe("SharePoint overlay bootstrap", () => {
   it("keeps hooks and handles separate for two apps in one process", async () => {
     const first = buildTestApp(MICROSOFT_TENANT_CONFIG);
     const firstHandles = bootstrap(first.input);
-    // The second app snapshots the catalog after the first bootstrap.
     const second = buildTestApp(null);
-    expect(second.registry.get("microsoft")?.connectionProbe).toBeUndefined();
+    expect(second.registry.get("microsoft")).toBeNull();
     const secondHandles = bootstrap(second.input);
 
     const firstProbe = first.registry.get("microsoft")?.connectionProbe;

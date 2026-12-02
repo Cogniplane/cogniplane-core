@@ -1,3 +1,4 @@
+import { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 // Local accounts against a real Postgres with the production roles
 // (docs/architecture/auth.md): the one-home-tenant
 // foreign keys, the account lifecycle through LocalAccountService, the
@@ -286,7 +287,7 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
 
     async function roleRouteAs(actor: Actor) {
       const { app, stepUp, stepUpServices } = await localSession(actor);
-      await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE,
+      await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE,
         db: appPool(),
         tenantOrgSettings: new TenantOrgSettingsStore(appPool(), "local-accounts-integration-secret-32-chars"),
         localAuth: { accounts: accounts(), ...stepUpServices } as unknown as LocalAuth

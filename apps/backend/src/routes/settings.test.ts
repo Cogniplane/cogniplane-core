@@ -34,6 +34,7 @@ import {
 import { InvalidGithubRepositoryListError } from "../services/integrations/github/github-repository-allowlist.js";
 import { ConnectionConfirmError } from "../services/auth/security-change.js";
 import { registerGithubSettingsRoutes } from "../services/integrations/github/github-settings-routes.js";
+import { createBuiltinIntegrationRegistry } from "../services/integrations/register-builtin-integrations.js";
 import { loadIntegrationEnablement } from "../services/integrations/integration-enablement.js";
 import type { IntegrationStateStore } from "../services/integrations/integration-state-store.js";
 import { registerNotionSettingsRoutes } from "../services/integrations/notion/notion-settings-routes.js";
@@ -423,8 +424,9 @@ async function createApp(overrides: {
   };
   // The GitHub and Notion member routes ship with their connector modules.
   // `app-bootstrap.ts` attaches them next to these settings routes.
+  const descriptors = createBuiltinIntegrationRegistry();
   const enablement = (tenantId: string, integrationId: string) =>
-    loadIntegrationEnablement(integrationStates, config, tenantId, integrationId);
+    loadIntegrationEnablement(descriptors, integrationStates, config, tenantId, integrationId);
   registerGithubSettingsRoutes(app, { githubConnections, loadIntegrationEnablement: enablement });
   registerNotionSettingsRoutes(app, { notionConnections, loadIntegrationEnablement: enablement });
   await registerSettingsRoutes(app, {

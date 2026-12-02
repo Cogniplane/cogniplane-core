@@ -12,14 +12,9 @@ import { ManagedToolFactoryRegistry } from "../managed-tools/factory.js";
 import { GITHUB_INTEGRATION_DESCRIPTOR, attachGithubConnector } from "./github/github-connector.js";
 import { registerGithubOAuthRoutes } from "./github/github-oauth-routes.js";
 import { IntegrationOAuthStateStore } from "./integration-oauth-state-store.js";
-import {
-  IntegrationRegistry,
-  __resetIntegrationRegistryForTesting,
-  getIntegrationDescriptor,
-  listIntegrationDescriptors
-} from "./integration-registry.js";
+import { IntegrationRegistry } from "./integration-registry.js";
 import { JIRA_INTEGRATION_DESCRIPTOR } from "./pipedream/jira-connector.js";
-import { registerBuiltinIntegrations } from "./register-builtin-integrations.js";
+import { createBuiltinIntegrationRegistry } from "./register-builtin-integrations.js";
 import { PiiImportScopeRegistry } from "../pii/pii-import-scopes.js";
 
 function fakeOAuthHandler(label: string) {
@@ -66,39 +61,32 @@ function connectorInput(
   };
 }
 
-test("the static catalog keeps its order, holds no app services, and allows a second call", () => {
-  __resetIntegrationRegistryForTesting();
+test("the built-in descriptors keep their order and contain no app services", () => {
+  const registry = createBuiltinIntegrationRegistry();
 
-  registerBuiltinIntegrations();
-  // A second call must not throw "Integration already registered".
-  registerBuiltinIntegrations();
-
-  expect(listIntegrationDescriptors().map((descriptor) => descriptor.id)).toEqual([
+  expect(registry.list().map((descriptor) => descriptor.id)).toEqual([
     "notion", "github", "jira",
     "linear", "slack", "confluence", "asana", "salesforce", "hubspot", "google-drive", "gmail", "google-calendar"
   ]);
-  const github = getIntegrationDescriptor("github");
+  const github = registry.get("github");
   expect(github?.connectionProbe).toBeUndefined();
   expect(github?.oauthRoutes).toBeUndefined();
   // Microsoft 365 ships from the SharePoint private overlay package and is
-  // not registered by `registerBuiltinIntegrations`.
-  expect(getIntegrationDescriptor("microsoft")).toBe(null);
+  // not registered by `createBuiltinIntegrationRegistry`.
+  expect(registry.get("microsoft")).toBe(null);
 
-  const callbackPaths = new IntegrationRegistry().oauthCallbackPaths();
+  const callbackPaths = registry.oauthCallbackPaths();
   expect(callbackPaths).toContain("/auth/github/user/callback");
   expect(callbackPaths).toContain("/integrations/notion/callback");
   expect(callbackPaths).not.toContain("/auth/github/install/callback");
 });
 
 test("a connector module registers its descriptor once and attaches hooks to its own app", () => {
-  __resetIntegrationRegistryForTesting();
-  // An app registry that took its snapshot before the static catalog had GitHub.
   const registry = new IntegrationRegistry();
   const catalog = new ManagedToolCatalog();
 
   const handles = attachGithubConnector(connectorInput(registry, catalog));
 
-  expect(getIntegrationDescriptor("github")?.connectionProbe).toBeUndefined();
   const github = registry.get("github");
   expect(github?.connectionProbe).toBe(handles.services.connections);
   expect(github?.oauthRoutes?.paths).toEqual(["/auth/github/user/callback"]);
@@ -120,7 +108,6 @@ test("a connector module registers its descriptor once and attaches hooks to its
 });
 
 test("independent apps retain their own probes and OAuth handlers", async () => {
-  registerBuiltinIntegrations();
   const firstRegistry = new IntegrationRegistry();
   const secondRegistry = new IntegrationRegistry();
   const firstOAuth = fakeOAuthHandler("first");
@@ -138,8 +125,8 @@ test("independent apps retain their own probes and OAuth handlers", async () => 
     config: {}, createdAt: "2026-09-04T00:00:00.000Z", updatedAt: "2026-09-04T00:00:00.000Z", updatedBy: "user"
   };
   const store = { async get() { return state; }, async list() { return [state]; } };
-  const firstService = new IntegrationRegistryService(createTestConfig(), store, {}, firstRegistry);
-  const secondService = new IntegrationRegistryService(createTestConfig(), store, {}, secondRegistry);
+  const firstService = new IntegrationRegistryService(createTestConfig(), store, firstRegistry);
+  const secondService = new IntegrationRegistryService(createTestConfig(), store, secondRegistry);
   expect(await firstService.resolveSessionToolIds("tenant", "user")).toEqual(["github_read_file"]);
   expect(await secondService.resolveSessionToolIds("tenant", "user")).toEqual([]);
   expect(await firstService.resolveSessionToolIds("tenant", "user")).toEqual(["github_read_file"]);
@@ -157,12 +144,9 @@ test("independent apps retain their own probes and OAuth handlers", async () => 
   } finally {
     await Promise.all([firstApp.close(), secondApp.close()]);
   }
-  // The process-wide catalog contains no app service references.
-  expect(getIntegrationDescriptor("github")?.connectionProbe).toBeUndefined();
 });
 
 test("Jira tools reach a session only with reads enabled and a stored connection", async () => {
-  registerBuiltinIntegrations();
   const registry = new IntegrationRegistry();
   let connected = true;
   registerConnectorIntegration(registry, JIRA_INTEGRATION_DESCRIPTOR, {
@@ -183,7 +167,7 @@ test("Jira tools reach a session only with reads enabled and a stored connection
       }];
     }
   };
-  const service = new IntegrationRegistryService(createTestConfig(), store, {}, registry);
+  const service = new IntegrationRegistryService(createTestConfig(), store, registry);
   expect(await service.resolveSessionToolIds("tenant", "user")).toEqual([
     "jira_list_sites", "jira_search_issues", "jira_get_issue", "jira_get_issue_changelog"
   ]);

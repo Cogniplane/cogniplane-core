@@ -24,7 +24,7 @@ import { ALLOW_WEAKER, PII_SAVE_ALLOWED } from "../test-helpers/data-routes.js";
 import { DEFAULT_PII_PROTECTION } from "@cogniplane/shared-types";
 import { AuditEventStore } from "../services/audit-event-store.js";
 import { DataRouteControl } from "../services/data-route-control.js";
-import { getIntegrationDescriptor, registerIntegration } from "../services/integrations/integration-registry.js";
+import { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 import { type IntegrationStateRecord, IntegrationStateStore } from "../services/integrations/integration-state-store.js";
 import { MailOutbox } from "../services/mail/mail-outbox.js";
 import type { OutgoingMail } from "../services/mail/mail-sender.js";
@@ -103,6 +103,7 @@ describe.skipIf(!adminDatabaseUrl())("data route owner notices", () => {
       };
     });
     await registerTenantRoutes(app, {
+      integrationDescriptors: new IntegrationRegistry(),
       db: appPool(),
       tenantOrgSettings: new TenantOrgSettingsStore(appPool(), SECRET),
       afterSecurityChange: IGNORE_SECURITY_CHANGE,
@@ -352,7 +353,7 @@ describe.skipIf(!adminDatabaseUrl())("data route owner notices", () => {
       request.auth = { userId: t.admin.userId, tenantId: t.tenantId, role: "admin", isAdmin: true,
         session: { authSource: "workos", familyId: "family-1" } };
     });
-    await registerTenantRoutes(app, { db: appPool(), tenantOrgSettings: settings, afterSecurityChange: IGNORE_SECURITY_CHANGE, dataRoutes: control() });
+    await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), db: appPool(), tenantOrgSettings: settings, afterSecurityChange: IGNORE_SECURITY_CHANGE, dataRoutes: control() });
     await app.ready();
     try {
       // The same policy again: not weaker.
@@ -586,6 +587,7 @@ describe.skipIf(!adminDatabaseUrl())("organization rename", () => {
       };
     });
     await registerTenantRoutes(app, {
+      integrationDescriptors: new IntegrationRegistry(),
       db: appPool(), tenantOrgSettings: new TenantOrgSettingsStore(appPool(), SECRET),
       afterSecurityChange: IGNORE_SECURITY_CHANGE, dataRoutes: control()
     });
@@ -615,16 +617,15 @@ describe.skipIf(!adminDatabaseUrl())("organization rename", () => {
 // copy: an owner's change can come between the route's read and its write.
 describe.skipIf(!adminDatabaseUrl())("integration save race", () => {
   const INTEGRATION = "race-app";
-  if (!getIntegrationDescriptor(INTEGRATION)) {
-    registerIntegration({
-      id: INTEGRATION, name: "Race app", description: "", longDescription: "", logoSlug: "race", status: "available",
-      category: "Test", readToolIds: ["race_read"], writeToolIds: [], configMode: "oauth_app",
-      configFields: [
-        { key: "siteUrl", label: "Site address", type: "url", required: true },
-        { key: "clientSecret", label: "Client secret", type: "password", required: true }
-      ]
-    });
-  }
+  const integrationDescriptors = new IntegrationRegistry();
+  integrationDescriptors.register({
+    id: INTEGRATION, name: "Race app", description: "", longDescription: "", logoSlug: "race", status: "available",
+    category: "Test", readToolIds: ["race_read"], writeToolIds: [], configMode: "oauth_app",
+    configFields: [
+      { key: "siteUrl", label: "Site address", type: "url", required: true },
+      { key: "clientSecret", label: "Client secret", type: "password", required: true }
+    ]
+  });
 
   /** The store, with a change of another session just after the route's read. */
   class StoreWithChangeAfterRead extends IntegrationStateStore {
@@ -665,6 +666,7 @@ describe.skipIf(!adminDatabaseUrl())("integration save race", () => {
       };
     });
     await registerAdminIntegrationsRoutes(app, {
+      integrationDescriptors,
       config: createTestConfig({ DATA_ENCRYPTION_SECRET: SECRET }),
       integrationRegistry: {
         getIntegrationsForAdmin: async () => [],

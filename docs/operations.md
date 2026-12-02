@@ -13,6 +13,10 @@ deletion and monitoring of a production install. Deployment is in
    condition holds, usually after every backend runs the new release
    ([development](development.md#conventions)).
 
+The backend checks each SQL migration in its image before it serves requests.
+A missing migration stops startup. Additional applied migrations are allowed
+during a rolling upgrade.
+
 Shutdown (`server.ts`, `app-bootstrap.ts`): on `SIGTERM` the backend refuses new
 turns (503 `server_draining`), stops the scheduler and mail workers, lets
 running turns finish for a few seconds, then interrupts the rest (saved as

@@ -39,7 +39,6 @@ import { ToolEventStore } from "./tool-event-store.js";
 import { ToolExecutionContextStore } from "./auth/tool-execution-context-store.js";
 import { TenantMemberStore } from "./tenant-member-store.js";
 import { UserSettingsStore } from "./user-settings-store.js";
-import { ProjectFileStore } from "./project-file-store.js";
 
 export function buildStores(
   db: Pool,
@@ -108,7 +107,6 @@ export function buildStores(
     organizationSkillSubmissions: new OrganizationSkillSubmissionStore(db),
     skillReleaseImpact: new SkillReleaseImpactStore(db),
     projectSkills: new ProjectSkillStore(db),
-    projectFiles: new ProjectFileStore(db, logger, privilegedDb),
     projectMembers: new ProjectMemberStore(db),
     sessions,
     messages,

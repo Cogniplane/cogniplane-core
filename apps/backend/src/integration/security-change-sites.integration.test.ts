@@ -1,3 +1,4 @@
+import { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 // Every place that changes a security version must stop the account's active
 // work after the commit (services/auth/security-change.ts). SECURITY_CHANGE_SITES lists the places,
 // and security-change-sites.test.ts checks that list against the source. The
@@ -116,6 +117,7 @@ async function tenantRoutes(t: Fixture, afterSecurityChange: AfterSecurityChange
     mfa: { hasSecondFactor: async () => false }
   } as unknown as LocalAuth;
   await registerTenantRoutes(app, {
+    integrationDescriptors: new IntegrationRegistry(),
     db: appPool(), tenantOrgSettings: new TenantOrgSettingsStore(appPool(), SECRET), afterSecurityChange, localAuth: stepUp,
     dataRoutes: devDataRoutes()
   });

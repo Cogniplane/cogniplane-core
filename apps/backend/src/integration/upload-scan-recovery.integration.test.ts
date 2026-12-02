@@ -221,8 +221,11 @@ describe.skipIf(!adminDatabaseUrl())("upload admission state", () => {
     const state = await h.artifactState(artifactId);
     expect(state.status).toBe("failed");
     expect(state.detail_json.pii).toEqual({ status: "failed", summaryText: PII_SCAN_INTERRUPTED });
-    // Nothing scanned the bytes, so they stay.
-    expect(h.deleted).toEqual([]);
+    // The worker also collects other tenants' queued objects. This upload must keep its bytes.
+    const upload = await h.artifacts.get(h.tenantId, artifactId);
+    expect(upload).toBeTruthy();
+    expect(h.deleted).not.toContain(upload!.storageKey);
+    expect(h.objects.get(upload!.storageKey)).toBe("jane@example.com");
   });
 });
 

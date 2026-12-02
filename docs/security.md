@@ -16,8 +16,9 @@ only with a reason in a comment at the call site, and keep tenant predicates in
 the query. Validate session access before any checkpoint access.
 [data](architecture/data.md#tenant-isolation)
 
-Runtime roles have explicit table and sequence grants. `app_user` cannot read
-or change migration metadata or operator deletion records. New database
+Runtime roles have explicit table and sequence grants. `app_user` can read
+applied migration filenames through a view. The migration table and operator
+deletion records are restricted to the migration role. New database
 objects receive no runtime grant by default. Run the release's migration job
 on every upgrade to remove obsolete grants. [database roles](database-roles.md#application-grants)
 

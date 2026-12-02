@@ -43,10 +43,12 @@ export class UploadAdmission {
       sessions: Pick<SessionStore, "requireUploadAccess">;
       artifacts: Pick<ArtifactStore, "createUpload" | "getReadable">;
       storage: Pick<ArtifactStorage, "put" | "delete">;
-      piiScanEnqueuer?: Pick<PiiArtifactScanEnqueuer, "plan" | "enqueue">;
+      piiScanEnqueuer: Pick<PiiArtifactScanEnqueuer, "plan" | "enqueue">;
       logger?: Pick<FastifyBaseLogger, "error">;
     }
-  ) {}
+  ) {
+    if (!deps.piiScanEnqueuer) throw new Error("UploadAdmission requires a PII scan enqueuer.");
+  }
 
   /** Check current upload access. Call it before fetching or storing any bytes. */
   async begin({ tenantId, sessionId, userId }: { tenantId: string; sessionId: string; userId: string }): Promise<UploadTicket> {
@@ -89,9 +91,7 @@ export class UploadAdmission {
       // Read the policy after the bytes are stored, before the row exists.
       // An upload that needs no scan is created `ready` in one transaction;
       // any other upload is `pending` until its verdict.
-      plan = this.deps.piiScanEnqueuer
-        ? await this.deps.piiScanEnqueuer.plan({ tenantId, contentType: input.mimeType, source: input.source })
-        : { kind: "skip" };
+      plan = await this.deps.piiScanEnqueuer.plan({ tenantId, contentType: input.mimeType, source: input.source });
       // Access is checked again under lock: it can change while bytes stream.
       // The audit event commits with the row, or neither commits.
       artifact = await this.deps.artifacts.createUpload({
@@ -139,7 +139,7 @@ export class UploadAdmission {
 
     // A crash or a failed write from here on leaves a pending upload; the
     // worker's stalled-upload recovery closes it.
-    const scan = this.deps.piiScanEnqueuer && plan.kind !== "skip"
+    const scan = plan.kind !== "skip"
       ? await this.deps.piiScanEnqueuer.enqueue({
           tenantId,
           sessionId,

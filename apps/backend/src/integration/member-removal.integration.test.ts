@@ -1,3 +1,4 @@
+import { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 // A member removal lasts (services/tenant-member-removal.ts). Real Postgres,
 // the production removal route, WorkOS provisioning, the refresh route on the
 // maintenance pool, and ToolExecutionContextStore on the application pool.
@@ -86,6 +87,7 @@ async function removeAsOwner(tenant: { tenantId: string; ownerId: string }, user
     };
   });
   await registerTenantRoutes(app, {
+    integrationDescriptors: new IntegrationRegistry(),
     dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: appPool(),
     tenantOrgSettings: new TenantOrgSettingsStore(appPool(), SECRET)
   });

@@ -44,8 +44,6 @@ export {
   boundIntegrationAccount
 } from "./services/integrations/integration-account-binding.js";
 export {
-  getIntegrationDescriptor,
-  registerIntegration,
   type IntegrationConnectionProbe,
   type IntegrationOAuthRoutes
 } from "./services/integrations/integration-registry.js";

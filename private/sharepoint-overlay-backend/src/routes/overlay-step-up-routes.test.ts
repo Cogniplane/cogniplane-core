@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import type { AuditEventInput, Pool } from "../../../../apps/backend/src/overlay-sdk.js";
 import {
-  __resetIntegrationRegistryForTesting,
   createTestConfig,
   DataRouteControl,
   type DataSettingChange,
@@ -127,14 +126,12 @@ async function buildApp(authSource: "local" | "workos" = "local") {
 const apps: Array<Awaited<ReturnType<typeof buildApp>>["app"]> = [];
 const originalRedirectUri = process.env.MICROSOFT_OAUTH_REDIRECT_URI;
 beforeEach(() => {
-  __resetIntegrationRegistryForTesting();
   process.env.MICROSOFT_OAUTH_REDIRECT_URI = "https://api.example.com/integrations/microsoft/callback";
 });
 afterEach(async () => {
   for (const app of apps.splice(0)) await app.close();
   if (originalRedirectUri === undefined) delete process.env.MICROSOFT_OAUTH_REDIRECT_URI;
   else process.env.MICROSOFT_OAUTH_REDIRECT_URI = originalRedirectUri;
-  __resetIntegrationRegistryForTesting();
 });
 
 async function harness(authSource: "local" | "workos" = "local") {

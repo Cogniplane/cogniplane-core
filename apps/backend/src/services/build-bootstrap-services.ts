@@ -5,7 +5,8 @@ import type { ModelProvider } from "@cogniplane/shared-types";
 import type { AppConfig } from "../config.js";
 import { buildProviderCredentials } from "./runtime/provider-credentials.js";
 import type { Pool } from "../lib/db.js";
-import { getRedis } from "../lib/redis.js";
+import type { IntegrationRegistryService } from "./integrations/integration-registry-service.js";
+import type { Redis } from "ioredis";
 import { ArtifactProcessor } from "./artifacts/artifact-processor.js";
 import { createArtifactStorage } from "./artifacts/artifact-storage.js";
 import { DynamicConfigService } from "./dynamic-config-service.js";
@@ -20,9 +21,6 @@ import { TenantOrgSettingsStore } from "./tenant-org-settings-store.js";
 
 import type { Stores } from "./build-stores.js";
 
-// Bootstrap services need only `config`, `db`, `logger`, and stores that already
-// exist. Build them before the integration, runtime, and PII builders run,
-// because everything downstream needs them.
 export function buildBootstrapServices(input: {
   config: AppConfig;
   db: Pool;
@@ -30,6 +28,8 @@ export function buildBootstrapServices(input: {
   logger: FastifyBaseLogger;
   stores: Stores;
   managedToolCatalog: ManagedToolCatalog;
+  integrationTools: IntegrationRegistryService;
+  redis: Redis | null;
 }) {
   const { config, db, privilegedDb, logger, stores, managedToolCatalog } = input;
 
@@ -54,13 +54,14 @@ export function buildBootstrapServices(input: {
       storageGc
     },
     skillBundleStorage,
-    managedToolCatalog
+    managedToolCatalog,
+    input.integrationTools
   );
   const mcpAdmin = new McpAdminService(config, {
     mcpServers: stores.mcpServers,
     tenantSettings: stores.tenantSettings
   });
-  const redis = getRedis(config, logger);
+  const { redis } = input;
   const limits: RequestLimitsInterface = redis
     ? RedisRequestLimits.fromAppConfig(redis, config, logger)
     : RequestLimits.fromAppConfig(config);
@@ -106,7 +107,6 @@ export function buildBootstrapServices(input: {
     skillMarketplace,
     dynamicConfig,
     mcpAdmin,
-    redis,
     limits,
     artifactProcessor,
     tenantOrgSettings,

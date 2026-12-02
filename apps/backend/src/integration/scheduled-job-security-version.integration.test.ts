@@ -1,3 +1,4 @@
+import { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 // A scheduled job runs as its owner, with the owner's tools and credentials.
 // A job that a stolen access token saved must stop when the owner changes the
 // password or signs out everywhere.
@@ -409,7 +410,7 @@ describe.skipIf(!adminDatabaseUrl())("scheduled jobs after a security change of 
     app.addHook("preHandler", async (request) => {
       request.auth = { userId: ownerId, tenantId, role: "owner", isAdmin: true };
     });
-    await registerTenantRoutes(app, { dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE,
+    await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE,
       db: appPool(),
       tenantOrgSettings: new TenantOrgSettingsStore(appPool(), "scheduled-job-security-secret-32-chars")
     });

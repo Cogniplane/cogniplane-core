@@ -1,3 +1,4 @@
+import { noIntegrationTools } from "../test-helpers/composition-stubs.js";
 import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "vitest";
 import Fastify from "fastify";
@@ -42,7 +43,7 @@ function settingsService() {
       tenantSettings: new TenantSettingsStore(appPool())
     },
     { async storeBundle() { throw new Error("unused"); }, async deleteBundle() {} },
-    new ManagedToolCatalog()
+    new ManagedToolCatalog(), noIntegrationTools
   );
 }
 

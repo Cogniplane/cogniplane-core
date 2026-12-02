@@ -29,7 +29,7 @@ import type { DataRouteControl } from "../services/data-route-control.js";
 import { currentRole, isManager, lockTenantMembership, mayAssignRole, ownerRoleRefusal } from "../services/member-authority.js";
 import { removeTenantMember, revokeMemberConnections } from "../services/tenant-member-removal.js";
 import type { GithubConnectionService } from "../services/integrations/github/github-connection-service.js";
-import { IntegrationRegistry } from "../services/integrations/integration-registry.js";
+import type { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 import { PiiImportScopeRegistry } from "../services/pii/pii-import-scopes.js";
 import { resolvePiiPolicy } from "../services/pii/pii-policy.js";
 import { weakerPiiFields } from "../services/pii/pii-weakening.js";
@@ -81,7 +81,7 @@ export async function registerTenantRoutes(
     tenantOrgSettings,
     githubConnections,
     afterSecurityChange,
-    integrationDescriptors = new IntegrationRegistry(),
+    integrationDescriptors,
     piiImportScopes = new PiiImportScopeRegistry(),
     localAuth,
     dataRoutes
@@ -95,7 +95,7 @@ export async function registerTenantRoutes(
      * (services/auth/security-change.ts).
      */
     afterSecurityChange: AfterSecurityChange;
-    integrationDescriptors?: IntegrationRegistry;
+    integrationDescriptors: IntegrationRegistry;
     /** Import sources that overlays registered. They decide the configurable PII scopes. */
     piiImportScopes?: Pick<PiiImportScopeRegistry, "list" | "requestScopeKeys">;
     /** Set when local login is enabled: manager actions on local accounts. */
@@ -108,6 +108,7 @@ export async function registerTenantRoutes(
     dataRoutes: Pick<DataRouteControl, "requireStepUp" | "ownerNotice" | "writeWithStepUpIfWeaker">;
   }
 ): Promise<void> {
+  if (!integrationDescriptors) throw new Error("Tenant routes require the app integration registry.");
   if (localAuth) {
     await registerLocalMemberRoutes(app, { localAuth });
   }
