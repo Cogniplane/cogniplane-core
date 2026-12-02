@@ -85,6 +85,7 @@ export type ArtifactRouteStores = {
   sessions: Pick<SessionStore, "requireUploadAccess" | "getReadable">;
   artifacts: Pick<
     ArtifactStore,
+    | "deleteOwned"
     | "listForUser"
     | "listBySession"
     | "createUpload"
@@ -281,6 +282,24 @@ export async function registerArtifactRoutes(
     reply.code(201);
     reply.header("cache-control", "private, no-store");
     return { artifact: toArtifactResponse(result.artifact) };
+  });
+
+  app.delete("/artifacts/:artifactId", async (request, reply) => {
+    const params = parseRequestInput(reply, artifactIdParams, request.params);
+    if (!params.ok) return params.response;
+    const { tenantId, userId } = request.auth;
+    try {
+      const result = await stores.artifacts.deleteOwned(tenantId, params.value.artifactId, userId);
+      if (result === "unavailable") return reply.code(404).send(notFoundError("artifact_not_found"));
+      if (result === "busy") return reply.code(409).send(apiError("artifact_busy", "Wait for processing to finish."));
+      return reply.code(204).send();
+    } catch (error) {
+      if (error instanceof SessionUploadAccessError || error instanceof ProjectAccessError) {
+        if (error.status === 404) return reply.code(404).send(notFoundError("artifact_not_found"));
+        return reply.code(error.status).send(apiError(error.code, "The artifact cannot be deleted from this session."));
+      }
+      throw error;
+    }
   });
 
   app.post("/artifacts/:artifactId/download-token", async (request, reply) => {

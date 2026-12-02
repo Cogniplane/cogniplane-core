@@ -664,6 +664,9 @@ class InMemoryArtifactStore {
     await this.auditEvents.create(audit(artifact));
     return artifact;
   }
+  async deleteOwned(..._args: Parameters<ArtifactStore["deleteOwned"]>): ReturnType<ArtifactStore["deleteOwned"]> {
+    throw new Error("Use the database fixture for artifact deletion.");
+  }
   async listForUser(..._args: Parameters<ArtifactStore["listForUser"]>): ReturnType<ArtifactStore["listForUser"]> {
     throw new Error("Configure listForUser for cross-session artifact tests; this fixture serves session artifacts.");
   }

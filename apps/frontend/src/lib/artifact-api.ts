@@ -6,7 +6,7 @@ import {
   DownloadHandleEnvelopeSchema
 } from "@cogniplane/shared-types";
 
-import { createApiHeaders, requestJson } from "./api-client";
+import { createApiHeaders, requestEmpty, requestJson } from "./api-client";
 import { ArtifactPreviewTooLargeError } from "./artifact-preview";
 
 import type {
@@ -68,9 +68,13 @@ export async function uploadArtifact(input: {
   })).artifact;
 }
 
-export async function createArtifactDownload(artifactId: string): Promise<DownloadHandle> {
+export async function deleteArtifact(artifactId: string, signal?: AbortSignal): Promise<void> {
+  await requestEmpty(`/artifacts/${encodeURIComponent(artifactId)}`, { method: "DELETE", signal });
+}
+
+export async function createArtifactDownload(artifactId: string, signal?: AbortSignal): Promise<DownloadHandle> {
   return (await requestJson(`/artifacts/${artifactId}/download-token`, DownloadHandleEnvelopeSchema, {
-    method: "POST"
+    method: "POST", signal
   })).download;
 }
 

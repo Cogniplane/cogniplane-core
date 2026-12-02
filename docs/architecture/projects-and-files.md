@@ -216,3 +216,34 @@ Limits:
   checks `fileSizeBytes` before it asks for a token. The read checks
   `Content-Length` and counts the bytes, and cancels the download at the limit.
 
+### Bulk actions in the artifact browser
+
+Select up to 20 files. Filtering, sorting and loading another page keep the
+selection. The count includes selected files outside the current view.
+Leaving the page clears the selection. Both actions process one file at a time
+and show a result for each file. After a partial result, failed and skipped
+files stay selected. A complete export keeps the selection for a subsequent delete.
+
+- **Export.** The browser requests and redeems a fresh download token for each
+  file. The download rules above apply at both steps. The browser creates one
+  uncompressed ZIP with up to 32 MiB of file content. It checks the listed
+  size before requesting a token, checks the response length, and counts the
+  bytes as it reads. It skips files that exceed the remaining space. Numbered filenames keep entries distinct, including files
+  with the same name. Download the prepared ZIP before preparing another one.
+  Downloads share a ten-minute time limit. At the limit, the ZIP includes the
+  completed files. Cancelling discards the entire export. Downloads that the
+  backend authorized keep their audit events even if the user cancels, a read
+  fails or the actual size exceeds the available space. A retry checks access
+  again.
+- **Delete.** The confirmation lists every selected filename. Each confirmed
+  file gets its own `DELETE /artifacts/:artifactId` request. The file must
+  belong to the current member and an active chat. For a project chat, the
+  member also needs editor or owner access to the active project. Uploads and
+  generated files in the ready or failed state can be deleted, including files
+  blocked by PII policy. Each transaction marks the file and its internal derivatives
+  in that chat deleted, records `artifact.deleted`, and queues their storage
+  keys for reference-aware cleanup.
+  Existing copies in project libraries or workspaces are separate. Download
+  tokens for the deleted artifact stop working. Repeating an authorized delete
+  returns success without writing another event. Stopping finishes the current
+  request and skips the remaining files. A request that times out can be retried.

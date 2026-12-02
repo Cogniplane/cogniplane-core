@@ -67,7 +67,7 @@ export const STORAGE_LOCATOR_COLUMNS: readonly StorageLocatorColumn[] = [
     column: "storage_key",
     storage: "artifact_object",
     role: "queue",
-    note: "Session purge and PII rejection queue keys here."
+    note: "Session purge, artifact deletion and PII rejection queue keys here."
   },
   {
     table: "project_file_storage_gc",

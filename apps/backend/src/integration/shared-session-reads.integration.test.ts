@@ -20,6 +20,7 @@ import { registerSessionRoutes, type SessionRouteStores } from "../routes/sessio
 import { createTestConfig } from "../test-helpers/test-config.js";
 import { appPool, superuserPool, adminDatabaseUrl } from "./support/database.js";
 import { seedTenant, seedUser, seedMembership } from "./support/fixtures.js";
+import { auditRows, failAuditInserts, sqlText } from "./support/audit-faults.js";
 import { downloadAudit } from "../test-helpers/download-audit.js";
 
 async function setup() {
@@ -179,6 +180,107 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
     const results = await Promise.all([consume(), consume()]);
     expect(results.filter(Boolean)).toHaveLength(1);
     expect(results.filter(result => result === null)).toHaveLength(1);
+  });
+
+  test("deletes only owned files with current write access and commits cleanup and audit once", async () => {
+    const h = await setup();
+    const url = `/artifacts/${h.artifact.artifactId}`;
+    const remove = () => h.app.inject({ method: "DELETE", url });
+    const gc = () => superuserPool().query(
+      "SELECT storage_key FROM session_storage_gc WHERE tenant_id=$1 AND session_id=$2",
+      [h.tenantId, h.sessionId]);
+    const token = await h.mint();
+    await h.members.setMember(h.actor, h.viewerId, "editor");
+    expect((await remove()).statusCode).toBe(404); // Another editor's artifact.
+    h.authenticate(h.userId);
+    expect((await h.app.inject("/artifacts")).json().items[0].artifactId).toBe(h.artifact.artifactId);
+    await h.members.setMember(h.actor, h.viewerId, "owner");
+    await h.members.setMember(h.actor, h.userId, "viewer");
+    expect((await remove()).statusCode).toBe(403);
+    const newOwner = { ...h.actor, userId: h.viewerId };
+    await h.members.setMember(newOwner, h.userId, "editor");
+    await h.projects.setArchived(h.tenantId, h.viewerId, h.actor.projectId, true);
+    expect((await remove()).statusCode).toBe(409);
+    await h.projects.setArchived(h.tenantId, h.viewerId, h.actor.projectId, false);
+    await h.artifacts.update(h.tenantId, h.artifact.artifactId, { status: "processing" });
+    expect((await remove()).json()).toMatchObject({ error: "artifact_busy" });
+    await h.artifacts.update(h.tenantId, h.artifact.artifactId, { status: "ready" });
+
+    const undo = await failAuditInserts(`NEW.event_type='artifact.deleted' AND NEW.tenant_id=${sqlText(h.tenantId)}`);
+    try {
+      expect((await remove()).statusCode).toBe(500);
+      expect((await gc()).rows).toEqual([]);
+      expect((await h.artifacts.getReadable(h.tenantId, h.artifact.artifactId, h.userId))?.status).toBe("ready");
+    } finally {
+      await undo();
+    }
+
+    expect((await Promise.all([remove(), remove()])).map(response => response.statusCode)).toEqual([204, 204]);
+    expect((await gc()).rows).toEqual([{ storage_key: h.artifact.storageKey }]);
+    expect(await auditRows(h.tenantId, { type: "artifact.deleted" })).toMatchObject([{
+      user_id: h.userId, session_id: h.sessionId, payload: { artifactId: h.artifact.artifactId }
+    }]);
+    expect((await h.app.inject("/artifacts")).json().items).toEqual([]);
+    expect((await h.app.inject(`/downloads/${token}`)).statusCode).toBe(404);
+    expect(h.openReadStream).not.toHaveBeenCalled();
+  });
+
+  test("deletes blocked personal files and their internal derivatives while retaining independent copies", async () => {
+    const h = await setup();
+    h.authenticate(h.userId);
+    const { sessionId } = await h.sessions.create(h.tenantId, h.userId, "Personal files");
+    const input = { ...h.artifact, sessionId, tenantId: h.tenantId, storageKey: "source/" + sessionId };
+    const source = await h.artifacts.create({ ...input, status: "ready", detail: { pii: { status: "blocked" } } });
+    const copy = await h.artifacts.create({ ...input, artifactType: "generated", sourceArtifactId: source.artifactId });
+    const derived = await h.artifacts.create({ ...input, artifactType: "derived", sourceArtifactId: source.artifactId,
+      storageKey: "derived/" + sessionId });
+    const failed = await h.artifacts.create({ ...input, status: "failed" });
+    const remove = (id: string) => h.app.inject({ method: "DELETE", url: `/artifacts/${id}` });
+
+    expect((await h.app.inject({ method: "POST", url: `/artifacts/${source.artifactId}/download-token` })).statusCode).toBe(409);
+    const token = await h.app.inject({ method: "POST", url: `/artifacts/${derived.artifactId}/download-token` });
+    expect(token.statusCode).toBe(200);
+    expect((await remove(derived.artifactId)).statusCode).toBe(404);
+    expect((await remove(source.artifactId)).statusCode).toBe(204);
+    expect((await h.app.inject(token.json().download.url)).statusCode).toBe(404);
+    expect((await h.artifacts.getReadable(h.tenantId, copy.artifactId, h.userId))?.artifactId).toBe(copy.artifactId);
+    const keys = await superuserPool().query("SELECT storage_key FROM session_storage_gc WHERE tenant_id=$1 AND session_id=$2",
+      [h.tenantId, sessionId]);
+    expect(keys.rows.map(row => row.storage_key).sort()).toEqual([derived.storageKey, source.storageKey].sort());
+    expect((await remove(failed.artifactId)).statusCode).toBe(204);
+
+    await h.sessions.remove(h.tenantId, sessionId, h.userId);
+    expect((await remove(copy.artifactId)).statusCode).toBe(404);
+    expect((await h.artifacts.getReadable(h.tenantId, copy.artifactId, h.userId))?.status).toBe("ready");
+  });
+
+  test("refuses a stale delete when a personal chat joins a project during the access check", async () => {
+    const h = await setup();
+    h.authenticate(h.userId);
+    const { sessionId } = await h.sessions.create(h.tenantId, h.userId, "Moving chat");
+    const file = await h.artifacts.create({ ...h.artifact, tenantId: h.tenantId, sessionId });
+    const db = await superuserPool().connect();
+    let request: Promise<{ statusCode: number; body: string }> | undefined;
+    try {
+      await db.query("BEGIN");
+      await db.query("UPDATE sessions SET project_id=$2 WHERE session_id=$1", [sessionId, h.actor.projectId]);
+      const pid = (await db.query("SELECT pg_backend_pid() AS pid")).rows[0].pid;
+      request = h.app.inject({ method: "DELETE", url: `/artifacts/${file.artifactId}` }).then(response => response);
+      await expect.poll(async () => {
+        const wait = await superuserPool().query(
+          "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1::int = ANY(pg_blocking_pids(pid))) AS blocked", [pid]);
+        return wait.rows[0].blocked;
+      }).toBe(true);
+      await db.query("COMMIT");
+      const response = await request;
+      expect(response.statusCode).toBe(409);
+      expect(JSON.parse(response.body).error).toBe("session_changed");
+      expect((await h.artifacts.getReadable(h.tenantId, file.artifactId, h.userId))?.status).toBe("ready");
+    } finally {
+      await db.query("ROLLBACK");
+      db.release();
+      await request;
+    }
   });
 
   test("rejects a token after artifact deletion or a storage location change", async () => {

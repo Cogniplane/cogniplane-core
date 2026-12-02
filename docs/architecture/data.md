@@ -234,7 +234,7 @@ every column that holds one, with its role:
 Rules:
 
 - A change that drops the last pointer to an object writes the queue row in
-  the same transaction. This applies to session purge, project file deletion
+  the same transaction. This applies to session purge, artifact deletion, project file deletion
   or retention, PII rejection (`ArtifactStore.rejectStoredObject`) and skill
   revision cleanup (`SkillRevisionStore.deleteSkillRevision`). The object delete runs after the
   commit. A storage error or a process stop keeps the row, with backoff up to
