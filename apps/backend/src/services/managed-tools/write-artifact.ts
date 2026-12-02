@@ -1,10 +1,14 @@
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
+import {
+  ARTIFACT_MAX_DESCRIPTION_LENGTH, ARTIFACT_MAX_TAG_LENGTH, ARTIFACT_MAX_TAGS
+} from "@cogniplane/shared-types";
 
 import type { ArtifactStorage } from "../artifacts/artifact-storage.js";
 import type { ArtifactStore } from "../artifacts/artifact-store.js";
 import { ToolCallError } from "../../lib/tool-call-error.js";
 import { validateArtifactFilename } from "../artifacts/artifact-filename.js";
+import { parseArtifactMetadata } from "../artifacts/artifact-helpers.js";
 import { buildArtifactStorageKey } from "../artifacts/artifact-storage-key.js";
 import { StoredFileCommitUnknownError } from "../storage/stored-file-transaction.js";
 import { strictObjectSchema, withManagedToolErrorSchema, type ManagedToolDefinition } from "./types.js";
@@ -69,6 +73,13 @@ export const WRITE_ARTIFACT_CATALOG: ReadonlyArray<{
       properties: {
         toolContextId: { type: "string" },
         name: { type: "string", description: "Filename with extension (e.g. report.py, analysis.csv)" },
+        tags: {
+          type: "array",
+          items: { type: "string", minLength: 1, maxLength: ARTIFACT_MAX_TAG_LENGTH },
+          maxItems: ARTIFACT_MAX_TAGS,
+          description: "Tags for the artifact browser. Each tag must be distinct after trimming and conversion to lowercase."
+        },
+        description: { type: "string", maxLength: ARTIFACT_MAX_DESCRIPTION_LENGTH, description: "A short description of the file." },
         content: {
           type: "string",
           description: "Complete file content as text. Use this OR filePath, not both."
@@ -111,6 +122,8 @@ export function createWriteArtifactTool(deps: WriteArtifactDeps): ManagedToolDef
         // Refuse before any bytes are read or stored. The message reaches the model.
         const nameProblem = validateArtifactFilename(name);
         if (nameProblem) throw new ToolCallError(`${nameProblem} Use a plain file name such as report.csv.`);
+
+        const metadata = parseArtifactMetadata(args);
 
         const hasContent = args.content != null && String(args.content) !== "";
         const hasFilePath = args.filePath != null && String(args.filePath).trim() !== "";
@@ -161,6 +174,7 @@ export function createWriteArtifactTool(deps: WriteArtifactDeps): ManagedToolDef
             sessionId: context.sessionId,
             userId: context.userId,
             artifactName: name,
+            ...metadata,
             mimeType,
             storageBackend: stored.storageBackend,
             storageKey: stored.storageKey,
@@ -181,6 +195,8 @@ export function createWriteArtifactTool(deps: WriteArtifactDeps): ManagedToolDef
               artifactName: created.artifactName,
               mimeType: created.mimeType,
               fileSizeBytes: created.fileSizeBytes,
+              ...(metadata.tags === undefined ? {} : { tagCount: created.tags.length }),
+              ...(metadata.description === undefined ? {} : { hasDescription: Boolean(created.description) }),
               source: "write_artifact"
             }
           }));

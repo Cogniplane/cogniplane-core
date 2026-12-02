@@ -23,7 +23,7 @@ export async function listArtifacts(sessionId: string, signal?: AbortSignal): Pr
 // Query params accepted by the cross-session browser. Cursor is supplied by the
 // data hook's pagination, not the caller's filter state.
 export type ArtifactBrowseParams = Partial<
-  Pick<ArtifactListQuery, "q" | "sort" | "limit">
+  Pick<ArtifactListQuery, "q" | "tag" | "sort" | "limit">
 > & {
   type?: string[];
   status?: string[];
@@ -34,6 +34,7 @@ export type ArtifactBrowseParams = Partial<
 function buildArtifactBrowseQuery(params: ArtifactBrowseParams): string {
   const search = new URLSearchParams();
   if (params.q) search.set("q", params.q);
+  if (params.tag) search.set("tag", params.tag);
   if (params.sort) search.set("sort", params.sort);
   if (params.limit !== undefined) search.set("limit", String(params.limit));
   if (params.cursor) search.set("cursor", params.cursor);

@@ -2,6 +2,7 @@ import { sessionReadAccessSql, sessionContentReadAccessSql, artifactReadAccessSq
 import { randomBytes } from "node:crypto";
 import type { PoolClient } from "pg";
 import { ARTIFACT_PII_ELIGIBLE_STATUSES, isArtifactPiiEligible } from "@cogniplane/shared-types";
+import { parseArtifactMetadata } from "./artifact-helpers.js";
 import { requireSessionUploadAccess, sessionUploadAccessSql, SessionUploadAccessError } from "../session-upload-access.js";
 import { uuidv7 } from "../../lib/uuid.js";
 
@@ -72,6 +73,8 @@ export type ArtifactRecord = {
   artifactType: "upload" | "derived" | "generated";
   sourceArtifactId: string | null;
   artifactName: string;
+  tags: string[];
+  description: string;
   mimeType: string;
   storageBackend: "local" | "bucket";
   storageKey: string;
@@ -113,6 +116,8 @@ function mapArtifact(row: Record<string, unknown>): ArtifactRecord {
         : "upload",
     sourceArtifactId: row.source_artifact_id ? String(row.source_artifact_id) : null,
     artifactName: String(row.artifact_name),
+    tags: (row.tags ?? []) as string[],
+    description: String(row.description ?? ""),
     mimeType: String(row.mime_type),
     storageBackend: row.storage_backend === "bucket" ? "bucket" : "local",
     storageKey: String(row.storage_key),
@@ -149,6 +154,8 @@ const ARTIFACT_COLUMNS = `
   artifact_type,
   source_artifact_id,
   artifact_name,
+  tags,
+  description,
   mime_type,
   storage_backend,
   storage_key,
@@ -246,6 +253,7 @@ export type ArtifactMimeClass = "image" | "pdf" | "text" | "code" | "other";
 
 export type ArtifactListOptions = {
   q?: string;
+  tag?: string;
   artifactType?: ("upload" | "generated")[];
   status?: ("pending" | "processing" | "ready" | "failed")[];
   mimeClass?: ArtifactMimeClass[];
@@ -389,6 +397,7 @@ function decodeArtifactCursor(raw: string): ArtifactCursor | null {
 function computeFilterFingerprint(opts: ArtifactListOptions): string {
   const norm = {
     q: opts.q ?? null,
+    tag: opts.tag,
     type: opts.artifactType ? [...opts.artifactType].sort() : null,
     status: opts.status ? [...opts.status].sort() : null,
     mimeClass: opts.mimeClass ? [...opts.mimeClass].sort() : null
@@ -450,6 +459,8 @@ export class ArtifactStore {
     userId: string;
     sourceArtifactId?: string | null;
     artifactName: string;
+    tags?: string[];
+    description?: string;
     mimeType: string;
     storageBackend: ArtifactRecord["storageBackend"];
     storageKey: string;
@@ -519,6 +530,7 @@ export class ArtifactStore {
     upload = false,
   ): Promise<ArtifactRecord> {
     const artifactId = uuidv7();
+    const { tags, description } = parseArtifactMetadata(input);
     const insertedArtifact = await client.query(
       `
         INSERT INTO artifacts (
@@ -537,9 +549,11 @@ export class ArtifactStore {
           status,
           created_by_type,
           created_by_ref,
-          detail_json
+          detail_json,
+          tags,
+          description
         )
-        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb
+        SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17, $18
         ${upload ? `WHERE EXISTS (SELECT 1 FROM sessions s
           WHERE s.tenant_id=$2 AND s.session_id=$3 AND ${sessionUploadAccessSql("s", "$4")})` : ""}
         RETURNING ${ARTIFACT_COLUMNS}
@@ -560,7 +574,9 @@ export class ArtifactStore {
         input.status,
         input.createdByType,
         input.createdByRef ?? null,
-        JSON.stringify(input.detail ?? {})
+        JSON.stringify(input.detail ?? {}),
+        tags ?? [],
+        description ?? ""
       ]
     );
     if (!insertedArtifact.rows[0]) throw new SessionUploadAccessError();
@@ -627,7 +643,11 @@ export class ArtifactStore {
 
     if (opts.q) {
       values.push(`%${escapeLikePattern(opts.q)}%`);
-      conditions.push(`artifact_name ILIKE $${values.length}`);
+      conditions.push(`(artifact_name ILIKE $${values.length} OR description ILIKE $${values.length})`);
+    }
+    if (opts.tag) {
+      values.push(opts.tag);
+      conditions.push(`$${values.length} = ANY(tags)`);
     }
     if (opts.artifactType && opts.artifactType.length > 0) {
       values.push(opts.artifactType);

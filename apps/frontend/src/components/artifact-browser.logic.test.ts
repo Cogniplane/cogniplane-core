@@ -22,6 +22,7 @@ test("default sort is omitted from the URL but non-default is serialized", () =>
 test("state → search string → state round-trips filters", () => {
   const state = {
     q: "report",
+    tag: "finance",
     type: ["upload", "generated"],
     status: ["ready"],
     mimeClass: ["pdf", "image"],
@@ -42,17 +43,22 @@ test("parse drops bogus enum values from a hand-edited URL", () => {
   expect(parsed.sort).toBe("created_desc"); // invalid sort falls back to default
 });
 
+test.each(["t".repeat(41), "two\ntags"])("drops an invalid bookmarked tag and keeps the search", tag => {
+  expect(parseArtifactFilterState(new URLSearchParams({ tag, q: "report" }))).toMatchObject({ tag: "", q: "report" });
+});
+
 test("artifactFilterStateToParams omits empties and trims q", () => {
   expect(artifactFilterStateToParams(EMPTY_ARTIFACT_FILTER_STATE)).toEqual({ sort: "created_desc" });
   expect(
     artifactFilterStateToParams({
       q: "  spec  ",
+      tag: " Q4  ",
       type: ["upload"],
       status: [],
       mimeClass: [],
       sort: "name_asc"
     })
-  ).toEqual({ sort: "name_asc", q: "spec", type: ["upload"] });
+  ).toEqual({ sort: "name_asc", q: "spec", tag: "Q4", type: ["upload"] });
 });
 
 test("artifactSearchHasAnyFilter detects presence of any filter key", () => {

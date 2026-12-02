@@ -66,20 +66,40 @@ it("recovers an initial fetch failure without reloading the page", async () => {
 });
 
 it("debounces search, preserves bookmark filters and clears immediately", async () => {
-  api.search = "type=generated&sort=name_asc";
+  api.search = "tag=finance&type=generated&sort=name_asc";
+  api.browse.mockResolvedValue({ items: [{ ...artifact, description: "Budget forecast", tags: ["finance"] }], nextCursor: null });
   mount();
   await screen.findByText("notes.md");
-  expect(api.browse).toHaveBeenLastCalledWith({ type: ["generated"], sort: "name_asc", cursor: undefined });
+  expect(screen.getByText("Budget forecast")).toBeTruthy();
+  expect(within(screen.getByRole("list", { name: "Tags" })).getByText("finance")).toBeTruthy();
+  expect(api.browse).toHaveBeenLastCalledWith({ tag: "finance", type: ["generated"], sort: "name_asc", cursor: undefined });
   vi.useFakeTimers();
   fireEvent.change(screen.getByRole("searchbox"), { target: { value: "budget" } });
+  fireEvent.change(screen.getByRole("textbox", { name: "Filter by exact tag" }), { target: { value: "q4" } });
   await act(async () => { await vi.advanceTimersByTimeAsync(299); });
   expect(api.browse).toHaveBeenCalledTimes(1);
   await act(async () => { await vi.advanceTimersByTimeAsync(1); });
-  expect(api.browse).toHaveBeenLastCalledWith({ type: ["generated"], sort: "name_asc", q: "budget", cursor: undefined });
-  expect(api.replace).toHaveBeenLastCalledWith("/artifacts?q=budget&type=generated&sort=name_asc");
+  expect(api.browse).toHaveBeenLastCalledWith({ type: ["generated"], sort: "name_asc", q: "budget", tag: "q4", cursor: undefined });
+  expect(api.replace).toHaveBeenLastCalledWith("/artifacts?q=budget&tag=q4&type=generated&sort=name_asc");
   fireEvent.click(screen.getByRole("button", { name: "Clear" }));
   expect((screen.getByRole("searchbox") as HTMLInputElement).value).toBe("");
   expect(api.replace).toHaveBeenLastCalledWith("/artifacts");
+});
+
+it("lets the reader expand and collapse a long description", async () => {
+  const description = "Forecast by region. ".repeat(20);
+  api.browse.mockResolvedValue({ items: [{ ...artifact, description }], nextCursor: null });
+  mount();
+  const toggle = await screen.findByRole("button", { name: "Show full description" });
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  const content = document.getElementById(toggle.getAttribute("aria-controls")!);
+  expect(content?.textContent).toBe(description);
+  expect(content?.classList.contains("line-clamp-2")).toBe(true);
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(content?.classList.contains("line-clamp-2")).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "Show less" }));
+  expect(content?.classList.contains("line-clamp-2")).toBe(true);
 });
 
 it("opens and closes a real preview and reports a download failure", async () => {

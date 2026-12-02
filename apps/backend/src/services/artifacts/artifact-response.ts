@@ -17,6 +17,8 @@ export type ArtifactResponse = Pick<
   | "artifactType"
   | "sourceArtifactId"
   | "artifactName"
+  | "tags"
+  | "description"
   | "mimeType"
   | "storageBackend"
   | "storageKey"
@@ -39,6 +41,8 @@ export function toArtifactResponse(artifact: ArtifactRecord): ArtifactResponse {
     artifactType: artifact.artifactType,
     sourceArtifactId: artifact.sourceArtifactId,
     artifactName: artifact.artifactName,
+    tags: artifact.tags,
+    description: artifact.description,
     mimeType: artifact.mimeType,
     storageBackend: artifact.storageBackend,
     storageKey: artifact.storageKey,

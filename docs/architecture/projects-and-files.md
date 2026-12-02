@@ -133,6 +133,17 @@ Limits:
 
 `services/artifacts/`, `routes/artifacts.ts`.
 
+- `write_artifact` accepts an optional description of up to 1,000 characters
+  and up to 12 tags of 40 characters each. It trims the description and tags
+  and stores tags in lowercase. It rejects blank tags and duplicates after
+  normalization. Existing artifacts have an empty description and tag list.
+  When the tool sets metadata, the generation audit event records the tag count
+  for supplied tags and whether a supplied description contains text. The
+  artifact row holds the text of both fields.
+- In the artifact browser, search matches part of a filename or description.
+  The tag filter matches one whole tag. Both ignore case and can be combined.
+  For example, `GET /artifacts?q=forecast&tag=finance` returns the caller's
+  accessible artifacts tagged `finance` with `forecast` in the name or description.
 - Upload (multipart): size limit `ARTIFACT_MAX_UPLOAD_BYTES`; declared type on
   the allowlist in `lib/allowed-mime-types.ts`; when `file-type` detects a type
   from the bytes and it differs from the declared type, 415. Content with no

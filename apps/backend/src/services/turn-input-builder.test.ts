@@ -16,6 +16,8 @@ function makeArtifact(overrides: Partial<ArtifactRecord> = {}): ArtifactRecord {
     userId: "user-1",
     artifactType: "upload",
     sourceArtifactId: null,
+    tags: [],
+    description: "",
     artifactName: "notes.txt",
     mimeType: "text/plain",
     storageBackend: "local",

@@ -63,6 +63,8 @@ function makeArtifactRecord(
     artifactId,
     id: 1,
     sourceArtifactId: input.sourceArtifactId ?? null,
+    tags: input.tags ?? [],
+    description: input.description ?? "",
     createdByRef: input.createdByRef ?? null,
     detail: input.detail ?? {},
     createdAt: "now",

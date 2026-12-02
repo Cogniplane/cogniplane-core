@@ -1,6 +1,15 @@
 import { StringDecoder } from "node:string_decoder";
-import { isTextReadableArtifact as isSharedTextReadableArtifact } from "@cogniplane/shared-types";
+import { ArtifactMetadataSchema, isTextReadableArtifact as isSharedTextReadableArtifact } from "@cogniplane/shared-types";
 import type { ArtifactStorage } from "./artifact-storage.js";
+
+export function parseArtifactMetadata(input: unknown) {
+  const result = ArtifactMetadataSchema.safeParse(input);
+  if (result.success) return result.data;
+  const issue = result.error.issues[0];
+  throw Object.assign(new Error(`Invalid artifact ${String(issue.path[0] ?? "metadata")}. ${issue.message}`), {
+    statusCode: 400, code: "invalid_artifact_metadata"
+  });
+}
 
 /**
  * Returns at most `maxChars` characters. Use `readStreamAsBoundedText` to learn

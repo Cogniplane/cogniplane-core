@@ -114,6 +114,50 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
     expect((await h.app.inject(`/downloads/${token}`)).statusCode).toBe(404);
   });
 
+  test("filters artifact metadata within the caller's tenant and current session access", async () => {
+    const h = await setup();
+    const save = (description: string) => h.artifacts.createGenerated({
+      tenantId: h.tenantId, sessionId: h.sessionId, userId: h.viewerId,
+      artifactType: "generated", artifactName: "forecast.csv", mimeType: "text/csv", storageBackend: "local",
+      storageKey: "forecast", fileSizeBytes: 4, checksumSha256: "test", status: "ready", createdByType: "tool",
+      tags: [" Finance "], description
+    }, artifact => ({
+      tenantId: h.tenantId, sessionId: h.sessionId, userId: h.viewerId,
+      type: "artifact_generated", payload: { artifactId: artifact.artifactId }
+    }));
+    const browse = async (query: string) => {
+      const response = await h.app.inject(`/artifacts?${query}`);
+      expect(response.statusCode).toBe(200);
+      return response.json();
+    };
+    await expect(save("Read only")).rejects.toMatchObject({ status: 403 });
+    await h.members.setMember(h.actor, h.viewerId, "editor");
+    const first = await save("Margin 50%_target");
+    const second = await save("Margin 500 target");
+    const filter = "tag=FINANCE&q=50%25_Target";
+    expect((await browse(filter)).items).toMatchObject([{
+      artifactId: first.artifactId, tags: ["finance"], description: "Margin 50%_target"
+    }]);
+    expect((await browse("tag=fin&q=margin")).items).toEqual([]);
+    const page = await browse("tag=finance&limit=1");
+    expect(page.items).toMatchObject([{ artifactId: second.artifactId }]);
+    expect(page.nextCursor).toEqual(expect.any(String));
+    expect(await browse(`tag=finance&limit=1&cursor=${page.nextCursor}`)).toMatchObject({
+      items: [{ artifactId: first.artifactId }], nextCursor: null
+    });
+    const changedTag = await h.app.inject(`/artifacts?tag=other&cursor=${page.nextCursor}`);
+    expect(changedTag.statusCode).toBe(400);
+    expect(changedTag.json().error).toBe("cursor_sort_filter_mismatch");
+
+    h.authenticate(h.userId);
+    expect((await browse(filter)).items).toEqual([]);
+    h.authenticate(h.viewerId, await seedTenant());
+    expect((await browse(filter)).items).toEqual([]);
+    h.authenticate(h.viewerId);
+    await h.members.setMember(h.actor, h.viewerId, null);
+    expect((await browse(filter)).items).toEqual([]);
+  });
+
   test("revokes creator and member reads without granting organization admins access", async () => {
     const h = await setup();
     const token = await h.mint();

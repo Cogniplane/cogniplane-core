@@ -1806,6 +1806,8 @@ test("GET /artifacts/:id/preview-text returns 422 pdf_extraction_failed when pro
     userId: "platform-user",
     sourceArtifactId: null,
     artifactName: "broken.pdf",
+    tags: [],
+    description: "",
     mimeType: "application/pdf",
     storageBackend: "local" as const,
     storageKey: "platform-user/session-null/broken.pdf",

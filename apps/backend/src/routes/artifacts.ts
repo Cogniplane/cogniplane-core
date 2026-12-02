@@ -121,6 +121,7 @@ export async function registerArtifactRoutes(
     try {
       const { items, nextCursor } = await stores.artifacts.listForUser(tenantId, userId, {
         q: query.q,
+        tag: query.tag,
         artifactType: query.type,
         status: query.status,
         mimeClass: query.mimeClass,

@@ -76,7 +76,22 @@ const ArtifactDetailSchema = z.record(z.string(), z.unknown()).and(
   z.object({ pii: ArtifactPiiDetailSchema.optional() }).passthrough()
 );
 
+export const ARTIFACT_MAX_TAGS = 12;
+export const ARTIFACT_MAX_TAG_LENGTH = 40;
+export const ARTIFACT_MAX_DESCRIPTION_LENGTH = 1000;
+
+export const ArtifactTagSchema = z.string().trim().toLowerCase().min(1).max(ARTIFACT_MAX_TAG_LENGTH)
+  .regex(/^[^\p{Cc}\p{Cs}]+$/u, "Tags must contain valid text without control characters.");
+
+export const ArtifactMetadataSchema = z.object({
+  tags: z.array(ArtifactTagSchema).max(ARTIFACT_MAX_TAGS)
+    .refine(tags => new Set(tags).size === tags.length, "Each tag must be unique.").optional(),
+  description: z.string().trim().max(ARTIFACT_MAX_DESCRIPTION_LENGTH)
+    .refine(text => !text.includes("\0") && !/\p{Cs}/u.test(text), "Description must contain valid text.").optional()
+});
+
 export const ArtifactSchema = z.object({
+  ...ArtifactMetadataSchema.shape,
   artifactId: z.string(),
   sessionId: z.string(),
   userId: z.string(),
@@ -159,6 +174,7 @@ function multiEnum<T extends z.ZodTypeAny>(schema: T) {
 
 export const ArtifactListQuerySchema = z.object({
   q: z.string().trim().min(1).max(255).optional(),
+  tag: ArtifactTagSchema.optional(),
   type: multiEnum(ArtifactBrowseTypeSchema),
   status: multiEnum(ArtifactBrowseStatusSchema),
   mimeClass: multiEnum(z.enum(MIME_CLASSES)),
