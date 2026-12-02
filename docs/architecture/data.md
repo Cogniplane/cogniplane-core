@@ -234,9 +234,9 @@ every column that holds one, with its role:
 Rules:
 
 - A change that drops the last pointer to an object writes the queue row in
-  its own transaction: session purge, project file retention, a PII rejection
-  (`ArtifactStore.rejectStoredObject`) and skill revision cleanup
-  (`SkillRevisionStore.deleteSkillRevision`). The object delete runs after the
+  the same transaction. This applies to session purge, project file deletion
+  or retention, PII rejection (`ArtifactStore.rejectStoredObject`) and skill
+  revision cleanup (`SkillRevisionStore.deleteSkillRevision`). The object delete runs after the
   commit. A storage error or a process stop keeps the row, with backoff up to
   one hour.
 - Before a delete, the collector (`services/storage/storage-gc.ts`) checks the

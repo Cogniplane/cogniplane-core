@@ -74,7 +74,7 @@ export const STORAGE_LOCATOR_COLUMNS: readonly StorageLocatorColumn[] = [
     column: "storage_key",
     storage: "artifact_object",
     role: "queue",
-    note: "Project file retention queues keys here."
+    note: "Project file retention and permanent deletion queue keys here."
   },
   {
     table: "admin_skill_revisions",

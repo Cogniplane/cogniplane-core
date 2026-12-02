@@ -297,6 +297,15 @@ export async function registerProjectFileRoutes(
         return reply.code(204).send();
       },
     );
+    routes.delete(
+      "/projects/:projectId/library/trash/:fileId",
+      async (request, reply) => {
+        const params = parseRequestInput(reply, fileParams, request.params);
+        if (!params.ok) return params.response;
+        await files.permanentlyDelete({ ...request.auth, ...params.value }, params.value.fileId);
+        return reply.code(204).send();
+      },
+    );
     routes.get(
       "/projects/:projectId/library/files/:fileId/versions",
       async (request, reply) => {

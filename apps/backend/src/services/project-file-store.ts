@@ -21,6 +21,7 @@ import type {
   ProjectLibrary,
 } from "@cogniplane/shared-types";
 import {
+  PROJECT_FILE_TRASH_RETENTION_DAYS,
   ProjectFileCreateSchema,
   ProjectFileLocationSchema,
   ProjectEntryNameSchema,
@@ -199,6 +200,7 @@ function folder(row: Row): ProjectFolder {
   };
 }
 const joinedFileColumns = `f.*, v.*, v.created_at AS version_created_at, v.created_by AS version_created_by`;
+const trashCutoffSql = `NOW() - make_interval(days => ${PROJECT_FILE_TRASH_RETENTION_DAYS})`;
 const joinedFiles = `SELECT ${joinedFileColumns}
   FROM project_files f JOIN project_file_versions v USING (tenant_id, project_id, file_id)
   WHERE f.tenant_id = $1 AND f.project_id = $2 AND v.version_id = f.current_version_id`;
@@ -263,7 +265,7 @@ export class ProjectFileStore {
     const result = await withTransaction(this.maintenanceDb, async (db) => {
       const roots = await db.query(
         `SELECT tenant_id, project_id, file_id FROM project_files
-         WHERE kind = 'promoted' OR (trashed_at IS NOT NULL AND trashed_at < NOW() - INTERVAL '30 days')
+         WHERE kind = 'promoted' OR (trashed_at IS NOT NULL AND trashed_at < ${trashCutoffSql})
          ORDER BY updated_at, file_id
          LIMIT $1
          FOR UPDATE SKIP LOCKED`,
@@ -275,12 +277,12 @@ export class ProjectFileStore {
         const { placeholders, params } = fileValues([...doomed.values()]);
         // A row whose target is removed must lose its link to the target's
         // versions. Delete it only when it is expired itself. A live draft, or
-        // a draft in Trash for less than 30 days, stays as a new-file draft.
+        // a draft still within its recovery period, stays as a new-file draft.
         // FOR UPDATE waits for a concurrent writer and returns the committed
         // row, so `expired` is not computed from a stale version.
         const dependent = await db.query(
           `SELECT f.tenant_id, f.project_id, f.file_id,
-             f.kind = 'promoted' OR (f.trashed_at IS NOT NULL AND f.trashed_at < NOW() - INTERVAL '30 days') AS expired
+             f.kind = 'promoted' OR (f.trashed_at IS NOT NULL AND f.trashed_at < ${trashCutoffSql}) AS expired
            FROM project_files f
            JOIN (VALUES ${placeholders}) AS roots(tenant_id, project_id, file_id)
              ON roots.tenant_id=f.tenant_id AND roots.project_id=f.project_id AND roots.file_id=f.target_file_id
@@ -1631,6 +1633,55 @@ export class ProjectFileStore {
       await this.audit(db, actor, "project_file_trashed", { fileId });
     });
   }
+  async permanentlyDelete(actor: ProjectFileActor, fileId: string) {
+    return this.scoped(actor, true, async (db) => {
+      const params = [actor.tenantId, actor.projectId, fileId];
+      const current = await db.query(
+        `SELECT f.name, f.kind, f.trashed_at,
+           (SELECT count(*)::integer FROM project_file_versions v
+            WHERE v.tenant_id=f.tenant_id AND v.project_id=f.project_id AND v.file_id=f.file_id) AS version_count
+         FROM project_files f
+         WHERE f.tenant_id=$1 AND f.project_id=$2 AND f.file_id=$3 AND f.kind <> 'promoted'
+         FOR UPDATE OF f`,
+        params,
+      );
+      const file = current.rows[0];
+      if (!file) throw missing();
+      if (!file.trashed_at)
+        throw new ProjectFileError("project_file_not_trashed", "Move this file to Trash before deleting it permanently.");
+
+      const detached = await db.query<{ file_id: string }>(
+        `UPDATE project_files SET target_file_id=NULL, base_version_id=NULL, updated_at=NOW()
+         WHERE tenant_id=$1 AND project_id=$2 AND target_file_id=$3 RETURNING file_id`,
+        params,
+      );
+      // Skip keys another version in this project uses. Before removing any bytes,
+      // the collector checks file versions and chat artifacts in every tenant.
+      await db.query(
+        `INSERT INTO project_file_storage_gc (tenant_id, project_id, storage_key)
+         SELECT DISTINCT v.tenant_id, v.project_id, v.storage_key FROM project_file_versions v
+         WHERE v.tenant_id=$1 AND v.project_id=$2 AND v.file_id=$3
+           AND NOT EXISTS (
+             SELECT 1 FROM project_file_versions other
+             WHERE other.tenant_id=v.tenant_id AND other.project_id=v.project_id
+               AND other.storage_key=v.storage_key AND other.file_id<>v.file_id
+           )
+         ON CONFLICT DO NOTHING`,
+        params,
+      );
+      await db.query(
+        `DELETE FROM project_files WHERE tenant_id=$1 AND project_id=$2 AND file_id=$3`,
+        params,
+      );
+      await this.audit(db, actor, "project_file_permanently_deleted", {
+        fileId,
+        name: file.name,
+        kind: file.kind,
+        versionCount: file.version_count,
+        detachedFileIds: detached.rows.map(row => row.file_id),
+      });
+    });
+  }
   async restoreTrash(
     actor: ProjectFileActor,
     fileId: string,
@@ -1649,13 +1700,13 @@ export class ProjectFileStore {
           "This file is already available.",
         );
       const eligible = await db.query(
-        `SELECT 1 FROM project_files WHERE tenant_id=$1 AND project_id=$2 AND file_id=$3 AND trashed_at > NOW() - INTERVAL '30 days'`,
+        `SELECT 1 FROM project_files WHERE tenant_id=$1 AND project_id=$2 AND file_id=$3 AND trashed_at > ${trashCutoffSql}`,
         [actor.tenantId, actor.projectId, fileId],
       );
       if (!eligible.rows[0])
         throw new ProjectFileError(
           "project_trash_expired",
-          "The 30-day recovery period has ended.",
+          `The ${PROJECT_FILE_TRASH_RETENTION_DAYS}-day recovery period has ended.`,
           410,
         );
       await this.destination(db, actor, folderId);

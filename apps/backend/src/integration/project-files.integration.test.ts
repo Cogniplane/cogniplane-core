@@ -12,6 +12,7 @@ import { poolWithFirstCommit } from "./support/commit-fault.js";
 import { UploadAdmission } from "../services/artifacts/upload-admission.js";
 import { createWriteArtifactTool } from "../services/managed-tools/write-artifact.js";
 import { StoredFileCommitUnknownError } from "../services/storage/stored-file-transaction.js";
+import { collectArtifactObject } from "../services/storage/storage-gc.js";
 import { ProjectMemberStore } from "../services/project-member-store.js";
 import { ProjectStore } from "../services/project-store.js";
 import { SessionStore } from "../services/session-store.js";
@@ -34,7 +35,7 @@ import {
   maintenancePool,
   superuserPool,
 } from "./support/database.js";
-import { seedTenant, seedUser, seedMembership } from "./support/fixtures.js";
+import { seedTenant, seedUser, seedMembership, seedTenantGraph } from "./support/fixtures.js";
 import { DEFAULT_PII_PROTECTION, type ProjectFile } from "@cogniplane/shared-types";
 
 const SETTINGS_SECRET = "project-files-integration-secret";
@@ -187,6 +188,17 @@ async function retentionAudits(project: ProjectRef) {
     [project.tenantId, project.projectId],
   );
   return rows.map((row) => row.payload);
+}
+
+async function queuedProjectObjects(project: ProjectRef) {
+  const { rows } = await superuserPool().query<{ storage_key: string }>(
+    "SELECT storage_key FROM project_file_storage_gc WHERE tenant_id=$1 AND project_id=$2",
+    [project.tenantId, project.projectId],
+  );
+  return rows.map(({ storage_key }) => ({
+    queue: "project_file_storage_gc" as const, tenantId: project.tenantId,
+    ownerId: project.projectId, storageKey: storage_key,
+  }));
 }
 
 describe.skipIf(!adminDatabaseUrl())("lost file commit acknowledgement", () => {
@@ -985,6 +997,122 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
     expect((await superuserPool().query("SELECT 1 FROM project_files WHERE file_id=$1", [saved.fileId])).rowCount).toBe(0);
 
   });
+  test("permanent deletion removes the selected file and its history and preserves its drafts", async () => {
+    const h = await setup();
+    const target = await h.add();
+    const promoted = await h.add({ kind: "draft", target, text: "Second version" });
+    await h.files.promote(h.actor, promoted.fileId);
+    const draft = await h.add({ kind: "draft", target, text: "Another proposal" });
+    const before = await storedFiles(h.actor);
+    const [originalKey] = before.keys(target.fileId).filter(key => !before.keys(promoted.fileId).includes(key));
+    expect(before.keys(target.fileId)).toHaveLength(2);
+    const remove = (fileId: string) => h.app.inject({ method: "DELETE", url: `${h.url}/trash/${fileId}` });
+
+    await h.files.trash(h.actor, target.fileId);
+    const editor = await seedUser();
+    await seedMembership(h.actor.tenantId, editor);
+    await new ProjectMemberStore(appPool()).setMember(h.actor, editor, "editor");
+    h.setAuth({ ...h.actor, userId: editor, role: "member", isAdmin: false });
+    expect((await remove(target.fileId)).statusCode).toBe(204);
+    const after = await storedFiles(h.actor);
+    expect(after.rows.has(target.fileId)).toBe(false);
+    expect(after.keys(target.fileId)).toEqual([]);
+    expect(after.rows.get(draft.fileId)).toMatchObject({ kind: "draft", target_file_id: null, base_version_id: null });
+    const queued = await queuedProjectObjects(h.actor);
+    expect(queued.map(row => row.storageKey)).toEqual([originalKey]);
+    expect(await collectArtifactObject(maintenancePool(), h.storage, queued[0]!)).toBe("deleted");
+    await expect(h.storage.openReadStream(originalKey!)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await queuedProjectObjects(h.actor)).toEqual([]);
+    expect(await readText((await h.storage.openReadStream(after.keys(promoted.fileId)[0]!)).stream)).toBe("Second version");
+    expect(await readText((await h.storage.openReadStream(after.keys(draft.fileId)[0]!)).stream)).toBe("Another proposal");
+    const repeated = await remove(target.fileId);
+    expect(repeated.statusCode).toBe(404);
+    expect(repeated.json().error).toBe("project_file_not_found");
+    const audits = await superuserPool().query(
+      `SELECT user_id, payload FROM audit_events WHERE tenant_id=$1 AND event_type='project_file_permanently_deleted'
+       AND payload->>'projectId'=$2`,
+      [h.actor.tenantId, h.actor.projectId],
+    );
+    expect(audits.rows).toEqual([{ user_id: editor, payload: {
+      projectId: h.actor.projectId, fileId: target.fileId, name: target.name, kind: "published",
+      versionCount: 2, detachedFileIds: expect.arrayContaining([draft.fileId, promoted.fileId]),
+    } }]);
+    expect(audits.rows[0]!.payload.detachedFileIds).toHaveLength(2);
+    await h.files.trash(h.actor, draft.fileId);
+    expect((await remove(draft.fileId)).statusCode).toBe(204);
+    expect((await storedFiles(h.actor)).rows.has(draft.fileId)).toBe(false);
+  });
+
+  test("permanent deletion keeps an object used by another tenant's chat artifact", async () => {
+    const h = await setup();
+    const draft = await h.add({ kind: "draft", text: "Shared content" });
+    const { storageKey } = await h.files.content(h.actor, draft.fileId, draft.version.versionId);
+    const other = await seedTenantGraph();
+    await superuserPool().query("UPDATE artifacts SET storage_key=$3 WHERE tenant_id=$1 AND artifact_id=$2",
+      [other.tenantId, other.artifactId, storageKey]);
+    await h.files.trash(h.actor, draft.fileId);
+    await h.files.permanentlyDelete(h.actor, draft.fileId);
+    const queued = await queuedProjectObjects(h.actor);
+    expect(queued.map(row => row.storageKey)).toEqual([storageKey]);
+    expect(await collectArtifactObject(maintenancePool(), h.storage, queued[0]!)).toBe("retained");
+    expect(await readText((await h.storage.openReadStream(storageKey)).stream)).toBe("Shared content");
+    expect(await queuedProjectObjects(h.actor)).toEqual([]);
+  });
+
+  test("the route and the database refuse permanent deletion of a promoted row in Trash", async () => {
+    const h = await setup();
+    const target = await h.add();
+    const draft = await h.add({ kind: "draft", target });
+    await h.files.promote(h.actor, draft.fileId);
+    const params = [h.actor.tenantId, h.actor.projectId, draft.fileId];
+    const promoted = await superuserPool().query(
+      `UPDATE project_files SET trashed_at=NOW()
+       WHERE tenant_id=$1 AND project_id=$2 AND file_id=$3 AND kind='promoted'`, params,
+    );
+    expect(promoted.rowCount).toBe(1);
+    const response = await h.app.inject({ method: "DELETE", url: `${h.url}/trash/${draft.fileId}` });
+    expect(response.statusCode).toBe(404);
+    expect(response.json().error).toBe("project_file_not_found");
+    const direct = await withTenantScope(appPool(), h.actor.tenantId, db => db.query(
+      "DELETE FROM project_files WHERE tenant_id=$1 AND project_id=$2 AND file_id=$3", params,
+    ));
+    expect(direct.rowCount).toBe(0);
+    expect((await storedFiles(h.actor)).rows.get(draft.fileId)).toMatchObject({ kind: "promoted" });
+  });
+
+  test("permanent deletion requires a trashed file and edit access to its active project", async () => {
+    const h = await setup();
+    const file = await h.add();
+    const remove = () => h.app.inject({ method: "DELETE", url: `${h.url}/trash/${file.fileId}` });
+    const live = await remove();
+    expect(live.statusCode).toBe(409);
+    expect(live.json().error).toBe("project_file_not_trashed");
+    const liveDelete = await withTenantScope(appPool(), h.actor.tenantId, db => db.query(
+      "DELETE FROM project_files WHERE tenant_id=$1 AND project_id=$2 AND file_id=$3",
+      [h.actor.tenantId, h.actor.projectId, file.fileId],
+    ));
+    expect(liveDelete.rowCount).toBe(0);
+    await h.files.trash(h.actor, file.fileId);
+    const auth = { ...h.actor, role: "member" as const, isAdmin: false };
+    h.setAuth({ ...auth, tenantId: await seedTenant() });
+    const foreign = await remove();
+    expect(foreign.statusCode).toBe(404);
+    expect(foreign.json().error).toBe("project_not_found");
+    const viewer = await seedUser();
+    await seedMembership(h.actor.tenantId, viewer);
+    await new ProjectMemberStore(appPool()).setMember(h.actor, viewer, "viewer");
+    h.setAuth({ ...auth, userId: viewer });
+    const forbidden = await remove();
+    expect(forbidden.statusCode).toBe(403);
+    expect(forbidden.json().error).toBe("project_role_required");
+    h.setAuth(auth);
+    await h.projects.setArchived(h.actor.tenantId, h.actor.userId, h.actor.projectId, true);
+    const archived = await remove();
+    expect(archived.statusCode).toBe(409);
+    expect(archived.json().error).toBe("project_archived");
+    expect((await storedFiles(h.actor)).rows.get(file.fileId)).toMatchObject({ trashed_at: expect.any(Date) });
+  });
+
   test("retention removes an expired update target but keeps its unexpired drafts as new-file drafts", async () => {
     const h = await setup();
     const target = await h.add({ text: "Original" });

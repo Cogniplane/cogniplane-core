@@ -59,6 +59,12 @@ selections. Routes: `routes/projects.ts`, `project-files.ts`,
 - The library keeps file versions and folders (`project_files`,
   `project_file_versions`). `project-instructions-middleware.ts` adds project
   instructions to the model input.
+- In Trash, an owner or editor of an active project can permanently delete a
+  file or draft and all its versions. Drafts that targeted a deleted file
+  keep their versions and become separate drafts. The transaction records
+  the file ID, name, kind, version count and IDs of detached files in
+  `project_file_permanently_deleted`. It queues unused objects for
+  [storage cleanup](data.md#stored-objects).
 - Project chats differ from normal chats in state and sandbox handling
   ([runtime](runtime.md#session-types)). A project skill release is a [sensitive
   change](sensitive-changes.md#weaker-controls-and-skill-releases).

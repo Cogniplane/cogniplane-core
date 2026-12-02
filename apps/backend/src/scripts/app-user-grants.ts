@@ -14,7 +14,7 @@ export const APP_USER_GRANTS = {
     "email_outbox", "local_identities", "member_mcp_credentials", "messages", "message_tool_results",
     "model_spending_calls", "model_spending_reservations", "organization_skill_author_updates",
     "organization_skill_submission_attempts", "organization_skill_submissions",
-    "personal_capability_defaults", "pii_scan_jobs", "pii_scan_runs", "project_files",
+    "personal_capability_defaults", "pii_scan_jobs", "pii_scan_runs",
     "project_folders", "projects", "runtime_sessions", "scheduled_job_runs",
     "session_executions", "sessions", "tenant_integrations", "tenant_member_removals",
     "tenant_model_spending_policy", "tenant_org_settings", "tenant_settings",
@@ -25,7 +25,7 @@ export const APP_USER_GRANTS = {
   ],
   "SELECT, INSERT, UPDATE, DELETE": [
     "admin_mcp_app_csp_approvals", "admin_skill_revisions", "agent_memories", "auth_action_tokens",
-    "local_passwords", "personal_skills", "policy_rule", "project_memberships", "project_skills", "scheduled_jobs",
+    "local_passwords", "personal_skills", "policy_rule", "project_files", "project_memberships", "project_skills", "scheduled_jobs",
     "tenant_memberships", "user_github_connections", "user_jira_cleanups", "user_jira_connections", "user_microsoft_connections",
     "user_notion_connections", "user_passkeys", "user_recovery_codes", "user_totp_factors"
   ],

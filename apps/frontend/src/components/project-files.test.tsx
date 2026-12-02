@@ -45,6 +45,7 @@ vi.mock("../lib/project-file-api", () => ({
   promoteProjectDraft: vi.fn(),
   changeProjectFileLocation: vi.fn(),
   trashProjectFile: vi.fn(),
+  permanentlyDeleteProjectFile: vi.fn(),
   createProjectFolder: vi.fn(),
   renameProjectFolder: vi.fn(),
   removeProjectFolder: vi.fn(),
@@ -259,10 +260,10 @@ afterEach(() => {
   cleanup();
   client.clear();
 });
-async function open(current = project) {
+async function open(current = project, canEdit = true) {
   render(
     <QueryClientProvider client={client}>
-      <ProjectFiles project={current} initialSources={[source]} sourcesUpdatedAt={Date.now()} />
+      <ProjectFiles project={current} canEdit={canEdit} initialSources={[source]} sourcesUpdatedAt={Date.now()} />
     </QueryClientProvider>,
   );
   await screen.findByText("Brief.txt");
@@ -453,6 +454,35 @@ it("requires confirmation for Trash and a destination choice for restore", async
       "restore",
     ),
   );
+});
+it.each([published, draft])("confirms permanent deletion of a trashed $kind and refreshes Trash", async (file) => {
+  setLibrary([publishedFile("live", "Brief.txt"), { ...file, trashedAt: time }], [research]);
+  vi.mocked(api.permanentlyDeleteProjectFile).mockImplementation(async () => {
+    setLibrary(library.files.filter(entry => entry.fileId !== file.fileId));
+  });
+  await open();
+  expect(screen.queryByRole("button", { name: "Delete permanently" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Trash" }));
+  const action = await screen.findByRole("button", { name: "Delete permanently" });
+  fireEvent.click(action);
+  const dialog = screen.getByRole("dialog", { name: `Delete permanently ${file.name}` });
+  expect(within(dialog).getByText(/all its versions/)).toBeTruthy();
+  expect(Boolean(within(dialog).queryByText("Drafts that update this file become separate drafts.")))
+    .toBe(file.kind === "published");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  expect(api.permanentlyDeleteProjectFile).not.toHaveBeenCalled();
+  fireEvent.click(action);
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Delete permanently" }));
+  await screen.findByText("Trash is empty.");
+  expect(api.permanentlyDeleteProjectFile).toHaveBeenCalledWith("p", file.fileId);
+  expect(api.trashProjectFile).not.toHaveBeenCalled();
+});
+it.each(["viewer", "archived"])("disables permanent deletion for a %s project view", async (mode) => {
+  setLibrary([published, { ...draft, trashedAt: time }], [research]);
+  await open({ ...project, archivedAt: mode === "archived" ? time : null }, mode !== "viewer");
+  fireEvent.click(screen.getByRole("button", { name: "Trash" }));
+  const action = await screen.findByRole("button", { name: "Delete permanently" });
+  expect(action.hasAttribute("disabled")).toBe(true);
 });
 it.each([
   { case: "a live parent", deleted: "notes", nearest: "Research", folderId: "folder" },

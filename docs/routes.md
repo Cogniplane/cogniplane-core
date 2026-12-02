@@ -273,6 +273,7 @@ Other auth rules are in the subsystem documents.
 - PUT `/projects/:projectId/library/files/:fileId/save-as-new`
 - POST `/projects/:projectId/library/files/:fileId/promote`
 - DELETE `/projects/:projectId/library/files/:fileId`
+- DELETE `/projects/:projectId/library/trash/:fileId`
 - GET `/projects/:projectId/library/files/:fileId/versions`
 - POST `/projects/:projectId/library/files/:fileId/versions/:versionId/restore`
 - GET `/projects/:projectId/library/files/:fileId/versions/:versionId/content`
