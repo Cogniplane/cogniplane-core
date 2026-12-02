@@ -18,7 +18,7 @@ const INSTALL_APT_BASE =
 // Pinned for reproducible builds.
 const INSTALL_PYTHON_PACKAGES =
   'pip3 install --no-cache-dir --break-system-packages ' +
-  'pandas==2.2.3 openpyxl==3.1.5 matplotlib==3.9.2 jinja2==3.1.6';
+  'pandas==3.1.2 openpyxl==3.1.5 matplotlib==3.11.2 jinja2==3.1.6';
 
 // Session workspaces are rooted at /home/user/workspace/<sessionId>/ — the
 // backend uploads files there at turn start.
@@ -71,7 +71,7 @@ const READY_CMD = [
 ].join('; ');
 
 export const template = Template()
-  .fromImage('e2bdev/base@sha256:4a369f01a820fe5e65f53c2c5727a78899daf86f0541b721097f289559c8b73f')
+  .fromImage('e2bdev/base@sha256:1074dc60ad2c527804858062a7e068a18349f2d3ca6bc1fca61944806c2f45a0')
   .setUser('root')
   .setWorkdir('/')
   .runCmd(INSTALL_APT_BASE)

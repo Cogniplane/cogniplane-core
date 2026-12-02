@@ -22,7 +22,7 @@
 
 services:
   exposure-guard:
-    image: postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
+    image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     restart: "no"
     read_only: true
     cap_drop:
@@ -51,7 +51,7 @@ services:
         fi
 
   redis:
-    image: redis:7.4.11-alpine@sha256:57e4255cc971b1c8d6f8a6ca283ac01bc3ecdd914273ef6bfaede87aaecd6541
+    image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     container_name: cogniplane-redis
     restart: unless-stopped
     security_opt:
@@ -74,7 +74,7 @@ services:
   # MAIL_FROM=dev@example.test, and SMTP_ALLOW_PLAINTEXT=true; read the mail
   # at http://localhost:8025. Never use it for real mail.
   mailpit:
-    image: axllent/mailpit:v1.31.6@sha256:23fe39e81bde596a918000b3135c0f85dc8bb4c9ea6be274b051143f3e300387
+    image: axllent/mailpit:v1.34.1@sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d
     container_name: cogniplane-mailpit
     profiles: ["mail"]
     restart: unless-stopped
@@ -87,7 +87,7 @@ services:
       - "127.0.0.1:8025:8025"
 
   postgres:
-    image: postgres:18.6@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42
+    image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
     container_name: cogniplane-postgres
     restart: unless-stopped
     security_opt:
