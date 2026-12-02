@@ -5,7 +5,7 @@
 // is fixed when it is created. The backend replaces a sandbox that later does
 // not match its policy, and never changes it.
 //
-// What E2B enforces, from the SDK types and checked live on 2026-10-14:
+// What E2B enforces, from the SDK types and the live check recorded in e2b-sandbox.test.ts:
 // - Default deny. `denyOut: ["0.0.0.0/0"]` blocks all IPv4 egress, DNS
 //   included. The guest has only a link-local IPv6 address and no IPv6 route,
 //   and the API refuses an IPv6 CIDR, so there is nothing to deny there.
@@ -40,7 +40,7 @@
 //   leaves nothing to race. The only way to a different network is a new sandbox.
 // - `Sandbox.getInfo` reports the network as it is now, so each turn reads it again.
 //   For a sandbox that this code created, the report has `allowOut`, `denyOut` and
-//   `allowPublicTraffic`, and nothing else (checked live on 2026-10-14). See
+//   `allowPublicTraffic`, and nothing else in the live check. See
 //   `checkReportedNetwork` for how the check reads the other names.
 
 import { createHash } from "node:crypto";
@@ -125,9 +125,8 @@ const REQUESTED_NETWORK_SETTINGS: ReadonlySet<string> = new Set(["allowOut", "de
  * Extra entries in `denyOut` do not fail it: with the deny-all entry present they
  * add nothing. An approved host that is missing or extra does. So does any other
  * setting that the provider reports, unless its value is `undefined`. This code
- * requests only `allowOut`, `denyOut` and `allowPublicTraffic`. e2b@2.53.1 builds the
- * report with every optional name present, each with the value `undefined` (checked
- * live). So the check reads values, not key names, or it would refuse every sandbox.
+ * requests only `allowOut`, `denyOut` and `allowPublicTraffic`. The SDK can return
+ * optional fields with the value `undefined` when the provider omits them.
  * `null`, `false`, an empty text, an empty list and an empty object are not
  * `undefined`, so they fail. A `rules` entry can add headers to requests, and an
  * `egressProxy` sends the egress through a server of another party. A provider that

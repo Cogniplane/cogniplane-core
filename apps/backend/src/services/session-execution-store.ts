@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { PoolClient } from "pg";
 import { withTenantScope, type Pool } from "../lib/db.js";
 import { uuidv7 } from "../lib/uuid.js";
@@ -5,6 +6,18 @@ import { requireProjectAccess } from "./project-access.js";
 import { sessionUploadAccessSql } from "./session-upload-access.js";
 import { AuditEventStore } from "./audit-event-store.js";
 import type { ReleasedSandbox } from "./runtime/e2b-sandbox-disposal.js";
+
+const networkFailuresSchema = z.object({
+  policyHash: z.string(),
+  count: z.union([z.literal(1), z.literal(2)]),
+  retryAfter: z.number()
+});
+export type SandboxNetworkFailures = z.infer<typeof networkFailuresSchema>;
+export type SessionSandboxRecord = {
+  sandboxId: string | null;
+  networkPolicyHash: string | null;
+  networkFailures?: SandboxNetworkFailures;
+};
 
 export type ExecutionActor = { tenantId: string; sessionId: string; userId: string };
 /** Who started the turn. Kept in memory only: the lease row is the same for both. */
@@ -216,9 +229,10 @@ export class SessionExecutionStore {
    * that replaces the sandbox without writing the record leaves one that no
    * longer matches, and the hash then reads as unknown. The hash is for audits.
    * It is never proof of the live network: the runtime reads that from the
-   * provider at the start of every turn.
+   * provider at the start of every turn. A released sandbox can leave a failure
+   * count for its replacement, including while the session has no sandbox.
    */
-  async sandboxBinding(execution: SessionExecution): Promise<{ sandboxId: string; networkPolicyHash: string | null } | null> {
+  async sandboxBinding(execution: SessionExecution): Promise<SessionSandboxRecord | null> {
     return withTenantScope(this.controlPool, execution.tenantId, async db => {
       const result = await db.query(`SELECT s.sandbox_id, s.sandbox_network_policy FROM sessions s
         JOIN session_executions e ON e.tenant_id=s.tenant_id AND e.session_id=s.session_id
@@ -229,16 +243,21 @@ export class SessionExecutionStore {
       [execution.tenantId, execution.sessionId, execution.executionId, execution.ownerId, execution.userId]);
       const row = result.rows[0];
       if (!row) throw new SessionExecutionError("execution_stopped", 403);
-      if (!row.sandbox_id) return null;
-      const policy = row.sandbox_network_policy as { sandboxId?: unknown; hash?: unknown } | null;
-      const networkPolicyHash = policy && policy.sandboxId === row.sandbox_id && typeof policy.hash === "string"
-        ? policy.hash : null;
-      return { sandboxId: row.sandbox_id, networkPolicyHash };
+      const policy = row.sandbox_network_policy as { sandboxId?: unknown; hash?: unknown; networkFailures?: unknown } | null;
+      const matches = policy?.sandboxId === row.sandbox_id;
+      const failures = matches && policy?.networkFailures
+        ? networkFailuresSchema.safeParse(policy.networkFailures).data : undefined;
+      if (!row.sandbox_id && !failures) return null;
+      return {
+        sandboxId: row.sandbox_id,
+        networkPolicyHash: matches && typeof policy?.hash === "string" ? policy.hash : null,
+        ...(failures && { networkFailures: failures })
+      };
     });
   }
 
   async bindSandboxId(
-    execution: SessionExecution, previousId: string | null, sandboxId: string, networkPolicyHash: string
+    execution: SessionExecution, previousId: string | null, sandboxId: string, networkPolicyHash: string, networkFailures?: SandboxNetworkFailures
   ): Promise<void> {
     await withTenantScope(this.controlPool, execution.tenantId, async db => {
       await lockSessionRow(db, execution);
@@ -251,25 +270,26 @@ export class SessionExecutionStore {
           AND ${sessionExecutionAccessSql("s", "e.user_id")}
         RETURNING s.session_id`,
       [execution.tenantId, execution.sessionId, execution.executionId, execution.ownerId,
-        execution.userId, sandboxId, previousId, JSON.stringify({ sandboxId, hash: networkPolicyHash })]);
+        execution.userId, sandboxId, previousId, JSON.stringify({ sandboxId, hash: networkPolicyHash, networkFailures })]);
       if (!result.rows[0]) throw new SessionExecutionError("execution_stopped", 403);
     });
   }
 
   /** See DeepAgentsSandboxBinding.release. */
-  async releaseSandboxId(execution: SessionExecution, sandboxId: string): Promise<void> {
+  async releaseSandboxId(execution: SessionExecution, sandboxId: string | null, networkFailures?: SandboxNetworkFailures): Promise<void> {
     await withTenantScope(this.controlPool, execution.tenantId, async db => {
       await lockSessionRow(db, execution);
-      const result = await db.query(`UPDATE sessions s SET sandbox_id=NULL, sandbox_network_policy=NULL
+      const result = await db.query(`UPDATE sessions s SET sandbox_id=NULL, sandbox_network_policy=$7::jsonb
         FROM session_executions e WHERE e.tenant_id=s.tenant_id AND e.session_id=s.session_id
           AND s.tenant_id=$1 AND s.session_id=$2 AND e.execution_id=$3
           AND e.owner_id=$4 AND e.user_id=$5 AND e.status='active'
           AND e.expires_at>clock_timestamp() AND s.project_id IS NULL
-          AND s.status='active' AND s.sandbox_id=$6
+          AND s.status='active' AND s.sandbox_id IS NOT DISTINCT FROM $6
           AND ${sessionExecutionAccessSql("s", "e.user_id")}
         RETURNING s.session_id`,
       [execution.tenantId, execution.sessionId, execution.executionId, execution.ownerId,
-        execution.userId, sandboxId]);
+        execution.userId, sandboxId,
+        networkFailures ? JSON.stringify({ sandboxId: null, networkFailures }) : null]);
       if (!result.rows[0]) throw new SessionExecutionError("execution_stopped", 403);
     });
   }

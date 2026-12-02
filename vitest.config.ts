@@ -1,20 +1,39 @@
+import { fileURLToPath } from "node:url";
+import react from "@vitejs/plugin-react";
+import floors from "./.coverage-thresholds.json" with { type: "json" };
 import { defineConfig } from "vitest/config";
 
-// Root config aggregates per-package projects so `pnpm test:all` runs the
-// whole monorepo in one Vitest invocation. Per-package configs in
-// `apps/backend/vitest.config.ts` and `apps/frontend/vitest.config.ts` carry
-// the runtime-environment specifics (node vs. jsdom). The inline `scripts`
-// project covers test files under `scripts/` (license checks and development tools).
 export default defineConfig({
   test: {
     execArgv: process.env.VITEST_DISABLE_CONCURRENT_RECOMPILATION === "1"
       ? ["--no-concurrent-recompilation", "--no-maglev"]
       : [],
+    coverage: {
+      provider: "v8",
+      include: Object.keys(floors.packageThresholds),
+      exclude: ["**/*.test.{ts,tsx}"],
+      reporter: ["text", "json-summary"],
+      thresholds: floors.packageThresholds
+    },
     projects: [
       "apps/backend/vitest.config.ts",
       "apps/backend/vitest.integration.config.ts",
       "apps/frontend/vitest.config.ts",
       "private/sharepoint-overlay-backend/vitest.config.ts",
+      {
+        test: {
+          name: "shared-types",
+          include: ["packages/shared-types/src/**/*.test.ts"]
+        }
+      },
+      {
+        plugins: [react()],
+        resolve: { alias: { "@": fileURLToPath(new URL("./apps/frontend/src", import.meta.url)) } },
+        test: {
+          name: "sharepoint-overlay-frontend",
+          include: ["private/sharepoint-overlay-frontend/src/**/*.test.{ts,tsx}"]
+        }
+      },
       {
         test: {
           name: "scripts",

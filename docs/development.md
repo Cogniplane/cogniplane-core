@@ -18,7 +18,7 @@ Run from the repository root with the
 | `pnpm --filter @cogniplane/shared-types build` | Rebuild contracts ([conventions](#conventions)) |
 | `make test-integration` | Real database suite; starts local PostgreSQL for the default URL. Redis cases skip unless `INTEGRATION_REDIS_URL` is set |
 | `pnpm test:integration` | Same suite against `INTEGRATION_DATABASE_URL` (superuser URL); Redis tests also need `INTEGRATION_REDIS_URL` |
-| `pnpm test:coverage`, `pnpm test:coverage:frontend` | Full-source coverage with the CI floors |
+| `pnpm test:coverage`, `pnpm test:coverage:frontend`, `pnpm test:coverage:packages` | Full-source coverage with the CI floors |
 | `pnpm --filter @cogniplane/frontend cf:build` | Cloudflare frontend build |
 | `make smoke` | Live local stack test (`/messages` turn); needs real keys |
 | `make e2b-build` | Build the E2B template |
@@ -61,8 +61,11 @@ Run from the repository root with the
 The `ci` job of `.github/workflows/ci.yml` requires every job in its `needs:`
 list; among them, `dependency-audit` runs `pnpm audit` and `gitleaks` scans for
 secrets. Coverage floors are in `.coverage-thresholds.json`.
-`.github/workflows/docker-images.yml` builds both images on pull requests and
-`main` to prove they build; it pushes nothing (`push: false`). The project
+`.github/workflows/docker-images.yml` builds and starts both images on pull requests and
+`main`. It imports the backend's lazy runtime dependencies, runs the bundled
+migrations against an empty Postgres database, and starts the production
+backend with local JWT login and Redis. It checks backend readiness and the
+frontend login page. The project
 publishes no images: operators build them
 ([self-hosting](self-hosting.md#deploy-with-the-images)). Public pull requests
 need no deployment credentials.

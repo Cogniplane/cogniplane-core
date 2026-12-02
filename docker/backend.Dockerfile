@@ -11,9 +11,7 @@ RUN npm install -g corepack@0.36.0 && corepack enable
 COPY package.json pnpm-lock.yaml tsconfig.base.json eslint.config.mjs ./
 COPY docker/backend-pnpm-workspace.yaml pnpm-workspace.yaml
 COPY apps/backend/package.json apps/backend/package.json
-# shared-types' `prepare` script (which runs on `pnpm install`) calls
-# `tsc -p tsconfig.json`, so the source must be present before install
-# rather than copied after.
+# pnpm install builds shared-types through its prepare script.
 COPY packages/shared-types packages/shared-types
 # Include the bundled SharePoint workspace packages.
 COPY private private/

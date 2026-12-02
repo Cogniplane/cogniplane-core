@@ -7,7 +7,7 @@ import type { RuntimeReasoningEffort } from "../../runtime-contracts.js";
 import type { SkillsLibraryFiles } from "./deep-agents-skills-library.js";
 import type { PolicyService } from "../policy/policy-service.js";
 import type { PolicyApprovalProof } from "../policy/policy-approval-proof.js";
-import type { CheckpointWriteFence, SessionExecution } from "../session-execution-store.js";
+import type { CheckpointWriteFence, SandboxNetworkFailures, SessionExecution, SessionSandboxRecord } from "../session-execution-store.js";
 import type { SandboxNetworkPolicy } from "../runtime/sandbox-network-policy.js";
 
 /**
@@ -198,15 +198,16 @@ export type DeepAgentsE2bOptions = {
  * network from the provider and does not use the hash to skip that.
  */
 export type DeepAgentsSandboxBinding = {
-  load: () => Promise<{ sandboxId: string; networkPolicyHash: string | null } | null>;
+  load: () => Promise<SessionSandboxRecord | null>;
   /** Written under the session lease. It throws when the lease is lost, and the new sandbox is then killed. */
-  save: (previousId: string | null, sandboxId: string, networkPolicyHash: string) => Promise<void>;
+  save: (previousId: string | null, sandboxId: string, networkPolicyHash: string, failures?: SandboxNetworkFailures) => Promise<void>;
   /**
    * Called before the kill of `sandboxId`, so that no next owner loads and adopts it.
    * Written under the session lease. It throws when the lease is lost or the record
-   * names another sandbox, and the sandbox is then not killed.
+   * names another sandbox, and the sandbox is then not killed. On a network
+   * mismatch it saves the failure count even if no sandbox was bound.
    */
-  release: (sandboxId: string) => Promise<void>;
+  release: (sandboxId: string | null, failures?: SandboxNetworkFailures) => Promise<void>;
 };
 
 export type DeepAgentsRuntimeFactory = (init: {

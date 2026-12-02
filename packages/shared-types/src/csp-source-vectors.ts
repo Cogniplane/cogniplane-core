@@ -1,5 +1,5 @@
 // Test vectors for the content security policy sources of MCP app widgets.
-// The backend tests run them against `csp-sources.ts`. The frontend tests run
+// The shared-types tests run them against `csp-sources.ts`. The frontend tests run
 // them against the same file and against the script of the sandbox page, which
 // has its own copy of the rules. Add a case here, not in one test file.
 //

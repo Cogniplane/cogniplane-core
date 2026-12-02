@@ -4,6 +4,9 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import e2bPackage from "e2b/package.json" with { type: "json" };
+import deepAgentsPackage from "deepagents/package.json" with { type: "json" };
+
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ALL_TRAFFIC, Sandbox } from "e2b";
 
@@ -16,6 +19,7 @@ import {
   type E2bSandboxLike
 } from "./e2b-sandbox.js";
 import {
+  checkReportedNetwork,
   resolveSandboxNetworkPolicy,
   SANDBOX_DENY_ALL_EGRESS,
   toE2bCreateNetwork
@@ -34,6 +38,7 @@ let previousApiUrl: string | undefined;
 let mode: "error-500" | "unavailable-503" | "silent" | "not-found-404" | "deleted-204" = "error-500";
 // Whether the stub accepts a `connect`, so that a test can get a Sandbox instance.
 let connectable = false;
+let reportedNetwork: Record<string, unknown> | undefined;
 let onCreateRequest: (() => void) | undefined;
 
 beforeAll(async () => {
@@ -50,6 +55,11 @@ beforeAll(async () => {
           sandboxID: "sbx-1", templateID: "tpl", clientID: "client", envdVersion: "0.2.4",
           domain: "e2b.app", envdAccessToken: "token", trafficAccessToken: "traffic", state: "running"
         }));
+        return;
+      }
+      if (reportedNetwork && request.method === "GET" && request.url === "/sandboxes/sbx-1") {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ sandboxID: "sbx-1", network: reportedNetwork }));
         return;
       }
       if (mode === "silent") return;
@@ -78,6 +88,7 @@ beforeEach(() => {
   requests.length = 0;
   mode = "error-500";
   connectable = false;
+  reportedNetwork = undefined;
   onCreateRequest = undefined;
 });
 
@@ -101,6 +112,32 @@ function productionCreateOptions(policy = resolveSandboxNetworkPolicy([])) {
 const createRequests = () => requests.filter((request) => request.method === "POST" && request.path.endsWith("/v2/sandboxes"));
 
 describe("E2B SDK surface used by the sandbox network policy", () => {
+  it("requires a live network report check on an E2B upgrade", () => {
+    const lastLiveCheckedVersion = "2.53.1"; // 2026-10-14
+    // Issue 48 had no live credentials. Only this version uses the wire replay below.
+    const replayOnlyVersion = "2.67.1";
+    expect([lastLiveCheckedVersion, replayOnlyVersion],
+      "Check Sandbox.getInfo with the installed SDK against live E2B, then update the live version and remove the replay exception."
+    ).toContain(e2bPackage.version);
+  });
+
+  it("uses the Deep Agents version reviewed for inherited sandbox methods", () => {
+    expect(deepAgentsPackage.version).toBe("1.16.2");
+  });
+
+  it("accepts the recorded network report through the SDK and rejects additional DNS settings", async () => {
+    const policy = resolveSandboxNetworkPolicy([]);
+    reportedNetwork = { denyOut: ["0.0.0.0/0"], allowPublicTraffic: false };
+    const sdk = await loadE2bSandboxClass();
+    const read = () => sdk.getInfo("sbx-1", { apiKey: "e2b_test_key" });
+    expect(checkReportedNetwork(await read(), policy)).toEqual({ ok: true });
+
+    reportedNetwork.dnsServers = ["192.0.2.1"];
+    expect(checkReportedNetwork(await read(), policy)).toEqual({
+      ok: false, reason: "the provider reports a network setting that was not requested (dnsServers)"
+    });
+  });
+
   it("still has the calls and the constant that the backend relies on", async () => {
     const SandboxClass = await loadE2bSandboxClass();
     expect(typeof SandboxClass.create).toBe("function");

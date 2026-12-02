@@ -25,10 +25,7 @@ WORKDIR /app
 # Node 25 and later do not include Corepack.
 RUN npm install -g corepack@0.36.0 && corepack enable
 
-# Copy the entire workspace before install so the shared-types `prepare`
-# script (which runs `tsc -p tsconfig.json`) can find its source files.
-# We could --ignore-scripts and build manually, but copying everything is
-# simpler and the install layer is rebuilt anyway when source changes.
+# pnpm install builds shared-types through its prepare script.
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json eslint.config.mjs ./
 COPY apps/frontend apps/frontend
 COPY packages/shared-types packages/shared-types

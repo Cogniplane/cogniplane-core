@@ -8,7 +8,7 @@ import {
   SandboxEgressDomainsSchema,
   validateSandboxEgressDomains,
   type SandboxEgressErrorCode
-} from "@cogniplane/shared-types/sandbox-egress";
+} from "./sandbox-egress.js";
 
 // The provider (E2B) accepted every one of the rejected entries below when we
 // sent them in a live test: uppercase, a scheme, a port, an IP address, `*`,

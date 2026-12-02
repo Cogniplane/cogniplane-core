@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$comment": "Coverage floors shared by the backend and frontend Vitest configs. Default coverage counts every eligible production source file, including files no test imports. Each config documents its narrow framework and test-infrastructure exclusions next to coverage.exclude.",
+  "$comment": "Full-source coverage floors for the apps and workspace packages. Each floor counts eligible production files, including files no test imports.",
   "backendComment": "Full-source baseline measured 2026-10-11 after the store unit tests for tenant offboarding, approvals, turn admission and project access: 82.39 lines (12149/14744), 74.19 branches (8952/12066), 80.52 functions (2510/3117). Each floor is the highest whole number at least one percentage point below its measurement, which leaves 1.39 points for lines, 1.19 for branches and 1.52 for functions. Integration-only tests remain outside this unit-coverage denominator.",
   "thresholds": {
     "lines": 81,
@@ -26,9 +26,30 @@
     "functions": 54
   },
   "enforcement": {
-    "command": "pnpm test:coverage && pnpm test:coverage:frontend",
+    "command": "pnpm test:coverage && pnpm test:coverage:frontend && pnpm test:coverage:packages",
     "blockPRCreation": true,
     "blockTaskCompletion": true,
     "description": "The default commands enforce full-source floors. The explicit :imported commands retain the former import-graph measurements for diagnostics only."
-  }
+  },
+  "packageThresholds": {
+    "packages/shared-types/src/**/*.ts": {
+      "lines": 88,
+      "branches": 64,
+      "functions": 39
+    },
+    "private/sharepoint-overlay-backend/src/**/*.ts": {
+      "lines": 85,
+      "branches": 80,
+      "functions": 80
+    },
+    "private/sharepoint-overlay-frontend/src/**/*.{ts,tsx}": {
+      "lines": 62,
+      "branches": 54,
+      "functions": 49
+    },
+    "private/sharepoint-overlay-contracts/src/**/*.ts": {
+      "lines": 99
+    }
+  },
+  "packageComment": "Package floors use the full-source measurements from test:coverage:packages on 2026-12-02, rounded down with one percentage point of headroom. The SharePoint contracts contain schema declarations only."
 }

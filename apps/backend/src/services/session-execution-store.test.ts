@@ -241,10 +241,10 @@ function leasePool(live: LiveExecution) {
     })
     .onQuery("SELECT session_id FROM sessions WHERE tenant_id=$1 AND session_id=$2 FOR UPDATE",
       () => one({ session_id: actor.sessionId }))
-    .onQuery("SET sandbox_id=NULL", (_sql, [, , executionId, ownerId, userId, sandboxId]) => {
+    .onQuery("SET sandbox_id=NULL", (_sql, [, , executionId, ownerId, userId, sandboxId, policy]) => {
       if (!owns(executionId, userId, ownerId) || sandboxId !== live.sandboxId) return none;
       live.sandboxId = null;
-      live.networkPolicy = null;
+      live.networkPolicy = policy ? JSON.parse(String(policy)) : null;
       return one({ session_id: actor.sessionId });
     })
     .onQuery("SET runtime_id=$4", (_sql, [, executionId, userId, runtimeId]) => {

@@ -3,7 +3,7 @@ import { MCP_APP_CSP_DIRECTIVES } from "@cogniplane/shared-types";
 import { intersectCspDeclarations, parseCspSource } from "@cogniplane/shared-types/csp-sources";
 import { CSP_INTERSECTION_VECTORS, CSP_SOURCE_VECTORS } from "@cogniplane/shared-types/csp-source-vectors";
 
-// The admin page checks input with the same rules as the backend. The backend
+// The admin page checks input with the same rules as the backend. The shared-types
 // tests run these vectors too, and the sandbox page tests run them against the
 // page's own copy of the rules.
 

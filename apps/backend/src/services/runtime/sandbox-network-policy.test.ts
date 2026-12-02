@@ -156,7 +156,7 @@ describe("checkReportedNetwork", () => {
     ).ok).toBe(false);
   });
 
-  it("accepts exactly what the provider reports for a sandbox that this code created (checked live)", () => {
+  it("accepts the recorded deny-all and allowlist reports", () => {
     expect(checkReportedNetwork(
       { network: { denyOut: ["0.0.0.0/0"], allowPublicTraffic: false } }, denyAll
     )).toEqual({ ok: true });

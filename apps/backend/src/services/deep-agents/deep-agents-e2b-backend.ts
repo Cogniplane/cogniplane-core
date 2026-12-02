@@ -77,6 +77,7 @@ import {
 } from "../runtime/sandbox-network-policy.js";
 import { resolveInsideSandbox } from "../runtime/sandbox-path.js";
 import { createStageTimer } from "../runtime/startup-timing.js";
+import type { SandboxNetworkFailures } from "../session-execution-store.js";
 import type { DeepAgentsSandboxBinding } from "./deep-agents-types.js";
 import { dispatchExecuteResult } from "./execute-result-event.js";
 
@@ -186,12 +187,16 @@ export type E2bDeepAgentsSandboxOptions = {
 };
 
 export type SandboxReplacementReason = "expired" | "network_policy";
+type NetworkMismatch = { policyHash: string; reason: string };
 
 export class E2bDeepAgentsSandbox extends BaseSandbox {
   private sandboxPromise: Promise<E2bSandboxLike> | null = null;
   private sandboxId: string | null = null;
   private failedSandboxId: string | null = null;
   private killed = false;
+  // A successful check on reuse breaks the streak. Checking a new sandbox at
+  // creation leaves it in place because the provider can report drift on reuse.
+  private networkFailures: SandboxNetworkFailures | undefined;
   /** The turn or job that is current (beginTurn). Null until the first one begins: nothing runs before that. */
   private turn: TurnToken | null = null;
   private readonly turnScope = new AsyncLocalStorage<TurnToken>();
@@ -316,7 +321,10 @@ export class E2bDeepAgentsSandbox extends BaseSandbox {
   private async reconcileSandbox(): Promise<void> {
     if (!this.options.sandboxBinding || !this.sandboxId) return;
     const saved = await this.options.sandboxBinding.load();
-    if (saved?.sandboxId === this.sandboxId) return;
+    if (saved?.sandboxId === this.sandboxId) {
+      this.networkFailures = saved.networkFailures;
+      return;
+    }
     this.sandboxPromise = null;
     this.sandboxId = null;
     this.failedSandboxId = null;
@@ -430,7 +438,10 @@ export class E2bDeepAgentsSandbox extends BaseSandbox {
     const Sandbox = await this.loadSandboxClass();
     const saved = await this.options.sandboxBinding?.load() ?? null;
     const previousId = saved?.sandboxId ?? null;
-    if (saved && saved.sandboxId !== this.failedSandboxId) {
+    if (this.options.sandboxBinding) {
+      this.networkFailures = previousId && previousId === this.failedSandboxId ? undefined : saved?.networkFailures;
+    }
+    if (saved?.sandboxId && saved.sandboxId !== this.failedSandboxId) {
       try {
         const existing = await Sandbox.connect(saved.sandboxId, {
           apiKey: this.options.apiKey, timeoutMs: this.options.sandboxTimeoutMs
@@ -470,6 +481,11 @@ export class E2bDeepAgentsSandbox extends BaseSandbox {
     // The policy now, from the tenant settings. Not an earlier read of this runtime.
     const policy = await this.resolvePolicy(this.confirmationDeadline());
     this.requireLive(turn);
+    if (this.networkFailures?.policyHash !== policy.hash) this.networkFailures = undefined;
+    if (this.networkFailures?.count === 2) {
+      if (Date.now() < this.networkFailures.retryAfter) throw this.repeatedNetworkFailure();
+      this.networkFailures = undefined;
+    }
     const sandbox = await timer.time("sandboxCreateMs", () =>
       Sandbox.create(
         this.options.templateId,
@@ -490,7 +506,14 @@ export class E2bDeepAgentsSandbox extends BaseSandbox {
       // does not report the policy, or cannot be read, is killed and loses nothing.
       const reported = await this.readReportedNetwork(Sandbox, sandbox.sandboxId, this.confirmationDeadline(), turn);
       const check = checkReportedNetwork(reported, policy);
-      if (!check.ok) throw new SandboxNetworkPolicyError(check.reason);
+      if (!check.ok) {
+        this.requireLive(turn);
+        const failures = this.nextNetworkFailures(policy.hash);
+        if (this.options.sandboxBinding) {
+          await this.releaseRecord(this.options.sandboxBinding, previousId, this.confirmationDeadline(), failures);
+        }
+        throw this.recordNetworkFailure(failures, sandbox.sandboxId, check.reason) ?? new SandboxNetworkPolicyError(check.reason);
+      }
       // The first command in the sandbox. If the turn ended while the sandbox was
       // made, no command runs in it: a turn that began since has not compared it.
       this.requireLive(turn);
@@ -498,7 +521,7 @@ export class E2bDeepAgentsSandbox extends BaseSandbox {
         timeoutMs: 30_000
       });
       this.requireLive(turn);
-      await this.options.sandboxBinding?.save(previousId, sandbox.sandboxId, policy.hash);
+      await this.options.sandboxBinding?.save(previousId, sandbox.sandboxId, policy.hash, this.networkFailures);
       this.sandboxId = sandbox.sandboxId;
       this.failedSandboxId = null;
       this.confirmed = { sandbox, turn };
@@ -587,20 +610,20 @@ export class E2bDeepAgentsSandbox extends BaseSandbox {
         return { bound, sandbox };
       }
       // The next round creates the replacement, under the policy as it is then.
-      await this.retireSandbox(bound, sandbox, verdict === "gone" ? "expired" : "network_policy", turn);
+      await this.retireSandbox(bound, sandbox, verdict, turn);
     }
   }
 
   /**
    * One live read of the network of a sandbox that was not created in this turn,
-   * compared with the policy as it is now. "mismatch" is any difference in the
-   * egress rules or in the public-URL setting: a changed list of hosts, a sandbox
+   * compared with the current policy. A mismatch includes the policy hash and
+   * the reason: a changed list of hosts, a sandbox
    * from before the policy (the provider reports no network for it, and its URLs
    * are public), or unexpected rules. "gone" is a sandbox that the provider no
    * longer has. It throws SandboxNetworkPolicyUnconfirmedError when the policy or
    * the report cannot be read in time, and then the sandbox is kept.
    */
-  private async checkAtTurnStart(sandbox: E2bSandboxLike, turn: TurnToken): Promise<"match" | "mismatch" | "gone"> {
+  private async checkAtTurnStart(sandbox: E2bSandboxLike, turn: TurnToken): Promise<"match" | "gone" | NetworkMismatch> {
     const deadline = this.confirmationDeadline();
     const Sandbox = await this.loadSandboxClass();
     let reported: E2bSandboxInfoLike;
@@ -612,12 +635,31 @@ export class E2bDeepAgentsSandbox extends BaseSandbox {
     }
     const policy = await this.resolvePolicy(deadline);
     const check = checkReportedNetwork(reported, policy);
-    if (check.ok) return "match";
+    this.requireLive(turn);
+    if (check.ok) {
+      if (this.networkFailures) {
+        const binding = this.options.sandboxBinding;
+        try {
+          if (binding) await this.bounded(deadline, () => binding.save(sandbox.sandboxId, sandbox.sandboxId, policy.hash));
+        } catch (error) {
+          this.requireLive(turn);
+          if (error instanceof SandboxNetworkPolicyUnconfirmedError) throw error;
+          this.options.logger.warn(
+            { err: error, sessionId: this.options.sessionId, sandboxId: sandbox.sandboxId },
+            "Could not clear the sandbox network failure count under the session lease"
+          );
+          throw new SandboxNetworkPolicyUnconfirmedError("ownership of the session could not be confirmed", { cause: error });
+        }
+        this.requireLive(turn);
+        this.networkFailures = undefined;
+      }
+      return "match";
+    }
     this.options.logger.warn(
       { sessionId: this.options.sessionId, sandboxId: sandbox.sandboxId, ...this.policyLogFields(policy), reason: check.reason },
       "Deep Agents E2B sandbox does not match the network policy; replacing it"
     );
-    return "mismatch";
+    return { policyHash: policy.hash, reason: check.reason };
   }
 
   /**
@@ -752,9 +794,11 @@ export class E2bDeepAgentsSandbox extends BaseSandbox {
   }
 
   /** A refusal or a timeout fails closed: the sandbox is kept and not killed. */
-  private async releaseRecord(binding: DeepAgentsSandboxBinding, sandboxId: string, deadline: Deadline): Promise<void> {
+  private async releaseRecord(
+    binding: DeepAgentsSandboxBinding, sandboxId: string | null, deadline: Deadline, failures: SandboxNetworkFailures
+  ): Promise<void> {
     try {
-      await this.bounded(deadline, () => binding.release(sandboxId));
+      await this.bounded(deadline, () => binding.release(sandboxId, failures));
     } catch (error) {
       if (error instanceof SandboxNetworkPolicyUnconfirmedError) throw error;
       this.options.logger.warn(
@@ -783,22 +827,27 @@ export class E2bDeepAgentsSandbox extends BaseSandbox {
   private async retireSandbox(
     bound: Promise<E2bSandboxLike>,
     sandbox: E2bSandboxLike,
-    reason: SandboxReplacementReason,
+    verdict: "gone" | NetworkMismatch,
     turn: TurnToken
   ): Promise<void> {
-    if (reason === "network_policy") {
+    let failure: SandboxNetworkPolicyError | null = null;
+    if (verdict !== "gone") {
       const deadline = this.confirmationDeadline();
       const binding = this.options.sandboxBinding;
+      const failures = this.nextNetworkFailures(verdict.policyHash);
       if (binding) {
         await this.fence(deadline);
         this.requireLive(turn);
-        await this.releaseRecord(binding, sandbox.sandboxId, deadline);
+        await this.releaseRecord(binding, sandbox.sandboxId, deadline, failures);
+        // Another caller can see the empty binding while the kill is pending.
+        failure = this.recordNetworkFailure(failures, sandbox.sandboxId, verdict.reason);
         await this.killWithRetries(sandbox, deadline, "replaced");
       } else {
         await this.killWithRetries(sandbox, deadline, "replaced", async () => {
           await this.fence(deadline);
           this.requireLive(turn);
         });
+        if (this.sandboxPromise === bound) failure = this.recordNetworkFailure(failures, sandbox.sandboxId, verdict.reason);
       }
     }
     // Another caller may have replaced the memo already. Only its own sandbox is dropped.
@@ -807,7 +856,8 @@ export class E2bDeepAgentsSandbox extends BaseSandbox {
       this.sandboxId = null;
       this.failedSandboxId = sandbox.sandboxId;
     }
-    this.notifyRecreated(sandbox.sandboxId, reason);
+    this.notifyRecreated(sandbox.sandboxId, verdict === "gone" ? "expired" : "network_policy");
+    if (failure) throw failure;
   }
 
   /**
@@ -1026,8 +1076,8 @@ export class E2bDeepAgentsSandbox extends BaseSandbox {
     });
   }
 
-  // Methods that deepagents (1.14.2, read from the installed source) inherits to
-  // BaseSandbox, with the steps that each one is made of. Every step is one of the three
+  // Methods inherited from BaseSandbox. The SDK version check is in e2b-sandbox.test.ts.
+  // Each method calls one or more of the three
   // primitives of this class (execute, uploadFiles, downloadFiles), and each primitive takes
   // the turn that is current when it is called. A method of one step takes its turn
   // when it is called, because nothing is awaited before that step. A method of several
@@ -1209,7 +1259,30 @@ export class E2bDeepAgentsSandbox extends BaseSandbox {
     });
   }
 
+  private repeatedNetworkFailure(): SandboxNetworkPolicyError {
+    return new SandboxNetworkPolicyError(
+      "two consecutive sandboxes failed the same network policy. Automatic creation can retry after one sandbox lifetime"
+    );
+  }
+
+  private nextNetworkFailures(policyHash: string): SandboxNetworkFailures {
+    const count = this.networkFailures?.policyHash === policyHash ? 2 : 1;
+    return { policyHash, count, retryAfter: count === 2 ? Date.now() + this.options.sandboxTimeoutMs : 0 };
+  }
+
+  private recordNetworkFailure(failures: SandboxNetworkFailures, sandboxId: string, reason: string): SandboxNetworkPolicyError | null {
+    this.networkFailures = failures;
+    if (failures.count === 1) return null;
+    const err = this.repeatedNetworkFailure();
+    this.options.logger.error(
+      { err, sessionId: this.options.sessionId, sandboxId, ...failures, reason },
+      "Stopped automatic E2B sandbox replacement. Check the E2B network report"
+    );
+    return err;
+  }
+
   private notifyRecreated(previousSandboxId: string | null, reason: SandboxReplacementReason): void {
+    if (reason === "expired") this.networkFailures = undefined;
     if (!this.options.onSandboxRecreated) return;
     try {
       this.options.onSandboxRecreated({ previousSandboxId, reason });
@@ -1261,7 +1334,7 @@ export class E2bDeepAgentsSandbox extends BaseSandbox {
         const verdict = await this.checkAtTurnStart(sandbox, turn);
         this.requireLive(turn);
         if (verdict !== "match") {
-          await this.retireSandbox(bound, sandbox, verdict === "gone" ? "expired" : "network_policy", turn);
+          await this.retireSandbox(bound, sandbox, verdict, turn);
           return;
         }
         this.confirmed = { sandbox, turn };
