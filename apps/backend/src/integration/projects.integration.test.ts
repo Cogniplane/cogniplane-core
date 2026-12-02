@@ -1,5 +1,6 @@
 import { disabledDraftPii } from "../test-helpers/composition-stubs.js";
 import Fastify from "fastify";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +19,7 @@ import { registerProjectRoutes, type ProjectRouteStores } from "../routes/projec
 import { createTestConfig } from "../test-helpers/test-config.js";
 import { withTenantScope } from "../lib/db.js";
 import { adminDatabaseUrl, appPool, superuserPool } from "./support/database.js";
+import { auditRows, failAuditInserts, sqlText } from "./support/audit-faults.js";
 import { seedApproval, seedRuntimeSession, seedTenant, seedUser, seedMembership } from "./support/fixtures.js";
 
 async function setup() {
@@ -557,13 +559,14 @@ describe.skipIf(!adminDatabaseUrl())("project instructions", () => {
         expect(result.json().error).toBe(change === "removed" ? "project_not_found" : change === "demoted" ? "project_role_required" : "project_archived");
         const persisted = await superuserPool().query("SELECT instructions_revision FROM projects WHERE project_id=$1", [h.project.projectId]);
         expect(Number(persisted.rows[0].instructions_revision)).toBe(0);
+        expect(await auditRows(h.tenantId, { type: "project_instructions_changed" })).toEqual([]);
       } finally {
         intercepted.mockRestore();
       }
     },
   );
 
-  test("saves, rejects stale revisions, clears, and preserves instructions when renaming", async () => {
+  test("audits each saved instruction revision, including a clear, and rejects stale edits", async () => {
     const h = await setup();
     const url = `/projects/${h.project.projectId}/instructions`;
     expect((await h.app.inject({ url: url + "/status" })).json()).toEqual({ projectId: h.project.projectId, hasInstructions: false, instructionsRevision: 0 });
@@ -584,6 +587,35 @@ describe.skipIf(!adminDatabaseUrl())("project instructions", () => {
       payload: { instructions: "a".repeat(12001), expectedRevision: 2 } })).statusCode).toBe(400);
     expect((await h.app.inject({ method: "PUT", url,
       payload: { instructions: "Valid", expectedRevision: 2, userId: "forged" } })).statusCode).toBe(400);
+
+    const events = await auditRows(h.tenantId, { type: "project_instructions_changed" });
+    const savedTexts = [saved.instructions, "a".repeat(12000), ""];
+    expect(events).toEqual(savedTexts.map((text, index) => ({
+      event_type: "project_instructions_changed",
+      user_id: h.userId,
+      session_id: null,
+      approval_id: null,
+      payload: {
+        projectId: h.project.projectId,
+        instructionsRevision: index + 1,
+        instructionsSha256: createHash("sha256").update(text).digest("hex")
+      }
+    })));
+    const detail = await h.app.inject(`/projects/${h.project.projectId}`);
+    expect(detail.json().activity).toEqual(events.map(() =>
+      expect.objectContaining({ type: "project_instructions_changed", userId: h.userId })));
+  });
+
+  test("rolls back the instructions and revision if the audit insert fails", async () => {
+    const h = await setup();
+    const removeFault = await failAuditInserts(
+      `NEW.event_type = 'project_instructions_changed' AND NEW.tenant_id = ${sqlText(h.tenantId)}`
+    );
+    onTestFinished(removeFault);
+    await expect(h.projects.updateInstructions(h.tenantId, h.userId, h.project.projectId, "Use CAD", 0))
+      .rejects.toThrow(/injected audit insert failure/);
+    expect(await h.projects.getOwned(h.tenantId, h.userId, h.project.projectId))
+      .toMatchObject({ instructions: "", instructionsRevision: 0 });
   });
 
   test("enforces owner and tenant checks for reads and writes, including RLS", async () => {

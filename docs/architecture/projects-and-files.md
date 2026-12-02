@@ -65,6 +65,10 @@ selections. Routes: `routes/projects.ts`, `project-files.ts`,
   the file ID, name, kind, version count and IDs of detached files in
   `project_file_permanently_deleted`. It queues unused objects for
   [storage cleanup](data.md#stored-objects).
+- When an owner saves or clears project instructions, the same transaction
+  writes `project_instructions_changed` to the tenant audit log. The event
+  records the owner, project, saved revision and SHA-256 hash of the saved text.
+  The change also appears in the project's recent activity.
 - Project chats differ from normal chats in state and sandbox handling
   ([runtime](runtime.md#session-types)). A project skill release is a [sensitive
   change](sensitive-changes.md#weaker-controls-and-skill-releases).

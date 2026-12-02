@@ -43,6 +43,7 @@ const PROJECT_ACTIVITY_PROJECT_EVENT_TYPES = [
   "project_reference_removed",
   "project_reference_storage_deleted",
   "project_reference_storage_deletion_failed",
+  "project_instructions_changed",
   "project_approval_mode_changed",
   "project_agent_file_mode_changed",
   "project_capabilities_changed",

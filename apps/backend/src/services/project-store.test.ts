@@ -236,12 +236,19 @@ describe("ProjectStore owner settings", () => {
 });
 
 describe("ProjectStore.updateInstructions", () => {
-  test("saves the expected revision and reports a stale revision as false", async () => {
+  test("audits the saved revision and rejects a stale edit", async () => {
     const world = new ProjectWorld();
 
     expect(await world.store().updateInstructions("tenant-a", "owner-1", "project-1", "Be brief.", 3)).toBe(true);
+    expect(world.audits).toMatchObject([{
+      type: "project_instructions_changed",
+      userId: "owner-1",
+      payload: { projectId: "project-1", instructionsRevision: 4 }
+    }]);
+
     expect(await world.store().updateInstructions("tenant-a", "owner-1", "project-1", "Be briefer.", 3)).toBe(false);
     expect(world.instructionsRevision).toBe(4);
+    expect(world.audits).toHaveLength(1);
   });
 
   test("reports a lost owner role after authorization as an access error, not a stale revision", async () => {
@@ -254,6 +261,7 @@ describe("ProjectStore.updateInstructions", () => {
     await expect(world.store().updateInstructions("tenant-a", "owner-1", "project-1", "Be brief.", 3))
       .rejects.toMatchObject({ code: "project_role_required", status: 403 });
     expect(world.instructionsRevision).toBe(3);
+    expect(world.audits).toEqual([]);
   });
 });
 
