@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { escapeLikePattern, type Pool, withTenantScope } from "../lib/db.js";
 import { AuditEventStore } from "./audit-event-store.js";
 import { uuidv7 } from "../lib/uuid.js";
@@ -202,10 +203,20 @@ export class ProjectStore {
          RETURNING instructions_revision`,
         [tenantId, userId, projectId, instructions, expectedRevision]
       );
-      // Distinguish organization departure since authorization from a stale revision.
-      // We already hold the project lock, so only the membership read must repeat.
-      if (result.rowCount !== 1) await requireProjectAccess(db, { tenantId, userId, projectId }, "owner", { active: true });
-      return result.rowCount === 1;
+      if (result.rowCount !== 1) {
+        // The owner may have left the organization since the first access check.
+        await requireProjectAccess(db, { tenantId, userId, projectId }, "owner", { active: true });
+        return false;
+      }
+      await AuditEventStore.createInTransaction(db, {
+        tenantId, userId, sessionId: null, type: "project_instructions_changed",
+        payload: {
+          projectId,
+          instructionsRevision: Number(result.rows[0].instructions_revision),
+          instructionsSha256: createHash("sha256").update(instructions).digest("hex")
+        }
+      });
+      return true;
     });
   }
   async setApprovalMode(
