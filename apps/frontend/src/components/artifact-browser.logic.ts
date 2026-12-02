@@ -1,5 +1,6 @@
 import {
   ArtifactSortSchema,
+  ArtifactTagSchema,
   ArtifactBrowseTypeSchema,
   ArtifactBrowseStatusSchema,
   MIME_CLASSES,
@@ -12,6 +13,7 @@ import type { ArtifactBrowseParams } from "../lib/artifact-api";
 
 export type ArtifactBrowserFilterState = {
   q: string;
+  tag: string;
   type: string[];
   status: string[];
   mimeClass: string[];
@@ -20,6 +22,7 @@ export type ArtifactBrowserFilterState = {
 
 export const EMPTY_ARTIFACT_FILTER_STATE: ArtifactBrowserFilterState = {
   q: "",
+  tag: "",
   type: [],
   status: [],
   mimeClass: [],
@@ -60,7 +63,7 @@ export const ARTIFACT_MIME_CLASS_LABELS: Record<(typeof MIME_CLASSES)[number], s
   other: "Other"
 };
 
-const ARTIFACT_FILTER_KEYS = ["q", "type", "status", "mimeClass", "sort"] as const;
+const ARTIFACT_FILTER_KEYS = ["q", "tag", "type", "status", "mimeClass", "sort"] as const;
 
 export function artifactSearchHasAnyFilter(params: URLSearchParams): boolean {
   return ARTIFACT_FILTER_KEYS.some((key) => params.has(key));
@@ -76,11 +79,13 @@ function keepValid(values: string[], allowed: readonly string[]): string[] {
 
 export function parseArtifactFilterState(params: URLSearchParams): ArtifactBrowserFilterState {
   const sortRaw = params.get("sort") ?? "";
+  const tag = ArtifactTagSchema.safeParse(params.get("tag"));
   const sort = (ARTIFACT_SORT_OPTIONS as readonly string[]).includes(sortRaw)
     ? (sortRaw as ArtifactSort)
     : "created_desc";
   return {
     q: params.get("q") ?? "",
+    tag: tag.success ? tag.data : "",
     type: keepValid(params.getAll("type"), ARTIFACT_TYPE_OPTIONS),
     status: keepValid(params.getAll("status"), ARTIFACT_STATUS_OPTIONS),
     mimeClass: keepValid(params.getAll("mimeClass"), ARTIFACT_MIME_CLASS_OPTIONS),
@@ -91,6 +96,7 @@ export function parseArtifactFilterState(params: URLSearchParams): ArtifactBrows
 export function artifactFilterStateToSearchString(state: ArtifactBrowserFilterState): string {
   const search = new URLSearchParams();
   if (state.q.trim()) search.set("q", state.q.trim());
+  if (state.tag.trim()) search.set("tag", state.tag.trim());
   for (const value of state.type) search.append("type", value);
   for (const value of state.status) search.append("status", value);
   for (const value of state.mimeClass) search.append("mimeClass", value);
@@ -107,6 +113,7 @@ export function artifactFilterStateToParams(
   const params: Omit<ArtifactBrowseParams, "cursor" | "limit"> = { sort: state.sort };
   const q = state.q.trim();
   if (q) params.q = q;
+  if (state.tag.trim()) params.tag = state.tag.trim();
   if (state.type.length) params.type = state.type;
   if (state.status.length) params.status = state.status;
   if (state.mimeClass.length) params.mimeClass = state.mimeClass;

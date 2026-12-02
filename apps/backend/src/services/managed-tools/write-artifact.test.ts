@@ -50,6 +50,8 @@ function makeDeps(opts: {
           artifactType: input.artifactType,
           sourceArtifactId: input.sourceArtifactId ?? null,
           artifactName: input.artifactName,
+          tags: input.tags ?? [],
+          description: input.description ?? "",
           mimeType: input.mimeType,
           storageBackend: input.storageBackend,
           storageKey: input.storageKey,
@@ -163,6 +165,33 @@ test("write_artifact: accepts a Unicode name and one with a directory part", asy
     "résumé 日本語.txt",
     "out/report.txt"
   ]);
+});
+
+test("write_artifact stores normalized metadata with the artifact and its generation event", async () => {
+  const { deps, artifactCalls, auditCalls } = makeDeps();
+  await tool(deps).handler({
+    context: ctx(),
+    arguments: { name: "report.csv", content: "123", tags: [" Q4 ", "Finance"], description: "  Quarterly results  " }
+  });
+  expect(artifactCalls).toMatchObject([{ tags: ["q4", "finance"], description: "Quarterly results" }]);
+  expect(auditCalls).toMatchObject([{ type: "artifact_generated", payload: {
+    artifactId: "a-1", tagCount: 2, hasDescription: true
+  } }]);
+  expect(JSON.stringify(auditCalls)).not.toMatch(/finance|Quarterly results/);
+});
+
+test.each([
+  { tags: ["   "] }, { tags: ["Q4", " q4 "] }, { tags: "q4" }, { tags: ["q".repeat(41)] },
+  { tags: Array.from({ length: 13 }, (_, i) => String(i)) }, { tags: ["x\0y"] },
+  { description: "d".repeat(1001) }, { description: "x\0y" }
+])("write_artifact rejects invalid metadata before reading or saving the file", async (metadata) => {
+  const { deps, storageCalls, artifactCalls, auditCalls } = makeDeps({
+    readRuntimeFile: async () => { throw new Error("unexpected file read"); }
+  });
+  await expect(tool(deps).handler({
+    context: ctx(), arguments: { name: "x.txt", filePath: "./x", ...metadata }
+  })).rejects.toMatchObject({ statusCode: 400, code: "invalid_artifact_metadata" });
+  expect([storageCalls, artifactCalls, auditCalls]).toEqual([[], [], []]);
 });
 
 test("write_artifact: requires either content or filePath", async () => {

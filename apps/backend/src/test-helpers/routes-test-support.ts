@@ -670,14 +670,13 @@ class InMemoryArtifactStore {
   async listForUser(..._args: Parameters<ArtifactStore["listForUser"]>): ReturnType<ArtifactStore["listForUser"]> {
     throw new Error("Configure listForUser for cross-session artifact tests; this fixture serves session artifacts.");
   }
-  async create(input: {
-    tenantId?: string; artifactType: ArtifactRecord["artifactType"]; sessionId: string; userId: string; sourceArtifactId?: string | null; artifactName: string; mimeType: string; storageBackend: ArtifactRecord["storageBackend"]; storageKey: string; fileSizeBytes: number; checksumSha256: string; status: ArtifactRecord["status"]; createdByType: ArtifactRecord["createdByType"]; createdByRef?: string | null; detail?: ArtifactDetail;
-  }): Promise<ArtifactRecord> {
+  async create(input: Omit<Parameters<ArtifactStore["create"]>[0], "tenantId"> & { tenantId?: string }): Promise<ArtifactRecord> {
     const now = new Date().toISOString();
     const artifact: ArtifactRecord = {
       id: this.nextId++, artifactId: uuidv7(), sessionId: input.sessionId, userId: input.userId,
       artifactType: input.artifactType, sourceArtifactId: input.sourceArtifactId ?? null,
       artifactName: input.artifactName, mimeType: input.mimeType, storageBackend: input.storageBackend,
+      tags: input.tags ?? [], description: input.description ?? "",
       storageKey: input.storageKey, fileSizeBytes: input.fileSizeBytes, checksumSha256: input.checksumSha256,
       status: input.status, createdByType: input.createdByType, createdByRef: input.createdByRef ?? null,
       detail: input.detail ?? {}, createdAt: now, updatedAt: now

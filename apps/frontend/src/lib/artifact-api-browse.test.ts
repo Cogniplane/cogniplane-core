@@ -18,13 +18,14 @@ it("sends no query string when nothing is filtered", async () => {
 
 it("repeats a multi-value filter once per value and keeps a zero limit", async () => {
   await browseArtifacts({
-    q: "q3 report", sort: "name_asc", limit: 0, cursor: "c+/=",
+    q: "q3 report", tag: "r&d", sort: "name_asc", limit: 0, cursor: "c+/=",
     type: ["document", "spreadsheet"], status: ["ready"], mimeClass: []
   });
 
   const url = requested();
   expect(url.pathname).toBe("/artifacts");
   expect(url.searchParams.get("q")).toBe("q3 report");
+  expect(url.searchParams.get("tag")).toBe("r&d");
   expect(url.searchParams.get("sort")).toBe("name_asc");
   expect(url.searchParams.get("limit")).toBe("0");
   expect(url.searchParams.get("cursor")).toBe("c+/=");

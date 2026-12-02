@@ -388,6 +388,15 @@ test("ArtifactStore.listForUser rejects a malformed cursor", async () => {
   ).rejects.toBeInstanceOf(ArtifactCursorError);
 });
 
+test("ArtifactStore.listForUser accepts a cursor from before the tag filter", async () => {
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const fv = encode({ q: "forecast", type: null, status: null, mimeClass: null });
+  const cursor = encode({ k: "2026-01-01T00:00:00Z", id: 1, sort: "created_desc", fv });
+  const db = new CaptureDatabase();
+  await new ArtifactStore(db as unknown as Pool).listForUser("tenant-A", "user-1", { q: "forecast", cursor });
+  expect(db.requiredLastQuery.text).toContain("(created_at, id) <");
+});
+
 test("ArtifactStore.listForUser rejects a tampered cursor whose key shape does not match the sort (no SQL 500)", async () => {
   // Hand-craft cursors with a valid sort/fv but a key of the wrong type for the
   // sort's SQL cast. These must be rejected at decode (→ 400), never reach the

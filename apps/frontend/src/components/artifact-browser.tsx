@@ -1,11 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { toast } from "sonner";
 
 import type { Artifact } from "@cogniplane/shared-types";
-import { classifyMimeClass } from "@cogniplane/shared-types";
+import { ARTIFACT_MAX_TAG_LENGTH, classifyMimeClass } from "@cogniplane/shared-types";
 
 import {
   ARTIFACT_MIME_CLASS_LABELS,
@@ -98,6 +98,9 @@ function ArtifactBrowserRow(props: {
   const { artifact } = props;
   const pii = artifact.detail?.pii;
   const availabilityId = useId();
+  const descriptionId = useId();
+  const [descriptionExpanded, setDescriptionExpanded] = useState(false);
+  const longDescription = artifact.description && (artifact.description.length > 160 || artifact.description.includes("\n"));
   const availability = artifact.status !== "ready"
     ? artifact.status === "pending" || artifact.status === "processing"
       ? "Preview and download will be available when the file is ready."
@@ -120,6 +123,24 @@ function ArtifactBrowserRow(props: {
         <p className="font-medium leading-6 text-on-surface [overflow-wrap:anywhere]" title={artifact.artifactName}>
           {artifact.artifactName}
         </p>
+        {artifact.description && (
+          <div className="mt-1 text-on-surface-variant">
+            <p id={descriptionId} className={`whitespace-pre-line [overflow-wrap:anywhere] ${longDescription && !descriptionExpanded ? "line-clamp-2" : ""}`}>
+              {artifact.description}
+            </p>
+            {longDescription && (
+              <button type="button" className="text-xs underline" aria-expanded={descriptionExpanded} aria-controls={descriptionId}
+                onClick={() => setDescriptionExpanded(expanded => !expanded)}>
+                {descriptionExpanded ? "Show less" : "Show full description"}
+              </button>
+            )}
+          </div>
+        )}
+        {artifact.tags && artifact.tags.length > 0 && (
+          <ul aria-label="Tags" className="mt-1 flex flex-wrap gap-1">
+            {artifact.tags.map(tag => <li key={tag} className={`${PILL_GRAY} max-w-full [overflow-wrap:anywhere]`}>{tag}</li>)}
+          </ul>
+        )}
         <div className="mt-1 flex flex-wrap items-center gap-1.5">
           <span className={PILL_GRAY}>{getArtifactOrigin(artifact).label}</span>
           <span className="text-xs text-on-surface-faint">{ARTIFACT_MIME_CLASS_LABELS[classifyMimeClass(artifact.mimeType)]}</span>
@@ -175,25 +196,15 @@ export function ArtifactBrowser() {
     parseArtifactFilterState(new URLSearchParams(searchParams.toString()))
   );
 
-  // The search box fires on every keystroke. Debounce the query term so neither
-  // the URL nor the backend request updates per character; the non-text filters
-  // (type/status/kind/sort) commit immediately.
-  const [debouncedQ, setDebouncedQ] = useState(state.q);
-  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [textFilters, setTextFilters] = useState({ q: state.q, tag: state.tag });
   useEffect(() => {
-    if (debounceRef.current) clearTimeout(debounceRef.current);
-    debounceRef.current = setTimeout(() => setDebouncedQ(state.q), 300);
-    return () => {
-      if (debounceRef.current) clearTimeout(debounceRef.current);
-    };
-  }, [state.q]);
+    const timer = setTimeout(() => setTextFilters({ q: state.q, tag: state.tag }), 300);
+    return () => clearTimeout(timer);
+  }, [state.q, state.tag]);
 
-  // The settled state that drives both the URL and the query: the live filters
-  // with the debounced query substituted in. Keystrokes only move `state.q`;
-  // this updates 300ms later (or immediately for a non-text filter change).
   const settledState = useMemo<ArtifactBrowserFilterState>(
-    () => ({ ...state, q: debouncedQ }),
-    [state, debouncedQ]
+    () => ({ ...state, ...textFilters }),
+    [state, textFilters]
   );
 
   // Sync the settled filters to the URL so the view is bookmarkable.
@@ -216,11 +227,11 @@ export function ArtifactBrowser() {
   const hasFilters = artifactSearchHasAnyFilter(
     new URLSearchParams(artifactFilterStateToSearchString(state))
   );
-  const hasSettledFilters = Boolean(settledState.q.trim() || settledState.type.length || settledState.status.length || settledState.mimeClass.length);
+  const hasSettledFilters = Boolean(filters.q || filters.tag || filters.type || filters.status || filters.mimeClass);
 
   const clearFilters = useCallback(() => {
     setState(EMPTY_ARTIFACT_FILTER_STATE);
-    setDebouncedQ(""); // clear the query immediately, don't wait out the debounce
+    setTextFilters({ q: "", tag: "" });
   }, []);
 
   const previewTarget = artifacts.find(artifact => artifact.artifactId === actions.previewArtifactId);
@@ -230,11 +241,20 @@ export function ArtifactBrowser() {
       <div className="flex flex-wrap items-center gap-2">
         <Input
           type="search"
-          aria-label="Search artifacts by name"
-          placeholder="Search by name…"
+          aria-label="Search artifacts by name or description"
+          placeholder="Search by name or description"
+          maxLength={255}
           value={state.q}
           onChange={(event) => setState((s) => ({ ...s, q: event.target.value }))}
           className="w-full sm:w-64"
+        />
+        <Input
+          aria-label="Filter by exact tag"
+          placeholder="Filter by exact tag"
+          maxLength={ARTIFACT_MAX_TAG_LENGTH}
+          value={state.tag}
+          onChange={(event) => setState(s => ({ ...s, tag: event.target.value }))}
+          className="w-full sm:w-40"
         />
         <MultiSelectFilter
           label="Source"

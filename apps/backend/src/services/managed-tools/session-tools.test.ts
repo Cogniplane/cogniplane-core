@@ -33,6 +33,8 @@ function makeArtifact(o: Partial<ArtifactRecord> = {}): ArtifactRecord {
     userId: "u",
     artifactType: "upload",
     sourceArtifactId: null,
+    tags: [],
+    description: "",
     artifactName: "f.txt",
     mimeType: "text/plain",
     storageBackend: "local",

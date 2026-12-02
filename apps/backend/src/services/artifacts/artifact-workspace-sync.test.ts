@@ -14,6 +14,8 @@ function makeArtifact(o: Partial<ArtifactRecord> = {}): ArtifactRecord {
     userId: "u",
     artifactType: "upload",
     sourceArtifactId: null,
+    tags: [],
+    description: "",
     artifactName: "report.pdf",
     mimeType: "application/pdf",
     storageBackend: "local",

@@ -50,6 +50,8 @@ function createPdfArtifact(): ArtifactRecord {
     userId: "user-1",
     artifactType: "upload",
     sourceArtifactId: null,
+    tags: [],
+    description: "",
     artifactName: "report.pdf",
     mimeType: "application/pdf",
     storageBackend: "local",

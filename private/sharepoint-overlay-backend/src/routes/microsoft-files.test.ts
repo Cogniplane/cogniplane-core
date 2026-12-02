@@ -195,6 +195,8 @@ test("POST /sessions/:sessionId/import-microsoft-file imports a file into the se
     artifactType: "upload" as const,
     sourceArtifactId: null,
     artifactName: "Impot 2025.pdf",
+    tags: [],
+    description: "",
     mimeType: "application/pdf",
     storageBackend: "local" as const,
     storageKey: "user-1/session/file.pdf",

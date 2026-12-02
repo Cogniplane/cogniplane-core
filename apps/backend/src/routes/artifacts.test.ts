@@ -408,11 +408,12 @@ test("GET /artifacts forwards parsed filters/sort/limit to the store", async () 
 
   const res = await app.inject({
     method: "GET",
-    url: "/artifacts?q=report&type=upload&type=generated&status=ready&mimeClass=pdf&sort=name_asc&limit=10"
+    url: "/artifacts?q=report&tag=Q4&type=upload&type=generated&status=ready&mimeClass=pdf&sort=name_asc&limit=10"
   });
   expect(res.statusCode).toBe(200);
   expect(captured).toEqual({
     q: "report",
+    tag: "q4",
     artifactType: ["upload", "generated"],
     status: ["ready"],
     mimeClass: ["pdf"],

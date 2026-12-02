@@ -84,6 +84,8 @@ function makeArtifactStore(): Pick<ArtifactStore, "create" | "createGenerated" |
         userId: input.userId,
         artifactType: input.artifactType,
         sourceArtifactId: input.sourceArtifactId ?? null,
+        tags: input.tags ?? [],
+        description: input.description ?? "",
         artifactName: input.artifactName,
         mimeType: input.mimeType,
         storageBackend: input.storageBackend,
