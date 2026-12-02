@@ -26,6 +26,7 @@ import { createFakeWorkOS } from "../test-helpers/fake-workos.js";
 import { InMemoryAuditEventStore } from "../test-helpers/in-memory-audit-events.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
 import { registerAdminRoutes, type AdminRouteFeatures } from "./admin.js";
+import { PrivilegedAuthStateLookup } from "../services/tenant-member-store.js";
 import { registerAuthRoutes } from "./auth.js";
 import { registerOrganizationSkillSubmissionRoutes, type SubmissionStores } from "./organization-skill-submissions.js";
 import { registerProjectSkillRoutes, type ProjectSkillStores } from "./project-skills.js";
@@ -462,6 +463,7 @@ function adminStores(calls: string[], writes: Array<{ method: string; args: unkn
     }
   }) as Flat;
   return {
+    history: recordingStore(calls, "history"),
     skills: flat, users: flat, runtime: flat, pii: flat, models: flat, policy: flat, integrations: flat, mcpServers: flat,
     personAccess: recordingStore(calls, "personAccess"),
     modelSpending: recordingStore(calls, "modelSpending"),
@@ -574,7 +576,8 @@ async function buildApp(options: { authSource?: "local" | "workos" } = {}) {
     localAuth,
     config: CONFIG,
     auditEvents: new InMemoryAuditEventStore() as never,
-    workos: createFakeWorkOS().workos
+    authStates: new PrivilegedAuthStateLookup(pool.asPool()),
+    workosAuth: { client: createFakeWorkOS().workos, memberships: { revalidate: vi.fn() } }
   });
   await registerTenantRoutes(app, { afterSecurityChange: IGNORE_SECURITY_CHANGE,
     db: pool.asPool(),

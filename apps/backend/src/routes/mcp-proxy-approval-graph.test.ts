@@ -22,7 +22,7 @@ import {
 } from "../test-helpers/routes-test-support.js";
 import { testRuntimePolicy } from "../test-helpers/test-runtime-policy.js";
 import { createDeepAgentsSessionRuntime } from "../services/deep-agents/deep-agents-graph.js";
-import { generateRuntimeToken } from "../services/auth/runtime-token.js";
+import { generateRuntimeToken } from "../lib/runtime-token.js";
 import { MCP_INVOCATION_META_KEY } from "../services/mcp/invocation-metadata.js";
 import { POLICY_APPROVAL_REQUEST_METHOD, type PolicyApprovalProof } from "../services/policy/policy-approval-proof.js";
 import { PolicyService } from "../services/policy/policy-service.js";

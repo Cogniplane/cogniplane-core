@@ -10,16 +10,14 @@
 // counts rather than raise. The predicate makes that failure return nothing
 // instead of leaking.
 
-import { type Pool, withAdminAggregateScope } from "../../lib/db.js";
-
 import type {
-  ConfidenceRow,
-  EntityCount,
-  RecentActionToken,
-  ResolvedRange,
-  SubjectRow,
-  TimeSeriesPoint
-} from "../../routes/admin/admin-pii-schemas.js";
+  PiiActivityMetrics,
+  PiiActivityTimeSeriesPoint,
+  PiiBucketGranularity,
+  PiiRecentActionToken
+} from "@cogniplane/shared-types";
+
+import { type Pool, withAdminAggregateScope } from "../../lib/db.js";
 import { isoTimestamp, isoTimestampOrNull } from "../../lib/db-mappers.js";
 
 export type KpiRow = {
@@ -115,7 +113,7 @@ export class PiiAnalyticsStore {
     });
   }
 
-  async getTimeSeries(tenantId: string, range: ResolvedRange): Promise<TimeSeriesPoint[]> {
+  async getTimeSeries(tenantId: string, range: { from: Date; to: Date; bucket: PiiBucketGranularity }): Promise<PiiActivityTimeSeriesPoint[]> {
     return withAdminAggregateScope(this.db, tenantId, async (client) => {
       // generate_series gives us zero-filled buckets so the frontend chart
       // doesn't need to gap-fill. action_taken is NULL for status='failed'
@@ -165,7 +163,7 @@ export class PiiAnalyticsStore {
     });
   }
 
-  async getByEntityType(tenantId: string, from: Date, to: Date): Promise<EntityCount[]> {
+  async getByEntityType(tenantId: string, from: Date, to: Date): Promise<PiiActivityMetrics["byEntityType"]> {
     return withAdminAggregateScope(this.db, tenantId, async (client) => {
       const result = await client.query(
         `
@@ -188,7 +186,7 @@ export class PiiAnalyticsStore {
     });
   }
 
-  async getByConfidence(tenantId: string, from: Date, to: Date): Promise<ConfidenceRow[]> {
+  async getByConfidence(tenantId: string, from: Date, to: Date): Promise<PiiActivityMetrics["byConfidence"]> {
     return withAdminAggregateScope(this.db, tenantId, async (client) => {
       const result = await client.query(
         `
@@ -226,7 +224,7 @@ export class PiiAnalyticsStore {
     });
   }
 
-  async getBySubjectType(tenantId: string, from: Date, to: Date): Promise<SubjectRow[]> {
+  async getBySubjectType(tenantId: string, from: Date, to: Date): Promise<PiiActivityMetrics["bySubjectType"]> {
     return withAdminAggregateScope(this.db, tenantId, async (client) => {
       const result = await client.query(
         `
@@ -344,7 +342,7 @@ export class PiiAnalyticsStore {
     tenantId: string,
     from: Date,
     to: Date,
-    actions: RecentActionToken[],
+    actions: PiiRecentActionToken[],
     limit: number
   ): Promise<RecentActivityRow[]> {
     return withAdminAggregateScope(this.db, tenantId, async (client) => {

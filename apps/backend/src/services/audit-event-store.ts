@@ -1,7 +1,7 @@
 import { type Pool, withTenantScope } from "../lib/db.js";
 import type { PoolClient } from "pg";
 import type { AuditEventType } from "./audit-event-types.js";
-import { redactSecrets } from "./redact-secrets.js";
+import { redactSecrets } from "../lib/redact-secrets.js";
 
 export type AuditEventInput = {
   tenantId: string;

@@ -5,13 +5,8 @@ import type { FastifyReply } from "fastify";
 
 import { AdminConfigError } from "../../services/admin-config-error.js";
 
-import {
-  adminIdSchema,
-  configError,
-  createAdminAuditEvent,
-  respondAdminMutationError,
-  respondAdminNotFound
-} from "./admin-route-helpers.js";
+import { createAdminAuditEvent, respondAdminNotFound } from "../../lib/admin-guard.js";
+import { adminIdSchema, configError, respondAdminMutationError } from "./admin-route-helpers.js";
 
 function fakeReply() {
   const reply: { _status?: number; _payload?: unknown; code: (n: number) => unknown; send: (b: unknown) => unknown } = {

@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { ModelSpendingStore } from "../../services/model-spending-store.js";
 import { apiError } from "../../lib/http-errors.js";
-import { withAdmin } from "./admin-route-helpers.js";
+import { withAdmin } from "../../lib/admin-guard.js";
 
 const usd = z.number().finite().min(0).max(1_000_000);
 const policySchema = z.object({

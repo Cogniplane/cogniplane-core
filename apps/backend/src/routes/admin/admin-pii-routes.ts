@@ -5,7 +5,7 @@ import type { PiiAnalyticsStore } from "../../services/pii/pii-analytics-store.j
 import type { PiiCircuitBreaker } from "../../services/pii/pii-circuit-breaker.js";
 import type { PiiProtectionService } from "../../services/pii/pii-protection-service.js";
 import type { PlatformEventStore } from "../../services/platform-event-store.js";
-import { withAdmin } from "./admin-route-helpers.js";
+import { withAdmin } from "../../lib/admin-guard.js";
 
 import {
   metricsQuerySchema,

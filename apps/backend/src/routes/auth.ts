@@ -8,7 +8,6 @@ import { type AppConfig, arePasskeysEnabled, isLoginTypeEnabled, isPasswordRecov
 import { requireBrowserAuthOrigin } from "../lib/browser-auth-origin.js";
 import type { Pool } from "../lib/db.js";
 import { apiError } from "../lib/http-errors.js";
-import { getWorkOS } from "../lib/workos-client.js";
 import type { AuditEventStore } from "../services/audit-event-store.js";
 import type { RefreshTokenRotationService } from "../services/auth/refresh-token-rotation-service.js";
 import {
@@ -23,7 +22,8 @@ import { MemberRemovedError } from "../services/tenant-member-removal.js";
 import { clientIpKey, enforceRateLimit } from "../services/rate-limit-reply.js";
 import type { LocalAuth } from "../services/auth/local-auth.js";
 import type { RequestLimitsInterface } from "../services/request-limits.js";
-import type { AfterSecurityChange } from "../services/auth/security-change.js";
+import type { PrivilegedAuthStateLookup } from "../services/tenant-member-store.js";
+import type { WorkOsMembershipRevalidation } from "../services/auth/workos-membership-revalidation.js";
 import { type LocalAuthRoutes, registerLocalAuthRoutes } from "./auth-local.js";
 import {
   createRefreshTokenRotationService,
@@ -73,13 +73,15 @@ type AuthRouteDeps = {
   appDb?: Pool;
   /** Required when local login is enabled. */
   localAuth?: LocalAuth;
-  afterSecurityChange?: AfterSecurityChange;
+  authStates: Pick<PrivilegedAuthStateLookup, "getAuthState">;
   config: AppConfig;
   auditEvents: AuditEventStore;
   limits?: RequestLimitsInterface;
-  /** Optional WorkOS instance — overrides the module-level singleton. Tests pass a stub. */
   integrationDescriptors?: IntegrationRegistry;
-  workos?: WorkOS;
+  workosAuth?: {
+    client: WorkOS;
+    memberships: Pick<WorkOsMembershipRevalidation, "revalidate">;
+  };
 };
 
 /** Work of the auth routes for the app lifecycle; see LocalAuthRoutes. */
@@ -110,10 +112,10 @@ export async function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDe
       return { passwordResets: null };
     case "jwt": {
       const refreshTokens = createRefreshTokenRotationService(app);
-      const workos = isLoginTypeEnabled(config, "workos") ? deps.workos ?? getWorkOS(config) : undefined;
-      await registerSessionRoutes(app, { ...deps, integrationDescriptors, refreshTokens, workos });
+      await registerSessionRoutes(app, { ...deps, refreshTokens, workosMemberships: deps.workosAuth?.memberships });
       if (isLoginTypeEnabled(config, "workos")) {
-        registerWorkosAuthRoutes(app, { ...deps, refreshTokens, workos: workos! });
+        if (!deps.workosAuth) throw new Error("WorkOS login is enabled but its services are not wired.");
+        registerWorkosAuthRoutes(app, { ...deps, refreshTokens, workos: deps.workosAuth.client });
       }
       if (isLoginTypeEnabled(config, "local")) {
         if (!deps.localAuth || !deps.appDb) throw new Error("Local login is enabled but its services are not wired.");

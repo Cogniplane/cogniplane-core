@@ -2,11 +2,11 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { AdminHistoryDetailResponseSchema, AdminHistoryIdSchema, AdminHistoryListQuerySchema, AdminHistoryListResponseSchema } from "@cogniplane/shared-types";
 import { serialize } from "../../lib/serialize-response.js";
-import { AdminHistoryStore, HistoryInputError } from "../../services/admin-history-store.js";
-import { withAdmin } from "./admin-route-helpers.js";
+import { type AdminHistoryStore, HistoryInputError } from "../../services/admin-history-store.js";
+import { withAdmin } from "../../lib/admin-guard.js";
 
 const DetailQuery = z.object({ compareTo: AdminHistoryIdSchema.optional() }).strict();
-export async function registerAdminHistoryRoutes(app: FastifyInstance, store: Pick<AdminHistoryStore, "list" | "detail"> = new AdminHistoryStore(app.db)) {
+export async function registerAdminHistoryRoutes(app: FastifyInstance, store: Pick<AdminHistoryStore, "list" | "detail">) {
   app.get("/admin/history", withAdmin(app, async (request, reply) => {
     const query = AdminHistoryListQuerySchema.safeParse(request.query);
     if (!query.success) return reply.code(400).send({ error: "invalid_history_query", message: "Check the history filter and page size." });

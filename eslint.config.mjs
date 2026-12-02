@@ -76,6 +76,36 @@ export default tseslint.config(
       ]
     }
   },
+  {
+    files: ["apps/backend/src/lib/**/*.ts", "apps/backend/src/domain/**/*.ts"],
+    ignores: ["**/*.test.ts"],
+    rules: {
+      "@typescript-eslint/no-restricted-imports": ["error", {
+        patterns: [{
+          group: ["**/services/**", "**/routes/**"],
+          allowTypeImports: true,
+          message: "Library and domain modules can import only types from services and routes."
+        }]
+      }],
+      "no-restricted-syntax": ["error", {
+        selector: String.raw`ImportExpression[source.value=/\u002f(services|routes)\u002f/]`,
+        message: "Library and domain modules cannot load services or routes."
+      }]
+    }
+  },
+  {
+    files: ["apps/backend/src/services/**/*.ts"],
+    ignores: ["**/*.test.ts"],
+    rules: {
+      "@typescript-eslint/no-restricted-imports": ["error", {
+        patterns: [{ group: ["**/routes/**"], message: "Services cannot import route modules." }]
+      }],
+      "no-restricted-syntax": ["error", {
+        selector: String.raw`:matches(ImportExpression, TSImportType)[source.value=/\u002froutes\u002f/]`,
+        message: "Services cannot load route modules or import their types."
+      }]
+    }
+  },
   // React-hooks and Next.js rules apply only to the frontend tree. They sit
   // here, not in apps/frontend/, because one workspace-wide lint config runs
   // everything. Scoping by `files` keeps backend lint untouched.

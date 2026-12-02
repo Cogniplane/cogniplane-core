@@ -13,7 +13,7 @@ import {
   type AdminSessionAlertKind
 } from "../../services/admin-session-alerts.js";
 import { adminSessionsListQuerySchema } from "./admin-route-schemas.js";
-import { withAdmin } from "./admin-route-helpers.js";
+import { withAdmin } from "../../lib/admin-guard.js";
 
 export type { AdminSessionAlert, AdminSessionAlertKind };
 

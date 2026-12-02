@@ -5,7 +5,7 @@
 //   stored URLs. Keep it stable: a wider check would refuse URLs that tenants
 //   already saved.
 // - isSensitiveQueryParameterName: log sanitization (sanitize-url.ts) and
-//   persistence redaction (services/redact-secrets.ts). It covers every name
+//   persistence redaction (lib/redact-secrets.ts). It covers every name
 //   that validation refuses, plus older whole names, and it decodes the name
 //   first.
 //

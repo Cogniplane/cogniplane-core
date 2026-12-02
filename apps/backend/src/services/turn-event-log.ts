@@ -1,5 +1,5 @@
 import { EventType, type BaseEvent } from "@ag-ui/client";
-import { redactSecrets, secretSafeTextCutoff } from "./redact-secrets.js";
+import { redactSecrets, secretSafeTextCutoff } from "../lib/redact-secrets.js";
 
 const MAX_EVENTS = 1_000;
 const MAX_BYTES = 1_000_000;

@@ -1,7 +1,7 @@
 import { test, expect } from "vitest";
 import { MODEL_PROVIDER_META, MODEL_PROVIDERS, type ModelProvider } from "@cogniplane/shared-types";
 
-import { isSensitiveQueryParameterName } from "../lib/sensitive-query-params.js";
+import { isSensitiveQueryParameterName } from "./sensitive-query-params.js";
 import { randomText, runIsolated, seededRandom } from "../test-helpers/isolated-timing.js";
 import { PROVIDER_KEY_PATTERNS, redactAppData, redactSecrets } from "./redact-secrets.js";
 
@@ -576,7 +576,7 @@ test("redactSecrets follows a deep chain of nested query parameters", () => {
 test("redactSecrets stays linear on large adversarial input", { timeout: 60_000 }, () => {
   type Timed = { ms: number; result: unknown };
   const runs = runIsolated<Record<string, Timed>>(`
-    const { redactSecrets } = await importSource("src/services/redact-secrets.ts");
+    const { redactSecrets } = await importSource("src/lib/redact-secrets.ts");
     redactSecrets("warm up Bearer abc");
     print({
       // 4,000,000 characters: one run of 1,000,000 possible JWT starts.

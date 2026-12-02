@@ -1,7 +1,7 @@
 import type {
   ActiveRuntimeSkillReference,
   AdminSkillRevisionRecord
-} from "../services/admin-config-records.js";
+} from "./skill-revision.js";
 
 export type SkillCleanupDecision = {
   retain: boolean;

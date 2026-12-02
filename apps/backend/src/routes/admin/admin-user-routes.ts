@@ -8,13 +8,8 @@ import {
 } from "@cogniplane/shared-types";
 
 import { serialize } from "../../lib/serialize-response.js";
-import {
-  adminIdSchema,
-  adminAuditEvent,
-  respondAdminMutationError,
-  respondAdminNotFound,
-  withAdmin
-} from "./admin-route-helpers.js";
+import { adminAuditEvent, respondAdminNotFound, withAdmin } from "../../lib/admin-guard.js";
+import { adminIdSchema, respondAdminMutationError } from "./admin-route-helpers.js";
 import type { AuditEventStore } from "../../services/audit-event-store.js";
 import type { TenantMemberStore } from "../../services/tenant-member-store.js";
 import type { AppDependencies } from "../../app-dependencies.js";

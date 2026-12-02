@@ -1,4 +1,4 @@
-import { redactSecrets } from "../redact-secrets.js";
+import { redactSecrets } from "../../lib/redact-secrets.js";
 import type { ApprovalRequest } from "./approval-coordinator.js";
 
 function redactDisplay(value: string): string {

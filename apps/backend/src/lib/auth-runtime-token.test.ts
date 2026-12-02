@@ -10,7 +10,7 @@ import {
   runtimeTokenExpiry,
   verifyRuntimeToken,
   type RuntimeTokenMintClaims
-} from "../services/auth/runtime-token.js";
+} from "./runtime-token.js";
 import { tryAuthenticateRuntimeToken } from "./auth-runtime-token.js";
 import { runtimeTokenSecret } from "./derived-secrets.js";
 

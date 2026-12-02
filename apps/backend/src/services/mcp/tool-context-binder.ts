@@ -1,6 +1,6 @@
 import { rpcFailure as failure, type McpRpcResponse as RpcResponse } from "../../lib/mcp-upstream-client.js";
 import { ToolContextUnavailableError } from "../auth/tool-execution-context-store.js";
-import type { RuntimeTokenClaims } from "../auth/runtime-token.js";
+import type { RuntimeTokenClaims } from "../../lib/runtime-token.js";
 import type {
   ToolExecutionContext,
   ToolExecutionContextStore

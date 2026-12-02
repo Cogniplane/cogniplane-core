@@ -16,8 +16,7 @@ import {
   IntegrationRegistry,
   __resetIntegrationRegistryForTesting,
   getIntegrationDescriptor,
-  listIntegrationDescriptors,
-  listIntegrationOAuthCallbackPaths
+  listIntegrationDescriptors
 } from "./integration-registry.js";
 import { JIRA_INTEGRATION_DESCRIPTOR } from "./pipedream/jira-connector.js";
 import { registerBuiltinIntegrations } from "./register-builtin-integrations.js";
@@ -85,7 +84,7 @@ test("the static catalog keeps its order, holds no app services, and allows a se
   // not registered by `registerBuiltinIntegrations`.
   expect(getIntegrationDescriptor("microsoft")).toBe(null);
 
-  const callbackPaths = listIntegrationOAuthCallbackPaths();
+  const callbackPaths = new IntegrationRegistry().oauthCallbackPaths();
   expect(callbackPaths).toContain("/auth/github/user/callback");
   expect(callbackPaths).toContain("/integrations/notion/callback");
   expect(callbackPaths).not.toContain("/auth/github/install/callback");

@@ -12,6 +12,8 @@ import { issueRefreshJti } from "../lib/refresh-token-store.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
 import { FakePool } from "../test-helpers/fake-pool.js";
 import { FakeRefreshTokenRedis } from "../test-helpers/fake-refresh-token-redis.js";
+import { PrivilegedAuthStateLookup } from "../services/tenant-member-store.js";
+import { buildWorkOsAuth } from "../services/auth/workos-membership-revalidation.js";
 import { createFakeWorkOS, type FakeWorkOSHandlers } from "../test-helpers/fake-workos.js";
 import { InMemoryAuditEventStore } from "../test-helpers/in-memory-audit-events.js";
 import { FakeLimitRedis } from "../test-helpers/fake-limit-redis.js";
@@ -215,11 +217,14 @@ async function buildHarness(opts: {
   await registerAuthRoutes(app, {
     db: pool.asPool(),
     appDb: pool.asPool(),
-    afterSecurityChange: async () => {},
+    authStates: new PrivilegedAuthStateLookup(pool.asPool()),
     config: TEST_CONFIG,
     auditEvents: auditEvents as never,
     limits: opts.limits,
-    workos,
+    workosAuth: buildWorkOsAuth({
+      workos, lookupDb: pool.asPool(), db: pool.asPool(), afterSecurityChange: async () => {},
+      integrationDescriptors: opts.integrationDescriptors ?? { list: () => [] }, logger: app.log
+    }),
     ...(opts.integrationDescriptors ? { integrationDescriptors: opts.integrationDescriptors } : {})
   });
 

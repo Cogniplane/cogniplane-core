@@ -21,13 +21,8 @@ import type { IntegrationStateStore } from "../../services/integrations/integrat
 import type { RuntimeAdapter } from "../../runtime-contracts.js";
 import type { DataRouteControl } from "../../services/data-route-control.js";
 import { classifyIntegrationSave } from "./data-route-fields.js";
-import {
-  adminAuditEvent,
-  createAdminAuditEvent,
-  respondAdminMutationError,
-  respondAdminNotFound,
-  withAdmin,
-} from "./admin-route-helpers.js";
+import { adminAuditEvent, createAdminAuditEvent, respondAdminNotFound, withAdmin } from "../../lib/admin-guard.js";
+import { respondAdminMutationError } from "./admin-route-helpers.js";
 import type { AppDependencies } from "../../app-dependencies.js";
 
 export type AdminIntegrationsRouteStores = {

@@ -1,5 +1,5 @@
 import { type Pool, withTenantScope } from "../lib/db.js";
-import { redactSecrets } from "./redact-secrets.js";
+import { redactSecrets } from "../lib/redact-secrets.js";
 
 export type ResourceType = "skill" | "mcp_server" | "integration";
 export type ActivationEventType = "materialized" | "invoked" | "failed";

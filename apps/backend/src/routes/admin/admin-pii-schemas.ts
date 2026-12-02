@@ -1,6 +1,7 @@
 // Shared schemas, range resolution, and types used by the admin PII routes
 // and their SQL query helpers.
 
+import { PiiRecentActionTokenSchema, type PiiRecentActionToken } from "@cogniplane/shared-types";
 import { z } from "zod";
 
 const RANGE_PRESETS = ["24h", "7d", "30d", "custom"] as const;
@@ -55,9 +56,6 @@ export const topQuerySchema = z
   })
   .superRefine(refineCustomRange);
 
-const RECENT_ACTION_TOKENS = ["allow", "report", "block", "transform", "failed"] as const;
-export type RecentActionToken = (typeof RECENT_ACTION_TOKENS)[number];
-
 export const recentQuerySchema = z
   .object({
     ...rangeShape,
@@ -65,13 +63,13 @@ export const recentQuerySchema = z
       .string()
       .optional()
       .transform((raw) => {
-        if (!raw) return ["block", "transform", "failed"] as RecentActionToken[];
+        if (!raw) return ["block", "transform", "failed"] as PiiRecentActionToken[];
         return raw
           .split(",")
           .map((s) => s.trim())
           .filter((s) => s.length > 0);
       })
-      .pipe(z.array(z.enum(RECENT_ACTION_TOKENS)).min(1)),
+      .pipe(z.array(PiiRecentActionTokenSchema).min(1)),
     limit: z.coerce.number().int().min(1).max(200).default(50)
   })
   .superRefine(refineCustomRange);
@@ -123,16 +121,3 @@ export type KpiDeltas = {
   transformed: Kpi;
   failed: Kpi;
 };
-
-export type TimeSeriesPoint = {
-  bucket: string;
-  allow: number;
-  report: number;
-  block: number;
-  transform: number;
-  failed: number;
-};
-
-export type EntityCount = { entityType: string; count: number };
-export type ConfidenceRow = { entityType: string; high: number; medium: number; low: number };
-export type SubjectRow = { subjectType: string; count: number };

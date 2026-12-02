@@ -32,7 +32,7 @@ import {
 } from "./agui-turn-accumulator.js";
 import { interruptedFinishReason, isAGUIInterruptedFinish } from "./deep-agents/agui-events.js";
 import type { MessageStore } from "./message-store.js";
-import { redactSecrets } from "./redact-secrets.js";
+import { redactSecrets } from "../lib/redact-secrets.js";
 
 export const GENERIC_TURN_FAILURE = "The assistant run failed.";
 

@@ -1,7 +1,7 @@
 import { type Pool, withTenantScope } from "../../lib/db.js";
 import type { MessageRecord, ToolResultRecord } from "../message-store.js";
 import type { PiiProtectionService } from "../pii/pii-protection-service.js";
-import { redactSecrets } from "../redact-secrets.js";
+import { redactSecrets } from "../../lib/redact-secrets.js";
 import { isoTimestamp } from "../../lib/db-mappers.js";
 import { displayedToolStatus } from "@cogniplane/shared-types";
 

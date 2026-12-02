@@ -3,7 +3,8 @@ import { z } from "zod";
 
 import { withAdminAggregateScope } from "../../lib/db.js";
 import { apiError } from "../../lib/http-errors.js";
-import { adminIdSchema, withAdmin } from "./admin-route-helpers.js";
+import { withAdmin } from "../../lib/admin-guard.js";
+import { adminIdSchema } from "./admin-route-helpers.js";
 
 const querySchema = z.object({
   days: z

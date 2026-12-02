@@ -5,7 +5,6 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 import type { AppConfig } from "../config.js";
 import { tryAuthenticateRuntimeToken } from "./auth-runtime-token.js";
 import { isPublicAuthPath, isPublicDownloadRequest } from "./auth-public-paths.js";
-import { listIntegrationOAuthCallbackPaths } from "../services/integrations/integration-registry.js";
 import { sanitizeUrl } from "./sanitize-url.js";
 
 // Constant-time compare of a caller-supplied key against the configured one.
@@ -18,7 +17,7 @@ function matchesDevAuthKey(expected: string, provided: string | undefined): bool
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-export function localDevAuth(config: AppConfig, oauthCallbackPaths: readonly string[] = listIntegrationOAuthCallbackPaths()) {
+export function localDevAuth(config: AppConfig, oauthCallbackPaths: readonly string[]) {
   const isProduction = process.env.NODE_ENV === "production";
   const publicAuthPaths = new Set(oauthCallbackPaths);
   // Set only when the operator disabled the loopback bind guard. Boot refuses

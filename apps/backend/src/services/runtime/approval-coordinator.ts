@@ -9,7 +9,7 @@ import {
   POLICY_APPROVAL_REQUEST_METHOD,
   type PolicyApprovalProof
 } from "../policy/policy-approval-proof.js";
-import { redactSecrets } from "../redact-secrets.js";
+import { redactSecrets } from "../../lib/redact-secrets.js";
 import { cancelPendingApprovals, expireApprovalById, type ApprovalCleanupReason } from "./approval-cleanup.js";
 import { approvalPresentation } from "./approval-presentation.js";
 

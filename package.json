@@ -8,7 +8,7 @@
   "scripts": {
     "build": "pnpm -r build",
     "dev": "node scripts/check-dev-ports.mjs && pnpm --parallel --filter @cogniplane/backend --filter @cogniplane/frontend dev",
-    "lint": "eslint .",
+    "lint": "eslint . && pnpm --filter @cogniplane/backend lint:cycles",
     "test": "pnpm test:all",
     "test:all": "node scripts/run-vitest.mjs run",
     "test:watch": "node scripts/run-vitest.mjs",

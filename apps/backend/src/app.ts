@@ -10,8 +10,10 @@ import { SessionExecutionStore } from "./services/session-execution-store.js";
 import { RuntimeSessionStore } from "./services/runtime/runtime-session-store.js";
 import { type AppConfig, isLoginTypeEnabled, isMailEnabled, loadConfig } from "./config.js";
 import { localDevAuth } from "./lib/auth.js";
+import { getWorkOS } from "./lib/workos-client.js";
 import { jwtAuth } from "./lib/auth-jwt.js";
 import { buildLocalAuth } from "./services/auth/local-auth.js";
+import { buildWorkOsAuth } from "./services/auth/workos-membership-revalidation.js";
 import { stopActiveWork } from "./services/auth/security-change.js";
 import { buildMailWorker } from "./services/mail/build-mail.js";
 import { MailOutbox } from "./services/mail/mail-outbox.js";
@@ -307,17 +309,16 @@ export async function buildApp() {
     logger: app.log
   });
 
+  // Both request authentication and refresh read membership before tenant context exists.
+  // The privileged lookup checks the tenant and user in a single statement.
+  const authStates = new PrivilegedAuthStateLookup(privilegedDb);
+
   // Exhaustive on purpose: only dev-headers may trust identity headers, so a
   // new mode must not fall into that branch by default.
   // onRequest, not preHandler: authentication only reads headers/url, so
   // gating here rejects unauthenticated callers before body parsing/validation.
   switch (config.AUTH_MODE) {
     case "jwt": {
-      // The membership lookup runs before the tenant context exists, so it
-      // reads through `privilegedDb` (BYPASSRLS, checked at startup above).
-      // Its SQL keeps the tenant and user predicates. One statement per
-      // request, outside a transaction: see PrivilegedAuthStateLookup.
-      const authStates = new PrivilegedAuthStateLookup(privilegedDb);
       app.addHook("onRequest", jwtAuth(config, authStates, deps.integrationDescriptors.oauthCallbackPaths()));
       break;
     }
@@ -376,7 +377,17 @@ export async function buildApp() {
     db: config.AUTH_MODE === "jwt" ? privilegedDb : app.db,
     appDb: app.db,
     localAuth,
-    afterSecurityChange,
+    authStates,
+    workosAuth: config.AUTH_MODE === "jwt" && isLoginTypeEnabled(config, "workos")
+      ? buildWorkOsAuth({
+          workos: getWorkOS(config),
+          lookupDb: privilegedDb,
+          db: app.db,
+          afterSecurityChange,
+          integrationDescriptors: deps.integrationDescriptors,
+          logger: app.log
+        })
+      : undefined,
     config,
     auditEvents: deps.auditEvents,
     limits: deps.limits,

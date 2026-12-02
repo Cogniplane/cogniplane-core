@@ -16,10 +16,7 @@ import type { AuditEventStore } from "../../services/audit-event-store.js";
 import type { DeepAgentsRuntimeAdapter } from "../../services/deep-agents/deep-agents-runtime-adapter.js";
 import type { RuntimeSessionStore } from "../../services/runtime/runtime-session-store.js";
 import { rolloutBodySchema } from "./admin-route-schemas.js";
-import {
-  createAdminAuditEvent,
-  withAdmin
-} from "./admin-route-helpers.js";
+import { createAdminAuditEvent, withAdmin } from "../../lib/admin-guard.js";
 import type { AppDependencies } from "../../app-dependencies.js";
 
 export type AdminRuntimeRouteStores = {

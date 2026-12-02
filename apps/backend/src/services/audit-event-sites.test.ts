@@ -69,7 +69,7 @@ const STANDALONE_SITES: Record<string, Record<string, StandaloneSite>> = {
   "apps/backend/src/routes/admin/admin-integrations-routes.ts": {
     invalidateAndAudit: { writes: 1, reason: "outside PostgreSQL: records a runtime teardown after the committed integration change" }
   },
-  "apps/backend/src/routes/admin/admin-route-helpers.ts": {
+  "apps/backend/src/lib/admin-guard.ts": {
     createAdminAuditEvent: { writes: 1, reason: "the standalone helper itself; its callers are listed" }
   },
   "apps/backend/src/routes/admin/admin-runtime-routes.ts": {

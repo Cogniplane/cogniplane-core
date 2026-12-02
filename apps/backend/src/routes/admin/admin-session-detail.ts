@@ -7,7 +7,7 @@ import { notFoundError } from "../../lib/http-errors.js";
 import { parseRequestInput } from "../../lib/route-validation.js";
 import { sessionIdParams } from "../../lib/route-schemas.js";
 import { serialize } from "../../lib/serialize-response.js";
-import { withAdmin } from "./admin-route-helpers.js";
+import { withAdmin } from "../../lib/admin-guard.js";
 import { isoTimestamp } from "../../lib/db-mappers.js";
 
 export type AdminSessionDetailOverview = {

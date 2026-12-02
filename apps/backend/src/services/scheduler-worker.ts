@@ -17,7 +17,7 @@ import type { StorageGc } from "./storage/storage-gc.js";
 import type { ProjectFileStore } from "./project-file-store.js";
 import type { RuntimeAdapter, RuntimeReasoningEffort } from "../runtime-contracts.js";
 import type { SessionStore, SessionTrashCleanupOptions } from "./session-store.js";
-import { redactSecrets } from "./redact-secrets.js";
+import { redactSecrets } from "../lib/redact-secrets.js";
 import {
   GENERIC_TURN_FAILURE,
   TurnTranscript,

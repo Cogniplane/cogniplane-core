@@ -17,7 +17,7 @@ import {
 } from "../test-helpers/routes-test-support.js";
 import { testRuntimePolicy } from "../test-helpers/test-runtime-policy.js";
 import type { ApprovalRecord } from "../services/auth/approval-store.js";
-import { generateRuntimeToken } from "../services/auth/runtime-token.js";
+import { generateRuntimeToken } from "../lib/runtime-token.js";
 import {
   MemoryConflictError,
   memoryContentSha256,

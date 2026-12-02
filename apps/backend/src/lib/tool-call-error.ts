@@ -1,4 +1,4 @@
-import { redactSecrets } from "../services/redact-secrets.js";
+import { redactSecrets } from "./redact-secrets.js";
 
 /**
  * A tool-call failure whose message is written for the *model* and safe to

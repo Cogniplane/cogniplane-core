@@ -23,7 +23,7 @@ import { ActiveTurnsRegistry } from "./services/active-turns-registry.js";
 import { DeepAgentsRuntimeAdapter } from "./services/deep-agents/deep-agents-runtime-adapter.js";
 import type { DeepAgentsRuntimeFactory } from "./services/deep-agents/deep-agents-types.js";
 import { testRuntimePolicy } from "./test-helpers/test-runtime-policy.js";
-import { generateRuntimeToken, runtimeTokenExpiry } from "./services/auth/runtime-token.js";
+import { generateRuntimeToken, runtimeTokenExpiry } from "./lib/runtime-token.js";
 import { devDataRoutes } from "./test-helpers/data-routes.js";
 import { registerSessionRoutes } from "./routes/sessions.js";
 import { registerLocalAuthRoutes } from "./routes/auth-local.js";

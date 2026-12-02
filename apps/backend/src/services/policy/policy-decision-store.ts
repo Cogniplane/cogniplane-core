@@ -17,7 +17,7 @@ import {
 import { type Pool, withTenantScope } from "../../lib/db.js";
 import { uuidv7 } from "../../lib/uuid.js";
 import { AuditEventStore, type AuditEventInput } from "../audit-event-store.js";
-import { redactSecrets } from "../redact-secrets.js";
+import { redactSecrets } from "../../lib/redact-secrets.js";
 import { isoTimestamp, utcMicrosText } from "../../lib/db-mappers.js";
 
 export type PolicyDecisionInput = {

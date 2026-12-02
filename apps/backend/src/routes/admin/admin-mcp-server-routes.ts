@@ -8,13 +8,8 @@ import {
 } from "@cogniplane/shared-types";
 import { describeCspSourceError, parseCspSource } from "@cogniplane/shared-types/csp-sources";
 
-import {
-  adminIdSchema,
-  configError,
-  respondAdminMutationError,
-  respondAdminNotFound,
-  withAdmin
-} from "./admin-route-helpers.js";
+import { respondAdminNotFound, withAdmin } from "../../lib/admin-guard.js";
+import { adminIdSchema, configError, respondAdminMutationError } from "./admin-route-helpers.js";
 import {
   createMcpCreateBodySchema,
   createMcpUpdateBodySchema,

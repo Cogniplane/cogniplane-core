@@ -10,7 +10,7 @@
 import { MEMORY_NAME_PATTERN, showNonPrintingCharacters } from "@cogniplane/shared-types";
 
 import { MAX_MEMORY_CONTENT_LENGTH, memoryContentSha256, type MemoryStore } from "./memory-store.js";
-import { redactSecrets } from "./redact-secrets.js";
+import { redactSecrets } from "../lib/redact-secrets.js";
 
 // Shown by the approval card and the memory data message, and by the settings view.
 export { showNonPrintingCharacters };
