@@ -109,24 +109,15 @@ export class RuleBasedPiiDetector {
   }
 
   /**
-   * Detect column-level PII hints for a CSV. This is a small header and sample
-   * heuristic. CSV is rules-only, so tabular files do not fall back to the provider.
+   * Scan the full CSV for literal values and check its header for column hints.
+   * The service can also send a preview to its configured provider.
    */
   detectCsv(csvText: string, options: RuleBasedDetectOptions): RuleBasedDetectionResult {
+    const result = this.detect(csvText, options);
     const allowed = new Set<PiiEntityType>(options.entityTypes);
-    const findings: PiiFinding[] = [];
-    const handled = new Set<PiiEntityType>(RULES.map((r) => r.entityType).filter((t) => allowed.has(t)));
-
-    const lines = csvText.split(/\r?\n/);
-    if (lines.length === 0) return { findings, handledEntityTypes: handled };
-
-    const headerLine = lines[0] ?? "";
+    const headerLine = csvText.split(/\r?\n/, 1)[0] ?? "";
     const headers = splitCsvRow(headerLine);
     const headerHints = headers.map((h) => classifyHeader(h));
-
-    // Always run the default text rules over the full CSV body — they handle literal PII in cells.
-    const textResult = this.detect(csvText, options);
-    findings.push(...textResult.findings);
 
     // Surface header-level hints so the caller can flag entire columns even when values look benign.
     const columnOffsets = csvColumnHeaderOffsets(headerLine);
@@ -134,7 +125,7 @@ export class RuleBasedPiiDetector {
       if (!hint || !allowed.has(hint)) return;
       const columnOffset = columnOffsets[columnIndex] ?? -1;
       if (columnOffset < 0) return;
-      findings.push({
+      result.findings.push({
         entityType: hint,
         value: headers[columnIndex] ?? "",
         start: columnOffset,
@@ -143,7 +134,7 @@ export class RuleBasedPiiDetector {
       });
     });
 
-    return { findings, handledEntityTypes: handled };
+    return result;
   }
 }
 

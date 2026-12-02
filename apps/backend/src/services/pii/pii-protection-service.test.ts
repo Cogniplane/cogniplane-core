@@ -640,6 +640,31 @@ test("evaluateArtifact runs rule-based detection when no provider is configured"
   }
 });
 
+test("evaluateArtifact reports all matches in a large CSV without a provider", async () => {
+  const service = new PiiProtectionService({
+    policyReader: stubReader(buildSettings({ enabled: true, mode: "detect" })),
+    ruleDetector: new RuleBasedPiiDetector(),
+    timeoutMs: 5000
+  });
+  const csv = "email\n" + "a@b.co\n".repeat(150_000);
+  const decision = await service.evaluateArtifact({
+    tenantId: "t1",
+    artifact: {
+      artifactId: "art_csv",
+      contentType: "text/csv",
+      readContent: async () => csv,
+      entityTypes: []
+    },
+    subject: { kind: "upload" }
+  });
+
+  expect(decision.action).toBe("report");
+  if (decision.action === "report") {
+    expect(decision.providerType).toBeNull();
+    expect(decision.findings).toHaveLength(150_001);
+  }
+});
+
 test("evaluateArtifact uses CSV heuristics when content-type is text/csv", async () => {
   const service = new PiiProtectionService({
     policyReader: stubReader(buildSettings({ enabled: true, mode: "block" })),
