@@ -3,19 +3,23 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Artifact } from "@cogniplane/shared-types";
+import { ApiError } from "../lib/api-client";
 import { ArtifactBrowser } from "./artifact-browser";
 import {
   ArtifactPreviewTooLargeError, TEXT_PREVIEW_MAX_BYTES, TEXT_PREVIEW_TOO_LARGE_MESSAGE
 } from "../lib/artifact-preview";
 
 const api = vi.hoisted(() => ({
-  browse: vi.fn(), remove: vi.fn(), preview: vi.fn(), download: vi.fn(), replace: vi.fn(), error: vi.fn(), search: ""
+  relationships: vi.fn(), browse: vi.fn(), remove: vi.fn(), preview: vi.fn(), download: vi.fn(), replace: vi.fn(), error: vi.fn(), search: ""
 }));
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ replace: api.replace }), usePathname: () => "/artifacts",
   useSearchParams: () => new URLSearchParams(api.search)
 }));
-vi.mock("../lib/artifact-api", () => ({ browseArtifacts: api.browse, createArtifactDownload: api.download, deleteArtifact: api.remove }));
+vi.mock("../lib/artifact-api", () => ({
+  browseArtifacts: api.browse, getArtifactRelationships: api.relationships,
+  createArtifactDownload: api.download, deleteArtifact: api.remove
+}));
 vi.mock("../lib/artifact-preview-loader", () => ({ loadArtifactPreview: api.preview, artifactApiBase: () => "http://localhost:3001" }));
 vi.mock("sonner", () => ({ toast: { error: api.error } }));
 
@@ -292,4 +296,80 @@ it.each(["Stop", "leave"])("finishes one confirmed delete when the user chooses 
     expect(await screen.findByText("later.md — Skipped.")).toBeTruthy();
     expect(screen.getByText("notes.md — Deleted.")).toBeTruthy();
   }
+});
+
+it("follows related files outside the library filters and uses the selected file for preview and download", async () => {
+  api.search = "q=notes";
+  const root = { artifactId: artifact.artifactId, artifactName: artifact.artifactName };
+  const middle = { artifactId: "middle", artifactName: "summary.md" };
+  const leaf = { artifactId: "leaf", artifactName: "restricted.md" };
+  const metadata = { mimeType: "text/markdown", fileSizeBytes: 12, canReadContent: true };
+  api.relationships.mockImplementation(async (id: string) => {
+    if (id === root.artifactId) return { artifact: { ...root, ...metadata }, source: null, derived: [middle], nextCursor: null };
+    if (id === middle.artifactId) return { artifact: { ...middle, ...metadata }, source: root, derived: [leaf], nextCursor: null };
+    return { artifact: { ...leaf, ...metadata, canReadContent: false }, source: middle, derived: [], nextCursor: null };
+  });
+  api.preview.mockRejectedValueOnce(new Error("Transient failure")).mockResolvedValueOnce({ kind: "text", text: "Selected content" });
+  api.download.mockRejectedValue(new Error("Download unavailable"));
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "Related files for notes.md" }));
+  const dialog = await screen.findByRole("dialog", { name: "Related files" });
+  expect(await within(dialog).findByText("No source file available.")).toBeTruthy();
+  fireEvent.click(within(dialog).getByRole("button", { name: middle.artifactName }));
+  await within(dialog).findByRole("heading", { name: middle.artifactName });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Preview" }));
+  const preview = await screen.findByRole("dialog", { name: middle.artifactName });
+  fireEvent.click(await within(preview).findByRole("button", { name: "Retry preview" }));
+  await within(preview).findByText("Selected content");
+  expect(api.preview.mock.calls.map(([file]) => file.artifactId)).toEqual([middle.artifactId, middle.artifactId]);
+  fireEvent.click(within(preview).getByRole("button", { name: "Close" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: middle.artifactName })).toBeNull());
+  fireEvent.click(within(dialog).getByRole("button", { name: "Download" }));
+  await waitFor(() => expect(api.download).toHaveBeenCalledWith(middle.artifactId));
+  fireEvent.click(within(dialog).getByRole("button", { name: leaf.artifactName }));
+  await within(dialog).findByRole("heading", { name: leaf.artifactName });
+  for (const name of ["Preview", "Download"]) {
+    expect((within(dialog).getByRole("button", { name }) as HTMLButtonElement).disabled).toBe(true);
+  }
+  fireEvent.click(within(dialog).getByRole("button", { name: middle.artifactName }));
+  await within(dialog).findByRole("heading", { name: middle.artifactName });
+  expect(api.relationships.mock.calls.map(([id]) => id)).toEqual([root.artifactId, middle.artifactId, leaf.artifactId, middle.artifactId]);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+  expect((screen.getByRole("searchbox") as HTMLInputElement).value).toBe("notes");
+});
+
+it("retries a failed relationship page without showing links from the preceding page", async () => {
+  const data = { artifact: { ...artifact, canReadContent: true }, source: null };
+  const first = { ...data, derived: [{ artifactId: "one", artifactName: "first.md" }], nextCursor: "one" };
+  api.relationships.mockResolvedValueOnce(first).mockRejectedValueOnce(new Error("Access changed"))
+    .mockResolvedValueOnce({ ...data, derived: [{ artifactId: "two", artifactName: "second.md" }], nextCursor: null })
+    .mockResolvedValueOnce(first);
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "Related files for notes.md" }));
+  const dialog = await screen.findByRole("dialog", { name: "Related files" });
+  fireEvent.click(await within(dialog).findByRole("button", { name: "Next page" }));
+  expect(await within(dialog).findByRole("alert")).toBeTruthy();
+  expect(within(dialog).queryByText("first.md")).toBeNull();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Try again" }));
+  await within(dialog).findByRole("button", { name: "second.md" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "First page" }));
+  await within(dialog).findByText("first.md");
+  expect(api.relationships.mock.calls.map(([, cursor]) => cursor)).toEqual([null, "one", "one", null]);
+});
+
+it("returns to the previous file when a related file becomes unavailable", async () => {
+  const link = { artifactId: "removed", artifactName: "older.md" };
+  const from = { artifact: { ...artifact, canReadContent: true }, source: link, derived: [], nextCursor: null };
+  api.relationships.mockResolvedValueOnce(from)
+    .mockRejectedValueOnce(new ApiError({ status: 404, code: "artifact_not_found", method: "GET", path: "/artifacts/removed/relationships", message: "Unavailable" }))
+    .mockResolvedValueOnce({ ...from, source: null });
+  mount();
+  fireEvent.click(await screen.findByRole("button", { name: "Related files for notes.md" }));
+  const dialog = await screen.findByRole("dialog", { name: "Related files" });
+  fireEvent.click(await within(dialog).findByRole("button", { name: link.artifactName }));
+  expect((await within(dialog).findByRole("alert")).textContent).toBe("This file is no longer available.");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Back to previous file" }));
+  await within(dialog).findByText("No source file available.");
+  expect(within(dialog).getByRole("heading", { name: "notes.md" })).toBeTruthy();
+  expect(within(dialog).queryByText(link.artifactName)).toBeNull();
 });

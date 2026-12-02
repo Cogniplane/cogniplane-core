@@ -1,7 +1,7 @@
 import { canBrowseSessionContent } from "../services/session-access.js";
 import { Readable } from "node:stream";
 import { z } from "zod";
-import { ArtifactListQuerySchema } from "@cogniplane/shared-types";
+import { ArtifactListQuerySchema, ArtifactRelationshipsResponseSchema } from "@cogniplane/shared-types";
 import { attachmentContentDisposition, validateArtifactFilename } from "../services/artifacts/artifact-filename.js";
 import { toArtifactResponse } from "../services/artifacts/artifact-response.js";
 import { ArtifactCursorError, isArtifactPiiEligible } from "../services/artifacts/artifact-store.js";
@@ -22,6 +22,7 @@ import { ensureUser } from "../lib/db.js";
 import { apiError, notFoundError, requestError } from "../lib/http-errors.js";
 import { isFileTooLargeError } from "../lib/multipart-errors.js";
 import { parseRequestInput } from "../lib/route-validation.js";
+import { serialize } from "../lib/serialize-response.js";
 import { consumeResourceRead } from "../lib/resource-read-limit.js";
 import { artifactIdParams, sessionIdParams } from "../lib/route-schemas.js";
 import { ALLOWED_ARTIFACT_MIME_TYPES } from "../lib/allowed-mime-types.js";
@@ -30,6 +31,8 @@ import { PERMANENT_PII_ERROR_CODES } from "../services/pii/pii-scan-job-handler.
 const downloadParamsSchema = z.object({
   token: z.string().trim().min(1)
 });
+
+const relationshipsQuerySchema = z.object({ cursor: z.string().uuid().optional() });
 
 const uploadFieldsSchema = z.object({
   sessionId: z.string().uuid(),
@@ -87,6 +90,7 @@ export type ArtifactRouteStores = {
     ArtifactStore,
     | "deleteOwned"
     | "listForUser"
+    | "getRelationships"
     | "listBySession"
     | "createUpload"
     | "update"
@@ -138,6 +142,21 @@ export async function registerArtifactRoutes(
       }
       throw error;
     }
+  });
+
+  app.get("/artifacts/:artifactId/relationships", async (request, reply) => {
+    const params = parseRequestInput(reply, artifactIdParams, request.params);
+    if (!params.ok) return params.response;
+    const query = parseRequestInput(reply, relationshipsQuerySchema, request.query);
+    if (!query.ok) return query.response;
+
+    const { userId, tenantId } = request.auth;
+    reply.header("cache-control", "private, no-store");
+    const relationships = await stores.artifacts.getRelationships(
+      tenantId, params.value.artifactId, userId, query.value.cursor
+    );
+    if (!relationships) return reply.code(404).send(notFoundError("artifact_not_found"));
+    return serialize(ArtifactRelationshipsResponseSchema, relationships);
   });
 
   app.get("/sessions/:sessionId/artifacts", async (request, reply) => {

@@ -13,8 +13,7 @@ import { artifactApiBase, loadArtifactPreview } from "../lib/artifact-preview-lo
  * preview loader (image / PDF / other), one signed-URL/download flow, and one
  * request-race guard.
  *
- * `openPreview` accepts either the full `Artifact` (the browser already holds
- * the row) or an `artifactId` string (the chat message list only has the id).
+ * `openPreview` accepts preview metadata or an artifact id from a chat message.
  * When given an id, it resolves against the optional `artifacts` lookup the
  * caller passes in — a paginated browser, which may not have the artifact in
  * any array, passes the object directly instead.
@@ -66,7 +65,7 @@ export function useArtifactActions(input: {
     }
   }, [onError]);
 
-  const openPreview = useCallback(async (target: Artifact | string) => {
+  const openPreview = useCallback(async (target: Pick<Artifact, "artifactId" | "artifactName" | "mimeType" | "fileSizeBytes"> | string) => {
     const artifact =
       typeof target === "string"
         ? artifacts?.find((a) => a.artifactId === target)

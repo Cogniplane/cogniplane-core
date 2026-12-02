@@ -179,6 +179,7 @@ export function createSessionTools(deps: SessionToolDeps): ManagedToolDefinition
           scopedArtifactIds && scopedArtifactIds.length
             ? artifacts.filter((a) => scopedArtifactIds.includes(a.artifactId))
             : artifacts;
+        const visibleIds = new Set(visibleArtifacts.map(artifact => artifact.artifactId));
 
         return {
           artifacts: visibleArtifacts.map((a) => ({
@@ -187,7 +188,7 @@ export function createSessionTools(deps: SessionToolDeps): ManagedToolDefinition
             artifactName: a.artifactName,
             mimeType: a.mimeType,
             status: a.status,
-            sourceArtifactId: a.sourceArtifactId,
+            sourceArtifactId: a.sourceArtifactId && visibleIds.has(a.sourceArtifactId) ? a.sourceArtifactId : null,
             createdAt: a.createdAt
           }))
         };

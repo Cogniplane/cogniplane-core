@@ -191,6 +191,15 @@ Limits:
   same function to decide which files it selects automatically, and which
   files it lets the user select, preview or download. The backend is the
   boundary: it checks each request again.
+- In the artifact library, **Related files** shows the selected file's source
+  and up to 25 direct derivatives per page. Select a file to follow the next
+  link. Derived records appear here when a stored source link exists. The main
+  library lists uploads and generated files. Uploads and `write_artifact`
+  currently create files without a source link.
+  `GET /artifacts/:artifactId/relationships` checks the tenant and session
+  access for each file in the same query. A missing, deleted or inaccessible
+  source appears as an empty source. Self-links are omitted. Each preview or
+  download checks access to the selected file again.
 - The artifact routes answer with `toArtifactResponse`
   (`services/artifacts/artifact-response.ts`), which names each public field.
   A field added to the stored record reaches clients only when it is added

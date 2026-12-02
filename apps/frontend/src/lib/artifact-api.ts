@@ -2,6 +2,7 @@ import {
   ArtifactBrowseResponseSchema,
   ArtifactEnvelopeSchema,
   ArtifactPreviewTextResponseSchema,
+  ArtifactRelationshipsResponseSchema,
   ArtifactsListResponseSchema,
   DownloadHandleEnvelopeSchema
 } from "@cogniplane/shared-types";
@@ -49,6 +50,11 @@ export async function browseArtifacts(
 ): Promise<ArtifactBrowseResponse> {
   const qs = buildArtifactBrowseQuery(params);
   return await requestJson(`/artifacts${qs ? `?${qs}` : ""}`, ArtifactBrowseResponseSchema);
+}
+
+export function getArtifactRelationships(artifactId: string, cursor: string | null, signal?: AbortSignal) {
+  const query = cursor ? `?${new URLSearchParams({ cursor })}` : "";
+  return requestJson(`/artifacts/${encodeURIComponent(artifactId)}/relationships${query}`, ArtifactRelationshipsResponseSchema, { signal });
 }
 
 export async function uploadArtifact(input: {

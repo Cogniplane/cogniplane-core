@@ -33,6 +33,7 @@ import {
 import { ArtifactBatchActions, useArtifactBatch } from "./artifact-batch-actions";
 import { MAX_BATCH_FILES } from "../lib/artifact-batch";
 import { PiiChip } from "./artifact-pii-chip";
+import { ArtifactRelationshipsDialog } from "./artifact-relationships-dialog";
 import { ArtifactPreviewModal } from "./artifact-preview-modal";
 import { canPreviewArtifact, exceedsTextPreviewLimit } from "../lib/artifact-preview";
 import { useArtifactActions } from "../hooks/use-artifact-actions";
@@ -94,6 +95,7 @@ function ArtifactBrowserRow(props: {
   onSelect: (artifact: Artifact) => void;
   onPreview: (artifact: Artifact) => void;
   onDownload: (artifactId: string) => void;
+  onShowRelated: (artifactId: string) => void;
 }) {
   const { artifact } = props;
   const pii = artifact.detail?.pii;
@@ -158,6 +160,11 @@ function ArtifactBrowserRow(props: {
       </div>
 
       <div className="flex shrink-0 flex-wrap items-center gap-2 sm:pt-0.5">
+        <Button type="button" variant="ghost" size="sm" className="h-10 sm:h-8"
+          aria-label={`Related files for ${artifact.artifactName}`}
+          onClick={() => props.onShowRelated(artifact.artifactId)}>
+          Related files
+        </Button>
         <Button
           type="button"
           variant="ghost"
@@ -219,6 +226,7 @@ export function ArtifactBrowser() {
 
   const batch = useArtifactBatch();
   const selectedIds = new Set(batch.selected.map(file => file.artifactId));
+  const [relatedId, setRelatedId] = useState<string | null>(null);
   const onError = useCallback((message: string) => toast.error(message), []);
   const actions = useArtifactActions({ onError });
 
@@ -340,6 +348,7 @@ export function ArtifactBrowser() {
                 selectionDisabled={Boolean(batch.operation) || (selectedIds.size >= MAX_BATCH_FILES && !selectedIds.has(artifact.artifactId))}
                 onSelect={batch.toggle}
                 isDownloading={actions.downloadArtifactId === artifact.artifactId}
+                onShowRelated={setRelatedId}
                 onPreview={(a) => void actions.openPreview(a)}
                 onDownload={(id) => void actions.handleDownloadArtifact(id)}
               />
@@ -355,6 +364,8 @@ export function ArtifactBrowser() {
           </Button>
         </div>
       ) : null}
+
+      {relatedId ? <ArtifactRelationshipsDialog artifactId={relatedId} onClose={() => setRelatedId(null)} /> : null}
 
       {actions.previewArtifactId ? (
         <ArtifactPreviewModal
