@@ -138,6 +138,8 @@ export const queryKeys = {
   },
   artifacts: {
     all: ["artifacts"] as const,
+    relationships: (artifactId: string, cursor: string | null) =>
+      [...queryKeys.artifacts.all, "relationships", artifactId, cursor] as const,
     browse: <T extends object>(params?: T) =>
       [...queryKeys.artifacts.all, "browse", params ?? {}] as const
   }

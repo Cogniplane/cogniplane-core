@@ -667,6 +667,9 @@ class InMemoryArtifactStore {
   async deleteOwned(..._args: Parameters<ArtifactStore["deleteOwned"]>): ReturnType<ArtifactStore["deleteOwned"]> {
     throw new Error("Use the database fixture for artifact deletion.");
   }
+  async getRelationships(..._args: Parameters<ArtifactStore["getRelationships"]>): ReturnType<ArtifactStore["getRelationships"]> {
+    throw new Error("Configure getRelationships for cross-session artifact tests.");
+  }
   async listForUser(..._args: Parameters<ArtifactStore["listForUser"]>): ReturnType<ArtifactStore["listForUser"]> {
     throw new Error("Configure listForUser for cross-session artifact tests; this fixture serves session artifacts.");
   }

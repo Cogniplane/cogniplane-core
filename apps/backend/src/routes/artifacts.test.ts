@@ -372,6 +372,36 @@ function buildBrowseApp(opts: {
   return { app, stores };
 }
 
+test("GET artifact relationships validates ids, uses the caller identity and hides inaccessible roots", async () => {
+  const { app, stores } = buildBrowseApp({ artifacts: [], auth: { tenantId: "tenant-A", userId: "reader" } });
+  const artifactId = "0196f7ca-8d4b-7a70-9f3f-aaaaaaaaaaaa";
+  const cursor = "0196f7ca-8d4b-7a70-9f3f-bbbbbbbbbbbb";
+  const getRelationships = vi.fn().mockResolvedValue(null);
+  await registerArtifactRoutes(app, { ...stores, artifacts: { ...stores.artifacts, getRelationships } } as never);
+  try {
+    const path = `/artifacts/${artifactId}/relationships`;
+    for (const url of ["/artifacts/invalid/relationships", `${path}?cursor=invalid`]) {
+      const res = await app.inject({ method: "GET", url });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error).toBe("invalid_request");
+    }
+    expect(getRelationships).not.toHaveBeenCalled();
+    const res = await app.inject({ method: "GET", url: `${path}?cursor=${cursor}&userId=other` });
+    expect(getRelationships).toHaveBeenCalledWith("tenant-A", artifactId, "reader", cursor);
+    expect(res.statusCode).toBe(404);
+    expect(res.json().error).toBe("artifact_not_found");
+
+    const artifact = { artifactId, artifactName: "Report", mimeType: "text/plain", fileSizeBytes: 10, canReadContent: true };
+    getRelationships.mockResolvedValue({ artifact: { ...artifact, sourceArtifactId: "hidden" }, source: null, derived: [], nextCursor: null });
+    const visible = await app.inject({ method: "GET", url: path });
+    expect(visible.statusCode).toBe(200);
+    expect(visible.headers["cache-control"]).toBe("private, no-store");
+    expect(visible.json()).toEqual({ artifact, source: null, derived: [], nextCursor: null });
+  } finally {
+    await app.close();
+  }
+});
+
 test("GET /artifacts returns the caller's own artifacts and excludes others' / derived", async () => {
   const { app, stores } = buildBrowseApp({
     auth: { userId: "user-1", tenantId: "tenant-A" },

@@ -135,6 +135,7 @@ Other auth rules are in the subsystem documents.
 ## [routes/artifacts.ts](../apps/backend/src/routes/artifacts.ts)
 
 - GET `/artifacts`
+- GET `/artifacts/:artifactId/relationships`
 - GET `/sessions/:sessionId/artifacts`
 - POST `/artifacts`
 - DELETE `/artifacts/:artifactId`

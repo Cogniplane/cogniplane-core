@@ -17,9 +17,13 @@ const PREVIEWABLE_MIME_TYPES = new Set([
   "image/webp",
 ]);
 
+export function isPreviewableMimeType(mimeType: string): boolean {
+  return PREVIEWABLE_MIME_TYPES.has(mimeType);
+}
+
 export function canPreviewArtifact(artifact: Pick<Artifact, "mimeType" | "status">): boolean {
   if (artifact.status !== "ready") return false;
-  return PREVIEWABLE_MIME_TYPES.has(artifact.mimeType);
+  return isPreviewableMimeType(artifact.mimeType);
 }
 
 /** The largest text file that the preview downloads, in bytes. Images and PDF

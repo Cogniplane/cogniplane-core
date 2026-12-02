@@ -196,9 +196,9 @@ test("list_artifacts: with no scope, returns all session artifacts mapped", asyn
 
 test("list_artifacts: with scope, filters down to scoped artifact ids", async () => {
   const arts = [
-    makeArtifact({ artifactId: "a" }),
+    makeArtifact({ artifactId: "a", sourceArtifactId: "b" }),
     makeArtifact({ artifactId: "b" }),
-    makeArtifact({ artifactId: "c" })
+    makeArtifact({ artifactId: "c", sourceArtifactId: "a" })
   ];
   const deps = { ...baseDeps, artifacts: { ...baseDeps.artifacts, async listBySession() { return arts; } } };
   const tool = findTool(deps, "list_artifacts");
@@ -206,8 +206,10 @@ test("list_artifacts: with scope, filters down to scoped artifact ids", async ()
     context: ctx({ metadata: { selectedArtifactIds: ["a", "c"] } }),
     arguments: {}
   });
-  const names = (result as { artifacts: { artifactId: string }[] }).artifacts.map((a) => a.artifactId);
-  expect(names.sort()).toEqual(["a", "c"]);
+  expect(result).toMatchObject({ artifacts: [
+    { artifactId: "a", sourceArtifactId: null },
+    { artifactId: "c", sourceArtifactId: "a" }
+  ] });
 });
 
 test("list_artifacts: scope present but empty array → returns all (no filter)", async () => {

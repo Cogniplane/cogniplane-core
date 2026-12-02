@@ -1827,6 +1827,7 @@ test("GET /artifacts/:id/preview-text returns 422 pdf_extraction_failed when pro
     artifacts: {
       async listForUser() { return { items: [], nextCursor: null }; },
       async deleteOwned() { throw new Error("Unexpected deleteOwned call"); },
+      async getRelationships() { throw new Error("Unexpected getRelationships call"); },
       async getReadable(_tenantId: string, id: string, userId: string) {
         return id === artifactId && userId === "platform-user" ? artifactRecord : null;
       },

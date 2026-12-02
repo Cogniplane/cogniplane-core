@@ -1,7 +1,10 @@
 import { sessionReadAccessSql, sessionContentReadAccessSql, artifactReadAccessSql } from "../session-access.js";
 import { randomBytes } from "node:crypto";
 import type { PoolClient } from "pg";
-import { ARTIFACT_PII_ELIGIBLE_STATUSES, isArtifactPiiEligible } from "@cogniplane/shared-types";
+import {
+  ARTIFACT_PII_ELIGIBLE_STATUSES, ARTIFACT_RELATIONSHIPS_PAGE_SIZE, isArtifactPiiEligible,
+  type ArtifactRelationshipsResponse
+} from "@cogniplane/shared-types";
 import { parseArtifactMetadata } from "./artifact-helpers.js";
 import { requireSessionUploadAccess, sessionUploadAccessSql, SessionUploadAccessError } from "../session-upload-access.js";
 import { uuidv7 } from "../../lib/uuid.js";
@@ -146,28 +149,22 @@ function mapArtifact(row: Record<string, unknown>): ArtifactRecord {
   };
 }
 
-const ARTIFACT_COLUMNS = `
-  id,
-  artifact_id,
-  session_id,
-  user_id,
-  artifact_type,
-  source_artifact_id,
-  artifact_name,
-  tags,
-  description,
-  mime_type,
-  storage_backend,
-  storage_key,
-  file_size_bytes,
-  checksum_sha256,
-  status,
-  created_by_type,
-  created_by_ref,
-  detail_json,
-  created_at,
-  updated_at
-`.trim();
+const ARTIFACT_COLUMN_NAMES = [
+  "id", "artifact_id", "session_id", "user_id", "artifact_type", "source_artifact_id",
+  "artifact_name", "tags", "description", "mime_type", "storage_backend", "storage_key", "file_size_bytes",
+  "checksum_sha256", "status", "created_by_type", "created_by_ref", "detail_json",
+  "created_at", "updated_at"
+];
+const ARTIFACT_COLUMNS = ARTIFACT_COLUMN_NAMES.join(", ");
+
+function readerArtifactColumns(alias: string, user: string): string {
+  return ARTIFACT_COLUMN_NAMES.map(column => {
+    if (column !== "source_artifact_id") return `${alias}.${column}`;
+    return `(SELECT source.artifact_id FROM artifacts source
+      WHERE source.tenant_id = ${alias}.tenant_id AND source.artifact_id = ${alias}.source_artifact_id
+        AND source.status <> 'deleted' AND ${artifactReadAccessSql("source", user)}) AS source_artifact_id`;
+  }).join(", ");
+}
 
 // Columns projected by both the peek and consume download-token queries.
 const DOWNLOAD_TOKEN_COLUMNS = `
@@ -585,7 +582,7 @@ export class ArtifactStore {
 
   async listByProject(tenantId: string, userId: string, projectId: string): Promise<ArtifactRecord[]> {
     return withTenantScope(this.db, tenantId, async (client) => {
-      const rows = await client.query(`SELECT a.* FROM artifacts a
+      const rows = await client.query(`SELECT ${readerArtifactColumns("a", "$2")} FROM artifacts a
         JOIN sessions s ON s.tenant_id = a.tenant_id AND s.session_id = a.session_id
         WHERE a.tenant_id = $1 AND ${sessionReadAccessSql("s", "$2")} AND s.project_id = $3
           AND a.status <> 'deleted' AND a.artifact_type <> 'derived'
@@ -598,7 +595,7 @@ export class ArtifactStore {
     return withTenantScope(this.db, tenantId, async (client) => {
       const artifactRows = await client.query(
         `
-          SELECT ${ARTIFACT_COLUMNS}
+          SELECT ${readerArtifactColumns("artifacts", "$3")}
           FROM artifacts
           WHERE tenant_id = $1 AND session_id = $2 AND ${sessionContentReadAccessSql("artifacts", "$3")} AND status <> 'deleted'
           ORDER BY created_at ASC, id ASC
@@ -612,7 +609,7 @@ export class ArtifactStore {
   // Cross-session, single-user artifact listing for the artifact browser.
   // Keyset-paginated (NOT offset) so deep pages stay cheap. User isolation is
   // by the explicit `user_id = $2` predicate — RLS here is tenant-only.
-  // `derived` artifacts are excluded by design (internal, non-user-facing).
+  // The library shows derived records through Related files.
   async listForUser(
     tenantId: string,
     userId: string,
@@ -682,7 +679,7 @@ export class ArtifactStore {
     return withTenantScope(this.db, tenantId, async (client) => {
       const rows = await client.query(
         `
-          SELECT ${ARTIFACT_COLUMNS}, created_at::text AS cursor_created_at
+          SELECT ${readerArtifactColumns("artifacts", "$2")}, created_at::text AS cursor_created_at
           FROM artifacts
           WHERE ${conditions.join(" AND ")}
           ORDER BY ${order.orderBy}
@@ -706,6 +703,46 @@ export class ArtifactStore {
           : null;
 
       return { items, nextCursor };
+    });
+  }
+
+  async getRelationships(
+    tenantId: string, artifactId: string, userId: string, cursor?: string
+  ): Promise<ArtifactRelationshipsResponse | null> {
+    return withTenantScope(this.db, tenantId, async (client) => {
+      // All three lookups see the same access rules and database snapshot.
+      // Each click follows one link, so even a cycle needs no recursive query.
+      const result = await client.query<Omit<ArtifactRelationshipsResponse, "nextCursor">>(
+        `WITH readable AS NOT MATERIALIZED (
+           SELECT a.* FROM artifacts a
+           WHERE a.tenant_id = $1 AND a.status <> 'deleted' AND ${artifactReadAccessSql("a", "$3")}
+         )
+         SELECT json_build_object(
+                  'artifactId', current.artifact_id, 'artifactName', current.artifact_name,
+                  'mimeType', current.mime_type, 'fileSizeBytes', current.file_size_bytes,
+                  'canReadContent', ${artifactPiiEligibleSql("current")}
+                ) AS artifact,
+                CASE WHEN source.artifact_id IS NOT NULL THEN json_build_object(
+                  'artifactId', source.artifact_id, 'artifactName', source.artifact_name
+                ) END AS source,
+                ARRAY(
+                  SELECT json_build_object('artifactId', child.artifact_id, 'artifactName', child.artifact_name)
+                  FROM readable child
+                  WHERE child.source_artifact_id = current.artifact_id AND child.artifact_id <> current.artifact_id
+                    AND child.artifact_id > $4
+                  ORDER BY child.artifact_id LIMIT $5
+                ) AS derived
+         FROM readable current
+         LEFT JOIN readable source ON source.artifact_id = current.source_artifact_id
+           AND source.artifact_id <> current.artifact_id
+         WHERE current.artifact_id = $2`,
+        [tenantId, artifactId, userId, cursor ?? "", ARTIFACT_RELATIONSHIPS_PAGE_SIZE + 1]
+      );
+      const row = result.rows[0];
+      if (!row) return null;
+      const derived = row.derived.slice(0, ARTIFACT_RELATIONSHIPS_PAGE_SIZE);
+      const nextCursor = row.derived.length > derived.length ? derived[derived.length - 1]!.artifactId : null;
+      return { artifact: row.artifact, source: row.source, derived, nextCursor };
     });
   }
 

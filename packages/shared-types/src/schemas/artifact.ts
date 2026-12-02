@@ -112,6 +112,25 @@ export const ArtifactSchema = z.object({
 }).passthrough();
 export type Artifact = z.infer<typeof ArtifactSchema>;
 
+export const ARTIFACT_RELATIONSHIPS_PAGE_SIZE = 25;
+
+const relatedFileSchema = z.object({
+  artifactId: z.string(),
+  artifactName: z.string()
+});
+
+export const ArtifactRelationshipsResponseSchema = z.object({
+  artifact: relatedFileSchema.extend({
+    mimeType: z.string(),
+    fileSizeBytes: z.number(),
+    canReadContent: z.boolean()
+  }),
+  source: relatedFileSchema.nullable(),
+  derived: z.array(relatedFileSchema).max(ARTIFACT_RELATIONSHIPS_PAGE_SIZE),
+  nextCursor: z.string().nullable()
+});
+export type ArtifactRelationshipsResponse = z.infer<typeof ArtifactRelationshipsResponseSchema>;
+
 export const ArtifactEnvelopeSchema = z.object({
   artifact: ArtifactSchema
 }).passthrough();
@@ -149,8 +168,7 @@ export const ArtifactSortSchema = z.enum([
 ]);
 export type ArtifactSort = z.infer<typeof ArtifactSortSchema>;
 
-// Browser-facing artifact types. The schema excludes `derived` by design,
-// because it holds internal derivatives that users do not see.
+// Types in the main library list. Related files can also show derived records.
 export const ArtifactBrowseTypeSchema = z.enum(["upload", "generated"]);
 export type ArtifactBrowseType = z.infer<typeof ArtifactBrowseTypeSchema>;
 
