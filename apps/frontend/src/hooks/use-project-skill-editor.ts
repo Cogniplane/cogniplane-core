@@ -103,7 +103,7 @@ export function useProjectSkillEditor({ scope, projectName, archived, canManage,
     } finally { if (current()) dispatch({ type: "listReadFinished" }); }
   }, [scope.projectId, check, fail]);
   // The mount read shares the read number with reloads. It does not clear
-  // history or reviews and does not reconcile recovery.
+  // history or reviews. Both reads reconcile the open draft.
   useEffect(() => {
     let active = true;
     const epoch = generation.current, number = ++readNumber.current;
@@ -159,9 +159,11 @@ export function useProjectSkillEditor({ scope, projectName, archived, canManage,
   // same, so this focus request waits for a later list change.
   const chooseLatestVersion = () => {
     if (!conflict || !canOpenEdit(state)) return;
-    dispatch({ type: "latestVersionChosen" }); pendingFocus.current = true;
+    dispatch({ type: "latestVersionChosen", skillId: conflict.id, version: conflict.version }); pendingFocus.current = true;
   };
-  const keepLocalText = () => dispatch({ type: "localTextKept" });
+  const keepLocalText = () => {
+    if (conflict) dispatch({ type: "localTextKept", skillId: conflict.id, version: conflict.version });
+  };
   const changeDraft = (next: SkillEditorState) => dispatch({ type: "draftChanged", editor: next });
   const switchSource = (kind: SkillEditorState["kind"]) => {
     if (!editor || kind === editor.kind) return;
@@ -179,11 +181,11 @@ export function useProjectSkillEditor({ scope, projectName, archived, canManage,
   const closeHistory = () => { dispatch({ type: "historyClosed" }); historyButton.current?.focus(); };
 
   const save = () => {
-    if (conflict || !editor || !skillEditorComplete(editor) || (mode === "edit" && !dirty)) return;
+    if (state.recovery.kind !== "none" || conflict || !editor || !skillEditorComplete(editor) || (mode === "edit" && !dirty)) return;
     void run("save", async (current, trigger) => {
       const result = mode === "create"
         ? await createProjectSkill(scope.projectId, { scope, source: skillEditorSource(editor) })
-        : selected && await updateProjectSkill(scope.projectId, selected.id, { scope, source: skillEditorSource(editor), version: selected.version });
+        : view.kind === "edit" && selected && await updateProjectSkill(scope.projectId, view.skillId, { scope, source: skillEditorSource(editor), version: view.baseVersion });
       if (!result || !current() || !check(result.scope)) return;
       dispatch({ type: "skillSaved", skill: result.skill });
       pendingFocus.current = document.activeElement === trigger;

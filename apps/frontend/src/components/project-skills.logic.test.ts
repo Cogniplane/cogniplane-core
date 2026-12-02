@@ -154,8 +154,8 @@ describe("results", () => {
       { type: "skillSaved", skill: skillA },
       { type: "skillCopied", skill: skillA },
       { type: "copyCandidateLoaded", skill: privateSkill },
-      { type: "localTextKept" },
-      { type: "latestVersionChosen" }
+      { type: "localTextKept", skillId: skillA.id, version: 2 },
+      { type: "latestVersionChosen", skillId: skillA.id, version: 2 }
     ] satisfies ProjectSkillEditorEvent[]) expect(projectSkillEditorReducer(detailsA, event)).toBe(detailsA);
   });
 
@@ -167,7 +167,7 @@ describe("results", () => {
 });
 
 describe("list reads and recovery", () => {
-  it("accepts a mount-effect list read without clearing history, review, candidates, errors or recovery", () => {
+  it("accepts a mount-effect list read without clearing history, review, candidates or errors", () => {
     const copied: ProjectSkill = { ...skillA, copiedFrom: { mine: true, personalSkillId: privateSkill.id, revision: 1 } };
     const before = apply(loaded([copied]), { type: "detailsOpened", skillId: "skill-a" },
       { type: "historyLoaded", skillId: "skill-a", revisions: [revision] }, { type: "sourceLoaded", skill: privateSkill },
@@ -218,18 +218,20 @@ describe("list reads and recovery", () => {
     expect(conflictSkill(choice)).toBe(latest);
     expect(choice.feedback.error).toBe("Project skills were reloaded. Review the current revision before trying again. Your unsaved text is still here.");
     expect(canOpenEdit(choice)).toBe(true);
-    const latestChosen = apply(choice, { type: "latestVersionChosen" });
+    const latestChosen = apply(choice, { type: "latestVersionChosen", skillId: skillA.id, version: 2 });
     expect(latestChosen.recovery).toEqual({ kind: "none" });
     expect(latestChosen.view).toMatchObject({ kind: "edit", draft: { editor: { kind: "inline", content: latest.latest.content } } });
     expect(isDirty(latestChosen.view)).toBe(false);
     expect(latestChosen.feedback.error).toBeNull();
   });
 
-  it("keeps the local text and its baseline when the person keeps their text", () => {
-    const choice = apply(conflictInEdit(), reloaded([{ ...skillA, version: 2 }]));
-    const kept = apply(choice, { type: "localTextKept" });
+  it("keeps local text and accepts the displayed version when the person keeps their text", () => {
+    const latestContent = { ...content, instructions: "Other changes" };
+    const choice = apply(conflictInEdit(), reloaded([{ ...skillA, version: 2, latest: { ...revision, content: latestContent } }]));
+    const kept = apply(choice, { type: "localTextKept", skillId: skillA.id, version: 2 });
     expect(kept.recovery).toEqual({ kind: "none" });
-    expect(kept.view).toEqual(choice.view);
+    expect(kept.view).toMatchObject({ baseVersion: 2, draft: { editor: { content: { instructions: "My text" } },
+      baseline: JSON.stringify({ kind: "inline", content: latestContent }) } });
     expect(isDirty(kept.view)).toBe(true);
     expect(kept.feedback.error).toBeNull();
   });
@@ -266,18 +268,20 @@ describe("list reads and recovery", () => {
     expect(state.feedback.error).toBe("Project skills were reloaded. Review the current revision before trying again.");
   });
 
-  it("restores saved text with a clean baseline when unresolved recovery later finds its target missing", () => {
-    // Only a mount-effect read that skips reconciliation can leave this combination.
-    const saved = apply(conflictInEdit(), { type: "listReadAccepted", origin: "effect", skills: [skillA], canEdit: true },
-      { type: "operationFinished", operation: "save" }, { type: "operationStarted", operation: "save" },
-      { type: "skillSaved", skill: skillA });
-    expect(saved.recovery).toMatchObject({ kind: "awaiting-list", editing: true });
-    const state = apply(saved, reloaded([skillB]));
-    const editor = { kind: "inline", content: { ...content, instructions: "My text" } };
-    expect(state.view).toEqual({ kind: "create", draft: { editor, baseline: JSON.stringify(editor) } });
-    expect(isDirty(state.view)).toBe(false);
-    expect(state.recovery).toEqual({ kind: "none" });
-    expect(state.feedback.notice).toBe("This skill was deleted elsewhere. Your text is still here. Save it as a new project draft or cancel.");
+  it.each(["localTextKept", "latestVersionChosen"] as const)("binds %s to the displayed skill and version", type => {
+    const second = { ...skillA, version: 2 };
+    const third = { ...skillA, version: 3 };
+    const choice = apply(editingA(), reloaded([second]));
+    expect(choice.view).toMatchObject({ baseVersion: 1 });
+    const accept = { type, skillId: skillA.id, version: 2 };
+    expect(apply(choice, { ...accept, skillId: skillB.id })).toBe(choice);
+    const accepted = apply(choice, accept);
+    expect(accepted.view).toMatchObject({ baseVersion: 2 });
+    expect(conflictSkill(accepted)).toBeNull();
+    const next = apply(accepted, { type: "listReadAccepted", origin: "effect", skills: [third], canEdit: true });
+    expect(next.view).toMatchObject({ baseVersion: 2 });
+    expect(conflictSkill(next)).toBe(third);
+    expect(apply(next, accept)).toBe(next);
   });
 
   it("sets the load location for Reload skills only without an awaiting-list target", () => {

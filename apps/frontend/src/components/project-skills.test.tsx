@@ -973,15 +973,18 @@ it("current behavior: closing history also clears an unrelated operation error (
   expect(screen.queryByText("Service unavailable")).toBeNull();
 });
 
-it("current behavior: an access reload rebases kept text on the newer version without a choice (issue 98 follow-up)", async () => {
+it("requires a version choice before saving local text after an access reload", async () => {
   vi.mocked(projectApi.getProjectSkills).mockResolvedValueOnce({ scope, canEdit: true, skills: [draft] })
     .mockResolvedValue({ scope, canEdit: true, skills: [otherOwnersVersion] });
   vi.mocked(projectApi.updateProjectSkill).mockResolvedValue({ scope, skill: { ...otherOwnersVersion, version: 3 } });
   const update = mount(); await editDraft();
   update({ archived: true }); update({ archived: false });
-  await waitFor(() => expect(button("Save draft").disabled).toBe(false));
-  expect(screen.queryByRole("group", { name: "Latest saved version" })).toBeNull();
+  const keep = await screen.findByRole("button", { name: "Keep my text" });
+  expect(button("Save draft").disabled).toBe(true);
   expect(instructions().value).toBe("Keep my new instructions.");
+  fireEvent.click(button("Save draft"));
+  expect(projectApi.updateProjectSkill).not.toHaveBeenCalled();
+  fireEvent.click(keep);
   fireEvent.click(button("Save draft"));
   await waitFor(() => expect(projectApi.updateProjectSkill).toHaveBeenCalledWith("project", draft.id, {
     scope, source: { kind: "inline", ...content, instructions: "Keep my new instructions." }, version: 2 }));
@@ -999,7 +1002,7 @@ it("current behavior: Keep my text removes the focused choice without moving foc
   expect(document.activeElement).toBe(document.body);
 });
 
-it("current behavior: a mount-effect list read can replace a recovery reload without a version choice (issue 98 follow-up)", async () => {
+it("requires a version choice when a mount-effect read replaces a recovery reload", async () => {
   const recoveryRead = deferred<ListResponse>();
   vi.mocked(projectApi.getProjectSkills).mockResolvedValueOnce({ scope, canEdit: true, skills: [draft] })
     .mockRejectedValueOnce(new Error("Read unavailable")).mockReturnValueOnce(recoveryRead.promise)
@@ -1011,10 +1014,13 @@ it("current behavior: a mount-effect list read can replace a recovery reload wit
   update({ onAccessFailure: vi.fn() });
   await waitFor(() => expect(screen.queryByText(readBlock)).toBeNull());
   await act(async () => { recoveryRead.resolve({ scope, canEdit: true, skills: [draft] }); });
-  expect(screen.queryByRole("group", { name: "Latest saved version" })).toBeNull();
+  expect(button("Save draft").disabled).toBe(true);
   expect(instructions().value).toBe("Keep my new instructions.");
   fireEvent.click(button("Save draft"));
-  await waitFor(() => expect(projectApi.updateProjectSkill).toHaveBeenLastCalledWith("project", draft.id, expect.objectContaining({ version: 2 })));
+  expect(projectApi.updateProjectSkill).toHaveBeenCalledTimes(1);
+  fireEvent.click(button("Use the latest version"));
+  expect(instructions().value).toBe("Other owner's text");
+  expect(button("Save draft").disabled).toBe(true);
 });
 
 it("locks the editor when a private skill response belongs to another account", async () => {
@@ -1027,30 +1033,15 @@ it("locks the editor when a private skill response belongs to another account", 
   expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Project skills" }));
 });
 
-it("restores saved text and its clean baseline when unresolved recovery later finds the skill deleted", async () => {
-  const recoveryRead = deferred<ListResponse>();
+it("recovers local text when a mount-effect read finds the edited skill deleted", async () => {
   vi.mocked(projectApi.getProjectSkills).mockResolvedValueOnce({ scope, canEdit: true, skills: [draft] })
-    .mockRejectedValueOnce(new Error("Read unavailable")).mockReturnValueOnce(recoveryRead.promise)
-    .mockResolvedValueOnce({ scope, canEdit: true, skills: [otherOwnersVersion] })
+    .mockRejectedValueOnce(new Error("Read unavailable"))
     .mockResolvedValue({ scope, canEdit: true, skills: [] });
-  vi.mocked(projectApi.updateProjectSkill).mockRejectedValueOnce(conflictError())
-    .mockResolvedValue({ scope, skill: { ...otherOwnersVersion, version: 3 } });
+  vi.mocked(projectApi.updateProjectSkill).mockRejectedValueOnce(conflictError());
   const update = mount(); await editDraft(); await conflictThenFailedReread();
-  fireEvent.click(button("Reload skills"));
   update({ onAccessFailure: vi.fn() });
-  await waitFor(() => expect(button("Save draft").disabled).toBe(false));
-  await act(async () => { recoveryRead.resolve({ scope, canEdit: true, skills: [draft] }); });
-  fireEvent.click(button("Save draft"));
-  await screen.findByText(/Draft revision 2 saved/);
-  update({ archived: true });
   await screen.findByText("This skill was deleted elsewhere. Your text is still here. Save it as a new project draft or cancel.");
   expect(instructions().value).toBe("Keep my new instructions.");
-  update({ archived: false });
-  await waitFor(() => expect(button("Save draft").disabled).toBe(false));
-  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-  try {
-    fireEvent.click(button("Cancel"));
-    expect(confirm).not.toHaveBeenCalled();
-    expect(screen.queryByRole("textbox", { name: "Instructions" })).toBeNull();
-  } finally { confirm.mockRestore(); }
+  expect(button("Save draft").disabled).toBe(false);
+  expect(projectApi.updateProjectSkill).toHaveBeenCalledTimes(1);
 });

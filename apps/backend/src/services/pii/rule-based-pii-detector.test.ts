@@ -240,3 +240,19 @@ test("detect and detectCsv stay linear on large adversarial input", { timeout: 6
   expect(runs.emailHeader!.result).toEqual([500_000, 499_999 * 6]);
   for (const [name, run] of Object.entries(runs)) expect(run.ms, name).toBeLessThan(2_000);
 });
+
+test("detectCsv keeps every value finding before the header hint in a large CSV", () => {
+  const summary = runIsolated(`
+    const { RuleBasedPiiDetector } = await importSource("src/services/pii/rule-based-pii-detector.ts");
+    const csv = "email\\n" + "a@b.co\\n".repeat(150_000);
+    const { findings } = new RuleBasedPiiDetector().detectCsv(csv, { entityTypes: ["email"] });
+    print({ count: findings.length, lastValue: findings.at(-2), header: findings.at(-1) });
+  `);
+
+  const start = 6 + 149_999 * 7;
+  expect(summary).toEqual({
+    count: 150_001,
+    lastValue: { entityType: "email", value: "a@b.co", start, end: start + 6, confidence: "high" },
+    header: { entityType: "email", value: "email", start: 0, end: 5, confidence: "low" }
+  });
+});
