@@ -69,6 +69,7 @@ import {
  * feature's wiring changes and is tested without the other features.
  */
 export type AdminRouteFeatures = {
+  history: Pick<AppDependencies["adminHistory"], "list" | "detail">;
   skills: AdminSkillRouteStores;
   users: AdminUserRouteStores;
   /** Absent in a test: the route is not registered. */
@@ -98,6 +99,7 @@ export function buildAdminRouteFeatures(
   }
 ): AdminRouteFeatures {
   return {
+    history: deps.adminHistory,
     skills: buildAdminSkillRouteStores(deps, extras),
     users: buildAdminUserRouteStores(deps),
     personAccess: new PersonAccessService(deps),
@@ -120,7 +122,7 @@ export async function registerAdminRoutes(
   await registerAdminUserRoutes(app, features.users);
   if (features.personAccess) await registerAdminPersonAccessRoutes(app, features.personAccess);
   await registerAdminTokenUsageRoutes(app);
-  await registerAdminHistoryRoutes(app);
+  await registerAdminHistoryRoutes(app, features.history);
   if (features.modelSpending) await registerAdminModelSpendingRoutes(app, features.modelSpending);
   await registerAdminSessionRoutes(app);
   await registerAdminSessionDetailRoute(app);

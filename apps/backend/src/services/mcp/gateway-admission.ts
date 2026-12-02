@@ -1,7 +1,7 @@
 import type { FastifyBaseLogger } from "fastify";
 
 import { rpcFailure as failure, type McpRpcResponse as RpcResponse } from "../../lib/mcp-upstream-client.js";
-import { verifyRuntimeToken, type RuntimeTokenClaims } from "../auth/runtime-token.js";
+import { verifyRuntimeToken, type RuntimeTokenClaims } from "../../lib/runtime-token.js";
 import type { AuditEventStore } from "../audit-event-store.js";
 
 // Admission slice of the gateway stores, defined locally to avoid coupling this

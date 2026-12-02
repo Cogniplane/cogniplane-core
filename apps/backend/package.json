@@ -12,6 +12,7 @@
     "auth:bootstrap": "tsx src/scripts/auth-bootstrap.ts",
     "auth:recover-owner": "tsx src/scripts/auth-recover-owner.ts",
     "dev": "tsx watch src/server.ts",
+    "lint:cycles": "dpdm --transform --include /apps/backend/src/ --no-tree --no-warning --no-progress --exit-code circular:1 \"src/**/!(*.test|*.d).ts\"",
     "lint": "eslint src --ext .ts",
     "start": "node dist/server.js",
     "test": "vitest run",

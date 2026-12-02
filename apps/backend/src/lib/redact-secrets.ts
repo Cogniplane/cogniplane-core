@@ -1,6 +1,6 @@
 import { MODEL_PROVIDERS, MODEL_PROVIDER_META } from "@cogniplane/shared-types";
 
-import { isSensitiveQueryParameterName } from "../lib/sensitive-query-params.js";
+import { isSensitiveQueryParameterName } from "./sensitive-query-params.js";
 
 // Matches anywhere in the key (`accessToken`, `x-api-key`, `passwordHash`);
 // what happens to a matched value depends on its type — see redactSecretValue.

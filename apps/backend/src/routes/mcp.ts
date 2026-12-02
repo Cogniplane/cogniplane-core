@@ -24,7 +24,7 @@ import {
   rpcOk as ok,
   type McpRpcResponse as RpcResponse
 } from "../lib/mcp-upstream-client.js";
-import type { RuntimeTokenClaims } from "../services/auth/runtime-token.js";
+import type { RuntimeTokenClaims } from "../lib/runtime-token.js";
 import type { ApprovalStore } from "../services/auth/approval-store.js";
 
 import type { ActivationTracker } from "../services/activation-tracker.js";
@@ -61,7 +61,7 @@ import {
   scrubUpstreamCredential,
   scrubUpstreamCredentialValues
 } from "../services/mcp/scrub-upstream-credential.js";
-import { redactSecrets } from "../services/redact-secrets.js";
+import { redactSecrets } from "../lib/redact-secrets.js";
 import { isPersonalManagedToolCategory, sessionGivesPersonalAuthority } from "../services/personal-authority.js";
 import type {
   ProxyToolMetadata,

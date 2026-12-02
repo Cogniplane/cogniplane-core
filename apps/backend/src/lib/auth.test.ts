@@ -10,7 +10,7 @@ import { createTestConfig } from "../test-helpers/test-config.js";
 // impersonation. Everything else in dev-headers mode trusts X-User-Id verbatim.
 async function buildApp(overrides: Parameters<typeof createTestConfig>[0]) {
   const app = Fastify();
-  app.addHook("onRequest", localDevAuth(createTestConfig(overrides)));
+  app.addHook("onRequest", localDevAuth(createTestConfig(overrides), []));
   app.get("/whoami", async (request) => request.auth);
   return app;
 }
@@ -22,8 +22,8 @@ test.each(["dev-headers", "jwt"])("%s exposes only exact liveness and readiness 
     DEV_HEADERS_AUTH_KEY: "dev-headers-shared-secret"
   });
   app.addHook("onRequest", mode === "jwt"
-    ? jwtAuth(config, { async getAuthState() { throw new Error("probe must not query membership"); } })
-    : localDevAuth(config));
+    ? jwtAuth(config, { async getAuthState() { throw new Error("probe must not query membership"); } }, [])
+    : localDevAuth(config, []));
   for (const path of ["/health", "/ready", "/ready/private", "/readyevil", "/health/private"]) {
     app.get(path, async () => ({ ok: true }));
   }

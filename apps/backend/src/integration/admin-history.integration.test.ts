@@ -57,7 +57,7 @@ describe.skipIf(!adminDatabaseUrl())("admin history with PostgreSQL RLS", () => 
     await expect(s.store.detail(s.tenant, first, first)).rejects.toThrow("different");
     const app = Fastify(); app.decorate("db", appPool());
     app.addHook("preHandler", async request => { const isAdmin = request.headers["x-member"] !== "yes"; request.auth = { tenantId: s.tenant, userId: s.actor, role: isAdmin ? "admin" : "member", isAdmin }; });
-    await registerAdminHistoryRoutes(app); onTestFinished(() => app.close());
+    await registerAdminHistoryRoutes(app, s.store); onTestFinished(() => app.close());
     const response = await app.inject(`/admin/history/${third}`);
     expect(response.statusCode).toBe(200); expect(response.body).not.toContain("private-value");
     expect((await app.inject({ url: "/admin/history", headers: { "x-member": "yes" } })).statusCode).toBe(403);

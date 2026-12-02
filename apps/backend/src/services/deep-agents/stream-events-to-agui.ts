@@ -8,7 +8,7 @@ import { RenderUiStream } from "./render-ui-stream.js";
 import { uuidv7 } from "../../lib/uuid.js";
 import { customEvent } from "./agui-events.js";
 import { withoutPolicyApprovalMetadata } from "../policy/policy-approval-proof.js";
-import { redactAppData, redactSecrets } from "../redact-secrets.js";
+import { redactAppData, redactSecrets } from "../../lib/redact-secrets.js";
 
 export type DeepAgentsStreamEvent = Record<string, unknown>;
 

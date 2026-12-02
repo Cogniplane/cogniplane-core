@@ -178,6 +178,7 @@ export function buildAppDependencies(input: {
     integrationDescriptors: integrations.integrationDescriptors,
     approvals: stores.approvals,
     auditEvents: stores.auditEvents,
+    adminHistory: stores.adminHistory,
     platformEvents: stores.platformEvents,
     activationTracker: stores.activationTracker,
     toolEvents: stores.toolEvents,

@@ -100,7 +100,7 @@ redirect and hide. Every rule is enforced in the backend.
 - `JWT_SECRET` signs tokens: [tokens](architecture/auth.md#tokens-and-cookies),
   [rotation](operations.md#rotate-secrets).
 - Startup rules for secrets: [configuration](configuration.md#startup-rules).
-- `redactSecrets()` (`services/redact-secrets.ts`) removes Bearer and Basic
+- `redactSecrets()` (`lib/redact-secrets.ts`) removes Bearer and Basic
   authorization headers, URL user information, secret-like environment
   assignments (uppercase names) at line starts, and known
   token formats (the patterns in that file, for example JWTs, and the

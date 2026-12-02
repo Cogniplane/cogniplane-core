@@ -21,14 +21,8 @@ import {
   inlineSkillImportBodySchema,
   skillRevisionParamsSchema
 } from "./admin-route-schemas.js";
-import {
-  adminIdSchema,
-  configError,
-  adminAuditEvent,
-  respondAdminMutationError,
-  respondAdminNotFound,
-  withAdmin
-} from "./admin-route-helpers.js";
+import { adminAuditEvent, respondAdminNotFound, withAdmin } from "../../lib/admin-guard.js";
+import { adminIdSchema, configError, respondAdminMutationError } from "./admin-route-helpers.js";
 import type { ActivationTracker } from "../../services/activation-tracker.js";
 import { AdminConfigError } from "../../services/admin-config-error.js";
 import type { AuditEventStore } from "../../services/audit-event-store.js";

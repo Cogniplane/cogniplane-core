@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test } from "vitest";
 import Fastify, { type FastifyInstance } from "fastify";
 import cookie from "@fastify/cookie";
 
+import { PrivilegedAuthStateLookup } from "../services/tenant-member-store.js";
 import { registerSessionRoutes } from "./auth-session.js";
 import { signRefreshToken } from "../lib/jwt.js";
 import { issueRefreshJti } from "../lib/refresh-token-store.js";
@@ -33,6 +34,7 @@ async function buildHarness(): Promise<Harness> {
   await app.register(cookie);
   await registerSessionRoutes(app, {
     db: pool.asPool(),
+    authStates: new PrivilegedAuthStateLookup(pool.asPool()),
     config: CONFIG,
     auditEvents: new InMemoryAuditEventStore() as never,
     refreshTokens: new RefreshTokenRotationService(redis, 60)

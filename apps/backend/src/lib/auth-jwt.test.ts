@@ -5,7 +5,7 @@ import { describe, test, expect, vi } from "vitest";
 import { jwtAuth, jwtPublicAuthPaths } from "./auth-jwt.js";
 import { getJwtSigningKey, signAccessToken, signRefreshToken } from "./jwt.js";
 import { runtimeTokenSecret } from "./derived-secrets.js";
-import { generateRuntimeToken, runtimeTokenExpiry } from "../services/auth/runtime-token.js";
+import { generateRuntimeToken, runtimeTokenExpiry } from "./runtime-token.js";
 import { PrivilegedAuthStateLookup, type TenantAuthState, type TenantMembershipRole } from "../services/tenant-member-store.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
 import { FakePool } from "../test-helpers/fake-pool.js";

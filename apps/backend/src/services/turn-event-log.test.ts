@@ -1,6 +1,6 @@
 import { EventType, type BaseEvent } from "@ag-ui/client";
 import { expect, test, vi } from "vitest";
-import { redactSecrets } from "./redact-secrets.js";
+import { redactSecrets } from "../lib/redact-secrets.js";
 import { TurnEventLog, type SequencedTurnEvent } from "./turn-event-log.js";
 
 function textEvent(delta: string): BaseEvent {

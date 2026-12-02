@@ -15,7 +15,7 @@ import type { PolicyEnforcementMode } from "@cogniplane/shared-types";
 import { showNonPrintingCharacters } from "./memory-consent.js";
 import type { MemoryRecord, MemoryStore } from "./memory-store.js";
 import type { PolicyService } from "./policy/policy-service.js";
-import { redactSecrets } from "./redact-secrets.js";
+import { redactSecrets } from "../lib/redact-secrets.js";
 
 /**
  * Policy context for the injection read. The workspace injection is a memory

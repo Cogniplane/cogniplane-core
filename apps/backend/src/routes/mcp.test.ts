@@ -11,7 +11,7 @@ import {
   createTestToolContext,
   TEST_RUNTIME_TOKEN_SECRET
 } from "../test-helpers/routes-test-support.js";
-import { generateRuntimeToken } from "../services/auth/runtime-token.js";
+import { generateRuntimeToken } from "../lib/runtime-token.js";
 import type { ApprovalRecord } from "../services/auth/approval-store.js";
 import { PolicyService } from "../services/policy/policy-service.js";
 import {

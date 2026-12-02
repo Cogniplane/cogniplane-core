@@ -22,7 +22,7 @@ export { requireRole } from "./lib/rbac.js";
 export { sessionIdParams } from "./lib/route-schemas.js";
 export { parseRequestInput } from "./lib/route-validation.js";
 export { serialize } from "./lib/serialize-response.js";
-export { adminAuditEvent } from "./routes/admin/admin-route-helpers.js";
+export { adminAuditEvent } from "./lib/admin-guard.js";
 export { AuditEventStore, type AuditEventInput } from "./services/audit-event-store.js";
 export type { RequestLimitsInterface } from "./services/request-limits.js";
 

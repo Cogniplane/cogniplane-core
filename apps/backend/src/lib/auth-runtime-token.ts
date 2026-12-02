@@ -1,7 +1,7 @@
 import type { FastifyRequest } from "fastify";
 
 import type { AppConfig } from "../config.js";
-import { verifyRuntimeToken } from "../services/auth/runtime-token.js";
+import { verifyRuntimeToken } from "./runtime-token.js";
 import { runtimeTokenSecret } from "./derived-secrets.js";
 import { sanitizeUrl } from "./sanitize-url.js";
 

@@ -7,7 +7,10 @@ import {
   type PolicyEnforcementMode,
   type WebSearchMode,
 } from "@cogniplane/shared-types";
+import type { AdminSkillRevisionRecord } from "../domain/skill-revision.js";
 import type { McpUpstreamAuth } from "../lib/mcp-upstream-client.js";
+
+export type { ActiveRuntimeSkillReference, AdminSkillRevisionRecord } from "../domain/skill-revision.js";
 
 export type {
   GranularApprovalPolicy,
@@ -46,27 +49,6 @@ export type AdminSkillRecord = {
   pendingRevisionCount?: number;
 };
 
-export type AdminSkillRevisionRecord = {
-  skillRevisionId: number;
-  skillId: string;
-  revisionNumber: number;
-  sourceType: string;
-  sourceLabel: string | null;
-  bundleName: string | null;
-  bundleStorageUri: string | null;
-  bundleHash: string;
-  validationStatus: string;
-  validationMessages: Array<Record<string, unknown>>;
-  reviewStatus: string;
-  reviewNotes: string | null;
-  metadata: Record<string, unknown>;
-  createdBy: string;
-  createdAt: string;
-  reviewedBy: string | null;
-  reviewedAt: string | null;
-  activatedAt: string | null;
-};
-
 export type ImportedSkillBundleRecord = {
   skill: AdminSkillRecord;
   revision: AdminSkillRevisionRecord;
@@ -77,13 +59,6 @@ export type ActivatedSkillRevisionRecord = {
   revision: AdminSkillRevisionRecord;
   previousActiveRevisionId: number | null;
   previousActiveRevisionNumber: number | null;
-};
-
-export type ActiveRuntimeSkillReference = {
-  sessionId: string;
-  skillId: string;
-  revisionId: number | null;
-  bundleHash: string | null;
 };
 
 export type AdminMcpServerRecord = {

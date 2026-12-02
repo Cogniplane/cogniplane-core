@@ -18,7 +18,7 @@ import { registerMcpRoutes, type McpRouteStores } from "../routes/mcp.js";
 import { bootstrapLocalTenant } from "../scripts/local-auth-commands-lib.js";
 import { AuditEventStore } from "../services/audit-event-store.js";
 import { LocalAccountService, type RequestMeta } from "../services/auth/local-account-service.js";
-import { generateRuntimeToken, runtimeTokenExpiry } from "../services/auth/runtime-token.js";
+import { generateRuntimeToken, runtimeTokenExpiry } from "../lib/runtime-token.js";
 import { ToolExecutionContextStore } from "../services/auth/tool-execution-context-store.js";
 import { MCP_INVOCATION_META_KEY } from "../services/mcp/invocation-metadata.js";
 import { TOOL_CONTEXT_UNAVAILABLE_MESSAGE } from "../services/mcp/tool-context-binder.js";

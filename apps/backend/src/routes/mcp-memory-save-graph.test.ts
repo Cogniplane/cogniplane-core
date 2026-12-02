@@ -17,7 +17,7 @@ import {
 } from "../test-helpers/routes-test-support.js";
 import { testRuntimePolicy } from "../test-helpers/test-runtime-policy.js";
 import { createDeepAgentsSessionRuntime } from "../services/deep-agents/deep-agents-graph.js";
-import { generateRuntimeToken } from "../services/auth/runtime-token.js";
+import { generateRuntimeToken } from "../lib/runtime-token.js";
 import { policyArgsHash, POLICY_APPROVAL_REQUEST_METHOD, type PolicyApprovalProof } from "../services/policy/policy-approval-proof.js";
 import { MemoryConflictError, memoryContentSha256, type MemoryRecord, type MemoryStore } from "../services/memory-store.js";
 

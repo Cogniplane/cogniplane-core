@@ -125,7 +125,7 @@ Rules:
    arguments.
 6. Before a result reaches the runtime or telemetry, the gateway removes the
    server's upstream secret (raw and URL-encoded) and applies `redactSecrets()`
-   (`services/redact-secrets.ts`) to the result and the JSON-RPC error
+   (`lib/redact-secrets.ts`) to the result and the JSON-RPC error
    (`services/mcp/scrub-upstream-credential.ts`). Tool events are redacted
    before they are saved.
 

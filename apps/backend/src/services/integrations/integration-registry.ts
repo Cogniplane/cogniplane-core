@@ -151,17 +151,6 @@ export class IntegrationRegistry {
   }
 }
 
-// Aggregated OAuth callback paths across every registered integration.
-// Used by the auth middlewares to extend their public-path allowlist
-// without hard-coding individual integration ids.
-export function listIntegrationOAuthCallbackPaths(): readonly string[] {
-  const paths: string[] = [];
-  for (const descriptor of registry.values()) {
-    for (const path of descriptor.oauthCallbackPaths ?? []) paths.push(path);
-  }
-  return paths;
-}
-
 // Test-only: clear the registry between unit tests that exercise registration.
 export function __resetIntegrationRegistryForTesting(): void {
   registry.clear();

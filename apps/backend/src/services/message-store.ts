@@ -4,7 +4,7 @@ import { McpAppCallSchema, ProjectInstructionsSnapshotSchema, TurnStopReasonSche
 import { type Pool, withTenantScope } from "../lib/db.js";
 import { uuidv7 } from "../lib/uuid.js";
 import { isoTimestamp } from "../lib/db-mappers.js";
-import { redactAppData, redactSecrets } from "./redact-secrets.js";
+import { redactAppData, redactSecrets } from "../lib/redact-secrets.js";
 
 export type ToolResultRecord = {
   id: number;

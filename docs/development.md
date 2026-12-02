@@ -13,7 +13,7 @@ Run from the repository root with the
 | `corepack pnpm install --frozen-lockfile` | Install |
 | `make dev` | PostgreSQL in Docker, migrations, backend and frontend dev servers |
 | `make test` | Root Vitest suite (`pnpm test:all`), then `pnpm typecheck` |
-| `make lint` | ESLint |
+| `make lint` | ESLint and backend runtime import cycles |
 | `pnpm exec vitest run <file>` | One test file; add `-t "<name>"` for one test |
 | `pnpm --filter @cogniplane/shared-types build` | Rebuild contracts ([conventions](#conventions)) |
 | `make test-integration` | Real database suite; starts local PostgreSQL for the default URL. Redis cases skip unless `INTEGRATION_REDIS_URL` is set |
@@ -70,6 +70,13 @@ need no deployment credentials.
 The `pre-push` hook (`.husky/pre-push`) runs gitleaks on the pushed commits
 (when installed) and `pnpm lint`. Do not bypass it.
 
+## Backend import boundaries
+
+- In `lib/` and `domain/`, use only type imports from `services/` and `routes/`.
+- Services cannot import routes.
+- Create stores and SQL-backed services at startup. Pass them to core, connector and overlay routes.
+- The lint check uses dpdm to find runtime import cycles across backend source files. Type-only imports do not create runtime cycles.
+
 ## Conventions
 
 - Commits: Conventional Commits (`type(scope): subject`).
@@ -93,7 +100,7 @@ The `pre-push` hook (`.husky/pre-push`) runs gitleaks on the pushed commits
 - New HTTP route:
   - Validate input with `parseRequestInput` and a Zod schema.
   - Guard: wrap `/admin/*` handlers in `withAdmin`
-    (`routes/admin/admin-route-helpers.ts`; owners and admins). Elsewhere, call
+    (`lib/admin-guard.ts`; owners and admins). Elsewhere, call
     `requireRole` (`lib/rbac.ts`) for an elevated route.
   - Check session or project access; run tenant queries in `withTenantScope`;
     write an audit event for admin and security actions.

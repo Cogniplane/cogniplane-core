@@ -11,7 +11,7 @@ import { parseRequestInput } from "../../lib/route-validation.js";
 import { serialize } from "../../lib/serialize-response.js";
 import { isArtifactPiiEligible } from "../../services/artifacts/artifact-store.js";
 import { AuditEventStore } from "../../services/audit-event-store.js";
-import { adminAuditEvent, withAdmin } from "./admin-route-helpers.js";
+import { adminAuditEvent, withAdmin } from "../../lib/admin-guard.js";
 
 export async function registerAdminArtifactRoutes(app: FastifyInstance): Promise<void> {
   app.post(

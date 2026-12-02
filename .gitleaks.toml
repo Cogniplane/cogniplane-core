@@ -13,7 +13,7 @@ useDefault = true
 description = "Known false positives in test fixtures and security documentation"
 
 # AWS documentation example access keys (publicly known; not real credentials).
-# Used in apps/backend/src/services/redact-secrets.test.ts to verify the
+# Used in apps/backend/src/lib/redact-secrets.test.ts to verify the
 # redactSecrets() function correctly redacts AWS-shaped tokens.
 regexes = [
   '''AKIAIOSFODNN7EXAMPLE''',
@@ -26,6 +26,8 @@ regexes = [
 paths = [
   # Tests for the secret-redaction function — must contain things that LOOK
   # like secrets so the redaction can be verified.
+  '''apps/backend/src/lib/redact-secrets\.test\.ts''',
+  # The history scan also checks the previous path.
   '''apps/backend/src/services/redact-secrets\.test\.ts''',
 
   # Test fixtures that hardcode well-known test values (encryption keys for

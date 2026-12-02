@@ -1,10 +1,33 @@
 import type { WorkOS } from "@workos-inc/node";
 
+import type { FastifyBaseLogger } from "fastify";
+
 import type { Pool } from "../../lib/db.js";
 import { AuditEventStore } from "../audit-event-store.js";
 import { lockTenantMembership } from "../member-authority.js";
-import { removeTenantMember } from "../tenant-member-removal.js";
+import type { IntegrationRegistry } from "../integrations/integration-registry.js";
+import { removeTenantMember, revokeMemberConnections } from "../tenant-member-removal.js";
 import { type AfterSecurityChange, withSecurityChange } from "./security-change.js";
+
+export function buildWorkOsAuth(input: {
+  workos: WorkOS;
+  lookupDb: Pool;
+  db: Pool;
+  afterSecurityChange: AfterSecurityChange;
+  integrationDescriptors: Pick<IntegrationRegistry, "list">;
+  logger: Pick<FastifyBaseLogger, "error">;
+}) {
+  return {
+    client: input.workos,
+    memberships: new WorkOsMembershipRevalidation({
+      workos: input.workos,
+      lookupDb: input.lookupDb,
+      db: input.db,
+      afterSecurityChange: input.afterSecurityChange,
+      afterRemoval: (member) => revokeMemberConnections(input.integrationDescriptors, member, input.logger)
+    })
+  };
+}
 
 /** Rechecks WorkOS before refresh, including a cached rotation result. */
 export class WorkOsMembershipRevalidation {

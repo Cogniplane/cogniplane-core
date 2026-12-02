@@ -43,7 +43,7 @@ import { calculateCostUsd } from "../token-cost-calculator.js";
 import type { PolicyService } from "../policy/policy-service.js";
 import type { RuntimeSessionStore } from "../runtime/runtime-session-store.js";
 import type { TenantMemberStore } from "../tenant-member-store.js";
-import { generateRuntimeToken, runtimeTokenExpiry } from "../auth/runtime-token.js";
+import { generateRuntimeToken, runtimeTokenExpiry } from "../../lib/runtime-token.js";
 import type { ManagedToolCatalog } from "../managed-tools/catalog.js";
 import {
   ApprovalCoordinator,

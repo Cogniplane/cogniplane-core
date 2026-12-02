@@ -6,7 +6,7 @@ import { notFoundError } from "../lib/http-errors.js";
 import { parseRequestInput } from "../lib/route-validation.js";
 import { messageIdParams } from "../lib/route-schemas.js";
 import { withAdminAggregateScope } from "../lib/db.js";
-import { withAdmin } from "./admin/admin-route-helpers.js";
+import { withAdmin } from "../lib/admin-guard.js";
 import type { MessageStore } from "../services/message-store.js";
 
 const feedbackBodySchema = z.object({

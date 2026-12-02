@@ -20,7 +20,7 @@ import {
 import { registerArtifactRoutes } from "../routes/artifacts.js";
 import { LocalArtifactStorage } from "../services/artifacts/artifact-storage.js";
 import { isArtifactPiiEligible } from "../services/artifacts/artifact-store.js";
-import { generateRuntimeToken } from "../services/auth/runtime-token.js";
+import { generateRuntimeToken } from "../lib/runtime-token.js";
 import { InMemoryAuditEventStore } from "../test-helpers/in-memory-audit-events.js";
 
 function parseAguiEvents(payload: string): BaseEvent[] {

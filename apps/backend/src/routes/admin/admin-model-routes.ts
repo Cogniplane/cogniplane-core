@@ -22,7 +22,7 @@ import type { TenantSettingsRecord } from "../../services/tenant-settings-store.
 import { customModelId, toAvailableModel } from "../../services/custom-model-store.js";
 import type { DynamicConfigService } from "../../services/dynamic-config-service.js";
 import { buildOpenRouterCatalogFetcher, type OpenRouterCatalogFetcher } from "../../services/openrouter-catalog.js";
-import { adminAuditEvent, withAdmin } from "./admin-route-helpers.js";
+import { adminAuditEvent, withAdmin } from "../../lib/admin-guard.js";
 import type { AppDependencies } from "../../app-dependencies.js";
 
 export type ModelAdminRouteStores = {

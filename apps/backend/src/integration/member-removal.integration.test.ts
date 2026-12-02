@@ -29,6 +29,8 @@ import { registerTenantRoutes } from "../routes/tenant.js";
 import { RefreshTokenRotationService } from "../services/auth/refresh-token-rotation-service.js";
 import { ToolContextUnavailableError, ToolExecutionContextStore } from "../services/auth/tool-execution-context-store.js";
 import { provisionTenantIdentity } from "../services/auth/workos-tenant-provisioning.js";
+import { WorkOsMembershipRevalidation } from "../services/auth/workos-membership-revalidation.js";
+import { PrivilegedAuthStateLookup } from "../services/tenant-member-store.js";
 import { ProjectMemberStore } from "../services/project-member-store.js";
 import { ProjectStore } from "../services/project-store.js";
 import { MemberRemovedError } from "../services/tenant-member-removal.js";
@@ -154,7 +156,11 @@ describe.skipIf(!adminDatabaseUrl())("member removal lasts", () => {
     const app = Fastify();
     await app.register(cookie);
     await registerSessionRoutes(app, {
-      db: maintenancePool(), appDb: appPool(), workos: activeWorkos(), afterSecurityChange: IGNORE_SECURITY_CHANGE,
+      db: maintenancePool(),
+      authStates: new PrivilegedAuthStateLookup(maintenancePool()),
+      workosMemberships: new WorkOsMembershipRevalidation({
+        lookupDb: maintenancePool(), db: appPool(), workos: activeWorkos(), afterSecurityChange: IGNORE_SECURITY_CHANGE
+      }),
       config: CONFIG, auditEvents: new InMemoryAuditEventStore() as never, refreshTokens
     });
     const refresh = (refreshToken: string) => app.inject({
@@ -453,7 +459,11 @@ describe.skipIf(!adminDatabaseUrl())("migration 091: removals from before the up
       const app = Fastify();
       await app.register(cookie);
       await registerSessionRoutes(app, {
-        db, appDb: db, workos: activeWorkos(), afterSecurityChange: IGNORE_SECURITY_CHANGE,
+        db,
+        authStates: new PrivilegedAuthStateLookup(db),
+        workosMemberships: new WorkOsMembershipRevalidation({
+          lookupDb: db, db, workos: activeWorkos(), afterSecurityChange: IGNORE_SECURITY_CHANGE
+        }),
         config: CONFIG, auditEvents: new InMemoryAuditEventStore() as never, refreshTokens
       });
       const refreshFrom = async (authTime: number) => {

@@ -1,6 +1,6 @@
 import { MODEL_PROVIDERS, POLICY_EFFECTS, type AdminHistoryCategory, type AdminHistoryEvent } from "@cogniplane/shared-types";
 import type { AuditEventType } from "./audit-event-types.js";
-import { redactSecrets } from "./redact-secrets.js";
+import { redactSecrets } from "../lib/redact-secrets.js";
 
 type Definition = { category: AdminHistoryCategory; title: string; fields: readonly string[] };
 const entry = (category: AdminHistoryCategory, title: string, fields: readonly string[] = []): Definition => ({ category, title, fields });

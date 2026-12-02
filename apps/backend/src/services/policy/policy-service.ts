@@ -4,7 +4,7 @@ import type {
   PolicyTurnContext
 } from "@cogniplane/shared-types";
 
-import { redactSecrets } from "../redact-secrets.js";
+import { redactSecrets } from "../../lib/redact-secrets.js";
 
 import {
   evaluatePolicy,

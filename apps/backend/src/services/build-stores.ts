@@ -14,6 +14,7 @@ import type { Pool } from "../lib/db.js";
 import { ArtifactStore } from "./artifacts/artifact-store.js";
 import { ApprovalStore } from "./auth/approval-store.js";
 import { ActivationTracker } from "./activation-tracker.js";
+import { AdminHistoryStore } from "./admin-history-store.js";
 import { AuditEventStore } from "./audit-event-store.js";
 import { PlatformEventStore } from "./platform-event-store.js";
 import { TenantSettingsStore } from "./tenant-settings-store.js";
@@ -129,6 +130,7 @@ export function buildStores(
     tenantMembers,
     approvals,
     auditEvents,
+    adminHistory: new AdminHistoryStore(db),
     platformEvents,
     activationTracker,
     toolEvents,

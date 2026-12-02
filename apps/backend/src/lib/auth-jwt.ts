@@ -6,7 +6,6 @@ import { tryAuthenticateRuntimeToken } from "./auth-runtime-token.js";
 import { checkAuthAdmission } from "./auth-admission.js";
 import { isPublicAuthPath, isPublicDownloadRequest } from "./auth-public-paths.js";
 import { apiError } from "./http-errors.js";
-import { listIntegrationOAuthCallbackPaths } from "../services/integrations/integration-registry.js";
 import { sanitizeUrl } from "./sanitize-url.js";
 import type { PrivilegedAuthStateLookup, TenantAuthState } from "../services/tenant-member-store.js";
 
@@ -71,7 +70,7 @@ export function jwtPublicAuthPaths(
 export function jwtAuth(
   config: AppConfig,
   authStates: Pick<PrivilegedAuthStateLookup, "getAuthState">,
-  oauthCallbackPaths: readonly string[] = listIntegrationOAuthCallbackPaths()
+  oauthCallbackPaths: readonly string[]
 ) {
   const publicAuthPaths = jwtPublicAuthPaths(config, oauthCallbackPaths);
 

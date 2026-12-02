@@ -34,12 +34,8 @@ import {
 } from "../../services/policy/policy-rule-store.js";
 import type { PolicyService } from "../../services/policy/policy-service.js";
 
-import {
-  configError,
-  respondAdminMutationError,
-  respondAdminNotFound,
-  withAdmin
-} from "./admin-route-helpers.js";
+import { respondAdminNotFound, withAdmin } from "../../lib/admin-guard.js";
+import { configError, respondAdminMutationError } from "./admin-route-helpers.js";
 import type { AppDependencies } from "../../app-dependencies.js";
 
 export type PolicyRouteStores = {

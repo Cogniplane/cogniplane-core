@@ -17,7 +17,7 @@ import { ensureUser } from "../../../lib/db.js";
 import { apiError } from "../../../lib/http-errors.js";
 import { parseRequestInput } from "../../../lib/route-validation.js";
 import { serialize } from "../../../lib/serialize-response.js";
-import { withAdmin } from "../../../routes/admin/admin-route-helpers.js";
+import { withAdmin } from "../../../lib/admin-guard.js";
 import { connectionSaverVersion } from "../../auth/security-change.js";
 import { loadIntegrationEnablement } from "../integration-enablement.js";
 import type { IntegrationStateStore } from "../integration-state-store.js";

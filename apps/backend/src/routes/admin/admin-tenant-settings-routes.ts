@@ -15,10 +15,8 @@ import { TenantSettingsConflictError } from "../../services/tenant-settings-stor
 import type { ManagedToolCatalog } from "../../services/managed-tools/catalog.js";
 import { tenantSettingsBodySchema } from "./admin-route-schemas.js";
 import { classifyTenantSettingsSave, tenantSettingsAuditValues, tenantSettingsLabels } from "./data-route-fields.js";
-import {
-  respondAdminMutationError,
-  withAdmin
-} from "./admin-route-helpers.js";
+import { withAdmin } from "../../lib/admin-guard.js";
+import { respondAdminMutationError } from "./admin-route-helpers.js";
 import type { AppDependencies } from "../../app-dependencies.js";
 
 export type TenantSettingsRouteStores = {

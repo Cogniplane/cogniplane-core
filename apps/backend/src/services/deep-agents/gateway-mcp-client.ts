@@ -11,7 +11,7 @@ import { MCPAdapter, loadMcpTools, type LoadMcpToolsOptions } from "@langchain/m
 import type { DynamicStructuredTool } from "@langchain/core/tools";
 
 import type { McpInvocationMetadata } from "../mcp/invocation-metadata.js";
-import { redactSecrets } from "../redact-secrets.js";
+import { redactSecrets } from "../../lib/redact-secrets.js";
 import { McpInvocationScope, type McpToolClient } from "./mcp-invocation-scope.js";
 
 export type GatewayMcpServer = { id: string; url: string; authorization: string };

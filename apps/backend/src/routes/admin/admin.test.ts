@@ -190,6 +190,7 @@ async function registerTestAdminRoutes(
     ...stores
   };
   await registerAdminRoutes(app, {
+    history: { list: vi.fn(), detail: vi.fn() },
     skills: flat,
     users: flat,
     personAccess: flat.personAccess,
