@@ -4,6 +4,7 @@
 // its lease is still active after 45 seconds, and its tool context checks
 // still answer. The control pool is an app_user pool under RLS.
 
+import { setTimeout as delay } from "node:timers/promises";
 import { describe, expect, test } from "vitest";
 
 import type { AppConfig } from "../config.js";
@@ -18,6 +19,13 @@ import { seedMembership, seedRuntimeSession, seedSession, seedTenant, seedUser }
 const LEASE_MS = 30_000;
 const HEARTBEAT_MS = 5_000;
 const HOLD_SECONDS = 40;
+
+// A Node timer can fire before a fractional-millisecond deadline.
+async function waitUntil(deadline: number) {
+  while (performance.now() < deadline) {
+    await delay(Math.ceil(deadline - performance.now()));
+  }
+}
 
 async function seedTurnOwner() {
   const tenantId = await seedTenant();
@@ -43,7 +51,7 @@ async function exhaust(pool: Pool, tenantId: string, count: number): Promise<Pro
     );
     if (running.rows[0].count >= count) return holds;
     if (Date.now() > deadline) throw new Error(`only ${running.rows[0].count} of ${count} connections hold a statement`);
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await delay(100);
   }
 }
 
@@ -105,14 +113,14 @@ describe.skipIf(!adminDatabaseUrl())("turn control pool", () => {
 
         // 38 seconds into A's 40-second statements: the pool is still full,
         // and B's lease (30 seconds) lives only through its renewals.
-        await new Promise((resolve) => setTimeout(resolve, 38_000 - (performance.now() - heldAt)));
+        await waitUntil(heldAt + 38_000);
         const held = await superuserPool().query(
           "SELECT count(*)::int AS count FROM pg_stat_activity WHERE application_name = 'cogniplane-backend' AND query LIKE 'SELECT pg_sleep%' AND state = 'active'"
         );
         expect(held.rows[0].count).toBe(20);
         expect(await executions.isCurrent(turn, b.runtimeId)).toBe(true);
 
-        await new Promise((resolve) => setTimeout(resolve, 45_000 - (performance.now() - startedAt)));
+        await waitUntil(startedAt + 45_000);
         expect(performance.now() - startedAt).toBeGreaterThanOrEqual(45_000);
         expect(lost).toBe(false);
         expect(errors).toEqual([]);
