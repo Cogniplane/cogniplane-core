@@ -30,6 +30,8 @@ import {
   formatFileSize,
   getArtifactOrigin
 } from "./artifact-panel.logic";
+import { ArtifactBatchActions, useArtifactBatch } from "./artifact-batch-actions";
+import { MAX_BATCH_FILES } from "../lib/artifact-batch";
 import { PiiChip } from "./artifact-pii-chip";
 import { ArtifactPreviewModal } from "./artifact-preview-modal";
 import { canPreviewArtifact, exceedsTextPreviewLimit } from "../lib/artifact-preview";
@@ -87,6 +89,9 @@ function MultiSelectFilter(props: {
 function ArtifactBrowserRow(props: {
   artifact: Artifact;
   isDownloading: boolean;
+  selected: boolean;
+  selectionDisabled: boolean;
+  onSelect: (artifact: Artifact) => void;
   onPreview: (artifact: Artifact) => void;
   onDownload: (artifactId: string) => void;
 }) {
@@ -103,6 +108,14 @@ function ArtifactBrowserRow(props: {
 
   return (
     <div role="listitem" className="flex flex-col gap-3 border-b border-outline-variant p-4 text-sm last:border-b-0 hover:bg-surface-container-low sm:flex-row sm:items-start sm:gap-4">
+      <input
+        type="checkbox"
+        className="size-6 shrink-0 accent-primary"
+        aria-label={`Select ${artifact.artifactName}`}
+        checked={props.selected}
+        disabled={props.selectionDisabled}
+        onChange={() => props.onSelect(artifact)}
+      />
       <div className="min-w-0 flex-1">
         <p className="font-medium leading-6 text-on-surface [overflow-wrap:anywhere]" title={artifact.artifactName}>
           {artifact.artifactName}
@@ -193,6 +206,8 @@ export function ArtifactBrowser() {
   const { artifacts, error, isLoading, hasMore, isLoadingMore, loadMore, isRetrying, retry } =
     useArtifactBrowserData(filters);
 
+  const batch = useArtifactBatch();
+  const selectedIds = new Set(batch.selected.map(file => file.artifactId));
   const onError = useCallback((message: string) => toast.error(message), []);
   const actions = useArtifactActions({ onError });
 
@@ -269,6 +284,8 @@ export function ArtifactBrowser() {
         ) : null}
       </div>
 
+      <ArtifactBatchActions batch={batch} visible={artifacts} />
+
       {error ? (
         <div role="alert" className="space-y-2 text-sm text-danger">
           <p>{error}</p>
@@ -299,6 +316,9 @@ export function ArtifactBrowser() {
               <ArtifactBrowserRow
                 key={artifact.artifactId}
                 artifact={artifact}
+                selected={selectedIds.has(artifact.artifactId)}
+                selectionDisabled={Boolean(batch.operation) || (selectedIds.size >= MAX_BATCH_FILES && !selectedIds.has(artifact.artifactId))}
+                onSelect={batch.toggle}
                 isDownloading={actions.downloadArtifactId === artifact.artifactId}
                 onPreview={(a) => void actions.openPreview(a)}
                 onDownload={(id) => void actions.handleDownloadArtifact(id)}

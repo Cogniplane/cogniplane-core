@@ -108,6 +108,7 @@ export const AUDIT_EVENT_TYPES = [
   "project_file_retention_deleted",
   "artifact_generated",
   "artifact_downloaded",
+  "artifact.deleted",
 
   "auth.refresh_token_reuse_detected",
   "role_changed",

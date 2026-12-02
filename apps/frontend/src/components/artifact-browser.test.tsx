@@ -9,13 +9,13 @@ import {
 } from "../lib/artifact-preview";
 
 const api = vi.hoisted(() => ({
-  browse: vi.fn(), preview: vi.fn(), download: vi.fn(), replace: vi.fn(), error: vi.fn(), search: ""
+  browse: vi.fn(), remove: vi.fn(), preview: vi.fn(), download: vi.fn(), replace: vi.fn(), error: vi.fn(), search: ""
 }));
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ replace: api.replace }), usePathname: () => "/artifacts",
   useSearchParams: () => new URLSearchParams(api.search)
 }));
-vi.mock("../lib/artifact-api", () => ({ browseArtifacts: api.browse, createArtifactDownload: api.download }));
+vi.mock("../lib/artifact-api", () => ({ browseArtifacts: api.browse, createArtifactDownload: api.download, deleteArtifact: api.remove }));
 vi.mock("../lib/artifact-preview-loader", () => ({ loadArtifactPreview: api.preview, artifactApiBase: () => "http://localhost:3001" }));
 vi.mock("sonner", () => ({ toast: { error: api.error } }));
 
@@ -187,4 +187,89 @@ it("announces preview failure and retries the same artifact without changing eli
   await screen.findByText("Recovered preview");
   expect(api.preview.mock.calls.map(([target]) => target)).toEqual([artifact, artifact]);
   expect(screen.queryByRole("button", { name: "Retry preview" })).toBeNull();
+});
+
+it("confirms the exact selection across pages and filters, and retries only failed deletes", async () => {
+  const second = { ...artifact, artifactId: "second", artifactName: "second.md" };
+  api.browse.mockImplementation(async ({ q, cursor }) => q || cursor
+    ? { items: [second], nextCursor: null } : { items: [artifact], nextCursor: "next" });
+  api.remove.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("Unavailable"))
+    .mockResolvedValueOnce(undefined);
+  mount();
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Select notes.md" }));
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  fireEvent.click(await screen.findByRole("checkbox", { name: "Select second.md" }));
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "second" } });
+  await screen.findByText(/2 of 20 selected \(1 outside this view\)/);
+  const open = () => fireEvent.click(screen.getByRole("button", { name: "Delete selected" }));
+  open();
+  const dialog = within(await screen.findByRole("alertdialog"));
+  expect(dialog.getByText("notes.md")).toBeTruthy();
+  expect(dialog.getByText("second.md")).toBeTruthy();
+  fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+  expect(api.remove).not.toHaveBeenCalled();
+  open();
+  fireEvent.click(screen.getByRole("button", { name: "Confirm delete" }));
+  await screen.findByText("second.md — Request failed. Try again.");
+  expect(screen.getByText("notes.md — Deleted.")).toBeTruthy();
+  expect(screen.getByText("1 of 20 selected.")).toBeTruthy();
+  open();
+  expect(within(screen.getByRole("alertdialog")).queryByText("notes.md")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Confirm delete" }));
+  await screen.findByText("second.md — Deleted.");
+  expect(api.remove.mock.calls.map(([id]) => id)).toEqual(["artifact-1", "second", "second"]);
+});
+
+it("offers a downloadable ZIP and clears its link when a retry produces no files", async () => {
+  const denied = { ...artifact, artifactId: "denied", artifactName: "restricted.md" };
+  api.browse.mockResolvedValue({ items: [artifact, denied], nextCursor: null });
+  api.download.mockResolvedValueOnce({ url: "/downloads/one" }).mockRejectedValue(new Error("Access changed"));
+  vi.stubGlobal("fetch", vi.fn(async () => new Response("allowed")));
+  const createUrl = vi.fn(() => "blob:zip");
+  const revokeUrl = vi.fn();
+  class TestURL extends URL {
+    static override createObjectURL = createUrl;
+    static override revokeObjectURL = revokeUrl;
+  }
+  vi.stubGlobal("URL", TestURL);
+  try {
+    mount();
+    for (const name of ["notes.md", "restricted.md"]) {
+      fireEvent.click(await screen.findByRole("checkbox", { name: `Select ${name}` }));
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Export selected" }));
+    const link = await screen.findByRole("link", { name: "Download prepared ZIP" });
+    expect(link.getAttribute("href")).toBe("blob:zip");
+    expect(link.getAttribute("download")).toBe("artifacts.zip");
+    expect(createUrl.mock.calls).toHaveLength(1);
+    expect(screen.getByText("notes.md — Included in ZIP.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Export selected" }));
+    await screen.findByText("restricted.md — Request failed. Try again.");
+    expect(screen.queryByRole("link", { name: "Download prepared ZIP" })).toBeNull();
+    expect(revokeUrl).toHaveBeenCalledWith("blob:zip");
+    expect(api.download.mock.calls.map(([id]) => id)).toEqual(["artifact-1", "denied", "denied"]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each(["Stop", "leave"])("finishes one confirmed delete when the user chooses to %s", async action => {
+  const second = { ...artifact, artifactId: "later", artifactName: "later.md" };
+  api.browse.mockResolvedValue({ items: [artifact, second], nextCursor: null });
+  let finish!: () => void;
+  api.remove.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+  const view = mount();
+  for (const name of ["notes.md", "later.md"]) fireEvent.click(await screen.findByRole("checkbox", { name: `Select ${name}` }));
+  fireEvent.click(screen.getByRole("button", { name: "Delete selected" }));
+  const confirm = screen.getByRole("button", { name: "Confirm delete" });
+  act(() => { confirm.click(); confirm.click(); });
+  expect(api.remove.mock.calls.map(([id]) => id)).toEqual(["artifact-1"]);
+  if (action === "leave") view.unmount();
+  else fireEvent.click(screen.getByRole("button", { name: "Stop after current file" }));
+  await act(async () => { finish(); });
+  expect(api.remove).toHaveBeenCalledTimes(1);
+  if (action === "Stop") {
+    expect(await screen.findByText("later.md — Skipped.")).toBeTruthy();
+    expect(screen.getByText("notes.md — Deleted.")).toBeTruthy();
+  }
 });

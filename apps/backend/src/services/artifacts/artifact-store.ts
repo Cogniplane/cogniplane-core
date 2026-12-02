@@ -701,6 +701,50 @@ export class ArtifactStore {
     });
   }
 
+  async deleteOwned(tenantId: string, artifactId: string, userId: string): Promise<"deleted" | "busy" | "unavailable"> {
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const values = [tenantId, artifactId, userId];
+      const member = await client.query(
+        "SELECT user_id FROM tenant_memberships WHERE tenant_id=$1 AND user_id=$2 FOR SHARE", [tenantId, userId]);
+      if (!member.rowCount) return "unavailable";
+      const owner = await client.query<{ session_id: string }>(
+        `SELECT session_id FROM artifacts WHERE tenant_id=$1 AND artifact_id=$2
+           AND user_id=$3 AND artifact_type IN ('upload', 'generated')`, values);
+      const sessionId = owner.rows[0]?.session_id;
+      if (!sessionId) return "unavailable";
+      await requireSessionUploadAccess(client, { tenantId, sessionId, userId }, true);
+
+      const current = await client.query<{ status: ArtifactRecord["status"] }>(
+        `SELECT status FROM artifacts
+         WHERE tenant_id=$1 AND artifact_id=$2 AND user_id=$3 AND session_id=$4
+           AND artifact_type IN ('upload', 'generated') FOR UPDATE`, [...values, sessionId]);
+      const row = current.rows[0];
+      if (!row) return "unavailable";
+      if (row.status === "deleted") return "deleted";
+      if (row.status !== "ready" && row.status !== "failed") return "busy";
+
+      await client.query(
+        `WITH RECURSIVE family(artifact_id) AS (
+           SELECT $2::text
+           UNION
+           SELECT a.artifact_id FROM artifacts a JOIN family ON a.source_artifact_id=family.artifact_id
+           WHERE a.tenant_id=$1 AND a.session_id=$3 AND a.artifact_type='derived'
+         ), removed AS (
+           UPDATE artifacts SET status='deleted', updated_at=NOW()
+           WHERE tenant_id=$1 AND session_id=$3 AND artifact_id IN (SELECT artifact_id FROM family)
+             AND status <> 'deleted'
+           RETURNING tenant_id, session_id, storage_key
+         )
+         INSERT INTO session_storage_gc (tenant_id, session_id, storage_key)
+         SELECT tenant_id, session_id, storage_key FROM removed ON CONFLICT DO NOTHING`,
+        [tenantId, artifactId, sessionId]);
+      await AuditEventStore.createInTransaction(client, {
+        tenantId, sessionId, userId, type: "artifact.deleted", payload: { artifactId }
+      });
+      return "deleted";
+    });
+  }
+
   async getOwned(tenantId: string, artifactId: string, userId: string): Promise<ArtifactRecord | null> {
     return withTenantScope(this.db, tenantId, async (client) => {
       const artifactRows = await client.query(

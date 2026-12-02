@@ -74,6 +74,7 @@ const PROJECT_ACTIVITY_SESSION_EVENT_TYPES = [
   "artifact_uploaded",
   "artifact_generated",
   "artifact_downloaded",
+  "artifact.deleted",
   "approval.requested",
   "approval.approved",
   "approval.rejected",

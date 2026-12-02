@@ -137,6 +137,7 @@ Other auth rules are in the subsystem documents.
 - GET `/artifacts`
 - GET `/sessions/:sessionId/artifacts`
 - POST `/artifacts`
+- DELETE `/artifacts/:artifactId`
 - POST `/artifacts/:artifactId/download-token`
 - GET `/artifacts/:artifactId/preview-text`
 - GET `/downloads/:token`

@@ -94,6 +94,7 @@ const NO_STEP_UP: Record<string, string> = {
 export const CORE_NO_STEP_UP: Record<string, string> = {
   ...NO_STEP_UP,
   "POST /admin/integrations/jira/cleanups/:cleanupId/retry": "withAdmin; retryCleanup deletes only remote accounts of the retired external identity in the tenant cleanup record",
+  "DELETE /artifacts/:artifactId": "a current member deletes an owned file after the store locks and checks session write access",
   "DELETE /mcp/:serverId": "runtime-token gateway; closes transport, grants no credential",
   "POST /mcp/:serverId": "runtime-token and live tool-context admission, policy and approval checks apply per tool call; browser access token is insufficient",
   "DELETE /me/github-connection": "removes own connection and invalidates runtimes",
