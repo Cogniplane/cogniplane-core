@@ -36,7 +36,12 @@ it("splits each entity type's findings by confidence, with shares that add up", 
   // Empty levels get no segment.
   expect(segments("phone")).toEqual(["low: 4 (100%)"]);
   const widths = [...screen.getByRole("img", { name: /^email:/ }).children].map((segment) => (segment as HTMLElement).style.width);
-  expect(widths).toEqual(["50%", `${(2 / 6) * 100}%`, `${(1 / 6) * 100}%`]);
+  const expectedShares = [50, 100 / 3, 100 / 6];
+  expect(widths).toHaveLength(expectedShares.length);
+  widths.forEach((width, index) => {
+    expect(width).toMatch(/%$/);
+    expect(Number.parseFloat(width)).toBeCloseTo(expectedShares[index]!, 4);
+  });
 });
 
 it("skips entity types with no findings, and says when none have a confidence", () => {

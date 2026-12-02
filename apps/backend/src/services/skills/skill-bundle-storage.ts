@@ -2,8 +2,6 @@ import { access, cp, mkdir, realpath, rename, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
-import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { uuidv7 } from "../../lib/uuid.js";
 
 import {
@@ -134,25 +132,6 @@ function parseS3Uri(storageUri: string): ParsedS3Uri {
   };
 }
 
-function toNodeReadableStream(body: unknown): NodeJS.ReadableStream {
-  if (body && typeof body === "object" && "pipe" in body && typeof body.pipe === "function") {
-    return body as NodeJS.ReadableStream;
-  }
-
-  if (
-    body &&
-    typeof body === "object" &&
-    "transformToWebStream" in body &&
-    typeof body.transformToWebStream === "function"
-  ) {
-    return Readable.fromWeb(
-      (body as { transformToWebStream(): ReadableStream }).transformToWebStream() as NodeReadableStream
-    );
-  }
-
-  throw new Error("Unsupported bucket object body stream.");
-}
-
 export class LocalSkillBundleStorage implements SkillBundleStorage {
   readonly backend = "local" as const;
 
@@ -268,10 +247,7 @@ export class BucketSkillBundleStorage implements SkillBundleStorage {
       ["."]
     );
 
-    // `tar.create` returns a Minipass stream, which lib-storage's Upload
-    // rejects as an unsupported body type. Wrap it in a Node Readable so
-    // multipart streaming works without buffering the whole tarball.
-    const body = Readable.from(tarStream as Iterable<Buffer>);
+    const body = Readable.from(tarStream, { objectMode: false });
 
     await this.uploader({
       bucketName: this.deps.bucketName,
@@ -325,24 +301,14 @@ export class BucketSkillBundleStorage implements SkillBundleStorage {
     await mkdir(tempPath, { recursive: true });
 
     try {
-      await pipeline(
-        toNodeReadableStream(response.Body),
-        tar.extract({
-          cwd: tempPath,
-          gzip: true,
-          strict: true,
-          // Reject anything that isn't a regular file or directory. Symlinks
-          // and hardlinks could redirect subsequent writes outside the cache
-          // dir; device/FIFO entries are never legitimate in a skill bundle.
-          // The upload-time validator already rejects these in the source
-          // tree — this is the runtime defense for tarballs that bypass the
-          // upload path (e.g. direct S3 writes or a replayed object).
-          filter: (_path, entry) => {
-            const type = (entry as { type?: string }).type;
-            return type === "File" || type === "Directory";
-          }
-        })
-      );
+      await tar.extract({
+        input: response.Body instanceof Readable ? response.Body : response.Body.transformToWebStream(),
+        cwd: tempPath,
+        strict: true,
+        // Stored archives can come from outside the upload path. Accept only
+        // regular files and directories when writing to the local cache.
+        filter: (_path, entry) => entry.type === "File" || entry.type === "Directory"
+      });
       try {
         await rename(tempPath, cachePath);
       } catch (renameError) {

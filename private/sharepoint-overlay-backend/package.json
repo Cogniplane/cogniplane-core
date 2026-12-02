@@ -20,7 +20,7 @@
     "@cogniplane/backend": "workspace:*",
     "@cogniplane/shared-types": "workspace:*",
     "fastify": "5.12.8",
-    "jose": "6.2.15",
+    "jose": "6.2.19",
     "zod": "4.6.7"
   },
   "devDependencies": {

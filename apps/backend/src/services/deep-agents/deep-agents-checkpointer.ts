@@ -68,7 +68,7 @@ function fenceOf(config: SaverConfig): CheckpointWriteFence {
 /**
  * A client that runs the fence check right after BEGIN, in the same
  * transaction, and refuses any other statement outside that transaction.
- * PostgresSaver 1.1.2 runs `put` and `putWrites` as BEGIN, the writes, COMMIT
+ * PostgresSaver 1.1.3 runs `put` and `putWrites` as BEGIN, the writes, COMMIT
  * on one client. If a later version writes another way, its writes fail here
  * and are not left unfenced.
  */

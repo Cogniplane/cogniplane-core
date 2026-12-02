@@ -36,7 +36,7 @@
     "prepare": "pnpm build"
   },
   "dependencies": {
-    "tldts": "7.4.19",
+    "tldts": "7.6.4",
     "zod": "4.6.7"
   }
 }
