@@ -165,6 +165,28 @@ Sign-in types:
   (`services/admin-session-alerts.ts`: PII blocks and findings, rejected or
   pending approvals, errors). `GET /admin/users/:userId/skills-connections`
   shows a member's skills and connections.
+  - Each request to the detail route or to one of its page routes writes one
+    `admin.session.viewed` audit event in the transaction of the read
+    (`routes/admin/admin-session-read-audit.ts`). The payload holds the
+    session, the admin, the owner, the project (null for a personal chat),
+    the part that the route returns (`detail`, `messages`, `tool_results` or
+    `tool_events`), the position that a later page starts after (`after`) and
+    the Trash state. When the event cannot be written, the
+    request fails and returns no content. The session list writes no event:
+    it returns no transcript. The event is in `audit_events`; Admin > History
+    does not show it ([audit](data.md#audit-and-observability)).
+  - A session in Trash stays readable by its id while it is in Trash: until
+    its owner restores it or the retention job deletes it
+    ([retention](data.md#retention-and-deletion); with retention off, it
+    stays). So the Admin pages that link to a session (privacy activity,
+    budget recovery, files) still open it. The detail response says that it is in Trash
+    (`overview.trashed`, `overview.trashedAt`), the session page shows "In
+    Trash" in place of "active", and the event has `trashed: true`. The
+    session list does not show sessions in Trash.
+  - No separate rule exists yet for the sessions of a project: an owner or
+    admin reads them as other sessions, also in a project that they are not a
+    member of, and the event names the project. Project files stay out of the
+    admin file index (see above).
 - WorkOS role at first sign-in: [WorkOS sign-in](#workos-sign-in).
 
 ## WorkOS sign-in

@@ -11,7 +11,7 @@ afterEach(() => { cleanup(); location.query = ""; });
 const detail: AdminSessionDetailResponse = {
   overview: {
     sessionId: "session-1", userId: "user-1", userEmail: "user@example.test", tenantId: "tenant-1", sessionName: "Research",
-    status: "active", runtimeProvider: "deep-agents", createdAt: "2026-09-26T00:00:00Z", lastActivityAt: "2026-09-26T00:00:00Z",
+    status: "active", trashed: false, trashedAt: null, runtimeProvider: "deep-agents", createdAt: "2026-09-26T00:00:00Z", lastActivityAt: "2026-09-26T00:00:00Z",
     messageCount: 0, totalCostUsd: 0, totalTokens: 0
   },
   messages: [], approvals: [], piiRuns: [], auditEvents: [], toolEvents: [], messageToolResults: [], artifacts: [], skills: [], mcpServers: [],

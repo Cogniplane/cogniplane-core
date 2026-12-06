@@ -46,6 +46,9 @@ export const AUDIT_EVENT_TYPES = [
   "admin.mcp_server.widget_domain_approved",
   "admin.mcp_server.widget_domain_revoked",
   "admin.artifact.download_token_minted",
+  // Emitted by routes/admin/admin-session-read-audit.ts: an owner or admin
+  // read a part of a session transcript.
+  "admin.session.viewed",
   // Emitted by routes/admin/admin-model-routes.ts.
   "admin.custom_model.created",
   "admin.custom_model.deleted",

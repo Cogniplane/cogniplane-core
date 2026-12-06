@@ -30,9 +30,17 @@ function pageRows(rows: FakeRow[], candidateCount: number): FakeRow[] {
   }));
 }
 
+const SESSION_ROW = {
+  session_id: SESSION_ID, user_id: "owner-1", project_id: null, session_status: "active", deleted_at: null
+};
+/** The `part` that each route writes in its audit event. */
+const AUDIT_PART = { messages: "messages", "tool-results": "tool_results", "tool-events": "tool_events" } as const;
+
 async function buildApp(options: {
   isAdmin?: boolean;
   sessionExists?: boolean;
+  session?: FakeRow;
+  auditWriteFails?: boolean;
   page?: FakeRow[];
 }) {
   const captured: Captured[] = [];
@@ -40,7 +48,10 @@ async function buildApp(options: {
     query: async (text: string, values: unknown[] = []) => {
       captured.push({ text, values });
       if (text.includes("FROM sessions s")) {
-        return { rows: options.sessionExists === false ? [] : [{ "?column?": 1 }] };
+        return { rows: options.sessionExists === false ? [] : [options.session ?? SESSION_ROW] };
+      }
+      if (text.includes("INSERT INTO audit_events") && options.auditWriteFails) {
+        throw new Error("audit write failed");
       }
       if (text.includes("LIMIT $3")) return { rows: options.page ?? [] };
       return { rows: [] };
@@ -58,6 +69,18 @@ async function buildApp(options: {
   await registerAdminSessionTimelineRoutes(app);
   await app.ready();
   return { app, captured };
+}
+
+/** The audit events that the request wrote, as [event type, payload]. */
+function auditWrites(captured: Captured[]): Array<{ type: unknown; sessionColumn: unknown; userId: unknown; payload: unknown }> {
+  return captured
+    .filter((query) => query.text.includes("INSERT INTO audit_events"))
+    .map((query) => ({
+      sessionColumn: query.values[1],
+      userId: query.values[2],
+      type: query.values[4],
+      payload: JSON.parse(String(query.values[5]))
+    }));
 }
 
 describe("timeline cursor", () => {
@@ -111,6 +134,61 @@ describe.each(ROUTES)("GET /admin/sessions/:sessionId/%s", (route) => {
     expect(response.statusCode).toBe(400);
     expect(response.json()).toEqual({ error: "invalid_cursor", message: "The pagination cursor is malformed." });
     expect(captured).toEqual([]);
+    await app.close();
+  });
+
+  test("writes one admin.session.viewed event for the page, before it reads the page", async () => {
+    const { app, captured } = await buildApp({ page: pageRows([MESSAGE_ROW], 1) });
+    const response = await app.inject({ method: "GET", url });
+    expect(response.statusCode).toBe(200);
+    expect(auditWrites(captured)).toEqual([{
+      type: "admin.session.viewed",
+      // The session id is in the payload, not in the session column.
+      sessionColumn: null,
+      userId: "admin-1",
+      payload: {
+        sessionId: SESSION_ID, actorUserId: "admin-1", ownerUserId: "owner-1",
+        projectId: null, part: AUDIT_PART[route], after: null, trashed: false
+      }
+    }]);
+    const order = captured.map((query) => query.text);
+    expect(order.findIndex((text) => text.includes("INSERT INTO audit_events")))
+      .toBeLessThan(order.findIndex((text) => text.includes("LIMIT $3")));
+    await app.close();
+  });
+
+  test("the event of a later page holds the position that the page starts after", async () => {
+    const after = { createdAt: "2026-04-20T10:01:00.000002Z", id: "11" };
+    const { app, captured } = await buildApp({ page: pageRows([MESSAGE_ROW], 1) });
+    const response = await app.inject({ method: "GET", url: `${url}?cursor=${encodeTimelineCursor(after)}` });
+    expect(response.statusCode).toBe(200);
+    expect(auditWrites(captured).map((event) => event.payload)).toEqual([
+      expect.objectContaining({ part: AUDIT_PART[route], after })
+    ]);
+    await app.close();
+  });
+
+  test("returns the page of a session in Trash, and the event says that it is in Trash", async () => {
+    const { app, captured } = await buildApp({
+      session: { ...SESSION_ROW, project_id: "project-1", session_status: "deleted", deleted_at: new Date("2026-04-21T00:00:00Z") },
+      page: pageRows([MESSAGE_ROW], 1)
+    });
+    const response = await app.inject({ method: "GET", url });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().items).toHaveLength(1);
+    expect(auditWrites(captured).map((event) => event.payload)).toEqual([
+      expect.objectContaining({ projectId: "project-1", trashed: true })
+    ]);
+    await app.close();
+  });
+
+  test("fails with no page when the audit event cannot be written", async () => {
+    const { app, captured } = await buildApp({ auditWriteFails: true, page: pageRows([MESSAGE_ROW], 1) });
+    const response = await app.inject({ method: "GET", url });
+    expect(response.statusCode).toBe(500);
+    expect(response.body).not.toContain("hello");
+    expect(captured.some((query) => query.text.includes("INSERT INTO audit_events"))).toBe(true);
+    expect(captured.some((query) => query.text.includes("LIMIT $3"))).toBe(false);
     await app.close();
   });
 

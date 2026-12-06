@@ -9,7 +9,7 @@ import { SessionCopyButton } from "./session-copy-button";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { formatTimestamp } from "../../../lib/time-format";
-import { PILL_GRAY, PILL_GREEN, HINT } from "../../../lib/ui-tokens";
+import { PILL_AMBER, PILL_GRAY, PILL_GREEN, HINT } from "../../../lib/ui-tokens";
 
 function statusBadgeClass(status: AdminSessionDetailOverview["status"]): string {
   switch (status) {
@@ -37,13 +37,30 @@ function HeaderStrip(props: { overview: AdminSessionDetailOverview }) {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <span className={statusBadgeClass(overview.status)}>{overview.status}</span>
+            {/* A session in Trash is not "active": show the Trash state, and keep "errored". */}
+            {overview.trashed ? <span className={PILL_AMBER}>In Trash</span> : null}
+            {overview.trashed && overview.status === "active"
+              ? null
+              : <span className={statusBadgeClass(overview.status)}>{overview.status}</span>}
             <SessionCopyButton value={overview.sessionId} label="Copy session ID" size="sm">Copy session ID</SessionCopyButton>
           </div>
         </div>
       </CardHeader>
       <CardContent>
         <p className="break-all text-xs text-on-surface-faint">{overview.sessionId}</p>
+        {overview.trashed ? (
+          // No promise about deletion: retention can be off, and an old Trash
+          // row with no stored time is never deleted by the retention job.
+          <p className="mt-2 text-sm text-on-surface-variant">
+            {overview.trashedAt
+              ? `This session went to Trash on ${formatTimestamp(overview.trashedAt)}.`
+              : "This session is in Trash."}{" "}
+            You can read it here while it is in Trash.
+          </p>
+        ) : null}
+        <p className={`mt-2 ${HINT}`}>
+          Each view of this session writes an audit event (admin.session.viewed). The Audit events tab does not list these events.
+        </p>
       </CardContent>
     </Card>
   );

@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { AdminSessionDetailOverview } from "@cogniplane/shared-types";
 
 import { AdminSessionOverviewTab } from "./admin-session-overview-tab";
+import { formatTimestamp } from "../../../lib/time-format";
 
 const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
 afterEach(() => {
@@ -14,7 +15,7 @@ afterEach(() => {
 
 const overview: AdminSessionDetailOverview = {
   sessionId: "s1", userId: "u1", userEmail: "ana@example.com", tenantId: "t1", sessionName: "Quarterly report",
-  status: "active", runtimeProvider: "deep-agents", createdAt: "2026-10-01T10:00:00.000Z",
+  status: "active", trashed: false, trashedAt: null, runtimeProvider: "deep-agents", createdAt: "2026-10-01T10:00:00.000Z",
   lastActivityAt: "2026-10-01T11:00:00.000Z", messageCount: 4, totalCostUsd: 0.12345, totalTokens: 1200
 };
 
@@ -31,6 +32,24 @@ it("shows each field, with the user's email and id together", () => {
   expect(valueOf("Message count")).toBe("4");
   expect(valueOf("Total cost")).toBe("$0.1235");
   expect(valueOf("Total tokens")).toBe((1200).toLocaleString());
+});
+
+it("shows the status, and no Trash field, for a session that is not in Trash", () => {
+  render(<AdminSessionOverviewTab overview={overview} />);
+
+  expect(valueOf("Status")).toBe("active");
+  expect(screen.queryByText("Moved to Trash")).toBeNull();
+});
+
+it("shows a session in Trash as in Trash, with the time, and keeps the errored state", () => {
+  const trashedAt = "2026-10-02T09:00:00.000Z";
+  const view = render(<AdminSessionOverviewTab overview={{ ...overview, trashed: true, trashedAt }} />);
+  expect(valueOf("Status")).toBe("in Trash");
+  expect(valueOf("Moved to Trash")).toBe(formatTimestamp(trashedAt));
+
+  view.rerender(<AdminSessionOverviewTab overview={{ ...overview, status: "errored", trashed: true, trashedAt: null }} />);
+  expect(valueOf("Status")).toBe("in Trash (errored)");
+  expect(valueOf("Moved to Trash")).toBe("—");
 });
 
 it("shows a dash, with no copy button, for empty values", () => {

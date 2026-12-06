@@ -10,6 +10,11 @@ import { serialize } from "../../lib/serialize-response.js";
 import { withAdmin } from "../../lib/admin-guard.js";
 import { adminSessionDetailQuerySchema } from "./admin-route-schemas.js";
 import {
+  ADMIN_SESSION_READ_SUBJECT_COLUMNS,
+  recordAdminSessionRead,
+  toAdminSessionReadSubject
+} from "./admin-session-read-audit.js";
+import {
   readSessionMessagesPage,
   readSessionToolEventsPage,
   readSessionToolResultsPage,
@@ -33,6 +38,9 @@ export type AdminSessionDetailOverview = {
   tenantId: string;
   sessionName: string;
   status: "active" | "completed" | "errored";
+  /** True when the session is in Trash. `status` does not show it. */
+  trashed: boolean;
+  trashedAt: string | null;
   runtimeProvider: "deep-agents" | null;
   createdAt: string;
   lastActivityAt: string;
@@ -147,8 +155,7 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
         const headerResult = await client.query(
           `
             SELECT
-              s.session_id,
-              s.user_id,
+              ${ADMIN_SESSION_READ_SUBJECT_COLUMNS},
               u.email AS user_email,
               s.tenant_id,
               s.session_name,
@@ -185,6 +192,9 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
               WHERE tenant_id = $1
                 AND session_id = s.session_id
             ) m ON TRUE
+            -- No filter on s.status: an admin can open a session in Trash
+            -- until the retention job deletes it. The response says that it
+            -- is in Trash (overview.trashed).
             WHERE s.tenant_id = $1
               AND s.session_id = $2
             LIMIT 1
@@ -195,6 +205,11 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
         if (headerResult.rows.length === 0) {
           return null;
         }
+
+        // Before the content is read: a failed write ends the request with
+        // no content.
+        const subject = toAdminSessionReadSubject(headerResult.rows[0]);
+        await recordAdminSessionRead(client, request, "detail", subject);
 
         const [
           messagesPage,
@@ -304,6 +319,8 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
           tenantId: String(headerRow.tenant_id),
           sessionName: String(headerRow.session_name ?? ""),
           status: String(headerRow.admin_status) as AdminSessionDetailOverview["status"],
+          trashed: subject.trashed,
+          trashedAt: subject.trashedAt ? subject.trashedAt.toISOString() : null,
           runtimeProvider:
             headerRow.runtime_provider == null
               ? null

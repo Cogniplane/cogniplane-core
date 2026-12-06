@@ -7,6 +7,7 @@ import type { AdminSessionDetailOverview, AdminSessionDetailResponse } from "@co
 import { getAdminSessionDetail } from "../../../../lib/admin-api";
 import { sessionDetailHref } from "../../../../lib/admin-session-links";
 import { ApiError } from "../../../../lib/api-client";
+import { formatTimestamp } from "../../../../lib/time-format";
 import AdminSessionDetailPage from "./page";
 
 const navigation = vi.hoisted(() => ({ search: "" }));
@@ -28,7 +29,7 @@ vi.mock("../../../../components/admin/sessions/admin-session-detail-sidebar", ()
 
 const overview: AdminSessionDetailOverview = {
   sessionId: "s1", userId: "u1", userEmail: "ana@example.com", tenantId: "t1", sessionName: "Quarterly report",
-  status: "active", runtimeProvider: "deep-agents", createdAt: "2026-10-01T10:00:00.000Z",
+  status: "active", trashed: false, trashedAt: null, runtimeProvider: "deep-agents", createdAt: "2026-10-01T10:00:00.000Z",
   lastActivityAt: "2026-10-01T11:00:00.000Z", messageCount: 4, totalCostUsd: 0.1, totalTokens: 1200
 };
 // Only the overview is read outside the mocked sidebar.
@@ -79,6 +80,38 @@ it("shows the session header and hands the detail to the sidebar", async () => {
 
   fireEvent.click(screen.getByRole("button", { name: "Copy session ID" }));
   expect(writeText).toHaveBeenCalledWith("s1");
+});
+
+it("tells the admin that each view is recorded, and shows no Trash state for a session that is not in Trash", async () => {
+  vi.mocked(getAdminSessionDetail).mockResolvedValue(detail);
+  renderPage();
+
+  expect(await screen.findByText("Each view of this session writes an audit event (admin.session.viewed). The Audit events tab does not list these events.")).toBeTruthy();
+  expect(screen.getByText("active")).toBeTruthy();
+  expect(screen.queryByText("In Trash")).toBeNull();
+  expect(screen.queryByText(/This session (is in|went to) Trash/)).toBeNull();
+});
+
+it("shows a session in Trash as in Trash, not as active", async () => {
+  vi.mocked(getAdminSessionDetail).mockResolvedValue({
+    ...detail, overview: { ...overview, trashed: true, trashedAt: "2026-10-02T09:00:00.000Z" }
+  });
+  renderPage();
+
+  expect(await screen.findByText("In Trash")).toBeTruthy();
+  expect(screen.queryByText("active")).toBeNull();
+  expect(screen.getByText(`This session went to Trash on ${formatTimestamp("2026-10-02T09:00:00.000Z")}. You can read it here while it is in Trash.`)).toBeTruthy();
+});
+
+it("keeps the errored state of a session in Trash, also when the Trash time is not stored", async () => {
+  vi.mocked(getAdminSessionDetail).mockResolvedValue({
+    ...detail, overview: { ...overview, status: "errored", trashed: true, trashedAt: null }
+  });
+  renderPage();
+
+  expect(await screen.findByText("In Trash")).toBeTruthy();
+  expect(screen.getByText("errored")).toBeTruthy();
+  expect(screen.getByText("This session is in Trash. You can read it here while it is in Trash.")).toBeTruthy();
 });
 
 it("returns to the filtered session list it came from, special characters included", async () => {

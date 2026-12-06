@@ -26,6 +26,10 @@ export function AdminSessionOverviewTab(props: { overview: AdminSessionDetailOve
     : overview.userId;
   const cost = overview.totalCostUsd > 0 ? `$${overview.totalCostUsd.toFixed(4)}` : "—";
   const tokens = overview.totalTokens > 0 ? overview.totalTokens.toLocaleString() : "—";
+  // A session in Trash is not "active". Keep "errored": it is still true.
+  const status = !overview.trashed
+    ? overview.status
+    : overview.status === "errored" ? "in Trash (errored)" : "in Trash";
 
   return (
     <div className="flex flex-col gap-2">
@@ -33,7 +37,10 @@ export function AdminSessionOverviewTab(props: { overview: AdminSessionDetailOve
       <Field label="Tenant ID" value={overview.tenantId} />
       <Field label="Session ID" value={overview.sessionId} />
       <Field label="Session name" value={overview.sessionName || "—"} />
-      <Field label="Status" value={overview.status} />
+      <Field label="Status" value={status} />
+      {overview.trashed ? (
+        <Field label="Moved to Trash" value={overview.trashedAt ? formatTimestamp(overview.trashedAt) : null} />
+      ) : null}
       <Field label="Started" value={formatTimestamp(overview.createdAt)} />
       <Field label="Last activity" value={formatTimestamp(overview.lastActivityAt)} />
       <Field label="Message count" value={overview.messageCount} />
