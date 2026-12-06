@@ -84,6 +84,8 @@ export function ArtifactRelationshipsDialog(props: { artifactId: string; onClose
           <ArtifactPreviewModal
             artifactName={actions.previewName} mimeType={actions.previewMimeType}
             content={actions.previewContent} imageUrl={actions.previewImageUrl} error={actions.previewError}
+            pdf={actions.previewPdfSource}
+            onDownload={() => { if (actions.previewArtifactId) void actions.handleDownloadArtifact(actions.previewArtifactId); }}
             onRetry={current && previewable && !exceedsTextPreviewLimit(current) ? () => void actions.openPreview(current) : undefined}
             onClose={actions.closePreview}
           />

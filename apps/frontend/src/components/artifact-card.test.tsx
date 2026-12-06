@@ -126,7 +126,7 @@ function PreviewFlow() {
     </ArtifactCardProvider>
     {actions.previewArtifactId ? <ArtifactPreviewModal
       artifactName={actions.previewName} mimeType={actions.previewMimeType}
-      content={actions.previewContent} imageUrl={actions.previewImageUrl}
+      content={actions.previewContent} imageUrl={actions.previewImageUrl} pdf={actions.previewPdfSource}
       error={actions.previewError} onClose={actions.closePreview}
     /> : null}
   </>;

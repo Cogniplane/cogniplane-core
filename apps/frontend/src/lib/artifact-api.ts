@@ -4,17 +4,19 @@ import {
   ArtifactPreviewTextResponseSchema,
   ArtifactRelationshipsResponseSchema,
   ArtifactsListResponseSchema,
-  DownloadHandleEnvelopeSchema
+  DownloadHandleEnvelopeSchema,
+  PdfPreviewInfoSchema
 } from "@cogniplane/shared-types";
 
-import { createApiHeaders, requestEmpty, requestJson } from "./api-client";
+import { createApiHeaders, requestBlob, requestEmpty, requestJson } from "./api-client";
 import { ArtifactPreviewTooLargeError } from "./artifact-preview";
 
 import type {
   Artifact,
   ArtifactBrowseResponse,
   ArtifactListQuery,
-  DownloadHandle
+  DownloadHandle,
+  PdfPreviewInfo
 } from "@cogniplane/shared-types";
 
 export async function listArtifacts(sessionId: string, signal?: AbortSignal): Promise<Artifact[]> {
@@ -129,6 +131,16 @@ async function readTextWithinLimit(response: Response, maxBytes: number): Promis
   return text + decoder.decode();
 }
 
-export async function fetchArtifactPreviewText(artifactId: string): Promise<string> {
-  return (await requestJson(`/artifacts/${artifactId}/preview-text`, ArtifactPreviewTextResponseSchema)).text;
+export async function fetchArtifactPreviewText(artifactId: string, signal?: AbortSignal): Promise<string> {
+  return (await requestJson(`/artifacts/${artifactId}/preview-text`, ArtifactPreviewTextResponseSchema, { signal })).text;
+}
+
+/** The page count of a PDF artifact, for the page preview. */
+export function fetchArtifactPdfPreviewInfo(artifactId: string, signal?: AbortSignal): Promise<PdfPreviewInfo> {
+  return requestJson(`/artifacts/${artifactId}/preview-pages`, PdfPreviewInfoSchema, { signal });
+}
+
+/** One page of a PDF artifact as a PNG image. The backend renders it on each call. */
+export function fetchArtifactPdfPreviewPage(artifactId: string, pageNumber: number, signal?: AbortSignal): Promise<Blob> {
+  return requestBlob(`/artifacts/${artifactId}/preview-pages/${pageNumber}`, { signal });
 }

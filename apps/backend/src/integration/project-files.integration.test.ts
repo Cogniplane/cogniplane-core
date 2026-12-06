@@ -20,6 +20,8 @@ import { ArtifactStore, isArtifactPiiEligible, type ArtifactRecord } from "../se
 import { ProjectFileStore } from "../services/project-file-store.js";
 import { LocalArtifactStorage } from "../services/artifacts/artifact-storage.js";
 import { ArtifactProcessor } from "../services/artifacts/artifact-processor.js";
+import { PdfPagePreviewer } from "../services/artifacts/pdf-page-previewer.js";
+import { fakePageImage, fakePdfTools } from "../test-helpers/fake-pdf-tools.js";
 import { registerProjectFileRoutes } from "../routes/project-files.js";
 import { piiPolicyReader } from "../services/pii/build-pii-services.js";
 import { PiiProtectionService } from "../services/pii/pii-protection-service.js";
@@ -73,9 +75,15 @@ async function setup() {
     logger: app.log,
     extractPdfText: async () => "Extracted PDF",
   });
+  // The real previewer with a fake Poppler: each PDF has two pages.
+  const onPdfTool = vi.fn(async (_tool: string) => {});
+  const pdfTools = fakePdfTools({ pageCount: 2, onTool: (tool) => onPdfTool(tool) });
+  const pdfPagePreviewer = new PdfPagePreviewer({ storage, pdfinfoPath: "pdfinfo", pdftoppmPath: "pdftoppm",
+    maxConcurrent: 2, runBinary: pdfTools.runBinary });
   await registerProjectFileRoutes(app, {
     artifactStorage: storage,
     artifactProcessor: processor,
+    pdfPagePreviewer,
     limits: { consumeRateLimit: async () => null } as never,
     projectFiles: files,
   });
@@ -136,6 +144,8 @@ async function setup() {
     settings,
     storage,
     processor,
+    onPdfTool,
+    pdfTools,
     app,
     source,
     add,
@@ -750,6 +760,87 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
     );
     expect(response.statusCode).toBe(404);
     expect(response.body).not.toContain("Confidential text");
+  });
+
+  test("shows the pages of a PDF version to project members only", async () => {
+    const h = await setup();
+    const source = await h.source("%PDF-1.7 two pages", "application/pdf");
+    const pdf = await h.files.createFromArtifact(
+      h.actor,
+      { artifactId: source.artifactId, name: "Report.pdf", kind: "published", folderId: null,
+        targetFileId: null, baseVersionId: null },
+      h.storage,
+      10000,
+    );
+    const pages = `${h.url}/files/${pdf.fileId}/versions/${pdf.version.versionId}/preview-pages`;
+    const read = async () => {
+      const info = await h.app.inject(pages);
+      const page = await h.app.inject(`${pages}/2`);
+      return { info, page };
+    };
+
+    // The owner.
+    const owner = await read();
+    expect(owner.info.json()).toEqual({ pageCount: 2, previewPageCount: 2 });
+    expect(owner.page.statusCode).toBe(200);
+    expect(owner.page.headers["content-type"]).toBe("image/png");
+    expect(owner.page.headers["cache-control"]).toBe("private, no-store");
+    expect(owner.page.rawPayload.equals(fakePageImage(2))).toBe(true);
+    // The stored version is the source of the render and stays as it was.
+    const stored = await h.app.inject(`${h.url}/files/${pdf.fileId}/versions/${pdf.version.versionId}/content`);
+    expect(stored.body).toBe("%PDF-1.7 two pages");
+    expect((await h.app.inject(`${pages}/3`)).json().error).toBe("pdf_preview_failed");
+
+    // A member of the tenant with no role in the private project.
+    const memberId = await seedUser();
+    await seedMembership(h.actor.tenantId, memberId);
+    h.setAuth({ tenantId: h.actor.tenantId, userId: memberId, role: "member", isAdmin: false });
+    const runs = h.pdfTools.calls.length;
+    const outsider = await read();
+    expect([outsider.info.statusCode, outsider.page.statusCode]).toEqual([404, 404]);
+    expect(outsider.page.json().error).toBe("project_not_found");
+    expect(h.pdfTools.calls).toHaveLength(runs);
+
+    // The same member as a project viewer.
+    const members = new ProjectMemberStore(appPool());
+    await members.setMember(h.actor, memberId, "viewer");
+    const viewer = await read();
+    expect(viewer.info.json()).toEqual({ pageCount: 2, previewPageCount: 2 });
+    expect(viewer.page.rawPayload.equals(fakePageImage(2))).toBe(true);
+
+    // The role is removed.
+    await members.setMember(h.actor, memberId, null);
+    const removed = await read();
+    expect([removed.info.statusCode, removed.page.statusCode]).toEqual([404, 404]);
+
+    // A file that is not a PDF.
+    h.setAuth({ ...h.actor, role: "member", isAdmin: false });
+    const text = await h.add();
+    const notPdf = await h.app.inject(`${h.url}/files/${text.fileId}/versions/${text.version.versionId}/preview-pages/1`);
+    expect(notPdf.statusCode).toBe(422);
+    expect(notPdf.json().error).toBe("not_a_pdf");
+  });
+
+  test("a PDF page is not returned when the file is trashed during the render", async () => {
+    const h = await setup();
+    const source = await h.source("%PDF", "application/pdf");
+    const pdf = await h.files.createFromArtifact(
+      h.actor,
+      { artifactId: source.artifactId, name: "Report.pdf", kind: "published", folderId: null,
+        targetFileId: null, baseVersionId: null },
+      h.storage,
+      10000,
+    );
+    // The render is slow; another member trashes the file meanwhile.
+    h.onPdfTool.mockImplementationOnce(async () => {
+      await h.files.trash(h.actor, pdf.fileId);
+    });
+    const response = await h.app.inject(
+      `${h.url}/files/${pdf.fileId}/versions/${pdf.version.versionId}/preview-pages/1`,
+    );
+    expect(h.pdfTools.calls).toHaveLength(1);
+    expect(response.statusCode).toBe(404);
+    expect(response.rawPayload.includes(fakePageImage(1))).toBe(false);
   });
 
   test("stores independent bytes, survives source deletion, and serves authenticated downloads", async () => {

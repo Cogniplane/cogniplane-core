@@ -526,6 +526,12 @@ Scheduled turns count only through the lease.
   (`RESOURCE_READ_LIMIT_PER_*_PER_WINDOW`), so a client gets no more calls by
   alternating routes. The check (`lib/resource-read-limit.ts`) runs after
   input validation and before any lookup, so a 404 or 422 also counts.
+- `pdf_page_preview` is the budget of the PDF page preview routes
+  (`GET .../preview-pages` and `GET .../preview-pages/:pageNumber`,
+  `PDF_PAGE_PREVIEW_LIMIT_PER_*_PER_WINDOW`). A person who reads a document
+  asks for many pages, so it is separate from `resource_read` and higher. The
+  artifact and project file version routes share it. Other limits of a
+  render: [PDF page preview](projects-and-files.md#pdf-page-preview).
 - Each saved widget in a chat loads its resource when it renders. In a chat
   with more widgets than the user limit, each widget after the limit shows an
   error and a reload button; a reload works when the next window starts. For

@@ -325,6 +325,25 @@ test("loadConfig pins the basenames of the PDF OCR tools", () => {
   expect(() => loadConfig(devConfig({ PDFTOPPM_BINARY_PATH: "/tmp/pdfinfo" }))).toThrow(/must point at a pdftoppm binary/);
 });
 
+test("loadConfig reads the PDF page preview settings and pins the prlimit basename", () => {
+  expect(loadConfig(devConfig())).toMatchObject({
+    PRLIMIT_BINARY_PATH: "prlimit", PDF_PREVIEW_MAX_CONCURRENT: 2, PDF_PREVIEW_MEMORY_LIMIT_MB: 1024,
+    PDF_PAGE_PREVIEW_LIMIT_PER_USER_PER_WINDOW: 120, PDF_PAGE_PREVIEW_LIMIT_PER_TENANT_PER_WINDOW: 600
+  });
+  expect(loadConfig(devConfig({
+    PRLIMIT_BINARY_PATH: "/usr/bin/prlimit", PDF_PREVIEW_MAX_CONCURRENT: "8", PDF_PREVIEW_MEMORY_LIMIT_MB: "0",
+    PDF_PAGE_PREVIEW_LIMIT_PER_USER_PER_WINDOW: "0"
+  }))).toMatchObject({
+    PRLIMIT_BINARY_PATH: "/usr/bin/prlimit", PDF_PREVIEW_MAX_CONCURRENT: 8, PDF_PREVIEW_MEMORY_LIMIT_MB: 0,
+    PDF_PAGE_PREVIEW_LIMIT_PER_USER_PER_WINDOW: 0
+  });
+  expect(() => loadConfig(devConfig({ PRLIMIT_BINARY_PATH: "/usr/bin/sh" }))).toThrow(/must point at a prlimit binary/);
+  expect(() => loadConfig(devConfig({ PDF_PREVIEW_MAX_CONCURRENT: "0" }))).toThrow(/PDF_PREVIEW_MAX_CONCURRENT/);
+  expect(() => loadConfig(devConfig({ PDF_PREVIEW_MEMORY_LIMIT_MB: "-1" }))).toThrow(/PDF_PREVIEW_MEMORY_LIMIT_MB/);
+  expect(() => loadConfig(devConfig({ PDF_PAGE_PREVIEW_LIMIT_PER_TENANT_PER_WINDOW: "-1" })))
+    .toThrow(/PDF_PAGE_PREVIEW_LIMIT_PER_TENANT_PER_WINDOW/);
+});
+
 test("loadConfig keeps PDF OCR off by default and checks its settings", () => {
   const config = loadConfig(devConfig());
   expect(config).toMatchObject({

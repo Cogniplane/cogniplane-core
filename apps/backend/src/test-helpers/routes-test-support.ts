@@ -781,6 +781,11 @@ class NoopArtifactProcessor {
   async extractArtifactText(artifact: ArtifactRecord): Promise<string | null> { return artifact.mimeType !== "application/pdf" ? null : "Extracted PDF text for testing."; }
 }
 
+class NoopPdfPagePreviewer {
+  async getInfo() { return { pageCount: 1, previewPageCount: 1 }; }
+  async renderPage() { return Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]); }
+}
+
 type TestAppPiiOptions = {
   piiProtection?: MessageRouteStores["piiProtection"];
   piiScanRuns?: MessageRouteStores["piiScanRuns"];
@@ -929,6 +934,7 @@ export async function createTestApp(
     artifacts,
     storage: artifactStorage,
     processor: artifactProcessor,
+    pdfPages: new NoopPdfPagePreviewer(),
     limits
   } satisfies ArtifactRouteStores);
   await registerMessageRoutes(app, {

@@ -200,6 +200,7 @@ export function buildAppDependencies(input: {
     artifactStorage: bootstrap.artifactStorage,
     storageGc: bootstrap.storageGc,
     artifactProcessor: bootstrap.artifactProcessor,
+    pdfPagePreviewer: bootstrap.pdfPagePreviewer,
     runtimeAdapter: deepAgentsAdapter,
     // The same adapter exposed concretely for the admin/health routes that
     // call methods not on the RuntimeAdapter interface (getHealthSnapshot,

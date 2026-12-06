@@ -227,16 +227,88 @@ Limits:
 - PDF text: `ArtifactProcessor.extractArtifactText`
   (`services/artifacts/artifact-processor.ts`) runs `pdftotext`. It serves the
   turn input and `GET /artifacts/:artifactId/preview-text` (`not_a_pdf`,
-  `pdf_extraction_failed`). That route and the project file version preview
-  count against the shared `resource_read` rate limit
+  `pdf_extraction_failed`). That route and the project file version text
+  preview count against the shared `resource_read` rate limit
   ([data](data.md#rate-limits-and-quotas)).
 - Preview (`apps/frontend/src/lib/artifact-preview-loader.ts`): an image
-  loads from a download URL and a PDF from `preview-text`. Other text types
+  loads from a download URL. A PDF opens in the page viewer ([PDF page
+  preview](#pdf-page-preview)). Other text types
   load from a download URL, up to `TEXT_PREVIEW_MAX_BYTES`
   (`apps/frontend/src/lib/artifact-preview.ts`). Over that limit, the preview
   shows no part of the file and tells the user to download it. The loader
   checks `fileSizeBytes` before it asks for a token. The read checks
   `Content-Length` and counts the bytes, and cancels the download at the limit.
+
+### PDF page preview
+
+The preview shows the pages of a PDF as images. The backend renders them with
+Poppler (`PdfPagePreviewer`, `services/artifacts/pdf-page-previewer.ts`):
+`pdfinfo` reads the page count, and `pdftoppm` renders one page as a PNG image
+for each request. The browser gets only images, so no PDF content runs in it.
+
+- Routes: `GET /artifacts/:artifactId/preview-pages` returns `pageCount` and
+  `previewPageCount`. `GET /artifacts/:artifactId/preview-pages/:pageNumber`
+  returns one page (`image/png`; 1 is the first page). A project file version
+  has the same two routes below
+  `/projects/:projectId/library/files/:fileId/versions/:versionId`.
+- Access: the artifact routes apply the download rule above (`getReadable`,
+  then `isArtifactPiiEligible`). The project routes apply the access rule of
+  the version content route (`ProjectFileStore.content`). Each route checks
+  before the tool runs and again after it, so a page is not sent when access
+  ends, a block lands, or the version changes (409 `project_file_changed`)
+  during the render. A page preview spends no download token and writes no
+  audit event, as for `preview-text`.
+- Limits (constants in `services/artifacts/pdf-page-previewer.ts`, unless a
+  link says otherwise):
+  - `PDF_PREVIEW_MAX_SOURCE_BYTES`: a larger stored PDF gets 422
+    `pdf_preview_too_large`. The copy counts the bytes too, because the
+    reported size can be wrong.
+  - `PDF_PREVIEW_MAX_PAGES`: later pages are not rendered. `previewPageCount`
+    is the number of pages that the viewer can show.
+  - `PDF_PREVIEW_RENDER_SIDE_PX`: the longest side of a page image. Zoom in
+    the viewer scales this image; it does not start a new render.
+  - `PDF_PREVIEW_MAX_IMAGE_BYTES`: a larger page image is refused.
+  - `PDF_PREVIEW_MAX_CONCURRENT`: tool runs at the same time in one backend
+    process (`PdfPreviewSlots`, `services/artifacts/pdf-preview-slots.ts`).
+    One tenant holds at most half of the slots (one, when there is only one),
+    so a tenant with documents that render slowly does not hold them all.
+    Tenants take turns for a free slot.
+  - Time: each step of a request has its own limit. `PDF_PREVIEW_QUEUE_TIMEOUT_MS`
+    is the wait for a slot, and `PDF_PREVIEW_COPY_TIMEOUT_MS` is the copy of
+    the stored PDF. After either, and when the wait queue is full, the request
+    gets 503 `pdf_preview_busy` with `retry-after`, because the document is
+    not the cause. `PDF_PREVIEW_TIMEOUT_MS` is the tool run. At that limit the
+    tool is killed and the request gets `pdf_preview_failed`.
+  - `PDF_PREVIEW_MEMORY_LIMIT_MB`: on Linux, each tool runs under `prlimit`
+    (`PRLIMIT_BINARY_PATH`) with this address space limit. On another
+    platform the tools run without it, and the backend logs a warning at
+    start.
+  - Rate limit: the page count and each page count against `pdf_page_preview`
+    ([data](data.md#rate-limits-and-quotas)).
+  - A request that the browser cancels stops its tool (status 499 in the
+    access log).
+- Failures: a tool that fails or times out, a page that the document does not
+  have, and output that is not a PNG image get 422 `pdf_preview_failed`. This
+  includes an encrypted or malformed PDF. The log has the step and the reason
+  only, never tool output, because it can quote the document. A tool that is
+  not on the host gives the same answer, with `toolMissing: true` in the log;
+  the backend does not check the tools at start.
+- Storage: the stored PDF is read and never changed. The copy and the page
+  image are in a private temporary directory that is removed before the
+  response. No page image is saved or cached (`cache-control: private,
+  no-store`), so each page request copies the stored object and renders again.
+- PII: the page preview adds no scan and no rule. A page image shows all that
+  is on the page, also embedded images and scanned pages that the PII scan did
+  not read ([PDF OCR](pii.md#pdf-ocr)). An eligible verdict means that the
+  file can be shown. It does not mean that each image in it was scanned.
+- Viewer (`apps/frontend/src/components/pdf-page-viewer.tsx`): the preview
+  dialog uses it in chat, in the artifact browser, in **Related files** and
+  for project file versions. It has page navigation, zoom, a **Text** view
+  (the `preview-text` routes) and a download button. For
+  `pdf_preview_failed` and `pdf_preview_too_large` it shows the extracted
+  text and the reason. For other failures it offers a retry, the text and the
+  download. It holds the images of the pages shown last
+  (`PdfPageImageCache`, `apps/frontend/src/lib/pdf-page-preview.ts`).
 
 ### Image input
 

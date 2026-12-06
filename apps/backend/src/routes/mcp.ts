@@ -11,7 +11,7 @@
 // the runtime token's `sid` claim. Keep all four paths. Do not collapse them
 // into one. The gateway reads an approval proof from `_meta` only.
 
-import type { FastifyBaseLogger, FastifyInstance, FastifyReply } from "fastify";
+import type { FastifyBaseLogger, FastifyInstance } from "fastify";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 
@@ -61,6 +61,7 @@ import {
   scrubUpstreamCredential,
   scrubUpstreamCredentialValues
 } from "../services/mcp/scrub-upstream-credential.js";
+import { callerClosedSignal } from "../lib/caller-closed-signal.js";
 import { redactSecrets } from "../lib/redact-secrets.js";
 import { isPersonalManagedToolCategory, sessionGivesPersonalAuthority } from "../services/personal-authority.js";
 import type {
@@ -342,23 +343,6 @@ export async function registerMcpRoutes(app: FastifyInstance, stores: McpRouteSt
     }
     }
   );
-}
-
-/**
- * Aborts when the caller closes the request before the gateway answered, for
- * example when the runtime closes its MCP client because its turn stopped.
- * Fastify's `request.signal` cannot tell this: with a real socket (Node 26,
- * Fastify 5) it is already aborted when the handler has read the POST body.
- */
-function callerClosedSignal(reply: FastifyReply): AbortSignal {
-  const controller = new AbortController();
-  const abortIfUnfinished = () => {
-    if (!reply.raw.writableFinished) controller.abort();
-  };
-  reply.raw.once("close", abortIfUnfinished);
-  // The caller can close while admission or the server lookup is still waiting.
-  if (reply.raw.destroyed) abortIfUnfinished();
-  return controller.signal;
 }
 
 function handleInitialize(

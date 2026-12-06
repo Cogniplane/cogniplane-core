@@ -1,4 +1,4 @@
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import {
   ProjectFileCreateSchema,
@@ -17,24 +17,34 @@ import {
   ProjectFolderListQuerySchema,
   ProjectFolderPageSchema,
   ProjectFolderDetailSchema,
+  PdfPreviewInfoSchema,
 } from "@cogniplane/shared-types";
 import { attachmentContentDisposition } from "../services/artifacts/artifact-filename.js";
 import { ProjectAccessError } from "../services/project-access.js";
 import type { AppDependencies } from "../app-dependencies.js";
 import { ProjectFileError } from "../services/project-file-store.js";
 import { parseRequestInput } from "../lib/route-validation.js";
-import { consumeResourceRead } from "../lib/resource-read-limit.js";
+import { callerClosedSignal } from "../lib/caller-closed-signal.js";
+import { consumePdfPagePreview, consumeResourceRead } from "../lib/resource-read-limit.js";
 import { apiError } from "../lib/http-errors.js";
 import { RequestLimitsUnavailableError } from "../services/redis-request-limits.js";
 import { serialize } from "../lib/serialize-response.js";
+import type { PdfPreviewContext } from "../services/artifacts/pdf-page-previewer.js";
+import {
+  PDF_PREVIEW_NOT_A_PDF_MESSAGE,
+  pdfPageNumberSchema,
+  pdfPreviewFailure,
+  sendPdfPageImage,
+} from "./pdf-preview-responses.js";
 
 const projectParams = z.object({ projectId: z.string().uuid() });
 const fileParams = projectParams.extend({ fileId: z.string().uuid() });
 const versionParams = fileParams.extend({ versionId: z.string().uuid() });
+const versionPageParams = versionParams.extend({ pageNumber: pdfPageNumberSchema });
 const folderParams = projectParams.extend({ folderId: z.string().uuid() });
 export type ProjectFileRouteStores = Pick<
   AppDependencies,
-  "artifactStorage" | "artifactProcessor" | "limits" | "projectFiles"
+  "artifactStorage" | "artifactProcessor" | "pdfPagePreviewer" | "limits" | "projectFiles"
 >;
 
 export async function registerProjectFileRoutes(
@@ -409,6 +419,68 @@ export async function registerProjectFileRoutes(
             );
         reply.header("cache-control", "private, no-store");
         return { text };
+      },
+    );
+    // Runs one page preview call on a PDF version that the caller can read.
+    // `files.content` applies the access rule of the content route. It runs
+    // again after the call, because the tool can be slow.
+    async function previewPdf<T>(
+      request: FastifyRequest,
+      reply: FastifyReply,
+      params: z.infer<typeof versionParams>,
+      read: (source: { storageKey: string }, context: PdfPreviewContext) => Promise<T>,
+    ): Promise<{ ok: true; value: T } | { ok: false; response: unknown }> {
+      const actor = { ...request.auth, projectId: params.projectId };
+      const content = await files.content(actor, params.fileId, params.versionId);
+      if (content.mimeType !== "application/pdf") {
+        reply.code(422);
+        return { ok: false, response: apiError("not_a_pdf", PDF_PREVIEW_NOT_A_PDF_MESSAGE) };
+      }
+      const callerClosed = callerClosedSignal(reply);
+      let value: T;
+      try {
+        value = await read(content, { tenantId: request.auth.tenantId, signal: callerClosed });
+      } catch (error) {
+        return { ok: false, response: pdfPreviewFailure(reply, error, callerClosed) };
+      }
+      const current = await files.content(actor, params.fileId, params.versionId);
+      if (current.storageKey !== content.storageKey) {
+        reply.code(409);
+        return {
+          ok: false,
+          response: apiError("project_file_changed", "The file changed. Load the preview again."),
+        };
+      }
+      return { ok: true, value };
+    }
+    routes.get(
+      "/projects/:projectId/library/files/:fileId/versions/:versionId/preview-pages",
+      async (request, reply) => {
+        const params = parseRequestInput(reply, versionParams, request.params);
+        if (!params.ok) return params.response;
+        const limited = await consumePdfPagePreview(stores.limits, request, reply);
+        if (limited) return limited;
+        const result = await previewPdf(request, reply, params.value, (source, context) =>
+          stores.pdfPagePreviewer.getInfo(source, context),
+        );
+        if (!result.ok) return result.response;
+        reply.header("cache-control", "private, no-store");
+        return serialize(PdfPreviewInfoSchema, result.value);
+      },
+    );
+    routes.get(
+      "/projects/:projectId/library/files/:fileId/versions/:versionId/preview-pages/:pageNumber",
+      async (request, reply) => {
+        const params = parseRequestInput(reply, versionPageParams, request.params);
+        if (!params.ok) return params.response;
+        const limited = await consumePdfPagePreview(stores.limits, request, reply);
+        if (limited) return limited;
+        const { pageNumber, ...version } = params.value;
+        const result = await previewPdf(request, reply, version, (source, context) =>
+          stores.pdfPagePreviewer.renderPage(source, pageNumber, context),
+        );
+        if (!result.ok) return result.response;
+        return sendPdfPageImage(reply, result.value);
       },
     );
   });

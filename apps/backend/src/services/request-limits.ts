@@ -12,7 +12,8 @@ export type LimitResource =
   | "auth_refresh"
   | "admin_query"
   | "auth_organizations"
-  | "resource_read";
+  | "resource_read"
+  | "pdf_page_preview";
 type LimitScope = "user" | "tenant";
 type LimitType = "rate_limit" | "usage_quota";
 
@@ -31,7 +32,8 @@ const RESOURCE_LABELS: Record<LimitResource, string> = {
   auth_refresh: "refresh and sign-out",
   admin_query: "admin request",
   auth_organizations: "organization list",
-  resource_read: "resource read"
+  resource_read: "resource read",
+  pdf_page_preview: "PDF page preview"
 };
 
 export function rateLimitMessage(resource: LimitResource, scope: LimitScope): string {
@@ -65,6 +67,8 @@ export type RequestLimitsConfigKeys = Pick<
   | "AUTH_ORGANIZATIONS_LIMIT_PER_TENANT_PER_WINDOW"
   | "RESOURCE_READ_LIMIT_PER_USER_PER_WINDOW"
   | "RESOURCE_READ_LIMIT_PER_TENANT_PER_WINDOW"
+  | "PDF_PAGE_PREVIEW_LIMIT_PER_USER_PER_WINDOW"
+  | "PDF_PAGE_PREVIEW_LIMIT_PER_TENANT_PER_WINDOW"
   | "TURN_QUOTA_PER_USER_PER_DAY"
   | "TURN_QUOTA_PER_TENANT_PER_DAY"
 >;
@@ -126,6 +130,10 @@ export function buildLimitsConfig(config: RequestLimitsConfigKeys): {
         resource_read: {
           user: config.RESOURCE_READ_LIMIT_PER_USER_PER_WINDOW,
           tenant: config.RESOURCE_READ_LIMIT_PER_TENANT_PER_WINDOW
+        },
+        pdf_page_preview: {
+          user: config.PDF_PAGE_PREVIEW_LIMIT_PER_USER_PER_WINDOW,
+          tenant: config.PDF_PAGE_PREVIEW_LIMIT_PER_TENANT_PER_WINDOW
         }
       }
     },

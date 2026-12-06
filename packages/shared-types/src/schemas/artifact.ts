@@ -158,6 +158,15 @@ export const ArtifactPreviewTextResponseSchema = z.object({
 }).passthrough();
 export type ArtifactPreviewTextResponse = z.infer<typeof ArtifactPreviewTextResponseSchema>;
 
+/** The pages of a PDF that the preview can show as images. */
+export const PdfPreviewInfoSchema = z.object({
+  /** Pages in the document. */
+  pageCount: z.number().int().positive(),
+  /** Pages that the preview renders. Smaller than `pageCount` for a long document. */
+  previewPageCount: z.number().int().positive()
+}).passthrough();
+export type PdfPreviewInfo = z.infer<typeof PdfPreviewInfoSchema>;
+
 export const ArtifactSortSchema = z.enum([
   "created_desc",
   "created_asc",

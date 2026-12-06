@@ -15,6 +15,7 @@ import { SessionStore } from "../services/session-store.js";
 import { ArtifactStore } from "../services/artifacts/artifact-store.js";
 import { LocalArtifactStorage } from "../services/artifacts/artifact-storage.js";
 import { ArtifactProcessor } from "../services/artifacts/artifact-processor.js";
+import { PdfPagePreviewer } from "../services/artifacts/pdf-page-previewer.js";
 import { AuditEventStore } from "../services/audit-event-store.js";
 import { PiiArtifactScanEnqueuer } from "../services/pii/pii-artifact-scan-enqueuer.js";
 import { PiiScanRunStore } from "../services/pii/pii-scan-run-store.js";
@@ -94,10 +95,11 @@ async function setup(mode: PiiProtectionSettings["mode"] = "off") {
   const enqueuer = new PiiArtifactScanEnqueuer(scanDeps);
   const worker = new PiiScanJobHandler({ ...scanDeps, messages: { setPiiDetail: async () => {} } });
   const processor = new ArtifactProcessor({ config, storage, logger: app.log });
-  await registerArtifactRoutes(app, { sessions, artifacts, storage, processor,
+  const pdfPagePreviewer = PdfPagePreviewer.fromAppConfig({ config, storage, logger: app.log });
+  await registerArtifactRoutes(app, { sessions, artifacts, storage, processor, pdfPages: pdfPagePreviewer,
     piiScanEnqueuer: enqueuer, limits: { consumeRateLimit: async () => null } });
   // These routes publish uploads and read versions; neither needs the PII service.
-  await registerProjectFileRoutes(app, { artifactStorage: storage, artifactProcessor: processor,
+  await registerProjectFileRoutes(app, { artifactStorage: storage, artifactProcessor: processor, pdfPagePreviewer,
     limits: { consumeRateLimit: async () => null } as never, projectFiles: new ProjectFileStore(appPool(), app.log, disabledDraftPii) });
   onTestFinished(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
   const upload = async (target = project.referenceSessionId, text = "Shared report", mime = "text/plain") => {

@@ -8,6 +8,7 @@ import type { Pool } from "../lib/db.js";
 import type { IntegrationRegistryService } from "./integrations/integration-registry-service.js";
 import type { Redis } from "ioredis";
 import { ArtifactProcessor } from "./artifacts/artifact-processor.js";
+import { PdfPagePreviewer } from "./artifacts/pdf-page-previewer.js";
 import { createArtifactStorage } from "./artifacts/artifact-storage.js";
 import { DynamicConfigService } from "./dynamic-config-service.js";
 import { McpAdminService } from "./mcp/mcp-admin-service.js";
@@ -77,6 +78,7 @@ export function buildBootstrapServices(input: {
     logger,
     storage: artifactStorage
   });
+  const pdfPagePreviewer = PdfPagePreviewer.fromAppConfig({ config, logger, storage: artifactStorage });
 
   // Request stores use the RLS pool. Provider-key resolution and background PII
   // policy reads use the privileged pool because they run outside request scope.
@@ -109,6 +111,7 @@ export function buildBootstrapServices(input: {
     mcpAdmin,
     limits,
     artifactProcessor,
+    pdfPagePreviewer,
     tenantOrgSettings,
     tenantOrgSettingsPrivileged,
     getTenantAnthropicApiKey,
