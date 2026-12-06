@@ -21,6 +21,7 @@ import type {
   ProjectLibrary,
 } from "@cogniplane/shared-types";
 import {
+  PROJECT_FILE_HISTORY_MAX_LIMIT,
   PROJECT_FILE_TRASH_RETENTION_DAYS,
   ProjectFileCreateSchema,
   ProjectFileLocationSchema,
@@ -131,6 +132,14 @@ function readPageCursor(raw: string | undefined, sort: PageCursor["sort"], filte
   } catch {
     throw new ProjectFileError("invalid_cursor", "Reload this file list and try again.", 400);
   }
+}
+// A history cursor is client input that goes into `$n::integer`. Accept only
+// the decimal text that `history` writes, in the range of a version number.
+function readHistoryCursor(raw: string): number {
+  const value = /^[1-9]\d{0,9}$/.test(raw) ? Number(raw) : NaN;
+  if (!Number.isSafeInteger(value) || value > 2_147_483_647)
+    throw new ProjectFileError("invalid_cursor", "Reload the file history and try again.", 400);
+  return value;
 }
 function writePageCursor(cursor: PageCursor): string {
   return Buffer.from(JSON.stringify(cursor)).toString("base64url");
@@ -1576,14 +1585,30 @@ export class ProjectFileStore {
       });
     });
   }
-  async history(actor: ProjectFileActor, fileId: string) {
+  /**
+   * One page of the versions of a file, newest first. The cursor is the
+   * number of the last version of the previous page. Version numbers are
+   * unique in a file and never change, so the pages do not skip or repeat a
+   * version. The unique key (tenant, project, file, version number) gives the
+   * order, so the query reads `limit + 1` index entries.
+   */
+  async history(actor: ProjectFileActor, fileId: string,
+    page: { limit: number; cursor?: string } = { limit: PROJECT_FILE_HISTORY_MAX_LIMIT }) {
+    const before = page.cursor === undefined ? null : readHistoryCursor(page.cursor);
     return this.scoped(actor, false, async (db) => {
       await this.entry(db, actor, fileId);
       const rows = await db.query(
-        `SELECT * FROM project_file_versions WHERE tenant_id=$1 AND project_id=$2 AND file_id=$3 ORDER BY version_number DESC`,
-        [actor.tenantId, actor.projectId, fileId],
+        `SELECT * FROM project_file_versions WHERE tenant_id=$1 AND project_id=$2 AND file_id=$3
+           AND ($4::integer IS NULL OR version_number < $4::integer)
+         ORDER BY version_number DESC LIMIT $5`,
+        [actor.tenantId, actor.projectId, fileId, before, page.limit + 1],
       );
-      return rows.rows.map(version);
+      const versions = rows.rows.slice(0, page.limit).map(version);
+      const last = versions.at(-1);
+      return {
+        versions,
+        nextCursor: rows.rows.length > page.limit && last ? String(last.versionNumber) : null,
+      };
     });
   }
   async restoreVersion(

@@ -170,3 +170,12 @@ it("rejects malformed project session responses", async () => {
     log.mockRestore();
   }
 });
+
+it("sends the cursor of the next project page and reads its cursor", async () => {
+  vi.mocked(request).mockResolvedValue({ projects: [], nextCursor: "next" });
+  expect(await listProjects({ cursor: "abc" })).toEqual({ projects: [], nextCursor: "next" });
+  expect(request).toHaveBeenLastCalledWith("/projects?archived=false&cursor=abc");
+  // A backend older than paging sends no cursor: the list has one page.
+  vi.mocked(request).mockResolvedValue({ projects: [] });
+  expect(await listProjects()).toEqual({ projects: [], nextCursor: null });
+});

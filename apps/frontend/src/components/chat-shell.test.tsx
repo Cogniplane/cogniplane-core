@@ -88,7 +88,7 @@ const hostLifecycle = vi.hoisted(() => ({ mounts: 0, unmounts: 0 }));
 const copilotkitCore = vi.hoisted(() => ({ runAgent: vi.fn(({ agent }: { agent: { runAgent: () => Promise<unknown> } }) => agent.runAgent()), connectAgent: vi.fn(async () => undefined), getContextForAgent: vi.fn(() => []) }));
 const navigationState = vi.hoisted(() => ({ resolveDraftId: null as string | null, sessionId: null as string | null }));
 const projectApi = vi.hoisted(() => ({
-  listProjects: vi.fn(async () => []),
+  listProjects: vi.fn(async () => ({ projects: [], nextCursor: null })),
   setProjectSession: vi.fn()
 }));
 
@@ -104,7 +104,11 @@ vi.mock("next/navigation", () => ({
 vi.mock("@tanstack/react-query", () => ({
   keepPreviousData: <T,>(previous: T) => previous,
   useQueryClient: () => shellClient,
-  useInfiniteQuery: ({ queryKey }: { queryKey: unknown[] }) => {
+  useInfiniteQuery: ({ queryKey, queryFn }: { queryKey: unknown[]; queryFn?: (context: { pageParam: unknown }) => unknown }) => {
+    if (queryKey[0] === "projects" && queryKey[1] === "list") {
+      void queryFn?.({ pageParam: undefined });
+      return { data: { pages: [{ projects: [], nextCursor: null }] }, error: null, hasNextPage: false, isFetchingNextPage: false };
+    }
     const q = String((queryKey[4] as { q?: string } | undefined)?.q ?? "").toLowerCase();
     const items = shellState.projectFiles?.filter((file) => file.name.toLowerCase().includes(q));
     return {
@@ -135,10 +139,7 @@ vi.mock("@tanstack/react-query", () => ({
         refetch: queryActions.projectRefetch
       };
     }
-    if (queryKey?.[0] === "projects" && queryKey?.[1] === "list") {
-      void queryFn?.();
-      return { data: [], error: null, refetch: vi.fn() };
-    }
+    void queryFn;
     return { data: { models: shellState.hasModels ? [{ id: "model-1", displayName: "Model 1", description: "", isDefault: true, provider: "openai", supportedEfforts: [], defaultEffort: null, contextWindow: 1000 }] : [], showEffortSelector: false }, error: shellState.modelError };
   }
 }));
@@ -452,7 +453,7 @@ describe("ChatShell session host boundary", () => {
   it("loads active projects only for the main screen", async () => {
     render(<ChatShell />);
     await waitFor(() => expect(projectApi.listProjects).toHaveBeenCalled());
-    expect(projectApi.listProjects).toHaveBeenCalledWith();
+    expect(projectApi.listProjects).toHaveBeenCalledWith({ archived: false, q: "", cursor: undefined });
     expect(projectApi.listProjects).not.toHaveBeenCalledWith({ archived: true });
   });
 

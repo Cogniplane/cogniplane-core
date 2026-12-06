@@ -716,6 +716,22 @@ export class ArtifactStore {
       ]
     );
     if (!insertedArtifact.rows[0]) throw new SessionUploadAccessError();
+    // A new file in a project session is project activity (the project list
+    // sorts by it, `services/project-store.ts`). NOW() is the `created_at` of
+    // the row above: both use the transaction time. `createUpload` and
+    // `createGenerated` already lock this project row (FOR UPDATE), so this
+    // write waits for no other lock in those paths. `create` takes no project
+    // lock first: the INSERT locks the session (foreign key), then this write
+    // locks the project, the reverse of the order elsewhere. Only tests and
+    // fixtures call `create`; a production path must lock the project first.
+    await client.query(
+      `UPDATE projects p SET artifact_activity_at = NOW()
+       FROM sessions s
+       WHERE s.tenant_id = $1 AND s.session_id = $2
+         AND p.tenant_id = s.tenant_id AND p.project_id = s.project_id
+         AND (p.artifact_activity_at IS NULL OR p.artifact_activity_at < NOW())`,
+      [input.tenantId, input.sessionId]
+    );
     return mapArtifact(insertedArtifact.rows[0]);
   }
 

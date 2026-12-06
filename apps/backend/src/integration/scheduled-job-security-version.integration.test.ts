@@ -370,7 +370,7 @@ describe.skipIf(!adminDatabaseUrl())("scheduled jobs after a security change of 
     const jobId = await saveDueJob(owner, owner.securityVersion);
     await superuserPool().query("UPDATE scheduled_jobs SET paused_reason = 'security_change' WHERE job_id = $1", [jobId]);
     const listed = await store().listScheduledJobs(owner.tenantId, owner.userId);
-    expect(listed.find((job) => job.jobId === jobId)).toMatchObject({ enabled: true, pausedReason: null });
+    expect(listed.scheduledJobs.find((job) => job.jobId === jobId)).toMatchObject({ enabled: true, pausedReason: null });
 
     await expect(superuserPool().query(
       "UPDATE scheduled_jobs SET enabled = FALSE, paused_reason = 'owner_choice' WHERE job_id = $1", [jobId]
@@ -396,7 +396,7 @@ describe.skipIf(!adminDatabaseUrl())("scheduled jobs after a security change of 
       expect(await jobRow(jobId)).toMatchObject({ enabled: false, paused_reason: "security_change", next_run_at: null });
     }
     const listed = await store().listScheduledJobs(owner.tenantId, member.userId);
-    expect(listed.map((job) => job.pausedReason)).toEqual(["security_change", "security_change"]);
+    expect(listed.scheduledJobs.map((job) => job.pausedReason)).toEqual(["security_change", "security_change"]);
   });
 
   test("removing a member pauses the member's jobs for review", async () => {

@@ -155,7 +155,10 @@ export const ScheduledJobPreviewResponseSchema = z.object({
 export type ScheduledJobPreviewResponse = z.infer<typeof ScheduledJobPreviewResponseSchema>;
 
 export const ScheduledJobsListResponseSchema = z.object({
-  scheduledJobs: z.array(ScheduledJobSchema)
+  scheduledJobs: z.array(ScheduledJobSchema),
+  // Send it back as `cursor` to read the next page. Null on the last page, and
+  // from a backend that returns all jobs in one response.
+  nextCursor: z.string().nullable().default(null)
 }).passthrough();
 export type ScheduledJobsListResponse = z.infer<typeof ScheduledJobsListResponseSchema>;
 

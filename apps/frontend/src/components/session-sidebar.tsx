@@ -12,6 +12,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import type { ProjectListControl } from "../hooks/use-project-list";
+import { LoadMore } from "./load-more";
 import { SessionActionMenu } from "./session-action-menu";
 import { SessionStatusIndicator } from "./session-status";
 import { resolveSessionStatus } from "./session-status.logic";
@@ -59,9 +61,14 @@ export type SessionSidebarPinningModel = {
   onToggle: (sessionId: string) => void;
 };
 
-export function SessionSidebar({ list, rename, deletion, pinning, archive, projects = [], onAddToProject }: {
+export function SessionSidebar({ list, rename, deletion, pinning, archive, projects = [], projectPages, onAddToProject }: {
   archive?: { onArchive: (sessionId: string) => void; busyId: string | null };
   projects?: Project[];
+  /**
+   * Paging of `projects`. The sidebar shows the sessions of loaded projects
+   * only, so it says when more projects exist.
+   */
+  projectPages?: ProjectListControl;
   onAddToProject?: (sessionId: string, projectId: string) => void | Promise<void>;
   list: SessionSidebarListModel;
   rename: SessionSidebarRenameModel;
@@ -107,7 +114,15 @@ export function SessionSidebar({ list, rename, deletion, pinning, archive, proje
       .filter(({ projectNameMatches, sessions }) => !normalizedQuery || projectNameMatches || sessions.length > 0),
     [list.sessions, activeProjects, normalizedQuery, serverSearch]
   );
-  const hasResults = totalGroupedCount(groups) > 0 || projectGroups.length > 0;
+  // A search can match sessions of projects that are not loaded yet. Show
+  // them in their own group, so the sidebar does not say "No matches".
+  const otherProjectSessions = useMemo(() => {
+    if (!normalizedQuery || !projectPages?.hasMore) return [];
+    const loaded = new Set(projects.map((project) => project.projectId));
+    return list.sessions.filter((session) => session.projectId && !loaded.has(session.projectId) &&
+      (serverSearch || session.sessionName.toLowerCase().includes(normalizedQuery)));
+  }, [list.sessions, projects, normalizedQuery, serverSearch, projectPages?.hasMore]);
+  const hasResults = totalGroupedCount(groups) > 0 || projectGroups.length > 0 || otherProjectSessions.length > 0;
   const addSession = addSessionId ? list.sessions.find((session) => session.sessionId === addSessionId) : null;
   const selectedAddProjectId = activeProjects.some((project) => project.projectId === addProjectId)
     ? addProjectId
@@ -251,11 +266,11 @@ export function SessionSidebar({ list, rename, deletion, pinning, archive, proje
             ))}
           </div>
         ) : null}
-        {projectGroups.length > 0 ? (
+        {projectGroups.length > 0 || projectPages?.hasMore ? (
           <div className="pt-2">
             <div className="flex items-center justify-between px-4 pb-1 text-xs font-semibold text-on-surface-variant">
               <span>Projects</span>
-              <span>{activeProjects.length}</span>
+              <span>{activeProjects.length}{projectPages?.hasMore ? "+" : ""}</span>
             </div>
             {projectGroups.map(({ project, sessions }) => {
               const expanded = expandedProjectIds.has(project.projectId) || Boolean(normalizedQuery);
@@ -344,7 +359,23 @@ export function SessionSidebar({ list, rename, deletion, pinning, archive, proje
                 </div>
               );
             })}
+            {projectPages ? (
+              <LoadMore
+                className="flex flex-col items-start gap-2 px-4 py-2"
+                hasMore={projectPages.hasMore}
+                isLoading={projectPages.isLoadingMore}
+                onLoadMore={projectPages.loadMore}
+                error={projectPages.loadMoreError}
+                summary={`The sidebar shows the first ${activeProjects.length} active projects and their sessions.`}
+                label="Load more projects"
+              />
+            ) : null}
           </div>
+        ) : null}
+        {otherProjectSessions.length > 0 ? (
+          <SessionGroupSection title="In other projects" count={otherProjectSessions.length}>
+            {otherProjectSessions.map(renderSessionRow)}
+          </SessionGroupSection>
         ) : null}
         {groups.attention.length > 0 ? (
           <SessionGroupSection title="Needs attention" count={groups.attention.length}>
@@ -466,6 +497,16 @@ export function SessionSidebar({ list, rename, deletion, pinning, archive, proje
             >
               {activeProjects.map((project) => <option key={project.projectId} value={project.projectId}>{project.name}</option>)}
             </select>
+            {projectPages ? (
+              <LoadMore
+                hasMore={projectPages.hasMore}
+                isLoading={projectPages.isLoadingMore}
+                onLoadMore={projectPages.loadMore}
+                error={projectPages.loadMoreError}
+                summary={`The list shows the first ${activeProjects.length} active projects.`}
+                label="Load more projects"
+              />
+            ) : null}
             <p className="text-sm text-on-surface-variant">The conversation history and attachments will become visible to everyone with access to this project. This cannot be undone in the current release.</p>
             {addError ? <p role="alert" className="text-sm text-danger">{addError}</p> : null}
             <DialogFooter>

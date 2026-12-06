@@ -533,7 +533,7 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
     expect(content.statusCode).toBe(200);
     expect(content.body).toBe("Original");
     expect(content.headers["cache-control"]).toBe("private, no-store");
-    expect((await h.files.history(viewer, file.fileId))).toHaveLength(1);
+    expect((await h.files.history(viewer, file.fileId)).versions).toHaveLength(1);
     await expect(h.files.createFolder(viewer, "Denied", null)).rejects.toMatchObject({ status: 403 });
     expect((await h.app.inject({ method: "DELETE", url: `${h.url}/files/${file.fileId}` })).statusCode).toBe(403);
     const source = await h.source("Another member's source");
@@ -962,7 +962,7 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
     )!;
     expect(published.fileId).toBe(initial.fileId);
     expect(published.version.versionNumber).toBe(2);
-    expect(await h.files.history(h.actor, initial.fileId)).toHaveLength(2);
+    expect((await h.files.history(h.actor, initial.fileId)).versions).toHaveLength(2);
     await expect(
       withTenantScope(appPool(), h.actor.tenantId, (db) =>
         db.query(
@@ -994,7 +994,7 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
     expect(restored.version.restoredFromVersionId).toBe(
       initial.version.versionId,
     );
-    expect(await h.files.history(h.actor, initial.fileId)).toHaveLength(3);
+    expect((await h.files.history(h.actor, initial.fileId)).versions).toHaveLength(3);
     await expect(
       h.files.restoreVersion(
         h.actor,
@@ -1074,7 +1074,7 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
       h.files.restoreTrash(h.actor, saved.fileId, saved.name, null),
     ).rejects.toMatchObject({ code: "project_path_occupied" });
     await h.files.restoreTrash(h.actor, saved.fileId, "Recovered.txt", null);
-    expect(await h.files.history(h.actor, saved.fileId)).toHaveLength(1);
+    expect((await h.files.history(h.actor, saved.fileId)).versions).toHaveLength(1);
     await h.files.trash(h.actor, saved.fileId);
     await superuserPool().query(
       "UPDATE project_files SET trashed_at=NOW()-INTERVAL '31 days' WHERE file_id=$1",
@@ -1234,7 +1234,7 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
     await expireTrash(h.actor, [target.fileId, expiredDraft.fileId]);
 
     const before = await storedFiles(h.actor);
-    const liveHistory = await h.files.history(h.actor, live.fileId);
+    const liveHistory = (await h.files.history(h.actor, live.fileId)).versions;
     expect(liveHistory).toHaveLength(2);
     const removedKeys = [target.fileId, expiredDraft.fileId, promotedDraft.fileId].flatMap(before.keys);
     const keptKeys = [live.fileId, freshTrash.fileId].flatMap(before.keys);
@@ -1258,7 +1258,7 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
       base_version_id: null,
       trashed_at: before.rows.get(freshTrash.fileId)!.trashed_at,
     });
-    expect(await h.files.history(h.actor, live.fileId)).toEqual(liveHistory);
+    expect((await h.files.history(h.actor, live.fileId)).versions).toEqual(liveHistory);
     const deletedKeys = deleteObject.mock.calls.map(([key]) => key);
     expect(deletedKeys).toEqual(expect.arrayContaining(removedKeys));
     for (const key of keptKeys) expect(deletedKeys).not.toContain(key);

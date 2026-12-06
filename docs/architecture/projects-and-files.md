@@ -59,6 +59,13 @@ selections. Routes: `routes/projects.ts`, `project-files.ts`,
 - The library keeps file versions and folders (`project_files`,
   `project_file_versions`). `project-instructions-middleware.ts` adds project
   instructions to the model input.
+- The project list (`GET /projects`) and the version history of a file
+  (`GET /projects/:projectId/library/files/:fileId/versions`) return pages
+  with a cursor. The sidebar, the New session and Add to project dialogs, the
+  Projects page and the history panel show a Load more control while more
+  pages exist. Quick jump also asks the server for matching projects when it
+  has not loaded all of them. Limits and measured plans: [project
+  list](data.md#project-list).
 - In Trash, an owner or editor of an active project can permanently delete a
   file or draft and all its versions. Drafts that targeted a deleted file
   keep their versions and become separate drafts. The transaction records

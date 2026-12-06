@@ -1,26 +1,19 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
-
-import { listScheduledJobs } from "../lib/settings-api";
 import { toErrorMessage } from "../lib/error-utils";
-import { queryKeys } from "../lib/query-keys";
+import { useScheduledJobPages } from "./use-scheduled-jobs-data";
 
 type SettingsOverviewData = {
-  scheduledJobsCount: number;
-  enabledJobsCount: number;
+  /** Undefined while more pages of jobs exist: the loaded count is not the total. */
+  scheduledJobsCount: number | undefined;
   error: string | null;
 };
 
 export function useSettingsOverviewData(): SettingsOverviewData {
-  const jobs = useQuery({
-    queryKey: queryKeys.settings.scheduledJobs(),
-    queryFn: listScheduledJobs
-  });
+  const { query, scheduledJobs } = useScheduledJobPages();
 
   return {
-    scheduledJobsCount: jobs.data?.length ?? 0,
-    enabledJobsCount: jobs.data?.filter((job) => job.enabled).length ?? 0,
-    error: jobs.error ? toErrorMessage(jobs.error, "Failed to load settings overview.") : null
+    scheduledJobsCount: query.hasNextPage ? undefined : scheduledJobs.length,
+    error: query.error ? toErrorMessage(query.error, "Failed to load settings overview.") : null
   };
 }

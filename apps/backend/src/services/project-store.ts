@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { escapeLikePattern, type Pool, withTenantScope } from "../lib/db.js";
 import { AuditEventStore } from "./audit-event-store.js";
 import { uuidv7 } from "../lib/uuid.js";
-import { isoTimestamp } from "../lib/db-mappers.js";
+import { isoTimestamp, isUtcMicrosText, utcMicrosText } from "../lib/db-mappers.js";
 import { ProjectAccessError, projectRoleSql, requireProjectAccess } from "./project-access.js";
 import type { PoolClient } from "pg";
 import { ProjectApprovalModeSchema, SessionCapabilitySelectionSchema, type SessionCapabilitySelection, type Project, type ProjectAgentFileMode, type ProjectApprovalMode, type ProjectCapabilitiesUpdate } from "@cogniplane/shared-types";
@@ -11,12 +11,14 @@ import { projectBusySql, sessionBusySql } from "./session-execution-store.js";
 
 export const projectCapabilityIdleSql = `NOT ${projectBusySql("p.tenant_id", "p.project_id")}`;
 
-// Conversation activity and new files count as project activity, without
-// touching a project row on every message or scan-progress write.
-const activity = `GREATEST(p.updated_at,
-  (SELECT MAX(s.updated_at) FROM sessions s WHERE s.project_id = p.project_id AND s.tenant_id = p.tenant_id),
-  (SELECT MAX(a.created_at) FROM artifacts a JOIN sessions s ON s.session_id = a.session_id AND s.tenant_id = a.tenant_id
-   WHERE s.project_id = p.project_id AND s.tenant_id = p.tenant_id))`;
+// Session changes and new files count as project activity, without touching
+// a project row on every message or scan-progress write. A new file in a
+// project session sets `artifact_activity_at` (`ArtifactStore.insert`). The
+// newest session time is the last entry of `sessions_project_updated_idx`
+// (migration 105). So the value costs one index read for each project, not a
+// read of all its sessions and files.
+const activity = `GREATEST(p.updated_at, p.artifact_activity_at,
+  (SELECT MAX(s.updated_at) FROM sessions s WHERE s.tenant_id = p.tenant_id AND s.project_id = p.project_id))`;
 const projection = `p.project_id, p.name, p.instructions, p.instructions_revision, p.approval_mode, p.agent_file_mode, p.archived_at, p.created_at, ${activity} AS updated_at, r.session_id AS reference_session_id`;
 const referenceJoin = `JOIN sessions r ON r.project_id = p.project_id AND r.tenant_id = p.tenant_id
   AND r.user_id = p.user_id AND r.purpose = 'project_reference'`;
@@ -37,6 +39,50 @@ function map(row: Record<string, unknown>): Project {
     updatedAt: isoTimestamp(row.updated_at)
   };
 }
+/** Position after the last project of a page, in (activity DESC, project id) order. */
+export type ProjectListCursor = {
+  /** Activity as UTC text with microseconds. A JS Date would drop the microseconds. */
+  at: string;
+  projectId: string;
+  /** Fingerprint of the filters. The route refuses a cursor of other filters. */
+  filter: string;
+};
+export type ProjectListOptions = {
+  archived?: boolean;
+  q?: string;
+  limit?: number;
+  cursor?: ProjectListCursor | null;
+};
+export const PROJECT_LIST_DEFAULT_LIMIT = 100;
+export const PROJECT_LIST_MAX_LIMIT = 200;
+
+export function projectListFilter(options: { archived?: boolean; q?: string }): string {
+  return createHash("sha256")
+    .update(JSON.stringify({ archived: options.archived ?? false, q: options.q?.trim() ?? "" }))
+    .digest("hex").slice(0, 24);
+}
+export function encodeProjectListCursor(cursor: ProjectListCursor): string {
+  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+}
+const PROJECT_ID_PATTERN = /^[A-Za-z0-9_-]{1,200}$/;
+// A cursor is client input that goes into `$n::timestamptz`. A value that
+// JavaScript accepts and PostgreSQL refuses would fail the query with a 500,
+// so the check accepts only the text that this file writes.
+export function decodeProjectListCursor(raw: string): ProjectListCursor | null {
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Partial<ProjectListCursor> | null;
+    if (
+      !parsed || typeof parsed !== "object" ||
+      !isUtcMicrosText(parsed.at) ||
+      typeof parsed.projectId !== "string" || !PROJECT_ID_PATTERN.test(parsed.projectId) ||
+      typeof parsed.filter !== "string" || !/^[a-f0-9]{24}$/.test(parsed.filter)
+    ) return null;
+    return { at: parsed.at, projectId: parsed.projectId, filter: parsed.filter };
+  } catch {
+    return null;
+  }
+}
+
 export class ProjectStore {
   constructor(private readonly db: Pool) {}
 
@@ -102,24 +148,54 @@ export class ProjectStore {
     if (running.rowCount) throw new ProjectAccessError("project_busy", message, 409);
   }
 
-  async list(tenantId: string, userId: string, options: { archived?: boolean; q?: string } = {}) {
+  /**
+   * One page of the projects that the member can read, newest activity first.
+   * To sort, the query computes the activity of each readable project (one
+   * index read each, see `activity`). It returns `limit` rows and a cursor
+   * when more rows follow.
+   */
+  async list(tenantId: string, userId: string, options: ProjectListOptions = {}) {
     const query = options.q?.trim();
+    const limit = Math.min(Math.max(options.limit ?? PROJECT_LIST_DEFAULT_LIMIT, 1), PROJECT_LIST_MAX_LIMIT);
     return withTenantScope(this.db, tenantId, async (db) => {
       const values: unknown[] = [tenantId, userId, options.archived ?? false];
-      if (query) values.push(`%${escapeLikePattern(query)}%`);
+      const search = query ? `$${values.push(`%${escapeLikePattern(query)}%`)}` : "";
+      let after = "";
+      if (options.cursor) {
+        const at = `$${values.push(options.cursor.at)}::timestamptz`;
+        const id = `$${values.push(options.cursor.projectId)}`;
+        after = `WHERE page.updated_at < ${at} OR (page.updated_at = ${at} AND page.project_id > ${id})`;
+      }
+      // The cursor text is computed after the LIMIT, for the page rows only.
       const rows = await db.query(
-        `SELECT ${projection} FROM projects p ${referenceJoin}
-        WHERE p.tenant_id = $1 AND ${projectRoleSql("p", "$2")} IS NOT NULL AND (p.archived_at IS NOT NULL) = $3
-          ${query ? `AND (p.name ILIKE $4 OR EXISTS (
-            SELECT 1 FROM artifacts a JOIN sessions s ON s.session_id = a.session_id
-              AND s.tenant_id = a.tenant_id
-            WHERE s.project_id = p.project_id AND s.tenant_id = $1
-              AND s.status <> 'deleted' AND a.status <> 'deleted' AND a.artifact_type <> 'derived'
-              AND a.artifact_name ILIKE $4))` : ""}
-        ORDER BY updated_at DESC, p.project_id`,
+        `SELECT ranked.*, ${utcMicrosText("ranked.updated_at")} AS cursor_at FROM (
+          SELECT page.* FROM (
+            SELECT ${projection} FROM projects p ${referenceJoin}
+            WHERE p.tenant_id = $1 AND ${projectRoleSql("p", "$2")} IS NOT NULL AND (p.archived_at IS NOT NULL) = $3
+              ${query ? `AND (p.name ILIKE ${search} OR EXISTS (
+                SELECT 1 FROM artifacts a JOIN sessions s ON s.session_id = a.session_id
+                  AND s.tenant_id = a.tenant_id
+                WHERE s.project_id = p.project_id AND s.tenant_id = $1
+                  AND s.status <> 'deleted' AND a.status <> 'deleted' AND a.artifact_type <> 'derived'
+                  AND a.artifact_name ILIKE ${search}))` : ""}
+          ) page
+          ${after}
+          ORDER BY page.updated_at DESC, page.project_id
+          LIMIT $${values.push(limit + 1)}
+        ) ranked
+        ORDER BY ranked.updated_at DESC, ranked.project_id`,
         values
       );
-      return rows.rows.map(map);
+      const pageRows = rows.rows.slice(0, limit);
+      const last = pageRows.at(-1);
+      return {
+        projects: pageRows.map(map),
+        nextCursor: rows.rows.length > limit && last
+          ? encodeProjectListCursor({
+            at: String(last.cursor_at), projectId: String(last.project_id), filter: projectListFilter(options)
+          })
+          : null
+      };
     });
   }
   async getInstructionsStatus(tenantId: string, userId: string, projectId: string) {

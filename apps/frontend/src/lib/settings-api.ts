@@ -20,7 +20,8 @@ import {
   UserSettingsSectionsResponseSchema,
   type PersonalTokenUsageSeries,
   type ScheduledJobPreviewRequest,
-  type ScheduledJobRequest
+  type ScheduledJobRequest,
+  type ScheduledJobsListResponse
 } from "@cogniplane/shared-types";
 
 import { requestJson, requestEmpty } from "./api-client";
@@ -143,8 +144,14 @@ export async function updateUserSettingsSection(
   })).section;
 }
 
-export async function listScheduledJobs(): Promise<ScheduledJob[]> {
-  return (await requestJson("/me/scheduled-jobs", ScheduledJobsListResponseSchema)).scheduledJobs;
+/**
+ * One page of the user's jobs, newest first. Send `nextCursor` back as
+ * `cursor` for the next page. The request sends no `limit`, so the backend
+ * uses its default page size.
+ */
+export async function listScheduledJobs(cursor?: string): Promise<ScheduledJobsListResponse> {
+  const query = cursor ? `?${new URLSearchParams({ cursor })}` : "";
+  return await requestJson(`/me/scheduled-jobs${query}`, ScheduledJobsListResponseSchema);
 }
 
 export async function previewScheduledJob(input: ScheduledJobPreviewRequest): Promise<string | null> {

@@ -30,6 +30,9 @@ import { PiiProtectionServiceError, type PiiProtectionService } from "../service
 import { scheduledJobPrompt } from "../services/scheduler-worker.js";
 import { requestSecurityVersion } from "../services/auth/security-change.js";
 import {
+  decodeScheduledJobListCursor,
+  SCHEDULED_JOB_LIST_DEFAULT_LIMIT,
+  SCHEDULED_JOB_LIST_MAX_LIMIT,
   userSettingsSectionKeys,
   type ScheduledJobOwnerSession,
   type ScheduledJobRecord,
@@ -48,6 +51,11 @@ const sectionKeySchema = z.enum(userSettingsSectionKeys);
 const settingsSectionBodySchema = z.object({
   config: z.record(z.string(), z.unknown())
 });
+
+const scheduledJobListQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(SCHEDULED_JOB_LIST_MAX_LIMIT).default(SCHEDULED_JOB_LIST_DEFAULT_LIMIT),
+  cursor: z.string().min(1).max(1000).optional()
+}).strict();
 
 /**
  * Byte limit of one settings section save, 64 KiB. Fastify checks the raw
@@ -295,12 +303,18 @@ export async function registerSettingsRoutes(
     };
   });
 
-  app.get("/me/scheduled-jobs", async (request) => {
+  app.get("/me/scheduled-jobs", async (request, reply) => {
+    const query = parseRequestInput(reply, scheduledJobListQuerySchema, request.query);
+    if (!query.ok) return query.response;
+    const cursor = query.value.cursor ? decodeScheduledJobListCursor(query.value.cursor) : null;
+    if (query.value.cursor && !cursor) {
+      reply.code(400);
+      return apiError("invalid_cursor", "Reload the scheduled jobs and try again.");
+    }
     const { userId, tenantId } = request.auth;
     await ensureUser(app.db, userId);
-    return serialize(ScheduledJobsListResponseSchema, {
-      scheduledJobs: await stores.settings.listScheduledJobs(tenantId, userId)
-    });
+    return serialize(ScheduledJobsListResponseSchema,
+      await stores.settings.listScheduledJobs(tenantId, userId, { limit: query.value.limit, cursor }));
   });
 
   app.post("/me/scheduled-jobs/preview", async (request, reply) => {

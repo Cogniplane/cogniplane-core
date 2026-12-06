@@ -2,7 +2,7 @@ import {
   ArtifactPreviewTextResponseSchema,
   PdfPreviewInfoSchema,
   ProjectFileSchema,
-  ProjectFileHistorySchema,
+  ProjectFileHistoryResponseSchema,
   ProjectFilePickerPageSchema,
   ProjectFilePickerSelectionSchema,
   ProjectFolderDetailSchema,
@@ -141,8 +141,12 @@ export async function removeProjectFolder(projectId: string, folderId: string) {
     method: "DELETE",
   });
 }
-export async function getProjectFileHistory(projectId: string, fileId: string) {
-  return await requestJson(`${filePath(projectId, fileId)}/versions`, ProjectFileHistorySchema);
+export const PROJECT_FILE_HISTORY_PAGE_SIZE = 50;
+/** One page of versions, newest first. Send `nextCursor` back as `cursor` for the next page. */
+export async function getProjectFileHistory(projectId: string, fileId: string, cursor?: string) {
+  const query = new URLSearchParams({ limit: String(PROJECT_FILE_HISTORY_PAGE_SIZE) });
+  if (cursor) query.set("cursor", cursor);
+  return await requestJson(`${filePath(projectId, fileId)}/versions?${query}`, ProjectFileHistoryResponseSchema);
 }
 export async function restoreProjectFileVersion(
   projectId: string,

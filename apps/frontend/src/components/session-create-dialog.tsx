@@ -4,6 +4,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { Project } from "@cogniplane/shared-types";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import type { ProjectListControl } from "../hooks/use-project-list";
+import { LoadMore } from "./load-more";
 
 /**
  * Starts a session in a chosen project. It stays outside the session sidebar,
@@ -11,10 +13,12 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
  * New session shortcut must still work at that time. Mount it again for each
  * opening, so each one starts with a personal session and no error.
  */
-export function SessionCreateDialog({ open, onOpenChange, projects, isCreating, onCreate }: {
+export function SessionCreateDialog({ open, onOpenChange, projects, projectPages, isCreating, onCreate }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   projects: Project[];
+  /** Paging of `projects`. Without it, the dialog shows `projects` as a complete list. */
+  projectPages?: ProjectListControl;
   isCreating?: boolean;
   onCreate: (projectId: string | null) => Promise<void>;
 }) {
@@ -65,6 +69,16 @@ export function SessionCreateDialog({ open, onOpenChange, projects, isCreating, 
               <option key={project.projectId} value={project.projectId}>{project.name}</option>
             ))}
           </select>
+          {projectPages ? (
+            <LoadMore
+              hasMore={projectPages.hasMore}
+              isLoading={projectPages.isLoadingMore}
+              onLoadMore={projectPages.loadMore}
+              error={projectPages.loadMoreError}
+              summary={`The list shows the first ${activeProjects.length} active projects.`}
+              label="Load more projects"
+            />
+          ) : null}
           {selectedProjectId !== "personal" ? (
             <p className="text-xs text-on-surface-variant">This session will follow the project&apos;s access and sharing settings.</p>
           ) : null}

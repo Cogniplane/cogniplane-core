@@ -277,7 +277,9 @@ scheduled turns:
 Users manage jobs on the page `/settings/scheduled-jobs` (API
 `/me/scheduled-jobs`, `routes/settings.ts`: list, preview, create, update, runs,
 delete). Limits: `SCHEDULED_JOB_CREATE_LIMIT_*` and
-`SCHEDULED_JOB_MAX_ACTIVE_PER_USER`.
+`SCHEDULED_JOB_MAX_ACTIVE_PER_USER`. The cap counts enabled jobs only,
+because only they start turns; the number of paused jobs has no cap. So the
+list returns pages ([job list](data.md#scheduled-job-list)).
 
 - `services/scheduler-worker.ts` polls `scheduled_jobs` every
   `SCHEDULER_POLL_INTERVAL_MS` and runs each due job as an unattended agent

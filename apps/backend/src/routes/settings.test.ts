@@ -20,6 +20,7 @@ import {
   userSettingsSectionKeys,
   type CreateScheduledJobResult,
   type ScheduledJobAdmission,
+  type ScheduledJobListCursor,
   type ScheduledJobRecord,
   type ScheduledJobRunRecord,
   type UpdateScheduledJobResult,
@@ -244,10 +245,18 @@ class InMemoryUserSettingsStore {
     return next;
   }
 
-  async listScheduledJobs(_tenantId: string, userId: string): Promise<ScheduledJobRecord[]> {
-    return [...this.jobs.values()]
+  listPages: { limit?: number; cursor?: ScheduledJobListCursor | null }[] = [];
+
+  // The real store pages with a keyset cursor (integration tests). This fake
+  // records the page request and returns a fixed cursor when more jobs follow.
+  async listScheduledJobs(_tenantId: string, userId: string,
+    page: { limit?: number; cursor?: ScheduledJobListCursor | null } = {}) {
+    this.listPages.push(page);
+    const jobs = [...this.jobs.values()]
       .filter((job) => job.userId === userId)
-      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+    const limit = page.limit ?? 100;
+    return { scheduledJobs: jobs.slice(0, limit), nextCursor: jobs.length > limit ? "fake-next" : null };
   }
 
   // The real store counts and writes in one locked transaction; this fake is
@@ -784,6 +793,40 @@ test("a job saved with an old snapshot keeps it until its next edit", async () =
   await app.close();
 });
 
+test("the scheduled job list returns one page and refuses a bad cursor or limit", async () => {
+  const { app, settings } = await createApp();
+  try {
+    for (const name of ["First", "Second", "Third"]) {
+      expect((await app.inject({ method: "POST", url: "/me/scheduled-jobs", payload: snapshotProbeJob(name) })).statusCode)
+        .toBe(201);
+    }
+    const first = await app.inject({ method: "GET", url: "/me/scheduled-jobs?limit=2" });
+    expect(first.statusCode).toBe(200);
+    expect(first.json().scheduledJobs).toHaveLength(2);
+    expect(first.json().nextCursor).toBe("fake-next");
+
+    const cursor = Buffer.from(JSON.stringify({ createdAt: "2026-01-02T03:04:05.123456Z", jobId: "job-1" })).toString("base64url");
+    expect((await app.inject({ method: "GET", url: `/me/scheduled-jobs?cursor=${cursor}` })).statusCode).toBe(200);
+    expect(settings.listPages.at(-1)).toEqual({
+      limit: 100, cursor: { createdAt: "2026-01-02T03:04:05.123456Z", jobId: "job-1" }
+    });
+
+    // A day that does not exist parses in JavaScript but fails in PostgreSQL.
+    const badTime = Buffer.from(JSON.stringify({ createdAt: "2026-02-31T00:00:00.000000Z", jobId: "job-1" })).toString("base64url");
+    for (const query of ["cursor=abc", `cursor=${badTime}`]) {
+      const refused = await app.inject({ method: "GET", url: `/me/scheduled-jobs?${query}` });
+      expect(refused.statusCode).toBe(400);
+      expect(refused.json().error).toBe("invalid_cursor");
+    }
+    for (const query of ["limit=0", "limit=201", "other=1"]) {
+      expect((await app.inject({ method: "GET", url: `/me/scheduled-jobs?${query}` })).statusCode).toBe(400);
+    }
+    expect(settings.listPages).toHaveLength(2);
+  } finally {
+    await app.close();
+  }
+});
+
 test("scheduled jobs routes create, update, validate, and delete jobs", async () => {
   const { app, auditEvents } = await createApp();
 
@@ -1008,7 +1051,7 @@ test("saving an enabled job rejects a prompt the PII policy blocks", async () =>
   // An outage does not stop the save: the run-time check still applies.
   outage = true;
   expect((await app.inject({ method: "POST", url: "/me/scheduled-jobs", payload: job("Mail jane@example.com", true) })).statusCode).toBe(201);
-  expect((await settings.listScheduledJobs("settings-tenant", "settings-user")).length).toBe(2);
+  expect((await settings.listScheduledJobs("settings-tenant", "settings-user")).scheduledJobs.length).toBe(2);
 
   await app.close();
 });

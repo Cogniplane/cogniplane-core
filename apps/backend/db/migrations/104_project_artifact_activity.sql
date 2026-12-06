@@ -1,0 +1,14 @@
+-- Stored file activity for the project list (`ProjectStore.list`,
+-- services/project-store.ts). Migration 105 copies the current values and
+-- builds the session index that the list also uses.
+--
+-- projects.artifact_activity_at: the time of the newest file (artifact) of a
+-- project session. ArtifactStore.insert sets it in the transaction that adds
+-- the file.
+--
+-- This file only adds a column with no default, so it does not rewrite the
+-- table. ADD COLUMN locks `projects` against all reads and writes until this
+-- transaction commits. The file is separate from 105 on purpose: the lock
+-- ends at once, and does not stay while 105 reads all files or builds its
+-- index (the runner runs each file in its own transaction).
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS artifact_activity_at timestamptz;

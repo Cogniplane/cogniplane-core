@@ -50,7 +50,7 @@ beforeEach(() => {
   pathname = "/admin/overview";
   role = "admin";
   vi.mocked(listSessions).mockResolvedValue({ sessions: [mySession], trashRetentionDays: 30 });
-  vi.mocked(listProjects).mockResolvedValue([launch]);
+  vi.mocked(listProjects).mockResolvedValue({ projects: [launch], nextCursor: null });
   vi.mocked(listAdminUsers).mockResolvedValue([ada]);
   vi.mocked(listAdminSkills).mockResolvedValue([briefing]);
   vi.mocked(listAdminMcpServers).mockResolvedValue([github]);
@@ -239,4 +239,28 @@ describe("connectionItems", () => {
     expect(detail({ upstreamUrl: null })).toBe("MCP connection · Setup incomplete");
     expect(detail({ upstreamAuthType: "bearer", upstreamAuthConfigured: false })).toBe("MCP connection · Setup incomplete");
   });
+});
+
+it("asks the server for matching projects when more project pages exist", async () => {
+  role = "member";
+  const later = { ...launch, projectId: "project/900", name: "Zebra archive" } as Project;
+  vi.mocked(listProjects).mockImplementation(async (options) => options?.q
+    ? { projects: [later], nextCursor: null }
+    : { projects: [launch], nextCursor: "page-2" });
+  mount();
+  const dialog = await openAndSearch("zebra");
+  fireEvent.click(await within(dialog).findByRole("option", { name: /^Zebra archive/ }));
+  expect(listProjects).toHaveBeenCalledWith({ archived: false, q: "zebra", cursor: undefined });
+  expect(push).toHaveBeenLastCalledWith("/projects?project=project%2F900");
+});
+
+it("labels a session of a project that is not loaded as a project session, not personal", async () => {
+  role = "member";
+  vi.mocked(listSessions).mockResolvedValue({ sessions: [{ ...mySession, projectId: "project/900" }], trashRetentionDays: 30 });
+  vi.mocked(listProjects).mockResolvedValue({ projects: [launch], nextCursor: "page-2" });
+  mount();
+  const dialog = await openAndSearch("quarterly");
+  const option = await within(dialog).findByRole("option", { name: /^Quarterly review/ });
+  expect(option.textContent).toContain("Project · Updated");
+  expect(option.textContent).not.toContain("Personal");
 });

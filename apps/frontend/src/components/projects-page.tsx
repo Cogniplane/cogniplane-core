@@ -3,10 +3,12 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeftIcon, FolderIcon, PlusIcon } from "lucide-react";
 import { useAuth } from "@/lib/auth-context";
-import { createProject, getProject, listProjects } from "@/lib/project-api";
+import { createProject, getProject } from "@/lib/project-api";
+import { useProjectList } from "@/hooks/use-project-list";
+import { LoadMore } from "@/components/load-more";
 import { ConsolePageHeader } from "@/components/console-page-header";
 import { ProjectWorkspace } from "@/components/project-workspace";
 import { Button } from "@/components/ui/button";
@@ -46,13 +48,9 @@ export function Projects() {
     return () => clearTimeout(timer);
   }, [search]);
   const [name, setName] = useState("");
-  const projects = useQuery({
-    queryKey: ["projects", "list", archived, debouncedSearch],
-    queryFn: () => listProjects({ archived, q: debouncedSearch }),
-    placeholderData: keepPreviousData,
-    enabled: Boolean(user)
-  });
-  const firstProjectId = projects.data?.[0]?.projectId;
+  const projectList = useProjectList({ archived, q: debouncedSearch, enabled: Boolean(user), keepPrevious: true });
+  const projects = projectList.query;
+  const firstProjectId = projectList.projects[0]?.projectId;
   useEffect(() => {
     if (!selectedId && firstProjectId) {
       const params = new URLSearchParams(searchParams.toString());
@@ -67,10 +65,10 @@ export function Projects() {
     enabled: Boolean(user && selectedId)
   });
   const selected = selectedId
-    ? selection.data?.project ?? projects.data?.find((project) => project.projectId === selectedId)
-    : projects.data?.[0];
-  const selectedOutsideList = selected && projects.isSuccess && !projects.isPlaceholderData &&
-    !projects.data.some((project) => project.projectId === selected.projectId);
+    ? selection.data?.project ?? projectList.projects.find((project) => project.projectId === selectedId)
+    : projectList.projects[0];
+  const selectedOutsideList = selected && projects.isSuccess && !projects.isPlaceholderData && !projectList.hasMore &&
+    !projectList.projects.some((project) => project.projectId === selected.projectId);
   const create = useMutation({
     mutationFn: () => createProject(name.trim()),
     onSuccess: async (project) => {
@@ -147,7 +145,7 @@ export function Projects() {
           <Skeleton className="h-10" />
         </div>
       ) : null}
-      {projects.isError ? (
+      {projects.isError && !projects.isFetchNextPageError ? (
         <div role="alert" className="space-y-2 text-sm text-danger">
           <p>Could not load projects.</p>
           <Button variant="outline" onClick={() => void projects.refetch()}>
@@ -156,7 +154,7 @@ export function Projects() {
         </div>
       ) : null}
       <nav aria-label="Projects" className="flex flex-col gap-1">
-        {projects.data?.map((project) => (
+        {projectList.projects.map((project) => (
           <Button
             key={project.projectId}
             variant="ghost"
@@ -169,7 +167,15 @@ export function Projects() {
           </Button>
         ))}
       </nav>
-      {projects.isSuccess && projects.data.length === 0 ? <div role="status" className="space-y-2 text-sm text-on-surface-variant">
+      <LoadMore
+        hasMore={projectList.hasMore}
+        isLoading={projectList.isLoadingMore}
+        onLoadMore={projectList.loadMore}
+        error={projectList.loadMoreError}
+        summary={`Showing the first ${projectList.projects.length} projects.`}
+        label="Load more projects"
+      />
+      {projects.isSuccess && projectList.projects.length === 0 ? <div role="status" className="space-y-2 text-sm text-on-surface-variant">
         <p>{debouncedSearch ? "No matching projects." : archived ? "No archived projects." : "No active projects yet."}</p>
         {search ? <Button variant="outline" size="sm" onClick={() => { setSearch(""); setDebouncedSearch(""); }}>Clear search</Button> : null}
       </div> : null}

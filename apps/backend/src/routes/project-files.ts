@@ -7,7 +7,10 @@ import {
   ProjectFileSchema,
   ProjectLibrarySchema,
   ProjectFolderSchema,
+  PROJECT_FILE_HISTORY_MAX_LIMIT,
   ProjectFileHistorySchema,
+  ProjectFileHistoryPageSchema,
+  ProjectFileHistoryQuerySchema,
   ProjectLibraryFilesQuerySchema,
   ProjectLibraryFilesPageSchema,
   ProjectFilePickerQuerySchema,
@@ -321,12 +324,19 @@ export async function registerProjectFileRoutes(
       async (request, reply) => {
         const params = parseRequestInput(reply, fileParams, request.params);
         if (!params.ok) return params.response;
+        const query = parseRequestInput(reply, ProjectFileHistoryQuerySchema, request.query);
+        if (!query.ok) return query.response;
+        const { limit, cursor } = query.value;
+        const actor = { ...request.auth, ...params.value };
+        // A client that sends no `limit` and no `cursor` is older than paging
+        // and reads an array: it gets the newest versions only.
+        if (limit === undefined && cursor === undefined) {
+          const page = await files.history(actor, params.value.fileId, { limit: PROJECT_FILE_HISTORY_MAX_LIMIT });
+          return serialize(ProjectFileHistorySchema, page.versions);
+        }
         return serialize(
-          ProjectFileHistorySchema,
-          await files.history(
-            { ...request.auth, ...params.value },
-            params.value.fileId,
-          ),
+          ProjectFileHistoryPageSchema,
+          await files.history(actor, params.value.fileId, { limit: limit ?? 50, cursor }),
         );
       },
     );

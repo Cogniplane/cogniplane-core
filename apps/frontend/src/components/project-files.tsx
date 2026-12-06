@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 import type {
   Artifact,
@@ -17,6 +17,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ArtifactPreviewModal } from "./artifact-preview-modal";
+import { LoadMore } from "./load-more";
 import {
   canPreviewArtifact,
   isImageArtifact,
@@ -240,12 +241,17 @@ export function ProjectFiles({
     editing?.folderId ?? "",
   );
   const saveDestination = useFolderDestination(project.projectId, destination);
-  const history = useQuery({
+  // Versions come one page at a time, newest first. Each agent rewrite of a
+  // draft adds a version, so a file can have thousands.
+  const history = useInfiniteQuery({
     queryKey: ["projects", project.projectId, "history", historyFile?.fileId],
-    queryFn: () =>
-      api.getProjectFileHistory(project.projectId, historyFile!.fileId),
+    queryFn: ({ pageParam }) =>
+      api.getProjectFileHistory(project.projectId, historyFile!.fileId, pageParam),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (page) => page.nextCursor ?? undefined,
     enabled: Boolean(historyFile),
   });
+  const historyVersions = history.data?.pages.flatMap((page) => page.versions) ?? [];
   const readySources = (sourcesQuery.data ?? initialSources).filter(
     (file) =>
       file.status === "ready" &&
@@ -877,7 +883,7 @@ export function ProjectFiles({
                 </Button>
               </div>
               {history.isPending ? <p>Loading versions...</p> : null}
-              {history.isError ? (
+              {history.isError && !history.isFetchNextPageError ? (
                 <div role="alert">
                   <p>Could not load versions.</p>
                   <Button variant="ghost" onClick={() => void history.refetch()}>
@@ -885,7 +891,7 @@ export function ProjectFiles({
                   </Button>
                 </div>
               ) : null}
-              {history.data?.map((version) => (
+              {historyVersions.map((version) => (
                 <div
                   key={version.versionId}
                   className="flex flex-wrap items-center gap-2"
@@ -917,6 +923,14 @@ export function ProjectFiles({
                   ) : null}
                 </div>
               ))}
+              <LoadMore
+                hasMore={history.hasNextPage}
+                isLoading={history.isFetchingNextPage}
+                onLoadMore={() => void history.fetchNextPage()}
+                error={history.isFetchNextPageError ? "Could not load more versions." : null}
+                summary={`Showing the newest ${historyVersions.length} versions.`}
+                label="Load older versions"
+              />
             </section>
           ) : null}
         </DialogContent>

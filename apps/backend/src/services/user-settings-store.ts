@@ -1,7 +1,7 @@
 import type { PoolClient } from "pg";
 
 import { type Pool, withTenantScope, withTransaction } from "../lib/db.js";
-import { isoTimestamp, isoTimestampOrNull } from "../lib/db-mappers.js";
+import { isoTimestamp, isoTimestampOrNull, isUtcMicrosText, utcMicrosText } from "../lib/db-mappers.js";
 import { computeNextCronRunAt } from "../lib/cron.js";
 import { ownerSecurityVersionSql } from "./auth/security-change.js";
 import { AuditEventStore, type AuditEventInput } from "./audit-event-store.js";
@@ -9,6 +9,37 @@ import { AuditEventStore, type AuditEventInput } from "./audit-event-store.js";
 export const userSettingsSectionKeys = ["scheduled_jobs", "github", "skills", "mcp", "model"] as const;
 
 export type UserSettingsSectionKey = (typeof userSettingsSectionKeys)[number];
+
+/** Position after the last job of a page, in (created_at DESC, job_id DESC) order. */
+export type ScheduledJobListCursor = {
+  /** UTC text with microseconds. A JS Date would drop the microseconds. */
+  createdAt: string;
+  jobId: string;
+};
+export const SCHEDULED_JOB_LIST_DEFAULT_LIMIT = 100;
+export const SCHEDULED_JOB_LIST_MAX_LIMIT = 200;
+const JOB_ID_PATTERN = /^[A-Za-z0-9_-]{1,200}$/;
+
+export function encodeScheduledJobListCursor(cursor: ScheduledJobListCursor): string {
+  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+}
+
+// A cursor is client input that goes into `$n::timestamptz`. A value that
+// JavaScript accepts and PostgreSQL refuses would fail the query with a 500,
+// so the check accepts only the text that this file writes.
+export function decodeScheduledJobListCursor(raw: string): ScheduledJobListCursor | null {
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Partial<ScheduledJobListCursor> | null;
+    if (
+      !parsed || typeof parsed !== "object" ||
+      !isUtcMicrosText(parsed.createdAt) ||
+      typeof parsed.jobId !== "string" || !JOB_ID_PATTERN.test(parsed.jobId)
+    ) return null;
+    return { createdAt: parsed.createdAt, jobId: parsed.jobId };
+  } catch {
+    return null;
+  }
+}
 
 export type UserSettingsSectionRecord = {
   userId: string;
@@ -329,19 +360,47 @@ export class UserSettingsStore {
     });
   }
 
-  async listScheduledJobs(tenantId: string, userId: string): Promise<ScheduledJobRecord[]> {
+  /**
+   * One page of the user's jobs, newest first. The order uses `created_at`,
+   * not `updated_at`: each run changes `updated_at`, so a job could move
+   * between pages while the user reads them.
+   */
+  async listScheduledJobs(
+    tenantId: string,
+    userId: string,
+    page: { limit?: number; cursor?: ScheduledJobListCursor | null } = {}
+  ): Promise<{ scheduledJobs: ScheduledJobRecord[]; nextCursor: string | null }> {
+    const limit = Math.min(Math.max(page.limit ?? SCHEDULED_JOB_LIST_DEFAULT_LIMIT, 1), SCHEDULED_JOB_LIST_MAX_LIMIT);
     return withTenantScope(this.db, tenantId, async (client) => {
+      const values: unknown[] = [tenantId, userId, limit + 1];
+      let after = "";
+      if (page.cursor) {
+        values.push(page.cursor.createdAt, page.cursor.jobId);
+        after = "AND (created_at, job_id) < ($4::timestamptz, $5::text)";
+      }
+      // The cursor text is computed after the LIMIT, for the page rows only.
       const result = await client.query(
         `
-          SELECT *
-          FROM scheduled_jobs
-          WHERE tenant_id = $1 AND user_id = $2
-          ORDER BY updated_at DESC, created_at DESC
+          SELECT page.*, ${utcMicrosText("page.created_at")} AS cursor_created_at
+          FROM (
+            SELECT *
+            FROM scheduled_jobs
+            WHERE tenant_id = $1 AND user_id = $2 ${after}
+            ORDER BY created_at DESC, job_id DESC
+            LIMIT $3
+          ) page
+          ORDER BY page.created_at DESC, page.job_id DESC
         `,
-        [tenantId, userId]
+        values
       );
-
-      return result.rows.map((row) => mapScheduledJob(row));
+      const rows = result.rows.slice(0, limit);
+      const last = rows.at(-1);
+      return {
+        scheduledJobs: rows.map((row) => mapScheduledJob(row)),
+        nextCursor: result.rows.length > limit && last
+          ? encodeScheduledJobListCursor({ createdAt: String(last.cursor_created_at), jobId: String(last.job_id) })
+          : null
+      };
     });
   }
 

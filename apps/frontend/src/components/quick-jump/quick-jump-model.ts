@@ -155,11 +155,14 @@ export function mySessionItems(sessions: readonly Session[], projects: readonly 
   const projectNames = new Map(projects.map((project) => [project.projectId, project.name]));
   return sessions.map((session) => {
     const project = session.projectId ? projectNames.get(session.projectId) : undefined;
+    // The project list comes in pages. A session of a project that is not
+    // loaded is still a project session, not a personal one.
+    const place = project ?? (session.projectId ? "Project" : "Personal");
     return {
       id: `my-session:${session.sessionId}`,
       category: "mySessions",
       title: session.sessionName,
-      detail: [project ?? "Personal", `Updated ${formatTimestamp(session.updatedAt)}`].join(" · "),
+      detail: [place, `Updated ${formatTimestamp(session.updatedAt)}`].join(" · "),
       href: `/?session=${encodeURIComponent(session.sessionId)}`,
       searchText: [session.sessionName, project, session.sessionId].filter(Boolean).join(" ")
     };
