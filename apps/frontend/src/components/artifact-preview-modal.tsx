@@ -4,9 +4,11 @@ import dynamic from "next/dynamic";
 import { useRef } from "react";
 
 import { Button } from "./ui/button";
+import { PdfPageViewer } from "./pdf-page-viewer";
 import { RenderBoundary } from "./render-boundary";
 import { SafeMarkdown } from "./safe-markdown";
 import { getPreviewLanguage, isImageArtifact, isPdfArtifact } from "../lib/artifact-preview";
+import type { PdfPageSource } from "../lib/pdf-page-preview";
 
 // react-syntax-highlighter's default export eagerly bundles every highlight.js
 // language grammar (100KB+). It's only reached for the non-image/markdown/html
@@ -27,6 +29,15 @@ export function ArtifactPreviewModal(props: {
   content: string | null;
   imageUrl: string | null;
   error: string | null;
+  /**
+   * For a PDF: where the page viewer loads the pages and the text. Required,
+   * so each caller decides: a caller of `useArtifactActions` passes its
+   * `previewPdfSource`, because the hook loads no content for a PDF. With
+   * null, a PDF shows `content` as text.
+   */
+  pdf: PdfPageSource | null;
+  /** Downloads the file. The page viewer offers it beside its controls. */
+  onDownload?: () => void;
   onClose: () => void;
   onRetry?: () => void;
 }) {
@@ -63,6 +74,9 @@ export function ArtifactPreviewModal(props: {
                 <p role="alert" className="text-sm text-danger">{props.error}</p>
                 {props.onRetry ? <Button type="button" variant="outline" size="sm" onClick={props.onRetry}>Retry preview</Button> : null}
               </div>
+            ) : props.pdf && isPdfArtifact(props.mimeType) ? (
+              <PdfPageViewer key={props.pdf.key} source={props.pdf} name={props.artifactName}
+                onDownload={props.onDownload} />
             ) : props.content === null && props.imageUrl === null ? (
               <p role="status" className="text-sm text-on-surface-variant">Loading preview…</p>
             ) : isImageArtifact(props.mimeType) && props.imageUrl ? (

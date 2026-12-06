@@ -4,6 +4,8 @@ import { afterEach, describe, expect, onTestFinished, test, vi } from "vitest";
 
 import { handleAppError } from "../app.js";
 import { registerProjectFileRoutes } from "./project-files.js";
+import { PdfPreviewError } from "../services/artifacts/pdf-page-previewer.js";
+import { ProjectAccessError } from "../services/project-access.js";
 import { RequestLimitsUnavailableError } from "../services/redis-request-limits.js";
 import { FakePool } from "../test-helpers/fake-pool.js";
 
@@ -157,5 +159,152 @@ describe("GET /projects/:projectId/library/files/:fileId/versions/:versionId/pre
     expect(response.body).not.toContain("private redis");
     expect(content).not.toHaveBeenCalled();
     expect(extractArtifactText).not.toHaveBeenCalled();
+  });
+});
+
+describe("GET /projects/:projectId/library/files/:fileId/versions/:versionId/preview-pages", () => {
+  const base = `/projects/${projectId}/library/files/${fileId}/versions/${versionId}/preview-pages`;
+  const pageImage = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("PAGE IMAGE")]);
+  const pdf = { name: "plan.pdf", mimeType: "application/pdf", storageKey: "stored-key" };
+
+  async function preview(path: string, options: {
+    content?: () => Promise<unknown>;
+    consumeRateLimit?: () => Promise<unknown>;
+    renderPage?: () => Promise<Buffer>;
+    getInfo?: () => Promise<unknown>;
+  } = {}) {
+    // The store's SQL and access rules are covered by the integration suite.
+    const content = vi.fn(options.content ?? (async () => pdf));
+    const pdfPagePreviewer = {
+      getInfo: vi.fn(options.getInfo ?? (async () => ({ pageCount: 12, previewPageCount: 12 }))),
+      renderPage: vi.fn(options.renderPage ?? (async () => pageImage))
+    };
+    const limits = { consumeRateLimit: vi.fn(options.consumeRateLimit ?? (async () => null)) };
+    const app = Fastify();
+    onTestFinished(() => app.close());
+    app.setErrorHandler(handleAppError);
+    app.decorate("db", new FakePool().asPool());
+    app.addHook("preHandler", async (request) => {
+      request.auth = auth;
+    });
+    await registerProjectFileRoutes(app, {
+      artifactStorage: {},
+      artifactProcessor: {},
+      pdfPagePreviewer,
+      limits,
+      projectFiles: { content }
+    } as never);
+    const response = await app.inject({ method: "GET", url: `${base}${path}` });
+    return { response, content, pdfPagePreviewer, limits };
+  }
+
+  test("returns the page count, counts it against the page preview limit, and checks access again after the tool", async () => {
+    const { response, content, pdfPagePreviewer, limits } = await preview("");
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ pageCount: 12, previewPageCount: 12 });
+    expect(response.headers["cache-control"]).toBe("private, no-store");
+    expect(limits.consumeRateLimit).toHaveBeenCalledExactlyOnceWith({ resource: "pdf_page_preview", userId: "user-1", tenantId: "tenant-A" });
+    expect(content).toHaveBeenCalledTimes(2);
+    expect(content).toHaveBeenCalledWith({ ...auth, projectId }, fileId, versionId);
+    expect(pdfPagePreviewer.getInfo).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ storageKey: "stored-key" }), { tenantId: "tenant-A", signal: expect.any(AbortSignal) }
+    );
+  });
+
+  test("returns one page as an uncached PNG image and counts it against the page preview limit", async () => {
+    const { response, content, pdfPagePreviewer, limits } = await preview("/7");
+
+    expect(response.statusCode).toBe(200);
+    expect(response.headers["content-type"]).toBe("image/png");
+    expect(response.headers["cache-control"]).toBe("private, no-store");
+    expect(response.headers["x-content-type-options"]).toBe("nosniff");
+    expect(response.rawPayload.equals(pageImage)).toBe(true);
+    expect(limits.consumeRateLimit).toHaveBeenCalledExactlyOnceWith({ resource: "pdf_page_preview", userId: "user-1", tenantId: "tenant-A" });
+    expect(content).toHaveBeenCalledTimes(2);
+    expect(pdfPagePreviewer.renderPage).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ storageKey: "stored-key" }), 7, { tenantId: "tenant-A", signal: expect.any(AbortSignal) }
+    );
+  });
+
+  test("a caller without access to the project gets the store's refusal and no tool runs", async () => {
+    for (const path of ["", "/1"]) {
+      const { response, pdfPagePreviewer } = await preview(path, {
+        content: async () => { throw new ProjectAccessError("project_not_found", "Project not found.", 404); }
+      });
+
+      expect(response.statusCode).toBe(404);
+      expect(response.json().error).toBe("project_not_found");
+      expect(pdfPagePreviewer.getInfo).not.toHaveBeenCalled();
+      expect(pdfPagePreviewer.renderPage).not.toHaveBeenCalled();
+    }
+  });
+
+  test("withholds a rendered page when access ends, or the version changes, while the tool runs", async () => {
+    let reads = 0;
+    const lost = await preview("/1", {
+      content: async () => {
+        reads += 1;
+        if (reads > 1) throw new ProjectAccessError("project_not_found", "Project not found.", 404);
+        return pdf;
+      }
+    });
+    expect(lost.pdfPagePreviewer.renderPage).toHaveBeenCalledTimes(1);
+    expect(lost.response.statusCode).toBe(404);
+    expect(lost.response.rawPayload.includes(Buffer.from("PAGE IMAGE"))).toBe(false);
+
+    let versions = 0;
+    const changed = await preview("/1", {
+      content: async () => ({ ...pdf, storageKey: `stored-key-${versions++}` })
+    });
+    expect(changed.response.statusCode).toBe(409);
+    expect(changed.response.json().error).toBe("project_file_changed");
+    expect(changed.response.rawPayload.includes(Buffer.from("PAGE IMAGE"))).toBe(false);
+  });
+
+  test("refuses a version that is not a PDF", async () => {
+    const { response, pdfPagePreviewer } = await preview("/1", {
+      content: async () => ({ ...pdf, mimeType: "text/plain" })
+    });
+
+    expect(response.statusCode).toBe(422);
+    expect(response.json()).toEqual({ error: "not_a_pdf", message: "Page preview is only available for PDF files." });
+    expect(pdfPagePreviewer.renderPage).not.toHaveBeenCalled();
+  });
+
+  test.each(["0", "201", "abc"])("refuses page number %s before it reads the file", async (page) => {
+    const { response, content, limits } = await preview(`/${page}`);
+
+    expect(response.statusCode).toBe(400);
+    expect(limits.consumeRateLimit).not.toHaveBeenCalled();
+    expect(content).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ["too_large", 422, "pdf_preview_too_large"],
+    ["failed", 422, "pdf_preview_failed"],
+    ["busy", 503, "pdf_preview_busy"]
+  ] as const)("answers a %s render with a fixed public error", async (reason, status, code) => {
+    const fail = async () => { throw new PdfPreviewError(reason, "pdftoppm"); };
+    for (const path of ["", "/1"]) {
+      const { response } = await preview(path, { getInfo: fail, renderPage: fail });
+
+      expect(response.statusCode).toBe(status);
+      expect(response.json().error).toBe(code);
+    }
+  });
+
+  test("refuses over the limit before it reads the file or renders a page", async () => {
+    const limited = {
+      error: "limit_exceeded", limitType: "rate_limit", resource: "pdf_page_preview", scope: "tenant", limit: 600,
+      retryAfterMs: 4_200, resetAt: new Date(0).toISOString(), message: "Tenant PDF page preview rate limit exceeded."
+    };
+    const { response, content, pdfPagePreviewer } = await preview("/1", { consumeRateLimit: async () => limited });
+
+    expect(response.statusCode).toBe(429);
+    expect(response.headers["retry-after"]).toBe("5");
+    expect(response.json()).toEqual(limited);
+    expect(content).not.toHaveBeenCalled();
+    expect(pdfPagePreviewer.renderPage).not.toHaveBeenCalled();
   });
 });

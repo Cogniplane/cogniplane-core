@@ -1841,6 +1841,10 @@ test("GET /artifacts/:id/preview-text returns 422 pdf_extraction_failed when pro
     auditEvents: new InMemoryAuditEventStore(),
     storage: new LocalArtifactStorage(artifactStorageRoot),
     processor: nullProcessor,
+    pdfPages: {
+      async getInfo(): Promise<never> { throw new Error("No page preview in this test"); },
+      async renderPage(): Promise<never> { throw new Error("No page preview in this test"); }
+    },
     limits: {
       async consumeRateLimit() { return null; }
     }

@@ -955,6 +955,11 @@ export function ChatShell() {
           content={chatWorkspace.artifactState.previewContent}
           imageUrl={chatWorkspace.artifactState.previewImageUrl}
           error={chatWorkspace.artifactState.previewError}
+          pdf={chatWorkspace.artifactState.previewPdfSource}
+          onDownload={() => {
+            const artifactId = chatWorkspace.artifactState.previewArtifactId;
+            if (artifactId) void chatWorkspace.artifactState.handleDownloadArtifact(artifactId);
+          }}
           onClose={chatWorkspace.artifactState.closePreview}
         />
       )}

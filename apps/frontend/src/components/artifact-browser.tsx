@@ -318,6 +318,10 @@ export function ArtifactBrowser() {
           content={actions.previewContent}
           imageUrl={actions.previewImageUrl}
           error={actions.previewError}
+          pdf={actions.previewPdfSource}
+          onDownload={() => {
+            if (actions.previewArtifactId) void actions.handleDownloadArtifact(actions.previewArtifactId);
+          }}
           onRetry={previewTarget && canPreviewArtifact(previewTarget) && !exceedsTextPreviewLimit(previewTarget) ? () => { void actions.openPreview(previewTarget); } : undefined}
           onClose={actions.closePreview}
         />

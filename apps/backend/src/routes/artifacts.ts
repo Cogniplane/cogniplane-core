@@ -1,7 +1,11 @@
 import { canBrowseSessionContent } from "../services/session-access.js";
 import { Readable } from "node:stream";
 import { z } from "zod";
-import { ArtifactListQuerySchema, ArtifactRelationshipsResponseSchema } from "@cogniplane/shared-types";
+import {
+  ArtifactListQuerySchema,
+  ArtifactRelationshipsResponseSchema,
+  PdfPreviewInfoSchema
+} from "@cogniplane/shared-types";
 import { attachmentContentDisposition, validateArtifactFilename } from "../services/artifacts/artifact-filename.js";
 import { toArtifactResponse } from "../services/artifacts/artifact-response.js";
 import { ArtifactCursorError, isArtifactPiiEligible } from "../services/artifacts/artifact-store.js";
@@ -9,13 +13,14 @@ import { ProjectAccessError } from "../services/project-access.js";
 import { SessionUploadAccessError } from "../services/session-upload-access.js";
 import { UploadAdmission } from "../services/artifacts/upload-admission.js";
 
-import type { FastifyInstance, FastifyReply } from "fastify";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import type { AppDependencies } from "../app-dependencies.js";
 import type { SessionStore } from "../services/session-store.js";
 import type { ArtifactStore } from "../services/artifacts/artifact-store.js";
 import type { ArtifactStorage } from "../services/artifacts/artifact-storage.js";
 import type { ArtifactProcessor } from "../services/artifacts/artifact-processor.js";
+import type { PdfPagePreviewer, PdfPreviewContext } from "../services/artifacts/pdf-page-previewer.js";
 import type { PiiArtifactScanEnqueuer } from "../services/pii/pii-artifact-scan-enqueuer.js";
 import type { RequestLimitsInterface } from "../services/request-limits.js";
 import { ensureUser } from "../lib/db.js";
@@ -23,14 +28,23 @@ import { apiError, notFoundError, requestError } from "../lib/http-errors.js";
 import { isFileTooLargeError } from "../lib/multipart-errors.js";
 import { parseRequestInput } from "../lib/route-validation.js";
 import { serialize } from "../lib/serialize-response.js";
-import { consumeResourceRead } from "../lib/resource-read-limit.js";
+import { callerClosedSignal } from "../lib/caller-closed-signal.js";
+import { consumePdfPagePreview, consumeResourceRead } from "../lib/resource-read-limit.js";
 import { artifactIdParams, sessionIdParams } from "../lib/route-schemas.js";
 import { ALLOWED_ARTIFACT_MIME_TYPES } from "../lib/allowed-mime-types.js";
 import { PERMANENT_PII_ERROR_CODES } from "../services/pii/pii-scan-job-handler.js";
+import {
+  PDF_PREVIEW_NOT_A_PDF_MESSAGE,
+  pdfPageNumberSchema,
+  pdfPreviewFailure,
+  sendPdfPageImage
+} from "./pdf-preview-responses.js";
 
 const downloadParamsSchema = z.object({
   token: z.string().trim().min(1)
 });
+
+const previewPageParams = artifactIdParams.extend({ pageNumber: pdfPageNumberSchema });
 
 const relationshipsQuerySchema = z.object({ cursor: z.string().uuid().optional() });
 
@@ -79,6 +93,7 @@ export function buildArtifactRouteStores(deps: AppDependencies) {
     artifacts: deps.artifacts,
     storage: deps.artifactStorage,
     processor: deps.artifactProcessor,
+    pdfPages: deps.pdfPagePreviewer,
     piiScanEnqueuer: deps.piiScanEnqueuer,
     limits: deps.limits
   };
@@ -101,6 +116,7 @@ export type ArtifactRouteStores = {
   >;
   storage: Pick<ArtifactStorage, "put" | "openReadStream" | "delete">;
   processor: Pick<ArtifactProcessor, "extractArtifactText">;
+  pdfPages: Pick<PdfPagePreviewer, "getInfo" | "renderPage">;
   piiScanEnqueuer: Pick<PiiArtifactScanEnqueuer, "plan" | "enqueue">;
   limits: Pick<RequestLimitsInterface, "consumeRateLimit">;
 };
@@ -401,6 +417,83 @@ export async function registerArtifactRoutes(
     if (!isArtifactPiiEligible(current)) return reply.code(422).send(apiError("artifact_not_ready"));
     reply.header("cache-control", "private, no-store");
     return { text };
+  });
+
+  // Runs one page preview call on a PDF artifact that the caller can read.
+  // Page images and the page count are content of the file, so the download
+  // rule applies before the call and again after it: access can end, or a
+  // block can land, while the tool runs.
+  async function previewPdf<T>(
+    request: FastifyRequest,
+    reply: FastifyReply,
+    artifactId: string,
+    read: (source: { storageKey: string }, context: PdfPreviewContext) => Promise<T>
+  ): Promise<{ ok: true; value: T } | { ok: false; response: unknown }> {
+    const { userId, tenantId } = request.auth;
+    const artifact = await stores.artifacts.getReadable(tenantId, artifactId, userId);
+    if (!artifact) {
+      reply.code(404);
+      return { ok: false, response: notFoundError("artifact_not_found") };
+    }
+    if (artifact.mimeType !== "application/pdf") {
+      reply.code(422);
+      return { ok: false, response: apiError("not_a_pdf", PDF_PREVIEW_NOT_A_PDF_MESSAGE) };
+    }
+    if (!isArtifactPiiEligible(artifact)) {
+      reply.code(422);
+      return { ok: false, response: apiError("artifact_not_ready") };
+    }
+
+    const callerClosed = callerClosedSignal(reply);
+    let value: T;
+    try {
+      value = await read(artifact, { tenantId, signal: callerClosed });
+    } catch (error) {
+      return { ok: false, response: pdfPreviewFailure(reply, error, callerClosed) };
+    }
+
+    const current = await stores.artifacts.getReadable(tenantId, artifactId, userId);
+    if (!current) {
+      reply.code(404);
+      return { ok: false, response: notFoundError("artifact_not_found") };
+    }
+    if (!isArtifactPiiEligible(current)) {
+      reply.code(422);
+      return { ok: false, response: apiError("artifact_not_ready") };
+    }
+    return { ok: true, value };
+  }
+
+  app.get("/artifacts/:artifactId/preview-pages", async (request, reply) => {
+    const paramsResult = parseRequestInput(reply, artifactIdParams, request.params);
+    if (!paramsResult.ok) {
+      return paramsResult.response;
+    }
+    const limited = await consumePdfPagePreview(stores.limits, request, reply);
+    if (limited) return limited;
+
+    const result = await previewPdf(request, reply, paramsResult.value.artifactId, (source, context) =>
+      stores.pdfPages.getInfo(source, context)
+    );
+    if (!result.ok) return result.response;
+    reply.header("cache-control", "private, no-store");
+    return serialize(PdfPreviewInfoSchema, result.value);
+  });
+
+  app.get("/artifacts/:artifactId/preview-pages/:pageNumber", async (request, reply) => {
+    const paramsResult = parseRequestInput(reply, previewPageParams, request.params);
+    if (!paramsResult.ok) {
+      return paramsResult.response;
+    }
+    const limited = await consumePdfPagePreview(stores.limits, request, reply);
+    if (limited) return limited;
+
+    const { artifactId, pageNumber } = paramsResult.value;
+    const result = await previewPdf(request, reply, artifactId, (source, context) =>
+      stores.pdfPages.renderPage(source, pageNumber, context)
+    );
+    if (!result.ok) return result.response;
+    return sendPdfPageImage(reply, result.value);
   });
 
   app.get("/downloads/:token", async (request, reply) => {

@@ -6,12 +6,14 @@ import { createArtifactDownload } from "../lib/artifact-api";
 import type { Artifact } from "@cogniplane/shared-types";
 import { ArtifactPreviewTooLargeError, TEXT_PREVIEW_TOO_LARGE_MESSAGE } from "../lib/artifact-preview";
 import { artifactApiBase, loadArtifactPreview } from "../lib/artifact-preview-loader";
+import type { PdfPageSource } from "../lib/pdf-page-preview";
 
 /**
  * Preview + download actions for a single artifact, shared by the chat artifact
  * panel and the cross-session artifact browser. Both surfaces use one 3-way
  * preview loader (image / PDF / other), one signed-URL/download flow, and one
- * request-race guard.
+ * request-race guard. For a PDF the loader gives a source, and the page viewer
+ * in the preview modal loads the pages from it.
  *
  * `openPreview` accepts preview metadata or an artifact id from a chat message.
  * When given an id, it resolves against the optional `artifacts` lookup the
@@ -38,6 +40,7 @@ export function useArtifactActions(input: {
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
   const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
+  const [previewPdfSource, setPreviewPdfSource] = useState<PdfPageSource | null>(null);
 
   const previewRequestRef = useRef<symbol | null>(null);
 
@@ -82,6 +85,7 @@ export function useArtifactActions(input: {
     setPreviewError(null);
     setIsLoadingPreview(true);
     setPreviewImageUrl(null);
+    setPreviewPdfSource(null);
 
     try {
       const result = await loadArtifactPreview(artifact);
@@ -91,6 +95,9 @@ export function useArtifactActions(input: {
         if (result.kind === "image") {
           setPreviewImageUrl(result.imageUrl);
           // previewContent stays null for images — modal uses previewImageUrl !== null as readiness signal
+        } else if (result.kind === "pdf") {
+          // The page viewer loads its own data from the source.
+          setPreviewPdfSource(result.source);
         } else {
           setPreviewContent(result.text);
         }
@@ -116,6 +123,7 @@ export function useArtifactActions(input: {
     setPreviewArtifactId(null);
     setPreviewContent(null);
     setPreviewImageUrl(null);
+    setPreviewPdfSource(null);
     setPreviewError(null);
     setPreviewMimeType("");
     setPreviewName("");
@@ -127,6 +135,7 @@ export function useArtifactActions(input: {
     previewArtifactId,
     previewContent,
     previewImageUrl,
+    previewPdfSource,
     previewMimeType,
     previewName,
     previewError,

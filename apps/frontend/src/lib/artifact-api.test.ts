@@ -1,6 +1,12 @@
 import { afterEach, describe, it, vi, expect } from "vitest";
 
-import { fetchArtifactContent, fetchArtifactPreviewText } from "./artifact-api";
+import { ApiError } from "./api-client";
+import {
+  fetchArtifactContent,
+  fetchArtifactPdfPreviewInfo,
+  fetchArtifactPdfPreviewPage,
+  fetchArtifactPreviewText
+} from "./artifact-api";
 import { ArtifactPreviewTooLargeError } from "./artifact-preview";
 
 const DOWNLOAD_URL = "http://localhost/downloads/tok123";
@@ -146,5 +152,46 @@ describe("fetchArtifactPreviewText", () => {
 
     expect(err instanceof Error).toBe(true);
     expect((err as Error).message).toContain("Schema mismatch");
+  });
+});
+
+describe("PDF page preview requests", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("reads the page count from the preview-pages endpoint", async () => {
+    const fetchMock = serve(Response.json({ pageCount: 240, previewPageCount: 200 }));
+    const { signal } = new AbortController();
+
+    await expect(fetchArtifactPdfPreviewInfo("art-1", signal)).resolves.toEqual({ pageCount: 240, previewPageCount: 200 });
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url.endsWith("/artifacts/art-1/preview-pages")).toBe(true);
+    expect(init.signal).toBe(signal);
+  });
+
+  it("refuses a page count answer of the wrong shape", async () => {
+    serve(Response.json({ pageCount: 0 }));
+
+    await expect(fetchArtifactPdfPreviewInfo("art-1")).rejects.toThrow();
+  });
+
+  it("returns one page as an image blob", async () => {
+    const fetchMock = serve(new Response(new Blob(["PNG BYTES"], { type: "image/png" })));
+
+    const page = await fetchArtifactPdfPreviewPage("art-1", 7);
+
+    expect(page.type).toBe("image/png");
+    expect(await page.text()).toBe("PNG BYTES");
+    expect((fetchMock.mock.calls[0] as unknown as [string])[0].endsWith("/artifacts/art-1/preview-pages/7")).toBe(true);
+  });
+
+  it("gives the status and code of a refused page, so the viewer can choose the fallback", async () => {
+    serve(Response.json({ error: "pdf_preview_too_large", message: "Too large." }, { status: 422 }));
+
+    const error = await fetchArtifactPdfPreviewPage("art-1", 1).catch((thrown: unknown) => thrown);
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 422, code: "pdf_preview_too_large" });
   });
 });

@@ -3,6 +3,8 @@ import type { Artifact } from "@cogniplane/shared-types";
 import {
   createArtifactDownload,
   fetchArtifactContent,
+  fetchArtifactPdfPreviewInfo,
+  fetchArtifactPdfPreviewPage,
   fetchArtifactPreviewText
 } from "./artifact-api";
 import {
@@ -12,6 +14,7 @@ import {
   isPdfArtifact,
   TEXT_PREVIEW_MAX_BYTES
 } from "./artifact-preview";
+import type { PdfPageSource } from "./pdf-page-preview";
 
 export function artifactApiBase(): string {
   return process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001";
@@ -24,7 +27,9 @@ export function artifactApiBase(): string {
  * state writes and the request-race guard around this call.
  *
  * - image  → mint a signed download URL, render via <img>  → { kind: "image", imageUrl }
- * - pdf    → server-extracted text                          → { kind: "text", text }
+ * - pdf    → a source for the page viewer, no request yet    → { kind: "pdf", source }
+ *            The viewer asks for the page count, one page image at a time,
+ *            and the server-extracted text as the fallback.
  * - other  → mint a signed URL, fetch the raw text body     → { kind: "text", text }
  *            Over TEXT_PREVIEW_MAX_BYTES it throws ArtifactPreviewTooLargeError
  *            and does not show part of the file.
@@ -34,11 +39,14 @@ export function artifactApiBase(): string {
  */
 export type ArtifactPreviewResult =
   | { kind: "image"; imageUrl: string }
+  | { kind: "pdf"; source: PdfPageSource }
   | { kind: "text"; text: string };
 
 export type ArtifactPreviewLoaderDeps = {
   createDownload: typeof createArtifactDownload;
   fetchPreviewText: typeof fetchArtifactPreviewText;
+  fetchPdfInfo: typeof fetchArtifactPdfPreviewInfo;
+  fetchPdfPage: typeof fetchArtifactPdfPreviewPage;
   fetchContent: typeof fetchArtifactContent;
   apiBase: () => string;
 };
@@ -46,6 +54,8 @@ export type ArtifactPreviewLoaderDeps = {
 const defaultDeps: ArtifactPreviewLoaderDeps = {
   createDownload: createArtifactDownload,
   fetchPreviewText: fetchArtifactPreviewText,
+  fetchPdfInfo: fetchArtifactPdfPreviewInfo,
+  fetchPdfPage: fetchArtifactPdfPreviewPage,
   fetchContent: fetchArtifactContent,
   apiBase: artifactApiBase
 };
@@ -62,8 +72,15 @@ export async function loadArtifactPreview(
   }
 
   if (isPdfArtifact(mimeType)) {
-    const text = await deps.fetchPreviewText(artifactId);
-    return { kind: "text", text };
+    return {
+      kind: "pdf",
+      source: {
+        key: `artifact:${artifactId}`,
+        loadInfo: (signal) => deps.fetchPdfInfo(artifactId, signal),
+        loadPage: (pageNumber, signal) => deps.fetchPdfPage(artifactId, pageNumber, signal),
+        loadText: (signal) => deps.fetchPreviewText(artifactId, signal)
+      }
+    };
   }
 
   // A preview download spends a single-use token and writes an

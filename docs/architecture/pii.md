@@ -108,7 +108,9 @@ shows provider status, scan metrics, queue state and the breaker timeline (`GET
   Scannable text: plain and structured text, shell scripts, and PDF text through
   `pdftotext` (`scannable-text.ts`). With the uploads scope on, images and
   Office files are rejected (`unsupported_mime`). For PDF images, see [PDF
-  OCR](#pdf-ocr). An image with no verdict (one that `write_artifact` created,
+  OCR](#pdf-ocr). The [PDF page
+  preview](projects-and-files.md#pdf-page-preview) shows page images and adds
+  no scan. An image with no verdict (one that `write_artifact` created,
   or one uploaded while the scope was off) can go to the model as image content
   without a scan ([image input](projects-and-files.md#image-input)).
 - A queued scan applies the policy current when it runs and records the mode and

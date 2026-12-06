@@ -8,7 +8,7 @@ decisions to make.
 
 | Component | Requirement |
 |---|---|
-| Backend | The [Node.js version](getting-started.md#prerequisites) and Poppler `pdftotext`; the backend image includes both. For PDF OCR, also Poppler `pdfinfo` and `pdftoppm`, and Tesseract with its language data; the image includes English. Keeps only caches and running turns in memory |
+| Backend | The [Node.js version](getting-started.md#prerequisites) and Poppler `pdftotext`, `pdfinfo` and `pdftoppm` (PDF text and [page previews](architecture/projects-and-files.md#pdf-page-preview)); on Linux also `prlimit` (util-linux), or set `PDF_PREVIEW_MEMORY_LIMIT_MB=0`. The backend image includes them. For PDF OCR, also Tesseract with its language data; the image includes English. Keeps only caches and running turns in memory |
 | Frontend | Next.js; any Next.js host. This repository builds for Cloudflare Workers (`pnpm --filter @cogniplane/frontend cf:build`) |
 | PostgreSQL | 17 (the version CI and Compose use), with RLS. All durable state except stored files |
 | Redis | Required with `AUTH_MODE=jwt` ([startup rules](configuration.md#startup-rules)). One dedicated database per environment ([contents](architecture/data.md#redis)) |

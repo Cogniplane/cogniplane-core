@@ -108,6 +108,29 @@ test("resource_read reads its own limits and keeps one counter per user and one 
   expect(await read("u1", "t1", 60_000)).toBeNull();
 });
 
+test("pdf_page_preview has its own limits and counters, apart from resource_read", async () => {
+  const limits = RequestLimits.fromAppConfig(createTestConfig({
+    RATE_LIMIT_WINDOW_MS: 60_000,
+    RESOURCE_READ_LIMIT_PER_USER_PER_WINDOW: 1,
+    RESOURCE_READ_LIMIT_PER_TENANT_PER_WINDOW: 1,
+    PDF_PAGE_PREVIEW_LIMIT_PER_USER_PER_WINDOW: 2,
+    PDF_PAGE_PREVIEW_LIMIT_PER_TENANT_PER_WINDOW: 3
+  }));
+  const page = (userId: string) =>
+    limits.consumeRateLimit({ resource: "pdf_page_preview", userId, tenantId: "t1", now: 0 });
+
+  // Another read used the whole resource_read budget. Pages still load.
+  expect(await limits.consumeRateLimit({ resource: "resource_read", userId: "u1", tenantId: "t1", now: 0 })).toBeNull();
+  expect(await page("u1")).toBeNull();
+  expect(await page("u1")).toBeNull();
+  expect(await page("u1")).toMatchObject({
+    error: "limit_exceeded", resource: "pdf_page_preview", scope: "user", limit: 2,
+    message: "User PDF page preview rate limit exceeded."
+  });
+  expect(await page("u2")).toBeNull();
+  expect(await page("u2")).toMatchObject({ scope: "tenant", limit: 3 });
+});
+
 test("a resource_read limit of 0 turns off only that scope", async () => {
   const input = { resource: "resource_read" as const, userId: "u1", tenantId: "t1" };
   const userOff = RequestLimits.fromAppConfig(createTestConfig({

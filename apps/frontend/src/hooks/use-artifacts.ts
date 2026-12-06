@@ -114,6 +114,7 @@ export function useArtifacts(input: {
     previewArtifactId: actions.previewArtifactId,
     previewContent: actions.previewContent,
     previewImageUrl: actions.previewImageUrl,
+    previewPdfSource: actions.previewPdfSource,
     previewMimeType: actions.previewMimeType,
     previewName: actions.previewName,
     previewError: actions.previewError,

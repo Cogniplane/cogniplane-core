@@ -12,6 +12,8 @@ import { ProjectMemberStore } from "../services/project-member-store.js";
 import { SessionStore } from "../services/session-store.js";
 import { MessageStore } from "../services/message-store.js";
 import { ArtifactStore } from "../services/artifacts/artifact-store.js";
+import { PdfPagePreviewer } from "../services/artifacts/pdf-page-previewer.js";
+import { fakePageImage, fakePdfTools } from "../test-helpers/fake-pdf-tools.js";
 import { AuditEventStore } from "../services/audit-event-store.js";
 import { registerProjectRoutes, type ProjectRouteStores } from "../routes/projects.js";
 import { registerAdminArtifactRoutes } from "../routes/admin/admin-artifact-routes.js";
@@ -53,9 +55,14 @@ async function setup() {
   app.addHook("preHandler", async request => { request.auth = auth; });
   const openReadStream = vi.fn(async (_key: string) => ({ stream: Readable.from(["data"]), fileSizeBytes: 4 }));
   const extractArtifactText = vi.fn(async () => "PDF text");
+  // The real previewer with a fake Poppler: a document of three pages.
+  const onPdfTool = vi.fn(async (_tool: string) => {});
+  const pdfTools = fakePdfTools({ pageCount: 3, onTool: (tool) => onPdfTool(tool) });
+  const pdfPages = new PdfPagePreviewer({ storage: { openReadStream }, pdfinfoPath: "pdfinfo", pdftoppmPath: "pdftoppm",
+    maxConcurrent: 2, runBinary: pdfTools.runBinary });
   await registerArtifactRoutes(app, {
     piiScanEnqueuer: skipUploadScan, sessions, artifacts,
-    storage: { openReadStream, put: vi.fn(), delete: vi.fn() }, processor: { extractArtifactText },
+    storage: { openReadStream, put: vi.fn(), delete: vi.fn() }, processor: { extractArtifactText }, pdfPages,
     limits: { consumeRateLimit: async () => null } });
   await registerSessionCapabilityRoutes(app, {
     sessions, activeTurns: new ActiveTurnsRegistry(), runtimeAdapter: { hasActiveTurn: () => false },
@@ -78,7 +85,7 @@ async function setup() {
     return response.json().download.token as string;
   };
   return { tenantId, userId, viewerId, sessionId, actor, projects, members, sessions, messages, artifacts,
-    artifact, first, second, app, mint, openReadStream, extractArtifactText,
+    artifact, first, second, app, mint, openReadStream, extractArtifactText, onPdfTool, pdfTools,
     authenticate: (user: string, tenant = tenantId, admin = false) => {
       auth = { tenantId: tenant, userId: user, role: admin ? "admin" : "member", isAdmin: admin };
     } };
@@ -212,6 +219,62 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
     const response = await h.app.inject(`/artifacts/${h.artifact.artifactId}/preview-text`);
     expect(response.statusCode).toBe(404);
     expect(response.body).not.toContain("No longer authorized");
+  });
+
+  test("shows PDF pages to project members only, and follows the download rule", async () => {
+    const h = await setup();
+    const pages = `/artifacts/${h.artifact.artifactId}/preview-pages`;
+    // The viewer did not upload the file: project membership gives the access.
+    expect((await h.app.inject(pages)).json()).toEqual({ pageCount: 3, previewPageCount: 3 });
+    for (const page of [1, 2, 3]) {
+      const response = await h.app.inject(`${pages}/${page}`);
+      expect(response.statusCode).toBe(200);
+      expect(response.headers["content-type"]).toBe("image/png");
+      expect(response.headers["cache-control"]).toBe("private, no-store");
+      expect(response.rawPayload.equals(fakePageImage(page))).toBe(true);
+    }
+    expect((await h.app.inject(`${pages}/4`)).json().error).toBe("pdf_preview_failed");
+    expect((await h.app.inject(`${pages}/201`)).statusCode).toBe(400);
+    // A preview spends no download token and writes no download event.
+    expect((await superuserPool().query("SELECT token FROM artifact_download_tokens WHERE artifact_id=$1", [h.artifact.artifactId])).rows).toEqual([]);
+
+    // A member of the tenant with no role in the project.
+    const outsider = await seedUser();
+    await seedMembership(h.tenantId, outsider);
+    h.authenticate(outsider);
+    const runs = h.pdfTools.calls.length;
+    expect((await h.app.inject(pages)).statusCode).toBe(404);
+    expect((await h.app.inject(`${pages}/1`)).statusCode).toBe(404);
+    // A member of another tenant.
+    h.authenticate(await seedUser(), await seedTenant());
+    expect((await h.app.inject(`${pages}/1`)).statusCode).toBe(404);
+
+    // A viewer who loses the project role loses the pages.
+    await h.members.setMember(h.actor, h.viewerId, null);
+    h.authenticate(h.viewerId);
+    expect((await h.app.inject(pages)).statusCode).toBe(404);
+    expect((await h.app.inject(`${pages}/1`)).statusCode).toBe(404);
+    expect(h.pdfTools.calls).toHaveLength(runs);
+
+    // The download rule: a blocked PII verdict withholds the pages from the owner too.
+    h.authenticate(h.userId);
+    expect((await h.app.inject(`${pages}/1`)).statusCode).toBe(200);
+    await superuserPool().query(
+      `UPDATE artifacts SET detail_json = '{"pii":{"status":"blocked"}}'::jsonb WHERE artifact_id=$1`, [h.artifact.artifactId]);
+    expect((await h.app.inject(`${pages}/1`)).json().error).toBe("artifact_not_ready");
+    expect((await h.app.inject(pages)).json().error).toBe("artifact_not_ready");
+    expect((await h.app.inject({ method: "POST", url: `/artifacts/${h.artifact.artifactId}/download-token` })).statusCode).toBe(409);
+  });
+
+  test("rechecks access after a page render", async () => {
+    const h = await setup();
+    h.onPdfTool.mockImplementationOnce(async () => {
+      await h.members.setMember(h.actor, h.viewerId, null);
+    });
+    const response = await h.app.inject(`/artifacts/${h.artifact.artifactId}/preview-pages/1`);
+    expect(h.pdfTools.calls).toHaveLength(1);
+    expect(response.statusCode).toBe(404);
+    expect(response.rawPayload.includes(fakePageImage(1))).toBe(false);
   });
 
   test("keeps remaining members readable without an owner and consumes a token only once", async () => {

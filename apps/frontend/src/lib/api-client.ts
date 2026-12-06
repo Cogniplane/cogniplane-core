@@ -343,6 +343,14 @@ export async function requestEmpty(path: string, init?: RequestInit): Promise<vo
   await discardBody(await sendWithRefresh(path, init, refreshAccessToken, true));
 }
 
+/**
+ * A request whose answer is a binary body, such as a rendered image. Any
+ * status that is not successful throws ApiError, as for `requestJson`.
+ */
+export async function requestBlob(path: string, init?: RequestInit): Promise<Blob> {
+  return (await sendWithRefresh(path, init, refreshAccessToken)).blob();
+}
+
 // Sends the request and returns the successful response. Any other status throws ApiError.
 async function sendWithRefresh(
   path: string,

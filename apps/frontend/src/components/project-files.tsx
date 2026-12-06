@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 import type {
@@ -57,28 +57,30 @@ function VersionPreview({
   file,
   version,
   onClose,
+  onDownload,
 }: {
   projectId: string;
   file: ProjectFile;
   version: ProjectFileVersion;
   onClose: () => void;
+  onDownload: () => void;
 }) {
   const [result, setResult] = useState<{
     content: string | null;
     imageUrl: string | null;
     error: string | null;
   }>({ content: null, imageUrl: null, error: null });
+  const isPdf = isPdfArtifact(version.mimeType);
+  // The page viewer in the modal loads the pages and the text of a PDF.
+  const pdf = useMemo(
+    () => (isPdf ? api.projectVersionPdfPageSource(projectId, file.fileId, version.versionId) : null),
+    [isPdf, projectId, file.fileId, version.versionId],
+  );
   useEffect(() => {
+    if (isPdf) return;
     let active = true;
     let objectUrl: string | null = null;
     const load = async () => {
-      if (isPdfArtifact(version.mimeType)) {
-        return api.getProjectVersionPdfText(
-          projectId,
-          file.fileId,
-          version.versionId,
-        );
-      }
       const blob = await api.getProjectVersionBlob(
         projectId,
         file.fileId,
@@ -108,12 +110,14 @@ function VersionPreview({
       active = false;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [projectId, file.fileId, version.versionId, version.mimeType]);
+  }, [isPdf, projectId, file.fileId, version.versionId, version.mimeType]);
   return (
     <ArtifactPreviewModal
       artifactName={`${file.name} · Version ${version.versionNumber}`}
       mimeType={version.mimeType}
       {...result}
+      pdf={pdf}
+      onDownload={onDownload}
       onClose={onClose}
     />
   );
@@ -1138,6 +1142,7 @@ export function ProjectFiles({
           projectId={project.projectId}
           {...preview}
           onClose={() => setPreview(null)}
+          onDownload={() => download.mutate(preview)}
         />
       ) : null}
     </section>

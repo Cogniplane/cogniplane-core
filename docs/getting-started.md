@@ -10,8 +10,10 @@ stack, see [Docker deploy](docker-deploy.md). For production, see
   include Corepack, so run `npm install -g corepack`, then `corepack enable`.
   `package.json` pins the pnpm version.
 - Docker with the Compose plugin. `make dev` runs PostgreSQL in a container.
-- `lsof` (the port check of `make dev` uses it) and Poppler's `pdftotext` (PDF
-  text extraction; `PDFTOTEXT_BINARY_PATH`).
+- `lsof` (the port check of `make dev` uses it) and Poppler: `pdftotext` (PDF
+  text extraction; `PDFTOTEXT_BINARY_PATH`), and `pdfinfo` and `pdftoppm` ([PDF
+  page previews](architecture/projects-and-files.md#pdf-page-preview)). On
+  Linux, page previews also use `prlimit` (util-linux).
 - An API key for at least one [model
   provider](architecture/models.md#model-providers). For Anthropic, a paid API
   key; consumer Claude subscriptions do not work.

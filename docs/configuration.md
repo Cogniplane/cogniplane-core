@@ -155,6 +155,9 @@ from build arguments). Frontend variables are in `apps/frontend/.env.example`
 | `PDFTOTEXT_BINARY_PATH` | string, minimum 1, additional validation in source | `"pdftotext"` | [startup rules](#startup-rules), [getting-started](getting-started.md) |
 | `PDFINFO_BINARY_PATH` | string, minimum 1, additional validation in source | `"pdfinfo"` | [startup rules](#startup-rules) |
 | `PDFTOPPM_BINARY_PATH` | string, minimum 1, additional validation in source | `"pdftoppm"` | [startup rules](#startup-rules) |
+| `PRLIMIT_BINARY_PATH` | string, minimum 1, additional validation in source | `"prlimit"` | [projects-and-files](architecture/projects-and-files.md) |
+| `PDF_PREVIEW_MAX_CONCURRENT` | number, integer, > 0, maximum 64 | `2` | [projects-and-files](architecture/projects-and-files.md) |
+| `PDF_PREVIEW_MEMORY_LIMIT_MB` | number, integer, minimum 0, maximum 1024 * 1024 | `1024` | [projects-and-files](architecture/projects-and-files.md), [self-hosting](self-hosting.md) |
 | `TESSERACT_BINARY_PATH` | string, minimum 1, additional validation in source | `"tesseract"` | [startup rules](#startup-rules) |
 | `RATE_LIMIT_WINDOW_MS` | number, integer, > 0 | `60000` | [data](architecture/data.md) |
 | `SESSION_CREATE_LIMIT_PER_USER_PER_WINDOW` | number, integer, minimum 0 | `10` | [data](architecture/data.md) |
@@ -182,6 +185,8 @@ from build arguments). Frontend variables are in `apps/frontend/.env.example`
 | `AUTH_ORGANIZATIONS_LIMIT_PER_TENANT_PER_WINDOW` | number, integer, minimum 0 | `100` | [data](architecture/data.md) |
 | `RESOURCE_READ_LIMIT_PER_USER_PER_WINDOW` | number, integer, minimum 0 | `20` | [data](architecture/data.md) |
 | `RESOURCE_READ_LIMIT_PER_TENANT_PER_WINDOW` | number, integer, minimum 0 | `100` | [data](architecture/data.md) |
+| `PDF_PAGE_PREVIEW_LIMIT_PER_USER_PER_WINDOW` | number, integer, minimum 0 | `120` | [data](architecture/data.md) |
+| `PDF_PAGE_PREVIEW_LIMIT_PER_TENANT_PER_WINDOW` | number, integer, minimum 0 | `600` | [data](architecture/data.md) |
 | `TURN_QUOTA_PER_USER_PER_DAY` | number, integer, minimum 0 | `200` | [data](architecture/data.md), [runtime](architecture/runtime.md) |
 | `TURN_QUOTA_PER_TENANT_PER_DAY` | number, integer, minimum 0 | `1000` | [data](architecture/data.md), [runtime](architecture/runtime.md) |
 | `PROJECT_FILE_RETENTION_ENABLED` | boolean | `true` | [data](architecture/data.md) |

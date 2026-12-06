@@ -207,6 +207,21 @@ export const envSchema = z.object({
     .refine((value) => /^pdftoppm([.-]|$)/.test(path.basename(value)), {
       message: "PDFTOPPM_BINARY_PATH must point at a pdftoppm binary (e.g. pdftoppm, pdftoppm.exe)"
     }),
+  // PDF page previews run pdftoppm under prlimit (util-linux) on Linux, so
+  // the address space of one render has a limit. Same basename rule.
+  PRLIMIT_BINARY_PATH: z
+    .string()
+    .min(1)
+    .default("prlimit")
+    .refine((value) => /^prlimit([.-]|$)/.test(path.basename(value)), {
+      message: "PRLIMIT_BINARY_PATH must point at a prlimit binary (e.g. prlimit, /usr/bin/prlimit)"
+    }),
+  // PDF page previews: pdfinfo and pdftoppm runs at the same time in one
+  // backend process, for all tenants.
+  PDF_PREVIEW_MAX_CONCURRENT: z.coerce.number().int().positive().max(64).default(2),
+  // Address space limit of one pdfinfo or pdftoppm run of a page preview, in
+  // MiB. Applies on Linux only (prlimit). 0 turns the limit off.
+  PDF_PREVIEW_MEMORY_LIMIT_MB: z.coerce.number().int().min(0).max(1024 * 1024).default(1024),
   TESSERACT_BINARY_PATH: z
     .string()
     .min(1)
@@ -270,6 +285,11 @@ export const envSchema = z.object({
   // alternating routes.
   RESOURCE_READ_LIMIT_PER_USER_PER_WINDOW: z.coerce.number().int().min(0).default(20),
   RESOURCE_READ_LIMIT_PER_TENANT_PER_WINDOW: z.coerce.number().int().min(0).default(100),
+  // The PDF page preview routes: one page count (pdfinfo) or one rendered
+  // page (pdftoppm) per call. A person who reads a document asks for many
+  // pages, so these routes have their own, higher budget.
+  PDF_PAGE_PREVIEW_LIMIT_PER_USER_PER_WINDOW: z.coerce.number().int().min(0).default(120),
+  PDF_PAGE_PREVIEW_LIMIT_PER_TENANT_PER_WINDOW: z.coerce.number().int().min(0).default(600),
   TURN_QUOTA_PER_USER_PER_DAY: z.coerce.number().int().min(0).default(200),
   TURN_QUOTA_PER_TENANT_PER_DAY: z.coerce.number().int().min(0).default(1000),
   PROJECT_FILE_RETENTION_ENABLED: booleanFromEnvSchema.default(true),

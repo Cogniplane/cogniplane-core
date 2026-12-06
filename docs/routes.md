@@ -148,6 +148,8 @@ Other auth rules are in the subsystem documents.
 - DELETE `/artifacts/:artifactId`
 - POST `/artifacts/:artifactId/download-token`
 - GET `/artifacts/:artifactId/preview-text`
+- GET `/artifacts/:artifactId/preview-pages`
+- GET `/artifacts/:artifactId/preview-pages/:pageNumber`
 - GET `/downloads/:token`
 
 ## [routes/auth-local.ts](../apps/backend/src/routes/auth-local.ts)
@@ -287,6 +289,8 @@ Other auth rules are in the subsystem documents.
 - POST `/projects/:projectId/library/files/:fileId/versions/:versionId/restore`
 - GET `/projects/:projectId/library/files/:fileId/versions/:versionId/content`
 - GET `/projects/:projectId/library/files/:fileId/versions/:versionId/preview-text`
+- GET `/projects/:projectId/library/files/:fileId/versions/:versionId/preview-pages`
+- GET `/projects/:projectId/library/files/:fileId/versions/:versionId/preview-pages/:pageNumber`
 
 ## [routes/project-members.ts](../apps/backend/src/routes/project-members.ts)
 

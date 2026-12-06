@@ -1,5 +1,6 @@
 import {
   ArtifactPreviewTextResponseSchema,
+  PdfPreviewInfoSchema,
   ProjectFileSchema,
   ProjectFileHistorySchema,
   ProjectFilePickerPageSchema,
@@ -9,7 +10,8 @@ import {
   ProjectLibraryFilesPageSchema,
   type ProjectFileCreate,
 } from "@cogniplane/shared-types";
-import { fetchWithAuthRetry, buildErrorMessage, requestJson, requestEmpty } from "./api-client";
+import { fetchWithAuthRetry, buildErrorMessage, requestBlob, requestJson, requestEmpty } from "./api-client";
+import type { PdfPageSource } from "./pdf-page-preview";
 const path = (projectId: string) =>
   `/projects/${encodeURIComponent(projectId)}/library`;
 const filePath = (projectId: string, fileId: string) =>
@@ -168,10 +170,26 @@ export async function getProjectVersionPdfText(
   projectId: string,
   fileId: string,
   versionId: string,
+  signal?: AbortSignal,
 ) {
   const result = await requestJson(
     `${versionPath(projectId, fileId, versionId)}/preview-text`,
     ArtifactPreviewTextResponseSchema,
+    { signal },
   );
   return result.text;
+}
+/** The pages of a PDF version for the page preview: the count, one page image and the text. */
+export function projectVersionPdfPageSource(
+  projectId: string,
+  fileId: string,
+  versionId: string,
+): PdfPageSource {
+  const pages = `${versionPath(projectId, fileId, versionId)}/preview-pages`;
+  return {
+    key: `project-version:${versionId}`,
+    loadInfo: (signal) => requestJson(pages, PdfPreviewInfoSchema, { signal }),
+    loadPage: (pageNumber, signal) => requestBlob(`${pages}/${pageNumber}`, { signal }),
+    loadText: (signal) => getProjectVersionPdfText(projectId, fileId, versionId, signal),
+  };
 }

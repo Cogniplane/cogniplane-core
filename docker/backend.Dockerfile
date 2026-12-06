@@ -38,8 +38,10 @@ ENV BUILD_DATE=$BUILD_DATE
 # development for the local stack.
 ENV NODE_ENV=production
 
-# Project PDF previews invoke pdftotext at request time. PDF OCR for the PII
-# scan (PII_PDF_OCR_ENABLED) uses pdfinfo, pdftoppm and tesseract.
+# PDF previews invoke pdftotext, pdfinfo and pdftoppm at request time. Page
+# previews run the tools under prlimit, which the base image has (util-linux).
+# PDF OCR for the PII scan (PII_PDF_OCR_ENABLED) uses pdfinfo, pdftoppm and
+# tesseract.
 RUN apt-get update \
   && apt-get install -y --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-eng \
   && rm -rf /var/lib/apt/lists/*
