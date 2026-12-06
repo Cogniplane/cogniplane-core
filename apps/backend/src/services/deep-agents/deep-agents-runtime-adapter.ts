@@ -963,10 +963,16 @@ export class DeepAgentsRuntimeAdapter implements RuntimeAdapter {
       // rejects immediately rather than doing any model work.
 
       // Artifact-scoped turns arrive with `userInputs` REPLACING the raw prompt
-      // because the artifact-context block embeds the prompt at its end.
-      const textInputs = input.userInputs ?? [];
+      // because the artifact-context block embeds the prompt at its end. Image
+      // inputs do not join the prompt text: they go to the model as content
+      // blocks for this turn (turn-images-middleware.ts).
+      const userInputs = input.userInputs ?? [];
+      const textInputs = userInputs.filter((entry) => entry.type === "text");
       const promptText =
         textInputs.length > 0 ? textInputs.map((entry) => entry.text).join("\n\n") : input.prompt;
+      const turnImages = userInputs
+        .filter((entry) => entry.type === "image")
+        .map(({ name, mimeType, data }) => ({ name, mimeType, data }));
 
       const queue = new AsyncQueue<BaseEvent>();
       // Events raised BEFORE the agent run starts cannot go onto the queue:
@@ -1059,6 +1065,7 @@ export class DeepAgentsRuntimeAdapter implements RuntimeAdapter {
         projectInstructions: input.projectInstructions,
         generativeUiContext: input.generativeUiContext,
         generativeUiTransport: input.generativeUiTransport,
+        turnImages,
         memoryContext,
         signal: turnAbort.signal,
         checkpointFence,

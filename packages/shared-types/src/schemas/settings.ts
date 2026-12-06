@@ -19,6 +19,9 @@ export const ModelSchema = z.object({
   defaultEffort: EffortLevelSchema.nullable(),
   // Max input context in tokens, used by the composer's context-window meter.
   contextWindow: z.number().int().positive(),
+  // True when a selected image goes to the model as image content. Absent
+  // means false.
+  supportsImageInput: z.boolean().optional(),
   // "custom" = admin-added (tenant_custom_models); absent/"builtin" = the
   // static platform catalog. Only the admin surfaces care about this.
   source: z.enum(["builtin", "custom"]).optional()

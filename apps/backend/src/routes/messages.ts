@@ -448,6 +448,7 @@ export async function registerMessageRoutes(
         sessionId: input.sessionId,
         userId: request.auth.userId,
         modelName: selectedModel.id,
+        modelSupportsImageInput: selectedModel.supportsImageInput,
         effort: selectedEffort,
         prompt: runtimePrompt,
         projectInstructions,

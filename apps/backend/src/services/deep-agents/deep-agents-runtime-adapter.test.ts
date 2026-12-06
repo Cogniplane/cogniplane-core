@@ -456,13 +456,16 @@ function makeInterruptingFactory(input: {
 }) {
   const resumes: unknown[] = [];
   const uiContexts: Array<string | null | undefined> = [];
+  /** The images of the turn context, for each stream pass. */
+  const imageContexts: unknown[] = [];
   let round = 0;
   const factory: DeepAgentsRuntimeFactory = () => ({
     ...emptyRuntimeCapabilities(),
       async getAgentForModel() {
       return {
-        async *streamEvents(streamInput: unknown, config?: { signal?: AbortSignal; context?: { generativeUiContext?: string | null } }) {
+        async *streamEvents(streamInput: unknown, config?: { signal?: AbortSignal; context?: { generativeUiContext?: string | null; turnImages?: unknown } }) {
           uiContexts.push(config?.context?.generativeUiContext);
+          imageContexts.push(config?.context?.turnImages);
           if (input.honorAbort && config?.signal?.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
           const isResume = typeof streamInput === "object" && streamInput !== null && !("messages" in (streamInput as object));
           yield {
@@ -492,7 +495,7 @@ function makeInterruptingFactory(input: {
     },
     dispose: async () => {}
   });
-  return { factory, resumes, uiContexts };
+  return { factory, resumes, uiContexts, imageContexts };
 }
 
 function startTurn(
@@ -1532,6 +1535,34 @@ describe("DeepAgentsRuntimeAdapter", () => {
     } finally { await adapter.close(); }
   });
 
+  it("sends image inputs as turn context, apart from the prompt text, for the turn that has them", async () => {
+    const { factory, factoryCalls, streamConfigs, streamInputs } = makeRuntimeFactory(() => scriptedChatStream());
+    const adapter = makeAdapter({ factory });
+    try {
+      const session = await adapter.createSession(sessionInput);
+      const imagesOf = (index: number) =>
+        (streamConfigs[index] as unknown as { context?: { turnImages?: unknown } }).context?.turnImages;
+      await collect(adapter.runMessageAGUI(session, {
+        ...runMessageInput(),
+        userInputs: [
+          { type: "text", text: "Artifact context:\n\nWhat does the chart show?" },
+          { type: "image", name: "chart.png", mimeType: "image/png", data: "QUJDREVGR0g=" }
+        ]
+      }));
+      await collect(adapter.runMessageAGUI(session, runMessageInput()));
+
+      expect(imagesOf(0)).toEqual([{ name: "chart.png", mimeType: "image/png", data: "QUJDREVGR0g=" }]);
+      // The saved prompt is the text input only.
+      expect(streamInputs[0]).toEqual({
+        messages: [{ role: "user", content: "Artifact context:\n\nWhat does the chart show?" }]
+      });
+      // The next turn of the warm runtime has no image.
+      expect(imagesOf(1)).toBeNull();
+      expect(JSON.stringify(streamInputs[1])).not.toContain("QUJDREVGR0g=");
+      expect(JSON.stringify(factoryCalls[0]!.systemPrompt)).not.toContain("QUJDREVGR0g=");
+    } finally { await adapter.close(); }
+  });
+
   it("keeps memory text out of the system prompt and sends it as a data message on every turn", async () => {
     const { factory, factoryCalls, streamConfigs } = makeRuntimeFactory(() => scriptedChatStream());
     const stored = [
@@ -2041,9 +2072,10 @@ describe("DeepAgentsRuntimeAdapter runMessageAGUI (AG-UI)", () => {
   });
 
   it("bridges a native interrupt to an AG-UI approval carrying the real approvalId, then resumes", async () => {
-    const { factory, resumes, uiContexts } = makeInterruptingFactory({
+    const { factory, resumes, uiContexts, imageContexts } = makeInterruptingFactory({
       rounds: [[{ interruptId: "int-1", name: "execute", args: { command: "rm -rf build" } }], []]
     });
+    const image = { name: "chart.png", mimeType: "image/png", data: "QUJDREVGR0g=" };
     const approvals = createInMemoryApprovalStore();
     const adapter = new DeepAgentsRuntimeAdapter(
       testConfig,
@@ -2066,6 +2098,7 @@ describe("DeepAgentsRuntimeAdapter runMessageAGUI (AG-UI)", () => {
     const done = (async () => {
       for await (const event of adapter.runMessageAGUI(session, {
         prompt: "hi",
+        userInputs: [{ type: "text", text: "hi" }, { type: "image", ...image }],
         generativeUiContext: "Current catalog for this turn",
         toolContextId: "ctx-1"
       })) {
@@ -2081,6 +2114,8 @@ describe("DeepAgentsRuntimeAdapter runMessageAGUI (AG-UI)", () => {
     // The DB row (the decision route's key) exists and is pending — proving the
     // bridge went through the real approval plane, not the driver's placeholder.
     expect(approvals.rows.get(approvalId)).toMatchObject({ status: "pending" });
+    // The approval row and the events to the client hold no image bytes.
+    expect(JSON.stringify([...approvals.rows.values()])).not.toContain(image.data);
 
     const outcome = await adapter.resolveApproval({
       tenantId: sessionInput.tenantId,
@@ -2093,6 +2128,9 @@ describe("DeepAgentsRuntimeAdapter runMessageAGUI (AG-UI)", () => {
     await done;
     expect(resumes).toEqual([[{ type: "approve" }]]);
     expect(uiContexts).toEqual(["Current catalog for this turn", "Current catalog for this turn"]);
+    // The pass that resumes after the approval gets the images of the turn again.
+    expect(imageContexts).toEqual([[image], [image]]);
+    expect(JSON.stringify(events)).not.toContain(image.data);
     expect(events.at(-1)?.type).toBe(AGUIEventType.RUN_FINISHED);
     await adapter.close();
   });

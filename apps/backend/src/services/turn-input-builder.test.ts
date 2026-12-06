@@ -6,6 +6,7 @@ import type { ArtifactRecord } from "./artifacts/artifact-store.js";
 import type { ArtifactStorage } from "./artifacts/artifact-storage.js";
 import type { SyncedArtifact } from "./artifacts/artifact-workspace-sync.js";
 
+import { pngBytes } from "../test-helpers/image-fixtures.js";
 import { buildArtifactTurnInputs } from "./turn-input-builder.js";
 
 function makeArtifact(overrides: Partial<ArtifactRecord> = {}): ArtifactRecord {
@@ -348,4 +349,87 @@ test("when inline blocks exist, the embedded-source guidance line is emitted (no
   const text = (result.userInputs![0] as { text: string }).text;
   expect(text).toMatch(/Use the embedded artifact text blocks as the primary source material/);
   expect(text).not.toMatch(/Answer only from the visible artifact metadata/);
+});
+
+test("a selected image becomes an image input for a model that accepts images", async () => {
+  const bytes = pngBytes(640, 480);
+  const image = makeArtifact({
+    artifactId: "art-img", artifactName: "chart.png", mimeType: "image/png", storageKey: "kimg", fileSizeBytes: bytes.length
+  });
+  const notes = makeArtifact({ artifactId: "art-txt", artifactName: "notes.txt", storageKey: "ktxt" });
+  const storage: Pick<ArtifactStorage, "openReadStream"> = {
+    async openReadStream(storageKey) {
+      const body = storageKey === "kimg" ? bytes : Buffer.from("plain notes");
+      return { stream: Readable.from([body]), fileSizeBytes: body.length };
+    }
+  };
+
+  const result = await buildArtifactTurnInputs({
+    prompt: "What does the chart show?",
+    scopedArtifacts: [notes, image],
+    artifactProcessor: makeProcessor({}),
+    storage,
+    modelSupportsImageInput: true
+  });
+
+  expect(result.userInputs).toHaveLength(2);
+  expect(result.userInputs![1]).toEqual({
+    type: "image", name: "chart.png", mimeType: "image/png", data: bytes.toString("base64")
+  });
+  expect(result.skippedImages).toEqual([]);
+  const text = (result.userInputs![0] as { text: string }).text;
+  expect(text).toMatch(/Images attached to this message as image content \(1\)\. You have them for this turn only\. Do not read their files to look at them again\.\n {2}- chart\.png \(art-img; image\/png; 640x480 px\)/);
+  expect(typeof result.releaseImages).toBe("function");
+  expect(text).toMatch(/Use the embedded artifact text blocks and the attached images as the primary source material/);
+  expect(text.endsWith("\n\nWhat does the chart show?")).toBe(true);
+  // The image bytes are not part of the prompt text.
+  expect(text).not.toContain(bytes.toString("base64"));
+});
+
+test("an image alone replaces the metadata-only guidance", async () => {
+  const bytes = pngBytes(10, 10);
+  const image = makeArtifact({ artifactName: "chart.png", mimeType: "image/png", storageKey: "kimg", fileSizeBytes: bytes.length });
+
+  const result = await buildArtifactTurnInputs({
+    prompt: "p",
+    scopedArtifacts: [image],
+    artifactProcessor: makeProcessor({}),
+    storage: { async openReadStream() { return { stream: Readable.from([bytes]), fileSizeBytes: bytes.length }; } },
+    modelSupportsImageInput: true
+  });
+
+  const text = (result.userInputs![0] as { text: string }).text;
+  expect(text).toMatch(/Use the attached images as the source material for this turn\./);
+  expect(text).not.toMatch(/Answer only from the visible artifact metadata/);
+});
+
+test.each([
+  { label: "by default", modelSupportsImageInput: undefined },
+  { label: "for a model without image input", modelSupportsImageInput: false }
+])("an image is not sent $label, and the prompt says so", async ({ modelSupportsImageInput }) => {
+  const reads: string[] = [];
+  const image = makeArtifact({ artifactId: "art-img", artifactName: "chart.png", mimeType: "image/png", storageKey: "kimg" });
+
+  const result = await buildArtifactTurnInputs({
+    prompt: "What does the chart show?",
+    scopedArtifacts: [image],
+    artifactProcessor: makeProcessor({}),
+    storage: {
+      async openReadStream(storageKey) {
+        reads.push(storageKey);
+        return { stream: Readable.from([pngBytes(10, 10)]), fileSizeBytes: 33 };
+      }
+    },
+    modelSupportsImageInput
+  });
+
+  expect(result.userInputs).toHaveLength(1);
+  expect(result.userInputs![0]!.type).toBe("text");
+  expect(result.skippedImages?.map((entry) => [entry.artifact.artifactId, entry.reason])).toEqual([["art-img", "model"]]);
+  expect(reads).toEqual([]);
+  const text = (result.userInputs![0] as { text: string }).text;
+  expect(text).toMatch(/Images not attached to this message \(1\)\. You did not get their content\./);
+  expect(text).toMatch(/chart\.png \(art-img; image\/png\): the selected model does not accept image input/);
+  expect(text).toMatch(/Answer only from the visible artifact metadata/);
+  expect(text).not.toMatch(/Images attached to this message/);
 });

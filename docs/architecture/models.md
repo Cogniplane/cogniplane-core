@@ -55,14 +55,19 @@ Admins add tenant models in Admin > Models
 /admin/custom-models`). An OpenRouter slug is checked against the public
 OpenRouter catalog, which also fills missing metadata; other providers need the
 metadata from the admin. Deleting a model prunes it from the tenant's model
-settings in the same transaction. Custom models need no code change.
+settings in the same transaction. Custom models need no code change. A custom
+model gets no image input: its row does not record that capability
+(`toAvailableModel`, `services/custom-model-store.ts`).
 
 ## Add a model or provider
 
 - Built-in model of a supported provider: add it to `AVAILABLE_MODELS`
   (`apps/backend/src/domain/models.ts`) and its rates to `PRICING`
   (`services/token-cost-calculator.ts`). Without rates, it cannot run for a
-  tenant with a spending limit.
+  tenant with a spending limit. Set `supportsImageInput` from the provider's
+  documentation: when it is true, selected images go to the model as image
+  content ([image input](projects-and-files.md#image-input)). An image sent to
+  a model that does not accept it can fail the turn.
 - New provider: also add it to `MODEL_PROVIDERS` and `MODEL_PROVIDER_META`
   (`packages/shared-types/src/primitives.ts`). The entry needs `keyPattern`
   (how `redactSecrets()` finds its key, or `null` with a comment that names the
@@ -78,7 +83,10 @@ settings in the same transaction. Custom models need no code change.
   LangChain package in `apps/backend/package.json` and its prefix added to the
   `initPrefix` type. A new effort mapping needs its branch in
   `applyReasoningEffort` (`deep-agents-graph.ts`); the `never` check fails the
-  build without it. Then update every file that `git grep
+  build without it. A new client needs a case in
+  `deep-agents/turn-image-wire-format.test.ts` before its models set
+  `supportsImageInput`.
+  Then update every file that `git grep
   MODEL_PROVIDER_META` lists (admin model and runtime routes, settings schemas,
   frontend provider rows).
 - Rollout of a new provider: a new tenant gets every provider

@@ -3,7 +3,9 @@ import { test, expect, vi } from "vitest";
 import { EventType, verifyEvents, type BaseEvent } from "@ag-ui/client";
 import { firstValueFrom, from as rxFrom, toArray } from "rxjs";
 
+import { Readable } from "node:stream";
 import { AsyncQueue } from "../lib/async-queue.js";
+import { gifBytes, pngBytes } from "../test-helpers/image-fixtures.js";
 import { streamAssistantReplyAGUI, type StreamAssistantReplyAGUIInput } from "./sse-stream-writer-agui.js";
 import { AGUI_INTERRUPTED_RESULT } from "./deep-agents/agui-events.js";
 import { SSE_DRAIN_DEADLINE_MS } from "./sse-writer.js";
@@ -1302,4 +1304,120 @@ test("Stop that ends the stream with a throw keeps the partial transcript as int
     type: EventType.RUN_FINISHED,
     result: AGUI_INTERRUPTED_RESULT
   });
+});
+
+// One turn that selects a PNG image and a GIF image. The runtime runs the
+// artifact step before its first event, as the adapter does.
+async function runImageTurn(options: { modelSupportsImageInput?: boolean; failBeforeStart?: boolean }) {
+  const stored: Record<string, Buffer> = { "k-png": pngBytes(640, 480), "k-gif": gifBytes(10, 10) };
+  const reply = makeRawResponse();
+  const messages = makeMessages();
+  let userInputs: unknown;
+  const input = {
+    reply: reply as unknown,
+    messages,
+    toolContexts: { async create() { return { toolContextId: "ctx-1" }; } },
+    runtimeAdapter: {
+      async createSession() {
+        return { sessionId: "session-1", runtimeId: "runtime-1", runtimePolicy: { id: "default" } };
+      },
+      async writeRuntimeFile() { return "/workspace/artifacts/file"; },
+      async *runMessageAGUI(
+        _session: unknown,
+        runInput: { onBeforeTurn?: (signal: AbortSignal) => Promise<void>; userInputs?: unknown }
+      ) {
+        await runInput.onBeforeTurn?.(new AbortController().signal);
+        userInputs = runInput.userInputs;
+        if (options.failBeforeStart) {
+          yield { type: EventType.RUN_ERROR, message: "The assistant run failed." } as BaseEvent;
+          return;
+        }
+        yield { type: EventType.RUN_STARTED, threadId: "session-1", runId: "msg-assistant" } as BaseEvent;
+        yield { type: EventType.TEXT_MESSAGE_START, messageId: "m", role: "assistant" } as BaseEvent;
+        yield { type: EventType.TEXT_MESSAGE_CONTENT, messageId: "m", delta: "done" } as BaseEvent;
+        yield { type: EventType.TEXT_MESSAGE_END, messageId: "m" } as BaseEvent;
+        yield { type: EventType.RUN_FINISHED, threadId: "session-1", runId: "msg-assistant" } as BaseEvent;
+      }
+    },
+    tenantId: "tenant-1",
+    sessionId: "session-1",
+    userId: "user-1",
+    modelName: "deepagents/claude-haiku-5-5",
+    modelSupportsImageInput: options.modelSupportsImageInput,
+    prompt: "describe the images",
+    selectedArtifactIds: ["a-png", "a-gif"],
+    scopedArtifacts: [
+      { artifactId: "a-png", artifactName: "chart.png", status: "ready", mimeType: "image/png", storageKey: "k-png", fileSizeBytes: stored["k-png"]!.length },
+      { artifactId: "a-gif", artifactName: "loop.gif", status: "ready", mimeType: "image/gif", storageKey: "k-gif", fileSizeBytes: stored["k-gif"]!.length }
+    ],
+    artifactProcessor: { async extractArtifactText() { return null; } },
+    storage: {
+      async openReadStream(storageKey: string) {
+        return { stream: Readable.from([stored[storageKey]!]), fileSizeBytes: stored[storageKey]!.length };
+      }
+    },
+    ownerSecurityVersion: null
+  } as unknown as StreamAssistantReplyAGUIInput;
+
+  await streamAssistantReplyAGUI(input);
+
+  const events = reply.writes.flatMap((chunk) => chunk.split("\n")
+    .filter((line) => line.startsWith("data: "))
+    .map((line) => JSON.parse(line.slice(6)) as BaseEvent & { name?: string; value?: Record<string, unknown> }));
+  return { events, messages, userInputs: userInputs as Array<Record<string, unknown>> | undefined, wire: reply.writes.join("") };
+}
+
+test("sends a selected image to the runtime as an image input and reports the image it did not send", async () => {
+  const { events, messages, userInputs, wire } = await runImageTurn({ modelSupportsImageInput: true });
+  const base64 = pngBytes(640, 480).toString("base64");
+
+  expect(userInputs?.map((entry) => entry.type)).toEqual(["text", "image"]);
+  expect(userInputs?.[1]).toEqual({ type: "image", name: "chart.png", mimeType: "image/png", data: base64 });
+
+  const notices = events.filter((event) => event.type === EventType.CUSTOM && event.name === "runtime_notice");
+  expect(notices).toHaveLength(1);
+  expect(notices[0]!.value).toMatchObject({
+    noticeId: "turn-images:msg-assistant",
+    level: "warning",
+    title: "Images not sent to the model",
+    message: "The model did not get 1 selected image as image content. \"loop.gif\": the format is not supported (use PNG, JPEG or WebP)."
+  });
+  // The notice follows the start of the run, and the reply keeps it for a reload.
+  const types = events.map((event) => event.type === EventType.CUSTOM ? event.name : event.type);
+  expect(types.indexOf("runtime_notice")).toBeGreaterThan(types.indexOf(EventType.RUN_STARTED));
+  expect(types.indexOf("runtime_notice")).toBeLessThan(types.indexOf(EventType.TEXT_MESSAGE_START));
+  await firstValueFrom(verifyEvents(false)(rxFrom(events as BaseEvent[])).pipe(toArray()));
+  expect(messages.noticeLog.at(-1)).toMatchObject([{ noticeId: "turn-images:msg-assistant" }]);
+  // The image bytes reach the runtime only: not the client stream, not a saved row.
+  expect(wire).not.toContain(base64);
+  expect(JSON.stringify([messages.contentLog, messages.streamingLog, messages.noticeLog, messages.toolResultLog])).not.toContain(base64);
+});
+
+test.each([
+  { label: "a model without image input", modelSupportsImageInput: false },
+  { label: "a caller that does not state the model capability", modelSupportsImageInput: undefined }
+])("sends no image for $label and tells the user", async ({ modelSupportsImageInput }) => {
+  const { events, messages, userInputs } = await runImageTurn({ modelSupportsImageInput });
+
+  expect(userInputs?.map((entry) => entry.type)).toEqual(["text"]);
+  expect(String(userInputs?.[0]?.text)).toContain("Images not attached to this message (2). You did not get their content.");
+  const notices = events.filter((event) => event.type === EventType.CUSTOM && event.name === "runtime_notice");
+  expect(notices).toHaveLength(1);
+  expect(notices[0]!.value).toMatchObject({
+    title: "Images not sent to the model",
+    message: "The selected model does not accept image input, so it did not get 2 selected images as image content: " +
+      "\"chart.png\", \"loop.gif\". Select a model that accepts images to send them."
+  });
+  expect(messages.noticeLog.at(-1)).toHaveLength(1);
+});
+
+test("reports the image notice inside a synthetic run when the turn fails before it starts", async () => {
+  const { events, messages } = await runImageTurn({ modelSupportsImageInput: false, failBeforeStart: true });
+
+  const types = events.map((event) => event.type === EventType.CUSTOM ? event.name : event.type);
+  expect(types[0]).toBe(EventType.RUN_STARTED);
+  expect(types.at(-1)).toBe(EventType.RUN_ERROR);
+  expect(types.filter((type) => type === "runtime_notice")).toHaveLength(1);
+  await firstValueFrom(verifyEvents(false)(rxFrom(events as BaseEvent[])).pipe(toArray()));
+  expect(messages.noticeLog.at(-1)).toHaveLength(1);
 });

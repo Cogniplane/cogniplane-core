@@ -380,3 +380,32 @@ test("/models fails closed when the tenant settings lookup throws", async () => 
     await app.close();
   }
 });
+
+test("/models states for each model whether it accepts image input", async () => {
+  const app = await makeModelsApp(makeStores({
+    configuredProviders: configured("anthropic", "zai", "openrouter"),
+    customModels: {
+      async list() {
+        return [{
+          modelId: "openrouter/acme/vision-1", provider: "openrouter" as const, vendorModelId: "acme/vision-1",
+          displayName: "Acme Vision", description: "", contextWindow: 100_000, createdBy: null,
+          createdAt: "2026-12-06T00:00:00.000Z", updatedAt: "2026-12-06T00:00:00.000Z"
+        }];
+      }
+    }
+  }));
+  try {
+    const response = await app.inject({ method: "GET", url: "/models" });
+    expect(response.statusCode).toBe(200);
+    const models = response.json().models as Array<{ id: string; supportsImageInput?: boolean }>;
+    const flag = (id: string) => models.find((model) => model.id === id)?.supportsImageInput;
+    expect(models.every((model) => typeof model.supportsImageInput === "boolean")).toBe(true);
+    expect(flag("deepagents/claude-haiku-5-5")).toBe(true);
+    expect(flag("openrouter/deepseek/deepseek-v4-pro")).toBe(false);
+    expect(flag("zai/glm-5.3")).toBe(false);
+    // A custom model has no record of the capability, so it gets no image.
+    expect(flag("openrouter/acme/vision-1")).toBe(false);
+  } finally {
+    await app.close();
+  }
+});

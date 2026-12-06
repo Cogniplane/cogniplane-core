@@ -913,7 +913,8 @@ export function ChatShell() {
                   }}
                   selection={{
                     visibleSelectedArtifactIds: chatWorkspace.artifactState.visibleSelectedArtifactIds,
-                    onToggle: chatWorkspace.artifactState.toggleArtifactSelection
+                    onToggle: chatWorkspace.artifactState.toggleArtifactSelection,
+                    modelAcceptsImages: selectedModel ? selectedModel.supportsImageInput === true : undefined
                   }}
                   transfers={{
                     isUploading: chatWorkspace.artifactState.isUploadingArtifact,

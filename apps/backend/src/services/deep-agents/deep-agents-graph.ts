@@ -39,6 +39,7 @@ import { hitlCallDescription, modelCallIdOf, PolicyProofLedger } from "./policy-
 import { memoryContextMiddleware, memoryContextSchema } from "./memory-context-middleware.js";
 import { generativeUiContextMiddleware, generativeUiContextSchema } from "./generative-ui-context-middleware.js";
 import { projectInstructionsContextSchema, projectInstructionsMiddleware } from "./project-instructions-middleware.js";
+import { turnImagesContextSchema, turnImagesMiddleware } from "./turn-images-middleware.js";
 import { CurrentSkillsCheckpointer } from "./current-skills-checkpointer.js";
 import { SKILLS_LIBRARY_PREFIX, createSkillsLibraryBackend } from "./deep-agents-skills-library.js";
 import type {
@@ -629,13 +630,17 @@ export const createDeepAgentsSessionRuntime: DeepAgentsRuntimeFactory = (init) =
         // prompt; the model reads SKILL.md (and companions) on demand through
         // the composite backend's /skills/ route.
         skills: [SKILLS_LIBRARY_PREFIX],
-        contextSchema: projectInstructionsContextSchema.extend(memoryContextSchema.shape).extend(generativeUiContextSchema.shape),
-        middleware: [...guards, projectInstructionsMiddleware, memoryContextMiddleware, generativeUiContextMiddleware],
+        contextSchema: projectInstructionsContextSchema.extend(memoryContextSchema.shape)
+          .extend(generativeUiContextSchema.shape).extend(turnImagesContextSchema.shape),
+        middleware: [...guards, projectInstructionsMiddleware, memoryContextMiddleware, generativeUiContextMiddleware,
+          turnImagesMiddleware],
         // deepagents does not append new custom middleware to its default
         // general-purpose agent (it merges with `appendNew: false`). Supply the
         // guards, the project instructions and the memory context explicitly for
         // delegated work, also when there are no guards. The override still
         // inherits the root `interruptOn` through the SDK's `defaultInterruptOn`.
+        // The images of the turn stay with the root agent, which gives a
+        // subagent what it needs in the task text.
         subagents: [{
           name: "general-purpose", description: "Delegate a task using the current turn's permissions.",
           systemPrompt: systemPrompt ?? "Complete the delegated task using the available tools.",

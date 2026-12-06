@@ -9,6 +9,7 @@ import type { RuntimeReasoningEffort } from "../../runtime-contracts.js";
 import type { CheckpointWriteFence } from "../session-execution-store.js";
 import { CHECKPOINT_FENCE_KEY } from "./deep-agents-checkpointer.js";
 import { ToolCallIdTracker } from "./tool-call-id-tracker.js";
+import type { TurnImage } from "./turn-images-middleware.js";
 import type {
   DeepAgentsGraph,
   DeepAgentsPendingAction,
@@ -73,6 +74,8 @@ export interface SessionAGUITurnBackendParams {
   memoryContext?: string | null;
   generativeUiContext?: string | null;
   generativeUiTransport?: "tool";
+  /** Images that the model gets with this turn's prompt. Not saved in the checkpoint. */
+  turnImages?: TurnImage[];
   signal?: AbortSignal;
   /**
    * The execution of this turn, copied when the turn starts. Every stream pass,
@@ -139,7 +142,8 @@ export function createSessionAGUITurnBackend(
           projectInstructions: params.projectInstructions ?? null,
           memoryContext: params.memoryContext ?? null,
           generativeUiContext: params.generativeUiContext ?? null,
-          generativeUiTransport: params.generativeUiTransport
+          generativeUiTransport: params.generativeUiTransport,
+          turnImages: params.turnImages?.length ? params.turnImages : null
         },
         signal
       });
