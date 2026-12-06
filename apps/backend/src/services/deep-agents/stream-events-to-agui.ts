@@ -43,8 +43,6 @@ type ProposedCall = {
   card: PendingToolCall | null;
   started: boolean;
   settled: boolean;
-  /** Why an approved call will not run: another call of its step was not approved. */
-  notRun?: string;
 };
 
 export type StreamEventsToAGUIState = {
@@ -179,9 +177,7 @@ function mapModelRunEnd(state: StreamEventsToAGUIState): BaseEvent[] {
 
 const PLAN_TOOL_NAME = "write_todos";
 
-// The result of a shown call that did not run. The status says why, and the
-// card shows the text.
-const NOT_RUN_SIBLING = "This action did not run: another action in the same step was not approved.";
+// The result of a shown call that did not run. The card shows the text.
 const NOT_RUN = "This action did not run.";
 
 function recordProposals(state: StreamEventsToAGUIState, event: DeepAgentsStreamEvent): void {
@@ -281,39 +277,31 @@ export function showApprovalCalls(
 
 /**
  * Settles the cards of the approvals that did not approve their call: the
- * result is the message that the model gets. When the main agent's step has a
- * call that was not approved, LangChain's HITL middleware runs none of the
- * step's other calls, so an approved call of that step gets a reason that the
- * card shows if it does not start.
+ * result is the message that the model gets. The other calls of the step are
+ * not settled here: LangChain's HITL middleware (langchain 1.6.1 and later)
+ * runs the approved calls and the calls that need no approval, so each of them
+ * starts and gets its own result.
  */
 export function settleApprovalCalls(
   state: StreamEventsToAGUIState,
-  actions: ReadonlyArray<{ modelCallId?: string; toolCallId?: string }>,
+  actions: ReadonlyArray<{ toolCallId?: string }>,
   decisions: ReadonlyArray<{ type: "approve" } | { type: "reject"; message?: string }>
 ): BaseEvent[] {
   const byCard = new Map([...state.proposals.values()].map((proposal) => [proposal.cardId, proposal]));
   const events: BaseEvent[] = [];
-  let stepNotApproved = false;
   actions.forEach((action, index) => {
     const decision = decisions[index];
     if (decision?.type !== "reject") return;
-    if (action.modelCallId) stepNotApproved = true;
     const proposal = action.toolCallId ? byCard.get(action.toolCallId) : undefined;
     if (proposal) events.push(...settleCall(proposal, "declined", decision.message ?? "Declined."));
   });
-  if (stepNotApproved) {
-    actions.forEach((action, index) => {
-      const proposal = action.toolCallId ? byCard.get(action.toolCallId) : undefined;
-      if (proposal && decisions[index]?.type === "approve") proposal.notRun = NOT_RUN_SIBLING;
-    });
-  }
   return events;
 }
 
 /** Settles each shown call of the latest message that never started: it did not run. */
 export function settleUnstartedCalls(state: StreamEventsToAGUIState): BaseEvent[] {
   return [...state.proposals.values()].flatMap((proposal) => proposal.card && !proposal.started && !proposal.settled
-    ? settleCall(proposal, proposal.notRun ? "declined" : "failed", proposal.notRun ?? NOT_RUN)
+    ? settleCall(proposal, "failed", NOT_RUN)
     : []);
 }
 

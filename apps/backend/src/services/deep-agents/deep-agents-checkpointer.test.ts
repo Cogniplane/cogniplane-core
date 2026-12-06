@@ -25,7 +25,7 @@ function recordingPool(leaseHeld = true) {
   });
   const pool = {
     connect: vi.fn(async () => ({ query, release })),
-    query: vi.fn(async () => { throw new Error("The saver must not write through pool.query."); }),
+    query: vi.fn(async () => { throw new Error("A write must not reach the shared pool with no transaction."); }),
     end: vi.fn(async () => {})
   };
   return { pool: pool as unknown as Pool, raw: pool, statements, release, query };
@@ -39,13 +39,28 @@ describe("ExecutionFencedCheckpointSaver", () => {
     await saver.put(config, checkpoint, metadata, { messages: 1 });
     await saver.putWrites({ configurable: { ...config.configurable, checkpoint_id: "cp-1" } }, [["messages", "x"]], "task-1");
 
+    // The saver sends each of these writes as one statement, with no transaction of its own.
     expect(statements).toEqual([
-      "BEGIN", "SELECT set_config('app.current_tenant_id', $1,", "SELECT 1 FROM",
-      "INSERT INTO \"deep_agents\".checkpoint_blobs", "INSERT INTO \"deep_agents\".checkpoints", "COMMIT",
+      "BEGIN", "SELECT set_config('app.current_tenant_id', $1,", "SELECT 1 FROM", "WITH blobs AS", "COMMIT",
       "BEGIN", "SELECT set_config('app.current_tenant_id', $1,", "SELECT 1 FROM",
       "INSERT INTO \"deep_agents\".checkpoint_writes", "COMMIT"
     ]);
     expect(release).toHaveBeenCalledTimes(2);
+  });
+
+  it("checks the lease first when the saver opens its own transaction", async () => {
+    const { pool, statements, release } = recordingPool();
+    const saver = new ExecutionFencedCheckpointSaver(pool);
+
+    // Writes of the special channels go through BEGIN, one statement per write, COMMIT.
+    await saver.putWrites({ configurable: { ...config.configurable, checkpoint_id: "cp-1" } },
+      [["__error__", "failed"], ["__interrupt__", "approve?"]], "task-1");
+
+    expect(statements).toEqual([
+      "BEGIN", "SELECT set_config('app.current_tenant_id', $1,", "SELECT 1 FROM",
+      "INSERT INTO \"deep_agents\".checkpoint_writes", "INSERT INTO \"deep_agents\".checkpoint_writes", "COMMIT"
+    ]);
+    expect(release).toHaveBeenCalledOnce();
   });
 
   it("rolls back before any write when the execution no longer holds the lease", async () => {
@@ -73,19 +88,26 @@ describe("ExecutionFencedCheckpointSaver", () => {
     expect(raw.connect).not.toHaveBeenCalled();
   });
 
-  it("refuses a statement that the saver sends outside the fenced transaction", async () => {
-    const { pool, query } = recordingPool();
+  it("gives the saver no path to the database that skips the lease check", async () => {
+    const { pool, raw, statements } = recordingPool();
     const saver = new ExecutionFencedCheckpointSaver(pool);
-    // A later saver version that writes before BEGIN.
     const writer = (saver as unknown as { writer(config: unknown): { pool: Pool } }).writer(config);
-    const client = await writer.pool.connect();
 
+    // A statement on a client, before BEGIN.
+    const client = await writer.pool.connect();
     await expect(client.query("INSERT INTO deep_agents.checkpoints VALUES (1)"))
       .rejects.toThrow("A checkpoint write ran outside its fenced transaction.");
-    await expect(writer.pool.query("INSERT INTO deep_agents.checkpoints VALUES (1)"))
-      .rejects.toThrow("A checkpoint write must run in a fenced transaction.");
+    expect(statements).toEqual([]);
+
+    // A statement on the pool gets a transaction that starts with the check.
+    await writer.pool.query("INSERT INTO deep_agents.checkpoints VALUES ($1)", [1]);
+    expect(statements).toEqual([
+      "BEGIN", "SELECT set_config('app.current_tenant_id', $1,", "SELECT 1 FROM", "INSERT INTO deep_agents.checkpoints", "COMMIT"
+    ]);
+
     await expect(writer.pool.end()).rejects.toThrow("Only the shared saver closes the checkpoint pool.");
-    expect(query).not.toHaveBeenCalled();
+    expect(raw.query).not.toHaveBeenCalled();
+    expect(raw.end).not.toHaveBeenCalled();
   });
 
   it("reads, deletes threads and closes the pool without a fence", async () => {
@@ -93,7 +115,10 @@ describe("ExecutionFencedCheckpointSaver", () => {
     const saver = new ExecutionFencedCheckpointSaver(pool);
     raw.query.mockImplementation(async () => ({ rows: [] }) as never);
 
-    expect(await saver.getTuple({ configurable: { thread_id: "session-1", checkpoint_ns: "" } })).toBeUndefined();
+    const read = { configurable: { thread_id: "session-1", checkpoint_ns: "" } };
+    expect(await saver.getTuple(read)).toBeUndefined();
+    // The delta chain of `messages` is a read of the same saver.
+    expect(await saver.getDeltaChannelHistory({ config: read, channels: ["messages"] })).toEqual({ messages: { writes: [] } });
     await saver.deleteThread("session-1");
     await saver.end();
 

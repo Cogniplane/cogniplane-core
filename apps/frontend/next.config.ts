@@ -16,8 +16,7 @@ if (
 ) {
   throw new Error(
     "NEXT_PUBLIC_DEV_USER_ID is set during a production build. This bakes dev-headers mode " +
-      "(auth bypass) into the shipped bundle. Unset the variable in the build environment, " +
-      "set NODE_ENV=development if this is a local dev build, or set " +
+      "(auth bypass) into the shipped bundle. Unset the variable in the build environment, or set " +
       "COGNIPLANE_ALLOW_DEV_AUTH_IN_PRODUCTION_BUILD=1 if you understand the risk " +
       "(self-hosted docker-compose path, trusted users only)."
   );

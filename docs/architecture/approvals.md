@@ -39,8 +39,10 @@ interrupt, one `approvals` row, one AG-UI event and one decision route.
   notices; the current backend does not send it. `stale-approval-sweeper.ts`
   expires rows after a process stops: each batch and its audit events commit
   together, and a failed batch stays `pending` for the next sweep.
-- A declined, expired or refused call returns a `declined` tool result. When one
-  call of a step is not approved, the other calls of that step do not run.
+- A declined, expired or refused call returns a `declined` tool result. The
+  other calls of that step still run: an approved call runs with its approval,
+  and a call that needs no approval runs as usual (the human-in-the-loop
+  middleware of `langchain` 1.6.1 and later).
 
 ## Tool calls and approval cards
 

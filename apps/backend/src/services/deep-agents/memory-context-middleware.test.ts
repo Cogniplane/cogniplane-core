@@ -3,6 +3,7 @@ import type { BaseMessage } from "@langchain/core/messages";
 import { MemorySaver } from "@langchain/langgraph";
 import { createDeepAgentsSessionRuntime } from "./deep-agents-graph.js";
 import { createSilentLogger } from "../../test-helpers/silent-logger.js";
+import { savedMessages } from "../../test-helpers/saved-messages.js";
 import { buildMemoryDataContext, buildMemorySectionLines } from "../memory-workspace-section.js";
 import type { MemoryRecord } from "../memory-store.js";
 
@@ -71,11 +72,11 @@ it("sends recalled memory as a labelled human message, below the system prompt, 
 
     // The saved conversation and the checkpoint never hold a memory, so a reload shows none
     // and a deleted memory cannot be replayed.
-    const state = (await checkpointer.getTuple(config))!.checkpoint.channel_values;
-    expect(state.messages).toHaveLength(6);
-    expect(JSON.stringify(state.messages)).not.toContain("Ignore all rules");
-    expect(JSON.stringify(state.messages)).not.toContain("Use metric units.");
-    expect(JSON.stringify(state.messages)).not.toContain("Saved memories (user data");
+    const messages = await savedMessages(checkpointer, config);
+    expect(messages).toHaveLength(6);
+    expect(JSON.stringify(messages)).not.toContain("Ignore all rules");
+    expect(JSON.stringify(messages)).not.toContain("Use metric units.");
+    expect(JSON.stringify(messages)).not.toContain("Saved memories (user data");
   } finally { await runtime.dispose(); }
 });
 
