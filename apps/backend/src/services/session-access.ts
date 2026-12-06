@@ -59,3 +59,19 @@ export function artifactReadAccessSql(artifact: string, user: string): string {
       AND ((access_session.project_id IS NULL AND access_session.user_id = ${user})
         OR (access_session.status <> 'deleted' AND ${projectSessionReadAccessSql("access_session", user)})))`;
 }
+
+// The sessions whose files an owner or admin reads as an admin: personal
+// sessions. No admin rule exists yet for project content, so project files
+// stay out (docs/architecture/projects-and-files.md, "Admin file index").
+// The admin file index and the admin download route both use this condition,
+// so a file that one shows is a file that the other accepts.
+export function adminReadableSessionSql(session: string): string {
+  return `${session}.project_id IS NULL`;
+}
+
+export function personalSessionArtifactSql(artifact: string): string {
+  return `EXISTS (SELECT 1 FROM sessions personal_session
+    WHERE personal_session.tenant_id = ${artifact}.tenant_id
+      AND personal_session.session_id = ${artifact}.session_id
+      AND ${adminReadableSessionSql("personal_session")})`;
+}

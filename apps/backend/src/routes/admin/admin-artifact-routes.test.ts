@@ -1,9 +1,10 @@
 import Fastify from "fastify";
-import { describe, expect, test } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 
 import { createTestConfig } from "../../test-helpers/test-config.js";
 import { FakePool } from "../../test-helpers/fake-pool.js";
-import { registerAdminArtifactRoutes } from "./admin-artifact-routes.js";
+import { ArtifactCursorError, type AdminArtifactIndexRecord, type ArtifactRecord } from "../../services/artifacts/artifact-store.js";
+import { registerAdminArtifactRoutes, type AdminArtifactRouteStores } from "./admin-artifact-routes.js";
 
 const artifactId = "0196f7ca-8d4b-7a70-9f3f-111111111111";
 
@@ -47,7 +48,7 @@ async function buildMintApp(artifactRow: Record<string, unknown> = {}, options: 
       isAdmin: true
     };
   });
-  await registerAdminArtifactRoutes(app);
+  await registerAdminArtifactRoutes(app, { artifacts: { listForAdmin: async () => ({ items: [], nextCursor: null }) } });
   return { app, pool };
 }
 
@@ -156,5 +157,143 @@ describe("admin artifact download tokens", () => {
     expect(response.statusCode).toBe(409);
     expect(mintedToken(pool)).toBe(false);
     await app.close();
+  });
+});
+
+function indexRecord(overrides: Partial<ArtifactRecord> = {}, names: Partial<AdminArtifactIndexRecord> = {}): AdminArtifactIndexRecord {
+  return {
+    artifact: {
+      id: 7,
+      artifactId,
+      sessionId: "session-1",
+      userId: "member-1",
+      artifactType: "upload",
+      sourceArtifactId: null,
+      artifactName: "report.txt",
+      tags: ["finance"],
+      description: "Quarterly forecast",
+      mimeType: "text/plain",
+      storageBackend: "bucket",
+      storageKey: "tenant-A/member-1/session-1/secret-key.txt",
+      fileSizeBytes: 12,
+      checksumSha256: "checksum-value",
+      status: "ready",
+      createdByType: "user",
+      createdByRef: null,
+      detail: {},
+      createdAt: "2026-11-01T10:00:00.000Z",
+      updatedAt: "2026-11-01T10:00:00.000Z",
+      ...overrides
+    },
+    userEmail: "member-1@example.test",
+    sessionName: "Forecast chat",
+    ...names
+  };
+}
+
+async function buildIndexApp(
+  listForAdmin: AdminArtifactRouteStores["artifacts"]["listForAdmin"],
+  auth: { role: "owner" | "admin" | "member"; isAdmin: boolean } = { role: "admin", isAdmin: true }
+) {
+  const app = Fastify();
+  onTestFinished(() => app.close());
+  app.decorate("config", createTestConfig());
+  app.decorate("db", new FakePool().onQuery(/INSERT INTO users/, () => ({ rows: [], rowCount: 1 })).asPool());
+  app.addHook("preHandler", async (request) => {
+    request.auth = { userId: "caller", tenantId: "tenant-A", ...auth };
+  });
+  await registerAdminArtifactRoutes(app, { artifacts: { listForAdmin } });
+  return app;
+}
+
+describe("admin file index", () => {
+  test("refuses a member with 403 admin_required and reads nothing", async () => {
+    const listForAdmin = vi.fn();
+    const app = await buildIndexApp(listForAdmin, { role: "member", isAdmin: false });
+
+    const response = await app.inject({ method: "GET", url: "/admin/artifacts" });
+
+    expect(response.statusCode).toBe(403);
+    expect(response.json().error).toBe("admin_required");
+    expect(listForAdmin).not.toHaveBeenCalled();
+  });
+
+  test.each(["owner", "admin"] as const)("lists the caller's tenant for an %s, with the filters of the query", async (role) => {
+    const listForAdmin = vi.fn(async () => ({ items: [indexRecord()], nextCursor: "next-page" }));
+    const app = await buildIndexApp(listForAdmin, { role, isAdmin: true });
+
+    const response = await app.inject({
+      method: "GET",
+      url: "/admin/artifacts?userId=member-1&q=forecast&tag=Finance&type=upload&status=ready&status=failed" +
+        "&mimeClass=text&sort=name_asc&limit=10&cursor=abc"
+    });
+
+    expect(response.statusCode).toBe(200);
+    // The tenant comes from the caller's session, never from the query.
+    expect(listForAdmin).toHaveBeenCalledExactlyOnceWith("tenant-A", {
+      userId: "member-1", q: "forecast", tag: "finance", artifactType: ["upload"], status: ["ready", "failed"],
+      mimeClass: ["text"], sort: "name_asc", limit: 10, cursor: "abc"
+    });
+    expect(response.headers["cache-control"]).toBe("private, no-store");
+    expect(response.json()).toEqual({
+      items: [{
+        artifactId, sessionId: "session-1", sessionName: "Forecast chat", userId: "member-1",
+        userEmail: "member-1@example.test", artifactType: "upload", artifactName: "report.txt", tags: ["finance"],
+        description: "Quarterly forecast", mimeType: "text/plain", fileSizeBytes: 12, status: "ready", pii: null,
+        canDownload: true, createdAt: "2026-11-01T10:00:00.000Z", updatedAt: "2026-11-01T10:00:00.000Z"
+      }],
+      nextCursor: "next-page"
+    });
+  });
+
+  test("sends no storage field of the record", async () => {
+    const app = await buildIndexApp(async () => ({ items: [indexRecord()], nextCursor: null }));
+
+    const response = await app.inject({ method: "GET", url: "/admin/artifacts" });
+
+    expect(response.body).not.toContain("secret-key");
+    expect(response.body).not.toContain("checksum-value");
+    expect(Object.keys(response.json().items[0])).not.toEqual(expect.arrayContaining(["storageKey", "storageBackend", "id"]));
+  });
+
+  test.each<[string, Pick<ArtifactRecord, "status" | "detail">, boolean]>([
+    ["a pending upload", { status: "pending", detail: { pii: { status: "pending" } } }, false],
+    ["a file in processing", { status: "processing", detail: {} }, false],
+    ["a failed file", { status: "failed", detail: {} }, false],
+    ["a ready file with a blocked verdict", { status: "ready", detail: { pii: { status: "blocked", blockReason: "policy" } } }, false],
+    ["a ready file with a failed scan", { status: "ready", detail: { pii: { status: "failed" } } }, false],
+    ["a ready file with findings in detect mode", { status: "ready", detail: { pii: { status: "scanned", findingsCount: 3 } } }, true]
+  ])("lists %s with its state and the result of the download rule", async (_label, overrides, canDownload) => {
+    const app = await buildIndexApp(async () => ({ items: [indexRecord(overrides)], nextCursor: null }));
+
+    const response = await app.inject({ method: "GET", url: "/admin/artifacts" });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json().items[0]).toMatchObject({
+      status: overrides.status,
+      pii: overrides.detail.pii ?? null,
+      canDownload
+    });
+  });
+
+  test.each(["malformed_cursor", "cursor_sort_filter_mismatch"] as const)("answers 400 %s for a cursor that the store refuses", async (reason) => {
+    const app = await buildIndexApp(async () => { throw new ArtifactCursorError(reason); });
+
+    const response = await app.inject({ method: "GET", url: "/admin/artifacts?cursor=abc" });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error).toBe(reason);
+  });
+
+  test.each([
+    "sort=newest", "status=deleted", "type=derived", "mimeClass=video", "limit=0", "limit=101", `userId=${"u".repeat(121)}`
+  ])("refuses the query %s with 400 and reads nothing", async (query) => {
+    const listForAdmin = vi.fn();
+    const app = await buildIndexApp(listForAdmin);
+
+    const response = await app.inject({ method: "GET", url: `/admin/artifacts?${query}` });
+
+    expect(response.statusCode).toBe(400);
+    expect(listForAdmin).not.toHaveBeenCalled();
   });
 });

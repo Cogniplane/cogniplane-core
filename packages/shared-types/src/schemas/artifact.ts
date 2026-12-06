@@ -207,3 +207,41 @@ export const ArtifactBrowseResponseSchema = z.object({
   nextCursor: z.string().nullable()
 }).passthrough();
 export type ArtifactBrowseResponse = z.infer<typeof ArtifactBrowseResponseSchema>;
+
+// The admin index (`GET /admin/artifacts`) takes the filters of the member
+// browser and one more: the member who owns the files.
+export const AdminArtifactListQuerySchema = ArtifactListQuerySchema.extend({
+  userId: z.string().trim().min(1).max(120).optional()
+});
+export type AdminArtifactListQuery = z.infer<typeof AdminArtifactListQuerySchema>;
+
+/**
+ * One file in the admin index. It has no storage fields. `canDownload` is the
+ * result of the download rule (`isArtifactPiiEligible`) when the page was
+ * read; the download route applies the rule again.
+ */
+export const AdminArtifactRowSchema = z.object({
+  artifactId: z.string(),
+  sessionId: z.string(),
+  sessionName: z.string(),
+  userId: z.string(),
+  userEmail: z.string().nullable(),
+  artifactType: ArtifactBrowseTypeSchema,
+  artifactName: z.string(),
+  tags: z.array(z.string()),
+  description: z.string(),
+  mimeType: z.string(),
+  fileSizeBytes: z.number(),
+  status: ArtifactBrowseStatusSchema,
+  pii: ArtifactPiiDetailSchema.nullable(),
+  canDownload: z.boolean(),
+  createdAt: IsoDateSchema,
+  updatedAt: IsoDateSchema
+}).passthrough();
+export type AdminArtifactRow = z.infer<typeof AdminArtifactRowSchema>;
+
+export const AdminArtifactsListResponseSchema = z.object({
+  items: z.array(AdminArtifactRowSchema),
+  nextCursor: z.string().nullable()
+}).passthrough();
+export type AdminArtifactsListResponse = z.infer<typeof AdminArtifactsListResponseSchema>;

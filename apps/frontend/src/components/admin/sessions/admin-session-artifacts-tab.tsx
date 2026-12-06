@@ -1,9 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
-
-import { createAdminArtifactDownload } from "../../../lib/admin-api";
-import { API_URL } from "../../../lib/api-client";
+import { useAdminArtifactDownload } from "../../../hooks/use-admin-artifact-download";
 import type { AdminSessionDetailArtifact } from "@cogniplane/shared-types";
 import { Button } from "@/components/ui/button";
 import { formatTimestamp } from "../../../lib/time-format";
@@ -17,37 +14,11 @@ function formatBytes(bytes: number): string {
 }
 
 export function AdminSessionArtifactsTab(props: { artifacts: AdminSessionDetailArtifact[] }) {
-  const [busyIds, setBusyIds] = useState<Set<string>>(new Set());
-  const active = useRef(new Set<string>());
-  const [errors, setErrors] = useState<Record<string, string>>({});
+  const { busyIds, errors, download: handleDownload } = useAdminArtifactDownload();
 
   if (props.artifacts.length === 0) {
     return <p className={HINT}>No artifacts in this session.</p>;
   }
-
-  const handleDownload = async (artifactId: string) => {
-    if (active.current.has(artifactId)) return;
-    active.current.add(artifactId);
-    setBusyIds(new Set(active.current));
-    setErrors(current => ({ ...current, [artifactId]: "" }));
-    try {
-      const download = await createAdminArtifactDownload(artifactId);
-      // Not an internal Next route. API_URL is the backend origin: a different
-      // port in dev, a different domain in production. A full browser
-      // navigation is what we want here, so the browser follows the signed URL
-      // and takes the attachment. The lint rule fires because the template
-      // literal starts with an expression, leaving an empty static prefix, so
-      // the rule reads the URL as relative. Same reasoning as
-      // use-artifact-actions.ts.
-      // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- absolute cross-origin download URL, see above
-      window.location.assign(`${API_URL}${download.url}`);
-    } catch (err) {
-      setErrors(current => ({ ...current, [artifactId]: err instanceof Error ? err.message : "Failed to start download." }));
-    } finally {
-      active.current.delete(artifactId);
-      setBusyIds(new Set(active.current));
-    }
-  };
 
   return (
     <>

@@ -489,7 +489,8 @@ Scheduled turns count only through the lease.
   until its route ends (`lib/tenant-in-flight-limiter.ts`).
 - Heavy admin reports run with a 10-second statement limit for their own
   transaction (`withAdminAggregateScope`, `lib/db.ts`): the session list and
-  detail, token usage, message feedback, history and the PII dashboard.
+  detail, the file index, token usage, message feedback, history and the PII
+  dashboard.
 - A refusal returns `LimitExceededErrorPayload` with `retryAfterMs` and
   `resetAt`. Auth routes also send `Retry-After` in seconds
   (`services/rate-limit-reply.ts`).

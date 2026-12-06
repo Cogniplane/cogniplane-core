@@ -62,7 +62,7 @@ async function setup() {
     tenantMembers: { isUserBetaTester: async () => false },
     dynamicConfig: { compileProjectCatalog: async () => ({ skills: [], mcpServers: [] }), compileRuntimeConfig: async () => ({ skills: [], mcpServers: [] }), listMcpServers: async () => [] },
   } as unknown as SessionCapabilityStores);
-  await registerAdminArtifactRoutes(app);
+  await registerAdminArtifactRoutes(app, { artifacts });
   await registerSessionRoutes(app, { sessions, messages } as unknown as SessionRouteStores);
   await registerProjectRoutes(app, {
     projects,

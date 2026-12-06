@@ -462,6 +462,7 @@ function adminStores(calls: string[], writes: Array<{ method: string; args: unkn
   }) as Flat;
   return {
     history: recordingStore(calls, "history"),
+    artifacts: { artifacts: recordingStore(calls, "artifacts") },
     skills: flat, users: flat, runtime: flat, pii: flat, models: flat, policy: flat, integrations: flat, mcpServers: flat,
     personAccess: recordingStore(calls, "personAccess"),
     modelSpending: recordingStore(calls, "modelSpending"),

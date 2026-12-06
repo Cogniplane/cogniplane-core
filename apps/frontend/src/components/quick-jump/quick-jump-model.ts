@@ -46,6 +46,7 @@ const PAGE_KEYWORDS: Record<AdminSectionId, string> = {
   privacy: "pii personal data detection redaction",
   history: "audit changes log",
   sessions: "chats conversations investigate",
+  artifacts: "artifacts uploads downloads documents investigate",
   "token-usage": "usage budget tokens cost spend",
   "message-feedback": "ratings thumbs notes",
   runtime: "runtime rollout e2b sandbox drain idle"

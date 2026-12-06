@@ -12,6 +12,7 @@ export const ADMIN_LIVE_SECTIONS = [
   { id: "privacy", label: "Privacy", group: "Governance" },
   { id: "history", label: "History", group: "Activity" },
   { id: "sessions", label: "Sessions", group: "Activity" },
+  { id: "artifacts", label: "Files", group: "Activity" },
   { id: "token-usage", label: "Usage", group: "Activity" },
   { id: "message-feedback", label: "Feedback", group: "Activity" },
   { id: "runtime", label: "Runtime diagnostics", group: "Advanced" }

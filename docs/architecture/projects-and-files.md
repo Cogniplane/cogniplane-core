@@ -320,6 +320,51 @@ finds the type from the file extension). So:
 - deepagents decides from the LangChain model profile if it removes such a
   tool result for a model without image input, not from `supportsImageInput`.
 
+### Admin file index
+
+Admin > Files (`GET /admin/artifacts`, `routes/admin/admin-artifact-routes.ts`)
+lists files across the members of the caller's tenant. An owner or admin uses
+it (`withAdmin`); a member gets 403 `admin_required`. The member browser (`GET
+/artifacts`) stays limited to its caller.
+
+- Scope: the files of personal chats only. The index and the admin download
+  route use one condition (`adminReadableSessionSql`,
+  `services/session-access.ts`). No rule exists yet for admin access to project
+  content, so project files are not in the index and the download route
+  refuses them (404). This applies also to an admin who is a member of the
+  project, and to a personal chat after its owner moved it into a project.
+- The index reuses the search, filters, sort orders and keyset pages of the
+  member browser (`ArtifactStore.listForAdmin`, `artifactPageQuery`). It adds
+  one filter: `userId`, the member who owns the files. Each row has the owner's
+  email and the chat's name. A row has no storage key and no checksum.
+- A cursor holds a position and the fingerprint of the filters, not a tenant or
+  a member. Each page applies the caller's tenant in the query and in RLS, so a
+  cursor from another tenant returns only the caller's own files. A cursor of
+  the member browser, or of another `userId`, gets 400
+  `cursor_sort_filter_mismatch`.
+- File states:
+  - Deleted files and derived records are not listed.
+  - Pending, processing and failed files are listed with their status and
+    cannot be downloaded.
+  - A file that a PII verdict holds (pending, blocked, failed scan) is listed
+    with the verdict and cannot be downloaded. This includes a file whose
+    stored object was released after a rejection.
+  - The files of a deleted personal chat, and of a member who was removed from
+    the tenant, stay listed and can be downloaded.
+  - `canDownload` on a row is the download rule above at the time of the read.
+    It does not show that the stored object exists.
+- Download: the row uses `POST /admin/artifacts/:artifactId/download-token`.
+  That route checks the tenant, the personal chat and the download rule again,
+  and writes `admin.artifact.download_token_minted` with the token.
+  `GET /downloads/:token` checks that the issuer is still an owner or admin,
+  applies the download rule again, and writes `artifact_downloaded` with the
+  admin as the actor and the owner in the payload. A read of the index writes
+  no audit event, as for the session list.
+- Migration `103` adds the index `idx_artifacts_tenant_created` for the default
+  order (newest first in the tenant). The name and size orders have no index of
+  their own, as in the member browser. Deployment:
+  [migration limits](../operations.md#migration-limits).
+
 ### Bulk actions in the artifact browser
 
 Select up to 20 files. Filtering, sorting and loading another page keep the

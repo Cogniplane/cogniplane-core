@@ -9,6 +9,7 @@ import {
   AdminMcpServersListResponseSchema,
   AdminMcpWidgetDomainsResponseSchema,
   AdminRuntimeConfigSchema,
+  AdminArtifactsListResponseSchema,
   AdminSessionDetailResponseSchema,
   AdminSessionMessagesPageSchema,
   AdminSessionToolEventsPageSchema,
@@ -48,9 +49,11 @@ import {
 } from "@cogniplane/shared-types";
 
 import { buildMetricsQuery } from "./admin-pii-utils";
+import { buildArtifactBrowseQuery, type ArtifactBrowseParams } from "./artifact-api";
 import { requestJson, requestEmpty, requestJsonOptionalOn404 } from "./api-client";
 
 import type {
+  AdminArtifactsListResponse,
   AdminMcpServer,
   AdminMcpConnectionTest,
   AdminMcpServerCreateRequest,
@@ -299,6 +302,20 @@ export async function listAdminSessionToolResults(sessionId: string, cursor: str
 
 export async function listAdminSessionToolEvents(sessionId: string, cursor: string): Promise<AdminSessionToolEventsPage> {
   return await requestJson(`/admin/sessions/${sessionId}/tool-events${toQueryString({ cursor })}`, AdminSessionToolEventsPageSchema);
+}
+
+/** The filters of the member browser and the member who owns the files. */
+export type AdminArtifactListParams = ArtifactBrowseParams & { userId?: string };
+
+export async function listAdminArtifacts(
+  params: AdminArtifactListParams = {}
+): Promise<AdminArtifactsListResponse> {
+  // The list filters are repeated query keys, as in the member browser.
+  const { userId, ...filters } = params;
+  const search = new URLSearchParams(buildArtifactBrowseQuery(filters));
+  if (userId) search.set("userId", userId);
+  const qs = search.toString();
+  return await requestJson(`/admin/artifacts${qs ? `?${qs}` : ""}`, AdminArtifactsListResponseSchema);
 }
 
 export async function createAdminArtifactDownload(artifactId: string) {

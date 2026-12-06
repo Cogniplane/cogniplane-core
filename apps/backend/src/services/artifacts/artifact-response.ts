@@ -1,4 +1,6 @@
-import type { ArtifactRecord } from "./artifact-store.js";
+import { isArtifactPiiEligible, type AdminArtifactRow } from "@cogniplane/shared-types";
+
+import type { AdminArtifactIndexRecord, ArtifactRecord } from "./artifact-store.js";
 
 /**
  * The public response for an artifact.
@@ -52,6 +54,35 @@ export function toArtifactResponse(artifact: ArtifactRecord): ArtifactResponse {
     createdByType: artifact.createdByType,
     createdByRef: artifact.createdByRef,
     detail: artifact.detail,
+    createdAt: artifact.createdAt,
+    updatedAt: artifact.updatedAt
+  };
+}
+
+/**
+ * The public row of the admin index. It names each field and has no storage
+ * fields. The index lists no deleted file and no derived record, so `status`
+ * and `artifactType` fit the row's contract; the route serializes with the
+ * schema, which refuses any other value.
+ */
+export function toAdminArtifactRow(record: AdminArtifactIndexRecord): Omit<AdminArtifactRow, "artifactType" | "status"> &
+  Pick<ArtifactRecord, "artifactType" | "status"> {
+  const { artifact } = record;
+  return {
+    artifactId: artifact.artifactId,
+    sessionId: artifact.sessionId,
+    sessionName: record.sessionName,
+    userId: artifact.userId,
+    userEmail: record.userEmail,
+    artifactType: artifact.artifactType,
+    artifactName: artifact.artifactName,
+    tags: artifact.tags,
+    description: artifact.description,
+    mimeType: artifact.mimeType,
+    fileSizeBytes: artifact.fileSizeBytes,
+    status: artifact.status,
+    pii: artifact.detail.pii ?? null,
+    canDownload: isArtifactPiiEligible(artifact),
     createdAt: artifact.createdAt,
     updatedAt: artifact.updatedAt
   };
