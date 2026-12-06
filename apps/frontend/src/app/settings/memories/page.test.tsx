@@ -24,7 +24,7 @@ beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   auth.user = { tenantId: "tenant-a", userId: "member-1" };
   vi.mocked(listMemories).mockImplementation(async () => ({
-    scope: { tenantId: auth.user!.tenantId, userId: auth.user!.userId }, memories: [memory], total: 1
+    scope: { tenantId: auth.user!.tenantId, userId: auth.user!.userId }, memories: [memory], total: 1, nextCursor: null
   }));
   vi.mocked(deleteMemory).mockResolvedValue(undefined);
 });
@@ -54,7 +54,7 @@ it("starts over for another account instead of showing the first account's memor
 
   auth.user = { tenantId: "tenant-b", userId: "member-1" };
   vi.mocked(listMemories).mockImplementation(async () => ({
-    scope: { tenantId: "tenant-b", userId: "member-1" }, memories: [{ ...memory, id: "m9", name: "other-org", content: "Another organization." }], total: 1
+    scope: { tenantId: "tenant-b", userId: "member-1" }, memories: [{ ...memory, id: "m9", name: "other-org", content: "Another organization." }], total: 1, nextCursor: null
   }));
   view.rerender(page());
 

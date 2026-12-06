@@ -11,9 +11,13 @@ const path = "/me/memories";
 // A memory is addressed by its id. Its name can be longer than a URL segment may be.
 const itemPath = (memoryId: string) => `${path}/${encodeURIComponent(memoryId)}`;
 
-/** The signed-in user's saved memories, most recently updated first. */
-export async function listMemories() {
-  return await requestJson(path, MemoriesResponseSchema);
+/**
+ * One page of the signed-in user's saved memories, most recently updated
+ * first. `cursor` is the `nextCursor` of the previous page.
+ */
+export async function listMemories(cursor?: string) {
+  const url = cursor ? `${path}?cursor=${encodeURIComponent(cursor)}` : path;
+  return await requestJson(url, MemoriesResponseSchema);
 }
 
 /** Replaces the text of one memory. `scope` and `version` are what the page loaded. */

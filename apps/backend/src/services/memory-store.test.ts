@@ -5,6 +5,8 @@ import type { Pool } from "../lib/db.js";
 import {
   MAX_MEMORY_CONTENT_LENGTH,
   MAX_MEMORY_SEARCH_LIMIT,
+  decodeMemoryListCursor,
+  encodeMemoryListCursor,
   MemoryConflictError,
   MemoryNotFoundError,
   MemoryStore,
@@ -27,6 +29,7 @@ class CaptureMemoryDatabase {
   /** Results for the next statements, in order. Once empty, `nextRows` answers. */
   script: Array<{ rows: Record<string, unknown>[]; rowCount?: number }> = [];
   statements: string[] = [];
+  statementValues: unknown[][] = [];
 
   async connect() {
     // eslint-disable-next-line @typescript-eslint/no-this-alias
@@ -51,6 +54,7 @@ class CaptureMemoryDatabase {
     this.lastText = text;
     this.lastValues = values;
     this.statements.push(text);
+    this.statementValues.push(values);
     const scripted = this.script.shift();
     if (scripted) return { rows: scripted.rows, rowCount: scripted.rowCount ?? scripted.rows.length };
     return { rows: this.nextRows, rowCount: this.nextRowCount };
@@ -182,7 +186,55 @@ test("list returns the most recent memories with the full count", async () => {
 
   expect(result.memories.map((memory) => memory.slug)).toEqual(["prefers-pnpm", "units"]);
   expect(result.total).toBe(7);
+  expect(result.nextCursor).toBeNull();
+  // The default page (100) plus one row, to tell if a next page exists.
   expect(db.statements[0]).toContain("LIMIT $3");
+  expect(db.statementValues[0]).toEqual(["t1", "u1", 101]);
+});
+
+test("list reads one row more than the page and returns a cursor only when a next page exists", async () => {
+  const { db, store } = makeStore();
+  const row = (slug: string, id: string) =>
+    memoryRow({ slug, memory_id: id, updated_at_micros: "2026-07-02T00:00:00.123456Z" });
+  db.script = [{ rows: [row("a", "m3"), row("b", "m2"), row("c", "m1")] }, { rows: [{ total: 9 }] }];
+
+  const page = await store.list("t1", "u1", { limit: 2 });
+
+  expect(page.memories.map((memory) => memory.slug)).toEqual(["a", "b"]);
+  // The cursor is the last row of the page, not the extra row.
+  expect(page.nextCursor).toEqual({ updatedAt: "2026-07-02T00:00:00.123456Z", memoryId: "m2" });
+  expect(page.total).toBe(9);
+});
+
+test("list after a cursor reads the rows below it, with ties broken by the memory id", async () => {
+  const { db, store } = makeStore();
+  db.script = [{ rows: [memoryRow()] }, { rows: [{ total: 1 }] }];
+
+  const page = await store.list("t1", "u1", { cursor: { updatedAt: "2026-07-02T00:00:00.123456Z", memoryId: "m9" } });
+
+  expect(page.nextCursor).toBeNull();
+  expect(db.statementValues[0]).toEqual(["t1", "u1", "2026-07-02T00:00:00.123456Z", "m9", 101]);
+  expect(db.statements[0]).toContain("updated_at <= $3::timestamptz AND (updated_at < $3::timestamptz OR memory_id < $4)");
+  expect(db.statements[0]).toContain("ORDER BY updated_at DESC, memory_id DESC");
+});
+
+test("the list cursor accepts only the text that the store writes", () => {
+  const cursor = { updatedAt: "2026-07-02T00:00:00.123456Z", memoryId: "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b" };
+  expect(decodeMemoryListCursor(encodeMemoryListCursor(cursor))).toEqual(cursor);
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
+  for (const bad of [
+    "not-base64-json",
+    encode(null),
+    encode([]),
+    encode({ updatedAt: "2026-07-02T00:00:00Z", memoryId: "m1" }), // no microseconds
+    encode({ updatedAt: "2026-02-31T00:00:00.000000Z", memoryId: "m1" }), // no such day
+    encode({ updatedAt: cursor.updatedAt, memoryId: "" }),
+    encode({ updatedAt: cursor.updatedAt, memoryId: "x".repeat(65) }),
+    encode({ updatedAt: cursor.updatedAt, memoryId: "m\u00001" }), // PostgreSQL text refuses U+0000
+    encode({ updatedAt: cursor.updatedAt, memoryId: 7 })
+  ]) {
+    expect(decodeMemoryListCursor(bad)).toBeNull();
+  }
 });
 
 test("an edit records the user as author and returns the new version", async () => {

@@ -15,10 +15,24 @@ beforeEach(() => { request.mockReset(); });
 afterEach(() => { vi.restoreAllMocks(); });
 
 it("reads the list from /me/memories and validates the contract", async () => {
+  request.mockResolvedValue({ scope, memories: [memory], total: 3, nextCursor: "next page" });
+
+  expect(await listMemories()).toEqual({ scope, memories: [memory], total: 3, nextCursor: "next page" });
+  expect(request).toHaveBeenCalledWith("/me/memories");
+});
+
+it("reads the next page with the cursor of the previous page", async () => {
+  request.mockResolvedValue({ scope, memories: [memory], total: 3, nextCursor: null });
+
+  await listMemories("eyJ1 /+&");
+
+  expect(request).toHaveBeenCalledWith("/me/memories?cursor=eyJ1%20%2F%2B%26");
+});
+
+it("reads a list from a backend without paging as the last page", async () => {
   request.mockResolvedValue({ scope, memories: [memory], total: 1 });
 
-  expect(await listMemories()).toEqual({ scope, memories: [memory], total: 1 });
-  expect(request).toHaveBeenCalledWith("/me/memories");
+  expect(await listMemories()).toEqual({ scope, memories: [memory], total: 1, nextCursor: null });
 });
 
 it("refuses a list in a shape that the contract does not allow", async () => {
