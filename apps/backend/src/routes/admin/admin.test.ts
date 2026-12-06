@@ -192,6 +192,7 @@ async function registerTestAdminRoutes(
   };
   await registerAdminRoutes(app, {
     history: { list: vi.fn(), detail: vi.fn() },
+    artifacts: { artifacts: { listForAdmin: vi.fn() } },
     skills: flat,
     users: flat,
     personAccess: flat.personAccess,

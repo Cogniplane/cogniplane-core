@@ -174,6 +174,12 @@ Migration 102 builds two indexes on `messages`. Turns cannot save messages
 until it commits. On a large installation, build the indexes first
 ([admin session queries](architecture/data.md#admin-session-queries)).
 
+Migration 103 builds one index on `artifacts`. Uploads and other file writes
+wait until it commits, for 15 minutes at most: a longer build fails and
+changes nothing. On a large installation, build the index first with `CREATE
+INDEX CONCURRENTLY` and the same name (the definition is in the migration
+file).
+
 To stop a running migration, cancel it on the server. The migration rolls back:
 
 ```sql

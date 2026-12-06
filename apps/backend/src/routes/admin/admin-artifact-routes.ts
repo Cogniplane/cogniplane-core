@@ -2,18 +2,74 @@ import { randomBytes } from "node:crypto";
 
 import type { FastifyInstance } from "fastify";
 
-import { DownloadHandleEnvelopeSchema } from "@cogniplane/shared-types";
+import {
+  AdminArtifactListQuerySchema,
+  AdminArtifactsListResponseSchema,
+  DownloadHandleEnvelopeSchema
+} from "@cogniplane/shared-types";
+
+import type { AppDependencies } from "../../app-dependencies.js";
 
 import { withTenantScope } from "../../lib/db.js";
 import { apiError, notFoundError } from "../../lib/http-errors.js";
 import { artifactIdParams } from "../../lib/route-schemas.js";
 import { parseRequestInput } from "../../lib/route-validation.js";
 import { serialize } from "../../lib/serialize-response.js";
-import { isArtifactPiiEligible } from "../../services/artifacts/artifact-store.js";
+import { toAdminArtifactRow } from "../../services/artifacts/artifact-response.js";
+import { ArtifactCursorError, isArtifactPiiEligible, type ArtifactStore } from "../../services/artifacts/artifact-store.js";
 import { AuditEventStore } from "../../services/audit-event-store.js";
+import { adminReadableSessionSql } from "../../services/session-access.js";
 import { adminAuditEvent, withAdmin } from "../../lib/admin-guard.js";
 
-export async function registerAdminArtifactRoutes(app: FastifyInstance): Promise<void> {
+export type AdminArtifactRouteStores = {
+  artifacts: Pick<ArtifactStore, "listForAdmin">;
+};
+
+export function buildAdminArtifactRouteStores(deps: Pick<AppDependencies, "artifacts">): AdminArtifactRouteStores {
+  return { artifacts: deps.artifacts };
+}
+
+export async function registerAdminArtifactRoutes(
+  app: FastifyInstance,
+  stores: AdminArtifactRouteStores
+): Promise<void> {
+  // The admin file index: the files of every member's personal sessions in
+  // the caller's tenant. Read-only. The store owns the scope (tenant, personal
+  // sessions only) and the list rules; a download goes through the token
+  // route below, which checks the file again and writes the audit event.
+  app.get(
+    "/admin/artifacts",
+    withAdmin(app, async (request, reply) => {
+      const queryResult = parseRequestInput(reply, AdminArtifactListQuerySchema, request.query);
+      if (!queryResult.ok) {
+        return queryResult.response;
+      }
+
+      const query = queryResult.value;
+      try {
+        const { items, nextCursor } = await stores.artifacts.listForAdmin(request.auth.tenantId, {
+          userId: query.userId,
+          q: query.q,
+          tag: query.tag,
+          artifactType: query.type,
+          status: query.status,
+          mimeClass: query.mimeClass,
+          sort: query.sort,
+          limit: query.limit,
+          cursor: query.cursor
+        });
+        reply.header("cache-control", "private, no-store");
+        return serialize(AdminArtifactsListResponseSchema, { items: items.map(toAdminArtifactRow), nextCursor });
+      } catch (error) {
+        if (error instanceof ArtifactCursorError) {
+          reply.code(400);
+          return apiError(error.reason, "Invalid pagination cursor for the requested sort/filter.");
+        }
+        throw error;
+      }
+    })
+  );
+
   app.post(
     "/admin/artifacts/:artifactId/download-token",
     withAdmin(app, async (request, reply) => {
@@ -35,7 +91,7 @@ export async function registerAdminArtifactRoutes(app: FastifyInstance): Promise
               a.detail_json
             FROM artifacts a
             JOIN sessions s ON s.tenant_id = a.tenant_id AND s.session_id = a.session_id
-            WHERE a.tenant_id = $1 AND a.artifact_id = $2 AND s.project_id IS NULL
+            WHERE a.tenant_id = $1 AND a.artifact_id = $2 AND ${adminReadableSessionSql("s")}
             LIMIT 1 FOR SHARE OF s
           `,
           [tenantId, artifactId]

@@ -12,6 +12,7 @@ Other auth rules are in the subsystem documents.
 
 ## [routes/admin/admin-artifact-routes.ts](../apps/backend/src/routes/admin/admin-artifact-routes.ts)
 
+- GET `/admin/artifacts` (admin)
 - POST `/admin/artifacts/:artifactId/download-token` (admin)
 
 ## [routes/admin/admin-history-routes.ts](../apps/backend/src/routes/admin/admin-history-routes.ts)

@@ -49,6 +49,8 @@ export const queryKeys = {
     runtimeConfig: () => [...queryKeys.admin.all, "runtime", "config"] as const,
     sessions: <T extends object>(params?: T) =>
       [...queryKeys.admin.all, "sessions", params ?? {}] as const,
+    artifacts: <T extends object>(params?: T) =>
+      [...queryKeys.admin.all, "artifacts", params ?? {}] as const,
     sessionDetail: (sessionId: string) =>
       [...queryKeys.admin.all, "sessions", "detail", sessionId] as const,
     integrations: () => [...queryKeys.admin.all, "integrations"] as const,

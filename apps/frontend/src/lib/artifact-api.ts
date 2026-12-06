@@ -32,7 +32,7 @@ export type ArtifactBrowseParams = Partial<
   cursor?: string;
 };
 
-function buildArtifactBrowseQuery(params: ArtifactBrowseParams): string {
+export function buildArtifactBrowseQuery(params: ArtifactBrowseParams): string {
   const search = new URLSearchParams();
   if (params.q) search.set("q", params.q);
   if (params.tag) search.set("tag", params.tag);

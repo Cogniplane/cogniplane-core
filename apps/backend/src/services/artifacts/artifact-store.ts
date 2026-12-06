@@ -1,4 +1,6 @@
-import { sessionReadAccessSql, sessionContentReadAccessSql, artifactReadAccessSql } from "../session-access.js";
+import {
+  sessionReadAccessSql, sessionContentReadAccessSql, artifactReadAccessSql, personalSessionArtifactSql
+} from "../session-access.js";
 import { randomBytes } from "node:crypto";
 import type { PoolClient } from "pg";
 import {
@@ -9,7 +11,9 @@ import { parseArtifactMetadata } from "./artifact-helpers.js";
 import { requireSessionUploadAccess, sessionUploadAccessSql, SessionUploadAccessError } from "../session-upload-access.js";
 import { uuidv7 } from "../../lib/uuid.js";
 
-import { escapeLikePattern, type Pool, withTenantScope, withTransaction } from "../../lib/db.js";
+import {
+  escapeLikePattern, type Pool, withAdminAggregateScope, withTenantScope, withTransaction
+} from "../../lib/db.js";
 import { withStoredFileTransaction } from "../storage/stored-file-transaction.js";
 import { isoTimestamp } from "../../lib/db-mappers.js";
 import { AuditEventStore, type AuditEventInput } from "../audit-event-store.js";
@@ -259,6 +263,16 @@ export type ArtifactListOptions = {
   cursor?: string;
 };
 
+/** The admin index adds one filter: the member who owns the files. */
+export type AdminArtifactListOptions = ArtifactListOptions & { userId?: string };
+
+/** One file of the admin index, with the names that an admin reads. */
+export type AdminArtifactIndexRecord = {
+  artifact: ArtifactRecord;
+  userEmail: string | null;
+  sessionName: string;
+};
+
 export class ArtifactCursorError extends Error {
   constructor(public readonly reason: "malformed_cursor" | "cursor_sort_filter_mismatch") {
     super(reason);
@@ -391,17 +405,19 @@ function decodeArtifactCursor(raw: string): ArtifactCursor | null {
 
 // Stable fingerprint of the FILTER set (not sort/limit/cursor). A cursor is
 // only valid against the same filters that produced it; this binds them.
-function computeFilterFingerprint(opts: ArtifactListOptions): string {
+// `scope` adds the filters of one list (the admin index), so a cursor of one
+// list does not page another.
+function computeFilterFingerprint(opts: ArtifactListOptions, scope: Record<string, string | null> = {}): string {
   const norm = {
     q: opts.q ?? null,
     tag: opts.tag,
     type: opts.artifactType ? [...opts.artifactType].sort() : null,
     status: opts.status ? [...opts.status].sort() : null,
-    mimeClass: opts.mimeClass ? [...opts.mimeClass].sort() : null
+    mimeClass: opts.mimeClass ? [...opts.mimeClass].sort() : null,
+    ...scope
   };
   return Buffer.from(JSON.stringify(norm), "utf8").toString("base64url");
 }
-
 
 // SQL clauses for one mime class. MUST mirror classifyMimeClass() in
 // @cogniplane/shared-types exactly: code = an explicit allowlist; text =
@@ -441,6 +457,106 @@ export function mimeClassSqlClauses(cls: ArtifactMimeClass, values: unknown[]): 
       ];
     }
   }
+}
+
+/**
+ * One keyset page of an artifact list (NOT offset, so deep pages stay cheap).
+ * The caller gives the columns and its access conditions with their values.
+ * This adds the list filters, the keyset predicate and the order. Every name
+ * without an alias is a column of `artifacts`, the only table in FROM, so a
+ * caller reads other tables in subqueries.
+ *
+ * Throws `ArtifactCursorError` before any database call.
+ */
+function artifactPageQuery(opts: ArtifactListOptions, scope: {
+  columns: string;
+  values: unknown[];
+  conditions: string[];
+  filterFingerprint: string;
+}) {
+  const limit = Math.min(100, Math.max(1, opts.limit ?? 50));
+  const sort: ArtifactSortKey = opts.sort ?? "created_desc";
+  const { filterFingerprint } = scope;
+
+  const cursor = opts.cursor ? decodeArtifactCursor(opts.cursor) : null;
+  if (opts.cursor && !cursor) {
+    throw new ArtifactCursorError("malformed_cursor");
+  }
+  if (cursor && (cursor.sort !== sort || cursor.fv !== filterFingerprint)) {
+    // A cursor minted under a different sort/filter set must not silently
+    // page a mismatched query — the keyset predicate would be meaningless.
+    throw new ArtifactCursorError("cursor_sort_filter_mismatch");
+  }
+
+  const values: unknown[] = [...scope.values];
+  // The library shows derived records through Related files.
+  const conditions: string[] = [...scope.conditions, "status <> 'deleted'", "artifact_type <> 'derived'"];
+
+  if (opts.q) {
+    values.push(`%${escapeLikePattern(opts.q)}%`);
+    conditions.push(`(artifact_name ILIKE $${values.length} OR description ILIKE $${values.length})`);
+  }
+  if (opts.tag) {
+    values.push(opts.tag);
+    conditions.push(`$${values.length} = ANY(tags)`);
+  }
+  if (opts.artifactType && opts.artifactType.length > 0) {
+    values.push(opts.artifactType);
+    conditions.push(`artifact_type = ANY($${values.length}::text[])`);
+  }
+  if (opts.status && opts.status.length > 0) {
+    values.push(opts.status);
+    conditions.push(`status = ANY($${values.length}::text[])`);
+  }
+  if (opts.mimeClass && opts.mimeClass.length > 0) {
+    const clauses: string[] = [];
+    for (const cls of opts.mimeClass) {
+      clauses.push(...mimeClassSqlClauses(cls, values));
+    }
+    if (clauses.length > 0) {
+      conditions.push(`(${clauses.join(" OR ")})`);
+    }
+  }
+
+  const order = ARTIFACT_SORT_ORDER[sort];
+  if (cursor) {
+    // Keyset predicate: (sortCol, id) <comparator> (cursorKey, cursorId).
+    // The row tuple comparison gives a clean, index-friendly seek.
+    values.push(cursor.k, cursor.id);
+    const keyParam = `$${values.length - 1}`;
+    const idParam = `$${values.length}`;
+    conditions.push(
+      `(${order.column}, id) ${order.comparator} (${order.castKey(keyParam)}, ${idParam}::bigint)`
+    );
+  }
+
+  return {
+    text: `
+          SELECT ${scope.columns}, created_at::text AS cursor_created_at
+          FROM artifacts
+          WHERE ${conditions.join(" AND ")}
+          ORDER BY ${order.orderBy}
+          LIMIT $${values.length + 1}
+        `,
+    values: [...values, limit + 1],
+    /** The rows of the page (the extra row removed), mapped, and the cursor of the next page. */
+    page(rows: Record<string, unknown>[]) {
+      const hasMore = rows.length > limit;
+      const pageRows = hasMore ? rows.slice(0, limit) : rows;
+      const items = pageRows.map(mapArtifact);
+      const last = items[items.length - 1];
+      const nextCursor =
+        hasMore && last
+          ? encodeArtifactCursor({
+              k: cursorKeyForRow(sort, last, pageRows[pageRows.length - 1]!.cursor_created_at),
+              id: last.id,
+              sort,
+              fv: filterFingerprint
+            })
+          : null;
+      return { rows: pageRows, items, nextCursor };
+    }
+  };
 }
 
 export class ArtifactStore {
@@ -607,102 +723,72 @@ export class ArtifactStore {
   }
 
   // Cross-session, single-user artifact listing for the artifact browser.
-  // Keyset-paginated (NOT offset) so deep pages stay cheap. User isolation is
-  // by the explicit `user_id = $2` predicate — RLS here is tenant-only.
-  // The library shows derived records through Related files.
+  // User isolation is by the explicit `user_id = $2` predicate — RLS here is
+  // tenant-only.
   async listForUser(
     tenantId: string,
     userId: string,
     opts: ArtifactListOptions
   ): Promise<{ items: ArtifactRecord[]; nextCursor: string | null }> {
-    const limit = Math.min(100, Math.max(1, opts.limit ?? 50));
-    const sort: ArtifactSortKey = opts.sort ?? "created_desc";
-    const filterFingerprint = computeFilterFingerprint(opts);
-
-    const cursor = opts.cursor ? decodeArtifactCursor(opts.cursor) : null;
-    if (opts.cursor && !cursor) {
-      throw new ArtifactCursorError("malformed_cursor");
-    }
-    if (cursor && (cursor.sort !== sort || cursor.fv !== filterFingerprint)) {
-      // A cursor minted under a different sort/filter set must not silently
-      // page a mismatched query — the keyset predicate would be meaningless.
-      throw new ArtifactCursorError("cursor_sort_filter_mismatch");
-    }
-
-    const values: unknown[] = [tenantId, userId];
-    const conditions: string[] = [
-      "tenant_id = $1",
-      "user_id = $2",
-      artifactReadAccessSql("artifacts", "$2"),
-      "status <> 'deleted'",
-      "artifact_type <> 'derived'"
-    ];
-
-    if (opts.q) {
-      values.push(`%${escapeLikePattern(opts.q)}%`);
-      conditions.push(`(artifact_name ILIKE $${values.length} OR description ILIKE $${values.length})`);
-    }
-    if (opts.tag) {
-      values.push(opts.tag);
-      conditions.push(`$${values.length} = ANY(tags)`);
-    }
-    if (opts.artifactType && opts.artifactType.length > 0) {
-      values.push(opts.artifactType);
-      conditions.push(`artifact_type = ANY($${values.length}::text[])`);
-    }
-    if (opts.status && opts.status.length > 0) {
-      values.push(opts.status);
-      conditions.push(`status = ANY($${values.length}::text[])`);
-    }
-    if (opts.mimeClass && opts.mimeClass.length > 0) {
-      const clauses: string[] = [];
-      for (const cls of opts.mimeClass) {
-        clauses.push(...mimeClassSqlClauses(cls, values));
-      }
-      if (clauses.length > 0) {
-        conditions.push(`(${clauses.join(" OR ")})`);
-      }
-    }
-
-    const order = ARTIFACT_SORT_ORDER[sort];
-    if (cursor) {
-      // Keyset predicate: (sortCol, id) <comparator> (cursorKey, cursorId).
-      // The row tuple comparison gives a clean, index-friendly seek.
-      values.push(cursor.k, cursor.id);
-      const keyParam = `$${values.length - 1}`;
-      const idParam = `$${values.length}`;
-      conditions.push(
-        `(${order.column}, id) ${order.comparator} (${order.castKey(keyParam)}, ${idParam}::bigint)`
-      );
-    }
+    const query = artifactPageQuery(opts, {
+      columns: readerArtifactColumns("artifacts", "$2"),
+      values: [tenantId, userId],
+      conditions: ["tenant_id = $1", "user_id = $2", artifactReadAccessSql("artifacts", "$2")],
+      filterFingerprint: computeFilterFingerprint(opts)
+    });
 
     return withTenantScope(this.db, tenantId, async (client) => {
-      const rows = await client.query(
-        `
-          SELECT ${readerArtifactColumns("artifacts", "$2")}, created_at::text AS cursor_created_at
-          FROM artifacts
-          WHERE ${conditions.join(" AND ")}
-          ORDER BY ${order.orderBy}
-          LIMIT $${values.length + 1}
-        `,
-        [...values, limit + 1]
-      );
-
-      const mapped = rows.rows.map(mapArtifact);
-      const hasMore = mapped.length > limit;
-      const items = hasMore ? mapped.slice(0, limit) : mapped;
-      const last = items[items.length - 1];
-      const nextCursor =
-        hasMore && last
-          ? encodeArtifactCursor({
-              k: cursorKeyForRow(sort, last, rows.rows[items.length - 1]!.cursor_created_at),
-              id: last.id,
-              sort,
-              fv: filterFingerprint
-            })
-          : null;
-
+      const rows = await client.query(query.text, query.values);
+      const { items, nextCursor } = query.page(rows.rows);
       return { items, nextCursor };
+    });
+  }
+
+  /**
+   * Tenant-wide listing for the admin index: the files of every member's
+   * personal sessions, with the filters and keyset pages of `listForUser`.
+   * The caller must be an owner or admin (`withAdmin`); this method checks no
+   * role. The tenant is the caller's own: a cursor holds a position only,
+   * never a tenant or a member, and the tenant predicate and RLS apply to
+   * every page.
+   *
+   * Project files are not in the index (`personalSessionArtifactSql`).
+   * Deleted files and derived records are not listed. Files that cannot be
+   * downloaded (pending, processing, failed, held by a PII verdict) are
+   * listed with their state.
+   */
+  async listForAdmin(
+    tenantId: string,
+    opts: AdminArtifactListOptions
+  ): Promise<{ items: AdminArtifactIndexRecord[]; nextCursor: string | null }> {
+    const values: unknown[] = [tenantId];
+    const conditions = ["tenant_id = $1", personalSessionArtifactSql("artifacts")];
+    if (opts.userId) {
+      values.push(opts.userId);
+      conditions.push(`user_id = $${values.length}`);
+    }
+    const query = artifactPageQuery(opts, {
+      columns: `${ARTIFACT_COLUMNS},
+            (SELECT owner.email FROM users owner WHERE owner.user_id = artifacts.user_id) AS user_email,
+            (SELECT named_session.session_name FROM sessions named_session
+              WHERE named_session.tenant_id = artifacts.tenant_id
+                AND named_session.session_id = artifacts.session_id) AS session_name`,
+      values,
+      conditions,
+      filterFingerprint: computeFilterFingerprint(opts, { list: "admin", userId: opts.userId ?? null })
+    });
+
+    return withAdminAggregateScope(this.db, tenantId, async (client) => {
+      const result = await client.query(query.text, query.values);
+      const { rows, items, nextCursor } = query.page(result.rows);
+      return {
+        items: items.map((artifact, index) => ({
+          artifact,
+          userEmail: rows[index]!.user_email == null ? null : String(rows[index]!.user_email),
+          sessionName: String(rows[index]!.session_name ?? "")
+        })),
+        nextCursor
+      };
     });
   }
 

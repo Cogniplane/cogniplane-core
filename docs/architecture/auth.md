@@ -157,9 +157,11 @@ Sign-in types:
   (`/messages`, `/tool-results`, `/tool-events`) return message text,
   reasoning, plan and tool payloads (`routes/admin/admin-session-detail.ts`,
   `routes/admin/admin-session-timeline.ts`;
-  [limits](data.md#admin-session-queries)), and `POST
-  /admin/artifacts/:artifactId/download-token` downloads a member's file (with
-  an audit event). The session list shows alert badges
+  [limits](data.md#admin-session-queries)). `GET /admin/artifacts` lists the
+  files of members' personal chats, and `POST
+  /admin/artifacts/:artifactId/download-token` downloads one (with an audit
+  event); project files are in neither ([admin file
+  index](projects-and-files.md#admin-file-index)). The session list shows alert badges
   (`services/admin-session-alerts.ts`: PII blocks and findings, rejected or
   pending approvals, errors). `GET /admin/users/:userId/skills-connections`
   shows a member's skills and connections.

@@ -4,7 +4,11 @@ import type { AppDependencies } from "../app-dependencies.js";
 import type { AppConfig } from "../config.js";
 import type { DataRouteControl } from "../services/data-route-control.js";
 import { PersonAccessService } from "../services/person-access-service.js";
-import { registerAdminArtifactRoutes } from "./admin/admin-artifact-routes.js";
+import {
+  buildAdminArtifactRouteStores,
+  registerAdminArtifactRoutes,
+  type AdminArtifactRouteStores
+} from "./admin/admin-artifact-routes.js";
 import { registerAdminHistoryRoutes } from "./admin/admin-history-routes.js";
 import {
   buildAdminIntegrationsRouteStores,
@@ -71,6 +75,7 @@ import {
  */
 export type AdminRouteFeatures = {
   history: Pick<AppDependencies["adminHistory"], "list" | "detail">;
+  artifacts: AdminArtifactRouteStores;
   skills: AdminSkillRouteStores;
   users: AdminUserRouteStores;
   /** Absent in a test: the route is not registered. */
@@ -101,6 +106,7 @@ export function buildAdminRouteFeatures(
 ): AdminRouteFeatures {
   return {
     history: deps.adminHistory,
+    artifacts: buildAdminArtifactRouteStores(deps),
     skills: buildAdminSkillRouteStores(deps, extras),
     users: buildAdminUserRouteStores(deps),
     personAccess: new PersonAccessService(deps),
@@ -128,7 +134,7 @@ export async function registerAdminRoutes(
   await registerAdminSessionRoutes(app);
   await registerAdminSessionDetailRoute(app);
   await registerAdminSessionTimelineRoutes(app);
-  await registerAdminArtifactRoutes(app);
+  await registerAdminArtifactRoutes(app, features.artifacts);
   await registerAdminRuntimeRoutes(app, features.runtime);
   if (features.pii) await registerAdminPiiRoutes(app, features.pii);
   await registerAdminTenantSettingsRoutes(app, features.tenantSettings);

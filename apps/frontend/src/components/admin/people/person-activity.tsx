@@ -106,6 +106,10 @@ export function allSessionsHref(userId: string): string {
   return `/admin/sessions?${new URLSearchParams({ userId }).toString()}`;
 }
 
+export function allFilesHref(userId: string): string {
+  return `/admin/artifacts?${new URLSearchParams({ userId }).toString()}`;
+}
+
 function SessionRow({ row, userId }: { row: AdminSessionRow; userId: string }) {
   return (
     <li>
@@ -160,12 +164,20 @@ function RecentSessions({ query, userId, firstName }: {
           {rows.map((row) => <SessionRow key={row.sessionId} row={row} userId={userId} />)}
         </ul>
       )}
-      <Link
-        href={allSessionsHref(userId)}
-        className="mt-3 inline-block rounded-sm text-sm font-medium text-info underline-offset-4 outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50"
-      >
-        All sessions by {firstName}
-      </Link>
+      <div className="mt-3 flex flex-wrap gap-x-4 gap-y-2">
+        <Link
+          href={allSessionsHref(userId)}
+          className="inline-block rounded-sm text-sm font-medium text-info underline-offset-4 outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        >
+          All sessions by {firstName}
+        </Link>
+        <Link
+          href={allFilesHref(userId)}
+          className="inline-block rounded-sm text-sm font-medium text-info underline-offset-4 outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        >
+          Files by {firstName}
+        </Link>
+      </div>
     </div>
   );
 }

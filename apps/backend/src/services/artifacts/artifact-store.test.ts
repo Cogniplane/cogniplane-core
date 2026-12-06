@@ -499,3 +499,76 @@ test.each([
   // The cursor names the last item on this page (a5), not the extra row fetched to detect more.
   expect(cursor).toMatchObject({ k: expectedKey, id: 5, sort });
 });
+
+test("ArtifactStore.listForAdmin scopes to the tenant and to personal sessions, with no member predicate", async () => {
+  const db = new CaptureDatabase();
+
+  await new ArtifactStore(db as unknown as Pool).listForAdmin("tenant-A", {});
+
+  const { text, values } = db.requiredLastQuery;
+  expect(values).toEqual(["tenant-A", 51]);
+  expect(text).toContain("tenant_id = $1");
+  expect(text).toContain("personal_session.project_id IS NULL");
+  expect(text).toContain("status <> 'deleted'");
+  expect(text).toContain("artifact_type <> 'derived'");
+  expect(text).not.toMatch(/AND user_id = \$/);
+});
+
+test("ArtifactStore.listForAdmin binds the member filter and the shared filters", async () => {
+  const db = new CaptureDatabase();
+
+  await new ArtifactStore(db as unknown as Pool).listForAdmin("tenant-A", {
+    userId: "member-1", q: "50%_off", tag: "finance", status: ["ready"], sort: "name_asc", limit: 10
+  });
+
+  const { text, values } = db.requiredLastQuery;
+  expect(values).toEqual(["tenant-A", "member-1", "%50\\%\\_off%", "finance", ["ready"], 11]);
+  expect(text).toContain("user_id = $2");
+  expect(text).toContain("artifact_name ILIKE $3");
+  expect(text).toContain("$4 = ANY(tags)");
+  expect(text).toContain("status = ANY($5::text[])");
+  expect(text).toContain("ORDER BY artifact_name ASC, id ASC");
+});
+
+test("ArtifactStore.listForAdmin returns each file with its owner's email and its session name", async () => {
+  const db = new CaptureDatabase();
+  db.nextRows = [
+    artifactRow({ id: 3, artifact_id: "a3", user_id: "member-2", user_email: "two@example.test", session_name: "Chat 2" }),
+    artifactRow({ id: 2, artifact_id: "a2", user_id: "member-1", user_email: null, session_name: null }),
+    artifactRow({ id: 1, artifact_id: "a1" })
+  ];
+
+  const page = await new ArtifactStore(db as unknown as Pool).listForAdmin("tenant-A", { limit: 2 });
+
+  expect(page.items.map((item) => [item.artifact.artifactId, item.artifact.userId, item.userEmail, item.sessionName])).toEqual([
+    ["a3", "member-2", "two@example.test", "Chat 2"],
+    ["a2", "member-1", null, ""]
+  ]);
+  expect(page.nextCursor).toBeTruthy();
+});
+
+test("ArtifactStore.listForAdmin pages with its own cursor and refuses a cursor of another list or member", async () => {
+  const rows = [artifactRow({ id: 2 }), artifactRow({ id: 1 })];
+  const mint = async (run: (store: ArtifactStore) => Promise<{ nextCursor: string | null }>) => {
+    const db = new CaptureDatabase();
+    db.nextRows = rows;
+    return (await run(new ArtifactStore(db as unknown as Pool))).nextCursor!;
+  };
+  const adminCursor = await mint((store) => store.listForAdmin("tenant-A", { limit: 1 }));
+  const memberFilterCursor = await mint((store) => store.listForAdmin("tenant-A", { limit: 1, userId: "member-1" }));
+  const browserCursor = await mint((store) => store.listForUser("tenant-A", "member-1", { limit: 1 }));
+
+  const db = new CaptureDatabase();
+  const store = new ArtifactStore(db as unknown as Pool);
+  await store.listForAdmin("tenant-A", { limit: 1, cursor: adminCursor });
+  expect(db.requiredLastQuery.text).toContain("(created_at, id) < ($2::timestamptz, $3::bigint)");
+
+  for (const cursor of [memberFilterCursor, browserCursor]) {
+    await expect(store.listForAdmin("tenant-A", { limit: 1, cursor }))
+      .rejects.toMatchObject({ reason: "cursor_sort_filter_mismatch" });
+  }
+  await expect(store.listForUser("tenant-A", "member-1", { limit: 1, cursor: adminCursor }))
+    .rejects.toMatchObject({ reason: "cursor_sort_filter_mismatch" });
+  await expect(store.listForAdmin("tenant-A", { cursor: "not-base64-json" }))
+    .rejects.toMatchObject({ reason: "malformed_cursor" });
+});

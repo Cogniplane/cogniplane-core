@@ -33,6 +33,7 @@ import {
 import { ArtifactBatchActions, useArtifactBatch } from "./artifact-batch-actions";
 import { MAX_BATCH_FILES } from "../lib/artifact-batch";
 import { PiiChip } from "./artifact-pii-chip";
+import { ArtifactTextMetadata } from "./artifact-text-metadata";
 import { ArtifactRelationshipsDialog } from "./artifact-relationships-dialog";
 import { ArtifactPreviewModal } from "./artifact-preview-modal";
 import { canPreviewArtifact, exceedsTextPreviewLimit } from "../lib/artifact-preview";
@@ -40,12 +41,7 @@ import { useArtifactActions } from "../hooks/use-artifact-actions";
 import { useArtifactBrowserData } from "../hooks/use-artifact-browser-data";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import {
-  DropdownMenu,
-  DropdownMenuCheckboxItem,
-  DropdownMenuContent,
-  DropdownMenuTrigger
-} from "@/components/ui/dropdown-menu";
+import { MultiSelectFilter } from "./multi-select-filter";
 import {
   Select,
   SelectContent,
@@ -54,38 +50,6 @@ import {
   SelectValue
 } from "@/components/ui/select";
 import { PILL_GRAY } from "../lib/ui-tokens";
-
-function MultiSelectFilter(props: {
-  label: string;
-  options: readonly string[];
-  selected: string[];
-  optionLabel?: (value: string) => string;
-  onToggle: (value: string) => void;
-}) {
-  const count = props.selected.length;
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button type="button" variant="outline" size="sm" className="h-10 sm:h-8">
-          {props.label}
-          {count > 0 ? ` (${count})` : ""}
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="w-48">
-        {props.options.map((option) => (
-          <DropdownMenuCheckboxItem
-            key={option}
-            checked={props.selected.includes(option)}
-            onCheckedChange={() => props.onToggle(option)}
-            onSelect={(event) => event.preventDefault()}
-          >
-            {props.optionLabel ? props.optionLabel(option) : option}
-          </DropdownMenuCheckboxItem>
-        ))}
-      </DropdownMenuContent>
-    </DropdownMenu>
-  );
-}
 
 function ArtifactBrowserRow(props: {
   artifact: Artifact;
@@ -100,9 +64,6 @@ function ArtifactBrowserRow(props: {
   const { artifact } = props;
   const pii = artifact.detail?.pii;
   const availabilityId = useId();
-  const descriptionId = useId();
-  const [descriptionExpanded, setDescriptionExpanded] = useState(false);
-  const longDescription = artifact.description && (artifact.description.length > 160 || artifact.description.includes("\n"));
   const availability = artifact.status !== "ready"
     ? artifact.status === "pending" || artifact.status === "processing"
       ? "Preview and download will be available when the file is ready."
@@ -125,24 +86,7 @@ function ArtifactBrowserRow(props: {
         <p className="font-medium leading-6 text-on-surface [overflow-wrap:anywhere]" title={artifact.artifactName}>
           {artifact.artifactName}
         </p>
-        {artifact.description && (
-          <div className="mt-1 text-on-surface-variant">
-            <p id={descriptionId} className={`whitespace-pre-line [overflow-wrap:anywhere] ${longDescription && !descriptionExpanded ? "line-clamp-2" : ""}`}>
-              {artifact.description}
-            </p>
-            {longDescription && (
-              <button type="button" className="text-xs underline" aria-expanded={descriptionExpanded} aria-controls={descriptionId}
-                onClick={() => setDescriptionExpanded(expanded => !expanded)}>
-                {descriptionExpanded ? "Show less" : "Show full description"}
-              </button>
-            )}
-          </div>
-        )}
-        {artifact.tags && artifact.tags.length > 0 && (
-          <ul aria-label="Tags" className="mt-1 flex flex-wrap gap-1">
-            {artifact.tags.map(tag => <li key={tag} className={`${PILL_GRAY} max-w-full [overflow-wrap:anywhere]`}>{tag}</li>)}
-          </ul>
-        )}
+        <ArtifactTextMetadata description={artifact.description} tags={artifact.tags} />
         <div className="mt-1 flex flex-wrap items-center gap-1.5">
           <span className={PILL_GRAY}>{getArtifactOrigin(artifact).label}</span>
           <span className="text-xs text-on-surface-faint">{ARTIFACT_MIME_CLASS_LABELS[classifyMimeClass(artifact.mimeType)]}</span>

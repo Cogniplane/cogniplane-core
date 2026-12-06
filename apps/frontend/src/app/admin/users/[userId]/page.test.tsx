@@ -117,6 +117,7 @@ describe("person page", () => {
     // A row for another user is never shown, even if the API returned one.
     expect(screen.queryByText("sess-other")).toBeNull();
     expect(screen.getByRole("link", { name: "All sessions by Dana" }).getAttribute("href")).toBe("/admin/sessions?userId=dana");
+    expect(screen.getByRole("link", { name: "Files by Dana" }).getAttribute("href")).toBe("/admin/artifacts?userId=dana");
   });
 
   it("shows one Errored badge and names connections in session rows", async () => {
