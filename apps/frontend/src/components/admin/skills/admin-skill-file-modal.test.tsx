@@ -76,21 +76,23 @@ it("renders markdown", async () => {
   expect((await screen.findByText("Read me", {}, { timeout: 3_000 })).tagName).toBe("STRONG");
 });
 
-it("shows a CSV as a table, pads short headers, and switches to the raw text", async () => {
+it("shows a CSV in the shared table preview and changes to its text", async () => {
   const csv = "name,score\nana,3,extra\nbo,5";
   renderModal(file({ path: "data.csv", contentType: "text/csv", content: csv }));
 
-  await screen.findByRole("table");
-  expect(screen.getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(["name", "score", "col3"]);
+  await screen.findByRole("table", { name: "data.csv" });
+  expect(screen.getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(["name", "score", "Column 3"]);
   expect(screen.getAllByRole("row").slice(1).map((row) => row.textContent)).toEqual(["ana3extra", "bo5"]);
   expect(screen.getByText("2 rows")).toBeTruthy();
   expect(screen.getByText("3 columns")).toBeTruthy();
+  // This modal has no download action.
+  expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
 
-  fireEvent.click(screen.getByRole("button", { name: "Show raw" }));
+  fireEvent.click(screen.getByRole("button", { name: "Text" }));
   expect(screen.queryByRole("table")).toBeNull();
   expect(document.querySelector("pre")!.textContent).toBe(csv);
 
-  fireEvent.click(screen.getByRole("button", { name: "Show table" }));
+  fireEvent.click(screen.getByRole("button", { name: "Table" }));
   expect(screen.getByRole("table")).toBeTruthy();
 });
 
@@ -98,14 +100,16 @@ it("says when a CSV is cut to its first 100 rows", async () => {
   const rows = Array.from({ length: 150 }, (_, i) => `row${i},${i}`);
   renderModal(file({ path: "big.csv", contentType: "text/csv", content: ["name,value", ...rows].join("\n") }));
 
-  expect(await screen.findByText("Showing first 100 of 150 rows")).toBeTruthy();
+  expect((await screen.findByRole("status")).textContent).toBe(
+    "This preview shows only a part of the table: the first 100 of 150 rows."
+  );
 });
 
-it("offers no CSV toggle for other files", async () => {
+it("offers no CSV view control for other files", async () => {
   renderModal(file({}));
 
   await screen.findByText("print('hi')");
-  expect(screen.queryByRole("button", { name: "Show raw" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Text" })).toBeNull();
 });
 
 it("ignores a late response for a file it no longer shows", async () => {

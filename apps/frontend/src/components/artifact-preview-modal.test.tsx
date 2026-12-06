@@ -20,6 +20,8 @@ vi.mock("./safe-markdown", async (importOriginal) => {
 });
 
 import { ArtifactPreviewModal } from "./artifact-preview-modal";
+import { TEXT_PREVIEW_TOO_LARGE_MESSAGE } from "../lib/artifact-preview";
+import { CSV_PREVIEW_MAX_ROWS } from "../lib/csv-preview";
 import { SHORTCUTS, useShortcut } from "../lib/keyboard-shortcuts";
 
 afterEach(() => {
@@ -98,4 +100,77 @@ it("keeps the title and Close usable when the preview content fails to render", 
     content="Plan text" imageUrl={null} error={null} pdf={null} onClose={onClose} />);
   expect(await screen.findByText("Plan text")).toBeTruthy();
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("shows a CSV file as a table and offers the download beside it", () => {
+  const onDownload = vi.fn();
+  render(<ArtifactPreviewModal artifactName="people.csv" mimeType="text/csv"
+    content={'name,note\n"Smith, John","two\nlines"\n'} imageUrl={null} error={null} pdf={null}
+    onDownload={onDownload} onClose={vi.fn()} />);
+
+  const dialog = screen.getByRole("dialog", { name: "people.csv" });
+  const table = within(dialog).getByRole("table", { name: "people.csv" });
+  expect(within(table).getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(["name", "note"]);
+  expect(within(table).getAllByRole("cell").map((cell) => cell.textContent)).toEqual(["Smith, John", "two\nlines"]);
+  expect(within(dialog).getByRole("region", { name: "Table of people.csv" }).tabIndex).toBe(0);
+
+  fireEvent.click(within(dialog).getByRole("button", { name: "Download" }));
+  expect(onDownload).toHaveBeenCalledTimes(1);
+});
+
+it("tells the user when the table of an admitted CSV file is cut at the row limit", () => {
+  const lines = ["id,value", ...Array.from({ length: CSV_PREVIEW_MAX_ROWS + 1 }, (_, i) => `${i},x`)];
+  render(<ArtifactPreviewModal artifactName="big.csv" mimeType="text/csv" content={lines.join("\n")}
+    imageUrl={null} error={null} pdf={null} onDownload={vi.fn()} onClose={vi.fn()} />);
+
+  expect(screen.getByRole("status").textContent).toBe(
+    `This preview shows only a part of the table: the first ${CSV_PREVIEW_MAX_ROWS} of ${CSV_PREVIEW_MAX_ROWS + 1} rows. Download the file to see all of it.`
+  );
+  expect(screen.getAllByRole("row").length).toBe(CSV_PREVIEW_MAX_ROWS + 1);
+});
+
+it("shows the loading state, not an empty table, while a CSV file loads", () => {
+  render(<ArtifactPreviewModal artifactName="people.csv" mimeType="text/csv" content={null}
+    imageUrl={null} error={null} pdf={null} onClose={vi.fn()} />);
+
+  expect(screen.getByRole("status").textContent).toBe("Loading preview…");
+  expect(screen.queryByRole("table")).toBeNull();
+});
+
+it("explains the limit of a file that is too large and offers the download", () => {
+  const onDownload = vi.fn();
+  render(<ArtifactPreviewModal artifactName="huge.csv" mimeType="text/csv" content={null} imageUrl={null} pdf={null}
+    error={TEXT_PREVIEW_TOO_LARGE_MESSAGE} onDownload={onDownload} onClose={vi.fn()} />);
+
+  expect(screen.getByRole("alert").textContent).toBe(
+    "This file is too large to preview. The preview limit is 1 MB. Download the file to see all of it."
+  );
+  expect(screen.queryByRole("table")).toBeNull();
+  // The size does not change, so there is no retry.
+  expect(screen.queryByRole("button", { name: "Retry preview" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Download file" }));
+  expect(onDownload).toHaveBeenCalledTimes(1);
+});
+
+it("shows a download failure in the dialog, with the preview still in place", () => {
+  const props = { artifactName: "people.csv", mimeType: "text/csv", content: "name\nana\n", imageUrl: null,
+    error: null, pdf: null, onDownload: vi.fn(), onClose: vi.fn() };
+  const view = render(<ArtifactPreviewModal {...props} />);
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  view.rerender(<ArtifactPreviewModal {...props} downloadError="Failed to download artifact." />);
+  const dialog = screen.getByRole("dialog", { name: "people.csv" });
+  expect(within(dialog).getByRole("alert").textContent).toBe("Failed to download artifact.");
+  expect(within(dialog).getByRole("table")).toBeTruthy();
+});
+
+it("shows a download failure beside the error of a file that it does not preview", () => {
+  render(<ArtifactPreviewModal artifactName="huge.csv" mimeType="text/csv" content={null} imageUrl={null} pdf={null}
+    error={TEXT_PREVIEW_TOO_LARGE_MESSAGE} onDownload={vi.fn()} downloadError="The file is not available."
+    onClose={vi.fn()} />);
+
+  expect(screen.getAllByRole("alert").map((alert) => alert.textContent)).toEqual([
+    "The file is not available.",
+    TEXT_PREVIEW_TOO_LARGE_MESSAGE
+  ]);
 });

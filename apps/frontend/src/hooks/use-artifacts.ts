@@ -111,6 +111,7 @@ export function useArtifacts(input: {
     // Preview + download (shared via useArtifactActions) — re-exported so the
     // chat panel's consumption of useArtifacts is unchanged.
     downloadArtifactId: actions.downloadArtifactId,
+    downloadError: actions.downloadError,
     previewArtifactId: actions.previewArtifactId,
     previewContent: actions.previewContent,
     previewImageUrl: actions.previewImageUrl,

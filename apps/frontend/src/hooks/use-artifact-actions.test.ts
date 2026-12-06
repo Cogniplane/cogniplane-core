@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { act, cleanup, renderHook } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import type { Artifact } from "@cogniplane/shared-types";
 
+import { createArtifactDownload } from "../lib/artifact-api";
 import { ArtifactPreviewTooLargeError, TEXT_PREVIEW_TOO_LARGE_MESSAGE } from "../lib/artifact-preview";
 import { useArtifactActions } from "./use-artifact-actions";
 
@@ -122,5 +123,58 @@ describe("useArtifactActions preview errors", () => {
     expect(result.current.previewError).toBe(
       "Failed to load preview. Try downloading the file instead."
     );
+  });
+});
+
+describe("useArtifactActions download errors", () => {
+  beforeEach(() => {
+    loaderState.pending.length = 0;
+  });
+
+  it("keeps the failure of a download for the preview, and clears it when a different preview opens", async () => {
+    vi.mocked(createArtifactDownload).mockRejectedValueOnce(new Error("refused"));
+    const onError = vi.fn();
+    const { result } = renderHook(() => useArtifactActions({ onError }));
+    expect(result.current.downloadError).toBeNull();
+
+    await act(async () => {
+      await result.current.handleDownloadArtifact("a-1");
+    });
+    expect(result.current.downloadError).toBe("Failed to download artifact.");
+    expect(onError).toHaveBeenCalledExactlyOnceWith("Failed to download artifact.");
+    expect(result.current.downloadArtifactId).toBeNull();
+
+    await act(async () => {
+      void result.current.openPreview(makeArtifact("a-2"));
+    });
+    expect(result.current.downloadError).toBeNull();
+  });
+
+  it("clears the failure when the next download starts and when the preview closes", async () => {
+    const assign = vi.fn();
+    vi.stubGlobal("location", { ...window.location, assign });
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    vi.mocked(createArtifactDownload).mockRejectedValueOnce(new Error("refused"));
+    const { result } = renderHook(() => useArtifactActions({ onError: vi.fn() }));
+
+    await act(async () => {
+      await result.current.handleDownloadArtifact("a-1");
+    });
+    expect(result.current.downloadError).not.toBeNull();
+    await act(async () => {
+      await result.current.handleDownloadArtifact("a-1");
+    });
+    expect(result.current.downloadError).toBeNull();
+    expect(assign).toHaveBeenCalledExactlyOnceWith("http://test/dl");
+
+    vi.mocked(createArtifactDownload).mockRejectedValueOnce(new Error("refused"));
+    await act(async () => {
+      await result.current.handleDownloadArtifact("a-1");
+    });
+    expect(result.current.downloadError).not.toBeNull();
+    act(() => result.current.closePreview());
+    expect(result.current.downloadError).toBeNull();
   });
 });

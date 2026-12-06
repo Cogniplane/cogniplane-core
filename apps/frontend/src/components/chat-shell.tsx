@@ -959,6 +959,7 @@ export function ChatShell() {
             const artifactId = chatWorkspace.artifactState.previewArtifactId;
             if (artifactId) void chatWorkspace.artifactState.handleDownloadArtifact(artifactId);
           }}
+          downloadError={chatWorkspace.artifactState.downloadError}
           onClose={chatWorkspace.artifactState.closePreview}
         />
       )}

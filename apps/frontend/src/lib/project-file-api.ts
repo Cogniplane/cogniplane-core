@@ -11,6 +11,7 @@ import {
   type ProjectFileCreate,
 } from "@cogniplane/shared-types";
 import { fetchWithAuthRetry, buildErrorMessage, requestBlob, requestJson, requestEmpty } from "./api-client";
+import { readTextWithinLimit } from "./artifact-preview";
 import type { PdfPageSource } from "./pdf-page-preview";
 const path = (projectId: string) =>
   `/projects/${encodeURIComponent(projectId)}/library`;
@@ -169,6 +170,26 @@ export async function getProjectVersionBlob(
   );
   if (!response.ok) throw new Error(await buildErrorMessage(response));
   return response.blob();
+}
+/**
+ * The content of a version as text, for the preview. Reads at most `maxBytes`
+ * of the body. A larger body cancels the download and throws
+ * ArtifactPreviewTooLargeError, so the browser does not hold a file that the
+ * preview refuses.
+ */
+export async function getProjectVersionText(
+  projectId: string,
+  fileId: string,
+  versionId: string,
+  maxBytes: number,
+  signal?: AbortSignal,
+) {
+  const response = await fetchWithAuthRetry(
+    `${versionPath(projectId, fileId, versionId)}/content`,
+    { signal },
+  );
+  if (!response.ok) throw new Error(await buildErrorMessage(response));
+  return readTextWithinLimit(response, maxBytes);
 }
 export async function getProjectVersionPdfText(
   projectId: string,

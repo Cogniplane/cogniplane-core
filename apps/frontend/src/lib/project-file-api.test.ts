@@ -1,9 +1,13 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { wireRequest as request } from "../test-helpers/api-client-mock";
+import { fetchWithAuthRetry, buildErrorMessage } from "./api-client";
+import { ArtifactPreviewTooLargeError, TEXT_PREVIEW_MAX_BYTES } from "./artifact-preview";
+import { countedStream, csvOfBytes } from "../test-helpers/preview-streams";
 import {
   getProjectFileHistory,
   getProjectFilePickerSelection,
   getProjectFolder,
+  getProjectVersionText,
   listProjectFilePicker,
   listProjectFolders,
   listProjectLibraryFiles,
@@ -72,4 +76,37 @@ it("reads file history one page at a time", async () => {
 it("reads the array of a backend older than paging as one last page", async () => {
   vi.mocked(request).mockResolvedValue([version]);
   expect(await getProjectFileHistory("p", "f")).toEqual({ versions: [version], nextCursor: null });
+});
+
+it("reads the text of a version of exactly the byte limit", async () => {
+  const csv = csvOfBytes(TEXT_PREVIEW_MAX_BYTES);
+  const body = countedStream(csv, 64 * 1024);
+  vi.mocked(fetchWithAuthRetry).mockResolvedValue(new Response(body.stream));
+  const { signal } = new AbortController();
+
+  await expect(getProjectVersionText("p/1", "f/2", "v/3", TEXT_PREVIEW_MAX_BYTES, signal)).resolves.toBe(csv);
+  expect(fetchWithAuthRetry).toHaveBeenCalledExactlyOnceWith(
+    "/projects/p%2F1/library/files/f%2F2/versions/v%2F3/content",
+    { signal },
+  );
+  expect(body.cancelled()).toBe(false);
+});
+
+it("stops the download of a version that exceeds the byte limit", async () => {
+  // The content route sends no Content-Length, so only the count can stop it.
+  const body = countedStream(csvOfBytes(TEXT_PREVIEW_MAX_BYTES * 3), 64 * 1024);
+  vi.mocked(fetchWithAuthRetry).mockResolvedValue(new Response(body.stream));
+
+  await expect(getProjectVersionText("p", "f", "v", TEXT_PREVIEW_MAX_BYTES)).rejects.toBeInstanceOf(
+    ArtifactPreviewTooLargeError,
+  );
+  expect(body.cancelled()).toBe(true);
+  expect(body.bytesPulled()).toBeLessThan(TEXT_PREVIEW_MAX_BYTES * 2);
+});
+
+it("gives the server message when the version content is refused", async () => {
+  vi.mocked(fetchWithAuthRetry).mockResolvedValue(new Response("{}", { status: 404 }));
+  vi.mocked(buildErrorMessage).mockResolvedValue("File not found.");
+
+  await expect(getProjectVersionText("p", "f", "v", TEXT_PREVIEW_MAX_BYTES)).rejects.toThrow("File not found.");
 });

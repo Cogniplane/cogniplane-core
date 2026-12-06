@@ -25,6 +25,11 @@ import * as apiClient from "../lib/api-client";
 import { uploadArtifact } from "../lib/artifact-api";
 import { takeDraftResolution } from "../lib/project-draft-resolution";
 import { queryKeys } from "../lib/query-keys";
+import {
+  ArtifactPreviewTooLargeError,
+  TEXT_PREVIEW_MAX_BYTES,
+  TEXT_PREVIEW_TOO_LARGE_MESSAGE,
+} from "../lib/artifact-preview";
 const routerPush = vi.hoisted(() => vi.fn());
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: routerPush }) }));
 vi.mock("../lib/artifact-api", () => ({ uploadArtifact: vi.fn() }));
@@ -52,18 +57,25 @@ vi.mock("../lib/project-file-api", () => ({
   getProjectFileHistory: vi.fn(),
   restoreProjectFileVersion: vi.fn(),
   getProjectVersionBlob: vi.fn(),
+  getProjectVersionText: vi.fn(),
   getProjectVersionPdfText: vi.fn(),
 }));
 vi.mock("../lib/project-api", () => ({ createProjectSession: vi.fn(), listProjectArtifacts: vi.fn() }));
 vi.mock("./artifact-preview-modal", () => ({
   ArtifactPreviewModal: (props: {
     artifactName: string;
+    mimeType: string;
     content: string | null;
+    imageUrl: string | null;
     error: string | null;
+    onDownload?: () => void;
+    downloadError?: string | null;
     onClose: () => void;
   }) => (
-    <div role="dialog" aria-label={props.artifactName}>
-      {props.error ?? props.content ?? "Loading preview"}
+    <div role="dialog" aria-label={props.artifactName} data-mime-type={props.mimeType}>
+      {props.downloadError ? <p data-testid="preview-download-error">{props.downloadError}</p> : null}
+      {props.error ?? props.content ?? props.imageUrl ?? "Loading preview"}
+      <button onClick={props.onDownload}>Download from preview</button>
       <button onClick={props.onClose}>Close preview</button>
     </div>
   ),
@@ -260,13 +272,13 @@ afterEach(() => {
   cleanup();
   client.clear();
 });
-async function open(current = project, canEdit = true) {
+async function open(current = project, canEdit = true, fileName = "Brief.txt") {
   render(
     <QueryClientProvider client={client}>
       <ProjectFiles project={current} canEdit={canEdit} initialSources={[source]} sourcesUpdatedAt={Date.now()} />
     </QueryClientProvider>,
   );
-  await screen.findByText("Brief.txt");
+  await screen.findByText(fileName);
 }
 function secondaryAction(name: string, fileName = "Brief.txt") {
   const row = screen.getByText(fileName, { selector: "p" }).closest("li")!;
@@ -356,18 +368,135 @@ it("hides conflict resolution when either managed tool is disabled", async () =>
   expect(screen.queryByRole("button", { name: "Resolve with agent" })).toBeNull();
 });
 it("opens the existing preview with the selected immutable version", async () => {
-  vi.mocked(api.getProjectVersionBlob).mockResolvedValue({
-    text: async () => "Original content",
-  } as Blob);
+  vi.mocked(api.getProjectVersionText).mockResolvedValue("Original content");
   await open();
   fireEvent.click(screen.getByRole("button", { name: "Preview" }));
   const dialog = await screen.findByRole("dialog");
   await within(dialog).findByText("Original content");
-  expect(api.getProjectVersionBlob).toHaveBeenCalledWith("p", "f", "v1");
+  // Text loads through the limited read, not as a whole blob.
+  expect(api.getProjectVersionText).toHaveBeenCalledExactlyOnceWith(
+    "p", "f", "v1", TEXT_PREVIEW_MAX_BYTES, expect.any(AbortSignal),
+  );
+  expect(api.getProjectVersionBlob).not.toHaveBeenCalled();
   fireEvent.click(
     within(dialog).getByRole("button", { name: "Close preview" }),
   );
   expect(screen.queryByRole("dialog")).toBeNull();
+});
+const csvFile = (fileSizeBytes: number): ProjectFile => ({
+  ...published,
+  name: "Data.csv",
+  version: { ...published.version, mimeType: "text/csv", fileSizeBytes },
+});
+it("gives a CSV version at the byte limit to the shared preview", async () => {
+  setLibrary([csvFile(TEXT_PREVIEW_MAX_BYTES)]);
+  vi.mocked(api.getProjectVersionText).mockResolvedValue("name,score\nana,3\n");
+  await open(project, true, "Data.csv");
+  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  const dialog = await screen.findByRole("dialog", { name: "Data.csv · Version 1" });
+  await waitFor(() => expect(dialog.textContent).toContain("name,score\nana,3\n"));
+  expect(dialog.getAttribute("data-mime-type")).toBe("text/csv");
+  expect(api.getProjectVersionText).toHaveBeenCalledExactlyOnceWith(
+    "p", "f", "v1", TEXT_PREVIEW_MAX_BYTES, expect.any(AbortSignal),
+  );
+});
+it("refuses a CSV version over the byte limit before a request and offers the download", async () => {
+  setLibrary([csvFile(TEXT_PREVIEW_MAX_BYTES + 1)]);
+  const blob = new Blob(["name,score\n"]);
+  vi.mocked(api.getProjectVersionBlob).mockResolvedValue(blob);
+  const createObjectURL = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:download");
+  const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+  onTestFinished(() => {
+    createObjectURL.mockRestore();
+    click.mockRestore();
+  });
+  await open(project, true, "Data.csv");
+  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog.textContent).toContain(TEXT_PREVIEW_TOO_LARGE_MESSAGE);
+  // The recorded size refuses the file: no part of it is read for the preview.
+  expect(api.getProjectVersionText).not.toHaveBeenCalled();
+  expect(api.getProjectVersionBlob).not.toHaveBeenCalled();
+  // The download is the same authorized request as the Download action of the row.
+  fireEvent.click(within(dialog).getByRole("button", { name: "Download from preview" }));
+  await waitFor(() => expect(api.getProjectVersionBlob).toHaveBeenCalledExactlyOnceWith("p", "f", "v1"));
+  await waitFor(() => expect(createObjectURL).toHaveBeenCalledWith(blob));
+  expect(click).toHaveBeenCalledTimes(1);
+});
+it("shows a failed download in the preview, and not the failure of an earlier download", async () => {
+  vi.mocked(api.getProjectVersionText).mockResolvedValue("Original content");
+  vi.mocked(api.getProjectVersionBlob).mockRejectedValue(new Error("The file is not available."));
+  await open();
+  // A download from the row fails before the preview opens.
+  fireEvent.click(secondaryAction("Download"));
+  await screen.findByRole("alert");
+  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(within(dialog).queryByTestId("preview-download-error")).toBeNull();
+  // The download from the preview fails: the dialog shows why.
+  fireEvent.click(within(dialog).getByRole("button", { name: "Download from preview" }));
+  expect((await within(dialog).findByTestId("preview-download-error")).textContent).toBe("The file is not available.");
+  expect(api.getProjectVersionBlob).toHaveBeenCalledTimes(2);
+});
+it("starts one download when the preview asks two times before the first one completes", async () => {
+  vi.mocked(api.getProjectVersionText).mockResolvedValue("Original content");
+  vi.mocked(api.getProjectVersionBlob).mockReturnValue(new Promise(() => undefined));
+  await open();
+  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  const dialog = await screen.findByRole("dialog");
+  const button = within(dialog).getByRole("button", { name: "Download from preview" });
+  fireEvent.click(button);
+  await waitFor(() => expect(api.getProjectVersionBlob).toHaveBeenCalledTimes(1));
+  fireEvent.click(button);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(api.getProjectVersionBlob).toHaveBeenCalledTimes(1);
+});
+it("explains the limit when a CSV stream exceeds it although the recorded size is small", async () => {
+  setLibrary([csvFile(64)]);
+  vi.mocked(api.getProjectVersionText).mockRejectedValue(new ArtifactPreviewTooLargeError());
+  await open(project, true, "Data.csv");
+  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  const dialog = await screen.findByRole("dialog");
+  await within(dialog).findByText(TEXT_PREVIEW_TOO_LARGE_MESSAGE, { exact: false });
+  expect(api.getProjectVersionText).toHaveBeenCalledTimes(1);
+});
+it("shows the server message when the preview of a version fails", async () => {
+  vi.mocked(api.getProjectVersionText).mockRejectedValue(new Error("The file is not available."));
+  await open();
+  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  await within(await screen.findByRole("dialog")).findByText("The file is not available.", { exact: false });
+});
+it("stops the text download when the preview closes before it completes", async () => {
+  let signal: AbortSignal | undefined;
+  vi.mocked(api.getProjectVersionText).mockImplementation((_p, _f, _v, _max, given) => {
+    signal = given;
+    return new Promise(() => undefined);
+  });
+  await open();
+  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  const dialog = await screen.findByRole("dialog");
+  expect(signal?.aborted).toBe(false);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Close preview" }));
+  expect(signal?.aborted).toBe(true);
+});
+it("loads an image version as a whole, with no text limit", async () => {
+  setLibrary([{ ...published, name: "Chart.png",
+    version: { ...published.version, mimeType: "image/png", fileSizeBytes: TEXT_PREVIEW_MAX_BYTES * 4 } }]);
+  const blob = new Blob(["PNG"], { type: "image/png" });
+  vi.mocked(api.getProjectVersionBlob).mockResolvedValue(blob);
+  const createObjectURL = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:image");
+  const revokeObjectURL = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+  onTestFinished(() => {
+    createObjectURL.mockRestore();
+    revokeObjectURL.mockRestore();
+  });
+  await open(project, true, "Chart.png");
+  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  const dialog = await screen.findByRole("dialog");
+  await within(dialog).findByText("blob:image", { exact: false });
+  expect(api.getProjectVersionText).not.toHaveBeenCalled();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Close preview" }));
+  expect(revokeObjectURL).toHaveBeenCalledWith("blob:image");
 });
 it("leaves Office files download-only and surfaces preview failures", async () => {
   setLibrary([

@@ -19,9 +19,13 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ArtifactPreviewModal } from "./artifact-preview-modal";
 import { LoadMore } from "./load-more";
 import {
+  ArtifactPreviewTooLargeError,
   canPreviewArtifact,
+  exceedsTextPreviewLimit,
   isImageArtifact,
   isPdfArtifact,
+  TEXT_PREVIEW_MAX_BYTES,
+  TEXT_PREVIEW_TOO_LARGE_MESSAGE,
 } from "@/lib/artifact-preview";
 import { formatFileSize } from "./artifact-panel.logic";
 import { uploadArtifact } from "@/lib/artifact-api";
@@ -53,18 +57,21 @@ type FileTask =
   | { type: "edit"; edit: FileEdit }
   | { type: "remove" | "history"; file: ProjectFile };
 
-function VersionPreview({
+/** The preview of one version of a project file, in the shared preview modal. */
+export function VersionPreview({
   projectId,
   file,
   version,
   onClose,
   onDownload,
+  downloadError,
 }: {
   projectId: string;
   file: ProjectFile;
   version: ProjectFileVersion;
   onClose: () => void;
   onDownload: () => void;
+  downloadError?: string | null;
 }) {
   const [result, setResult] = useState<{
     content: string | null;
@@ -77,21 +84,28 @@ function VersionPreview({
     () => (isPdf ? api.projectVersionPdfPageSource(projectId, file.fileId, version.versionId) : null),
     [isPdf, projectId, file.fileId, version.versionId],
   );
+  // The recorded size refuses a large text file before a request. The read
+  // below counts the bytes too, because the recorded size can be wrong.
+  const tooLarge = exceedsTextPreviewLimit(version);
   useEffect(() => {
-    if (isPdf) return;
-    let active = true;
+    if (isPdf || tooLarge) return;
+    const controller = new AbortController();
     let objectUrl: string | null = null;
-    const load = async () => {
-      const blob = await api.getProjectVersionBlob(
-        projectId,
-        file.fileId,
-        version.versionId,
-      );
-      return isImageArtifact(version.mimeType) ? blob : blob.text();
-    };
+    // An image loads as a whole. Text stops at the preview limit, so the
+    // browser does not hold a file that the preview refuses.
+    const load = (): Promise<Blob | string> =>
+      isImageArtifact(version.mimeType)
+        ? api.getProjectVersionBlob(projectId, file.fileId, version.versionId)
+        : api.getProjectVersionText(
+            projectId,
+            file.fileId,
+            version.versionId,
+            TEXT_PREVIEW_MAX_BYTES,
+            controller.signal,
+          );
     void load()
       .then((content) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         if (typeof content === "string")
           setResult({ content, imageUrl: null, error: null });
         else {
@@ -100,25 +114,33 @@ function VersionPreview({
         }
       })
       .catch((error: unknown) => {
-        if (active)
-          setResult({
-            content: null,
-            imageUrl: null,
-            error: error instanceof Error ? error.message : "Preview failed.",
-          });
+        if (controller.signal.aborted) return;
+        setResult({
+          content: null,
+          imageUrl: null,
+          error:
+            error instanceof ArtifactPreviewTooLargeError
+              ? TEXT_PREVIEW_TOO_LARGE_MESSAGE
+              : error instanceof Error
+                ? error.message
+                : "Preview failed.",
+        });
       });
     return () => {
-      active = false;
+      // Stops a text download that is not complete.
+      controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [isPdf, projectId, file.fileId, version.versionId, version.mimeType]);
+  }, [isPdf, tooLarge, projectId, file.fileId, version.versionId, version.mimeType]);
   return (
     <ArtifactPreviewModal
       artifactName={`${file.name} · Version ${version.versionNumber}`}
       mimeType={version.mimeType}
       {...result}
+      error={tooLarge ? TEXT_PREVIEW_TOO_LARGE_MESSAGE : result.error}
       pdf={pdf}
       onDownload={onDownload}
+      downloadError={downloadError}
       onClose={onClose}
     />
   );
@@ -305,7 +327,11 @@ export function ProjectFiles({
         <Button
           size="sm"
           variant="outline"
-          onClick={() => setPreview({ file, version })}
+          onClick={() => {
+            // An earlier download failure is not about this preview.
+            download.reset();
+            setPreview({ file, version });
+          }}
         >
           Preview
         </Button>
@@ -1156,7 +1182,10 @@ export function ProjectFiles({
           projectId={project.projectId}
           {...preview}
           onClose={() => setPreview(null)}
-          onDownload={() => download.mutate(preview)}
+          onDownload={() => {
+            if (!download.isPending) download.mutate(preview);
+          }}
+          downloadError={download.isError ? download.error.message : null}
         />
       ) : null}
     </section>
