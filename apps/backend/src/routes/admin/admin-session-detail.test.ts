@@ -19,6 +19,8 @@ type DetailRows = {
   mcpServers?: FakeRow[];
   /** Lists whose page query reports rows after the returned page. */
   moreAfter?: { messages?: boolean; messageToolResults?: boolean; toolEvents?: boolean };
+  /** The write of the admin.session.viewed event throws. */
+  auditWriteFails?: boolean;
 };
 
 /**
@@ -53,6 +55,11 @@ function makeFakeDb(rows: DetailRows = {}): {
       // the exact bind-index phrasing of the WHERE clause.
       if (text.includes("FROM sessions s")) {
         return { rows: rows.header ?? [], rowCount: rows.header?.length ?? 0 };
+      }
+      // The event of this read (admin-session-read-audit.ts).
+      if (text.includes("INSERT INTO audit_events")) {
+        if (rows.auditWriteFails) throw new Error("audit write failed");
+        return { rows: [], rowCount: 1 };
       }
       // The three paged lists (admin-session-timeline.ts) select from the
       // alias `t`. The tool result page also reads `messages m`, so match it
@@ -285,6 +292,8 @@ test("admin session detail — happy path returns all sections in camelCase", as
         tenantId: "tenant-a",
         sessionName: "Investigation",
         status: "active",
+        trashed: false,
+        trashedAt: null,
         runtimeProvider: "deep-agents",
         createdAt: created.toISOString(),
         lastActivityAt: lastActivity.toISOString(),
@@ -593,5 +602,93 @@ test("admin session detail — the header aggregate reads the messages of the se
   const header = capturedQueries.find((q) => q.text.includes("FROM sessions s"))!;
   expect(header.text).toContain("AND session_id = s.session_id");
   expect(header.text).not.toContain("GROUP BY session_id");
+  await app.close();
+});
+
+const READ_HEADER_ROW = {
+  session_id: VALID_UUID, user_id: "user-1", user_email: "alice@example.com", tenant_id: "tenant-a",
+  project_id: null, session_status: "active", deleted_at: null,
+  session_name: "Investigation", admin_status: "active", runtime_provider: "deep-agents",
+  created_at: new Date("2026-04-20T10:00:00Z"), last_activity_at: new Date("2026-04-22T15:30:00Z"),
+  message_count: 1, total_cost_usd: 0, total_tokens: 0
+};
+
+function auditWrites(captured: { text: string; values: unknown[] }[]) {
+  return captured
+    .filter((query) => query.text.includes("INSERT INTO audit_events"))
+    .map((query) => ({
+      sessionColumn: query.values[1],
+      userId: query.values[2],
+      type: query.values[4],
+      payload: JSON.parse(String(query.values[5]))
+    }));
+}
+
+test("admin session detail — writes one admin.session.viewed event before it reads the content", async () => {
+  const { app, capturedQueries } = await buildApp({ isAdmin: true, rows: { header: [READ_HEADER_ROW] } });
+  const res = await app.inject({
+    method: "GET", url: `/admin/sessions/${VALID_UUID}`, headers: { "x-user-id": "admin-1", "user-agent": "vitest" }
+  });
+  expect(res.statusCode).toBe(200);
+  expect(res.json().overview).toMatchObject({ status: "active", trashed: false, trashedAt: null });
+  expect(auditWrites(capturedQueries)).toEqual([{
+    type: "admin.session.viewed",
+    // The session id is in the payload, not in the session column: the event
+    // is not in the audit list of the session and stays complete after purge.
+    sessionColumn: null,
+    userId: "admin-1",
+    payload: {
+      sessionId: VALID_UUID, actorUserId: "admin-1", ownerUserId: "user-1",
+      projectId: null, part: "detail", after: null, trashed: false
+    }
+  }]);
+  const order = capturedQueries.map((query) => query.text);
+  expect(order.findIndex((text) => text.includes("INSERT INTO audit_events")))
+    .toBeLessThan(order.findIndex((text) => text.includes("FROM messages t")));
+  await app.close();
+});
+
+test("admin session detail — a session in Trash is readable, and the response and the event say that it is in Trash", async () => {
+  const { app, capturedQueries } = await buildApp({
+    isAdmin: true,
+    rows: { header: [{ ...READ_HEADER_ROW, project_id: "project-1", session_status: "deleted", deleted_at: new Date("2026-04-23T08:00:00Z") }] }
+  });
+  const res = await app.inject({ method: "GET", url: `/admin/sessions/${VALID_UUID}` });
+  expect(res.statusCode).toBe(200);
+  // `status` keeps its two values for an older frontend; `trashed` holds the Trash state.
+  expect(res.json().overview).toMatchObject({ status: "active", trashed: true, trashedAt: "2026-04-23T08:00:00.000Z" });
+  expect(auditWrites(capturedQueries).map((event) => event.payload)).toEqual([
+    expect.objectContaining({ projectId: "project-1", part: "detail", trashed: true })
+  ]);
+  await app.close();
+});
+
+test("admin session detail — an old Trash row with no stored time is in Trash with a null time", async () => {
+  const { app } = await buildApp({
+    isAdmin: true, rows: { header: [{ ...READ_HEADER_ROW, session_status: "deleted", deleted_at: null }] }
+  });
+  const res = await app.inject({ method: "GET", url: `/admin/sessions/${VALID_UUID}` });
+  expect(res.json().overview).toMatchObject({ trashed: true, trashedAt: null });
+  await app.close();
+});
+
+test("admin session detail — a session that does not exist writes no event", async () => {
+  const { app, capturedQueries } = await buildApp({ isAdmin: true, rows: { header: [] } });
+  const res = await app.inject({ method: "GET", url: `/admin/sessions/${VALID_UUID}` });
+  expect(res.statusCode).toBe(404);
+  expect(auditWrites(capturedQueries)).toEqual([]);
+  await app.close();
+});
+
+test("admin session detail — fails with no content when the audit event cannot be written", async () => {
+  const { app, capturedQueries } = await buildApp({
+    isAdmin: true,
+    rows: { header: [READ_HEADER_ROW], auditWriteFails: true, messages: [{ message_id: "m-1", content_text: "secret text" }] }
+  });
+  const res = await app.inject({ method: "GET", url: `/admin/sessions/${VALID_UUID}` });
+  expect(res.statusCode).toBe(500);
+  expect(res.body).not.toContain("secret text");
+  expect(capturedQueries.some((query) => query.text.includes("INSERT INTO audit_events"))).toBe(true);
+  expect(capturedQueries.some((query) => query.text.includes("FROM messages t"))).toBe(false);
   await app.close();
 });

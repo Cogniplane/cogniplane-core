@@ -25,6 +25,11 @@ import { parseRequestInput } from "../../lib/route-validation.js";
 import { sessionIdParams } from "../../lib/route-schemas.js";
 import { serialize } from "../../lib/serialize-response.js";
 import { adminSessionTimelineQuerySchema } from "./admin-route-schemas.js";
+import {
+  findAdminSessionReadSubject,
+  recordAdminSessionRead,
+  type AdminSessionReadPart
+} from "./admin-session-read-audit.js";
 
 /**
  * Byte budget of one page. A page stops before the first row that starts at or
@@ -332,9 +337,10 @@ export function readSessionToolEventsPage(client: TimelineClient, request: Timel
   return readTimelinePage(client, TOOL_EVENTS, request);
 }
 
-/** The handler of one page route. Each route differs in its reader and its schema only. */
+/** The handler of one page route. Each route differs in its reader, its schema and its audit part only. */
 function timelineHandler<T>(
   app: FastifyInstance,
+  part: AdminSessionReadPart,
   schema: ZodType<AdminSessionTimelinePage<T>>,
   readPage: (client: TimelineClient, request: TimelinePageRequest) => Promise<AdminSessionTimelinePage<T>>
 ) {
@@ -354,13 +360,13 @@ function timelineHandler<T>(
     const { tenantId } = request.auth;
     const page = await withAdminAggregateScope(app.db, tenantId, async (client) => {
       // The same rule as the detail route: a session of the tenant, found by
-      // id. A page of a session that does not exist is a 404, not an empty
-      // list.
-      const session = await client.query(
-        "SELECT 1 FROM sessions s WHERE s.tenant_id = $1 AND s.session_id = $2",
-        [tenantId, sessionId]
-      );
-      if (session.rows.length === 0) return null;
+      // id, also when it is in Trash. A page of a session that does not exist
+      // is a 404, not an empty list.
+      const subject = await findAdminSessionReadSubject(client, tenantId, sessionId);
+      if (!subject) return null;
+      // Each page is a read of the transcript, so each page has its event
+      // (admin-session-read-audit.ts).
+      await recordAdminSessionRead(client, request, part, subject, cursor);
       return readPage(client, { tenantId, sessionId, cursor, limit: query.value.limit });
     });
 
@@ -377,14 +383,14 @@ function timelineHandler<T>(
 export async function registerAdminSessionTimelineRoutes(app: FastifyInstance): Promise<void> {
   app.get(
     "/admin/sessions/:sessionId/messages",
-    withAdmin(app, timelineHandler(app, AdminSessionMessagesPageSchema, readSessionMessagesPage))
+    withAdmin(app, timelineHandler(app, "messages", AdminSessionMessagesPageSchema, readSessionMessagesPage))
   );
   app.get(
     "/admin/sessions/:sessionId/tool-results",
-    withAdmin(app, timelineHandler(app, AdminSessionToolResultsPageSchema, readSessionToolResultsPage))
+    withAdmin(app, timelineHandler(app, "tool_results", AdminSessionToolResultsPageSchema, readSessionToolResultsPage))
   );
   app.get(
     "/admin/sessions/:sessionId/tool-events",
-    withAdmin(app, timelineHandler(app, AdminSessionToolEventsPageSchema, readSessionToolEventsPage))
+    withAdmin(app, timelineHandler(app, "tool_events", AdminSessionToolEventsPageSchema, readSessionToolEventsPage))
   );
 }

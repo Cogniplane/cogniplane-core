@@ -50,6 +50,14 @@ export const AdminSessionDetailOverviewSchema = z.object({
   tenantId: z.string(),
   sessionName: z.string(),
   status: z.enum(["active", "errored"]),
+  // True when the session is in Trash (`sessions.status = 'deleted'`). An
+  // admin can still open it until the retention job removes it. `status`
+  // stays "active" or "errored" for a frontend that does not know this field.
+  // Both fields have a default, so the response of an older backend parses.
+  trashed: z.boolean().default(false),
+  // When the session went to Trash. Null for a session that is not in Trash,
+  // and for an old Trash row with no stored time.
+  trashedAt: IsoDateSchema.nullable().default(null),
   runtimeProvider: RuntimeProviderNullableSchema,
   createdAt: IsoDateSchema,
   lastActivityAt: IsoDateSchema,

@@ -474,6 +474,13 @@ after the rollout, run `apps/backend/db/deferred/project-artifact-activity.sql`
   `ArtifactStore.createGenerated`, `SkillConfigStore.setSkillPublished`). When
   the event cannot be written, the change rolls back; a committed change always
   has its event. Put an owner notice in the event's `alsoInTransaction`.
+- A read of member content by an owner or admin also has its event, so that no
+  content is returned without it. A session transcript: `admin.session.viewed`,
+  written in the transaction of the read ([auth](auth.md#roles)). A file:
+  `admin.artifact.download_token_minted`, written in the transaction that
+  creates the download token. These events have no `session_id` value; the
+  session or file id is in the payload, which stays after the session is
+  deleted.
 - `auditEvents.create` writes in a transaction of its own. Use it only for an
   event that records no database change (telemetry, a refusal), or an action
   outside PostgreSQL (Redis, the runtime). `services/audit-event-sites.test.ts`
