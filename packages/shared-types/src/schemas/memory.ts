@@ -49,8 +49,11 @@ export type Memory = z.infer<typeof MemorySchema>;
 export const MemoriesResponseSchema = z.object({
   scope: MemoryScopeSchema,
   memories: z.array(MemorySchema),
-  // All of the user's memories. The list holds the most recently updated ones.
-  total: z.number().int().nonnegative()
+  // All of the user's memories. A page holds the next most recently updated ones.
+  total: z.number().int().nonnegative(),
+  // Send it back as `?cursor=` to read the next page. Null on the last page.
+  // The default keeps a response of a backend without paging valid.
+  nextCursor: z.string().nullable().default(null)
 });
 export type MemoriesResponse = z.infer<typeof MemoriesResponseSchema>;
 

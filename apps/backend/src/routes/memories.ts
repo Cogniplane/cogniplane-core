@@ -15,6 +15,10 @@ import { parseRequestInput } from "../lib/route-validation.js";
 import { serialize } from "../lib/serialize-response.js";
 import type { AuditEventStore } from "../services/audit-event-store.js";
 import {
+  decodeMemoryListCursor,
+  DEFAULT_MEMORY_LIST_LIMIT,
+  encodeMemoryListCursor,
+  MAX_MEMORY_LIST_LIMIT,
   MemoryConflictError,
   MemoryNotFoundError,
   type MemoryRecord,
@@ -32,6 +36,17 @@ export type MemoryRouteStores = {
 };
 
 const idParams = z.object({ memoryId: MemoryIdSchema });
+
+// `limit` is clamped, not refused, like the other paged lists. A malformed
+// `cursor` is refused with `invalid_cursor`.
+const listQuery = z.object({
+  cursor: z.string().trim().min(1).max(512).optional(),
+  limit: z.string().optional().transform((value) => {
+    const parsed = parseInt(value ?? "", 10);
+    if (!Number.isFinite(parsed)) return DEFAULT_MEMORY_LIST_LIMIT;
+    return Math.min(Math.max(parsed, 1), MAX_MEMORY_LIST_LIMIT);
+  })
+});
 
 const scopeChanged = () =>
   apiError("memory_scope_changed", "Your account or organization changed. Reload before you change a memory.");
@@ -60,9 +75,21 @@ export async function registerMemoryRoutes(
 ): Promise<void> {
   app.get("/me/memories", async (request, reply) => {
     const { tenantId, userId } = request.auth;
-    const { memories, total } = await stores.memories.list(tenantId, userId);
+    const query = parseRequestInput(reply, listQuery, request.query);
+    if (!query.ok) return query.response;
+    const cursor = query.value.cursor ? decodeMemoryListCursor(query.value.cursor) : null;
+    if (query.value.cursor && !cursor) {
+      reply.code(400);
+      return apiError("invalid_cursor", "The pagination cursor is malformed.");
+    }
+    const page = await stores.memories.list(tenantId, userId, { limit: query.value.limit, cursor });
     reply.header("cache-control", "private, no-store");
-    return serialize(MemoriesResponseSchema, { scope: { tenantId, userId }, memories: memories.map(toMemory), total });
+    return serialize(MemoriesResponseSchema, {
+      scope: { tenantId, userId },
+      memories: page.memories.map(toMemory),
+      total: page.total,
+      nextCursor: page.nextCursor ? encodeMemoryListCursor(page.nextCursor) : null
+    });
   });
 
   app.put("/me/memories/:memoryId", async (request, reply) => {

@@ -3,8 +3,10 @@ import { afterEach, expect, test, vi } from "vitest";
 
 import { registerMemoryRoutes, type MemoryRouteStores } from "./memories.js";
 import {
+  encodeMemoryListCursor,
   MemoryConflictError,
   MemoryNotFoundError,
+  type MemoryListCursor,
   type MemoryRecord
 } from "../services/memory-store.js";
 
@@ -28,7 +30,8 @@ async function setup(auth = scope) {
   // The events that the store writes in the change's transaction.
   const transactionAudits = vi.fn((_event: unknown) => undefined);
   const memories = {
-    list: vi.fn(async () => ({ memories: [record()], total: 1 })),
+    list: vi.fn(async (_t: string, _u: string, _options?: { limit?: number; cursor?: MemoryListCursor | null }) =>
+      ({ memories: [record()], total: 1, nextCursor: null as MemoryListCursor | null })),
     updateByUser: vi.fn(async (_t: string, _u: string, _id: string, input: { content: string },
       audit?: (memory: MemoryRecord) => unknown) => {
       const updated = record({ content: input.content, provenance: "user_authored", version: 3, sourceSessionId: null });
@@ -54,16 +57,51 @@ test("lists the signed-in user's memories as private data, without the source se
   expect(response.statusCode).toBe(200);
   expect(response.headers["cache-control"]).toBe("private, no-store");
   // The tenant and the user come from the authenticated request.
-  expect(memories.list).toHaveBeenCalledWith("tenant-a", "member-1");
+  expect(memories.list).toHaveBeenCalledWith("tenant-a", "member-1", { limit: 100, cursor: null });
   expect(response.json()).toEqual({
     scope,
     total: 1,
+    nextCursor: null,
     memories: [{
       id: "m1", name: "units", content: "User prefers metric units.", metadata: { source: "chat" }, version: 2,
       provenance: "agent_approved", approvedAt: "2026-07-02T00:00:00.000Z",
       createdAt: "2026-07-01T00:00:00.000Z", updatedAt: "2026-07-02T00:00:00.000Z"
     }]
   });
+});
+
+test("returns a cursor for the next page and reads the page after a cursor", async () => {
+  const { app, memories } = await setup();
+  const next = { updatedAt: "2026-07-02T00:00:00.123456Z", memoryId: "m1" };
+  memories.list.mockResolvedValueOnce({ memories: [record()], total: 250, nextCursor: next });
+
+  const first = await app.inject("/me/memories?limit=1");
+  expect(first.statusCode).toBe(200);
+  expect(first.json().nextCursor).toBe(encodeMemoryListCursor(next));
+
+  const second = await app.inject(`/me/memories?cursor=${first.json().nextCursor}`);
+  expect(second.statusCode).toBe(200);
+  expect(memories.list).toHaveBeenLastCalledWith("tenant-a", "member-1", { limit: 100, cursor: next });
+});
+
+test("clamps the page size and refuses a malformed cursor with a fixed code", async () => {
+  const { app, memories } = await setup();
+
+  await app.inject("/me/memories?limit=5000");
+  expect(memories.list).toHaveBeenLastCalledWith("tenant-a", "member-1", { limit: 200, cursor: null });
+  await app.inject("/me/memories?limit=0");
+  expect(memories.list).toHaveBeenLastCalledWith("tenant-a", "member-1", { limit: 1, cursor: null });
+
+  const crafted = Buffer.from(JSON.stringify({ updatedAt: "1", memoryId: "m1" })).toString("base64url");
+  for (const cursor of ["%%%", crafted]) {
+    const response = await app.inject(`/me/memories?cursor=${encodeURIComponent(cursor)}`);
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error).toBe("invalid_cursor");
+  }
+  const tooLong = await app.inject(`/me/memories?cursor=${"x".repeat(600)}`);
+  expect(tooLong.statusCode).toBe(400);
+  expect(tooLong.json().error).toBe("invalid_request");
+  expect(memories.list).toHaveBeenCalledTimes(2);
 });
 
 test("an edit sends the version the user saw, records the user as author and writes an audit event", async () => {

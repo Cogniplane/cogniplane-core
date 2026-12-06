@@ -6,7 +6,6 @@ import { toast } from "sonner";
 import {
   MEMORY_CONTENT_MAX_LENGTH,
   showNonPrintingCharacters,
-  type MemoriesResponse,
   type Memory,
   type MemoryProvenance,
   type MemoryScope
@@ -25,11 +24,19 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { useConfirmLeave } from "@/hooks/use-confirm-leave";
-import { memoriesKey, MemoriesScopeError, useMemories } from "@/hooks/use-memories";
+import {
+  memoriesKey,
+  MemoriesScopeError,
+  removeLoadedMemory,
+  replaceLoadedMemory,
+  useMemories,
+  type MemoriesData
+} from "@/hooks/use-memories";
 import { ApiError } from "@/lib/api-client";
 import { deleteMemory, updateMemory } from "@/lib/memories-api";
 import { formatMediumDateTime } from "@/lib/time-format";
-import { PILL_AMBER, PILL_BASE, PILL_GRAY } from "@/lib/ui-tokens";
+import { uniquePageItems } from "@/lib/unique-page-items";
+import { HINT, PILL_AMBER, PILL_BASE, PILL_GRAY } from "@/lib/ui-tokens";
 
 const PROVENANCE: Record<MemoryProvenance, { label: string; pill: string; detail: (memory: Memory) => string }> = {
   agent_approved: {
@@ -79,6 +86,9 @@ export function MemoriesSection({ scope }: { scope: MemoryScope }) {
   const [error, setError] = useState<string | null>(null);
   // A failed delete is shown inside the dialog, because the dialog covers the page.
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  // A failed "Load more" is shown at the control. The loaded list stays correct.
+  // `at` is the query's error time, so a later failed refresh is not taken for it.
+  const [loadMoreFailure, setLoadMoreFailure] = useState<{ at: number; message: string } | null>(null);
   const [locked, setLocked] = useState(false);
   const list = useMemories(locked ? null : scope);
   const [discard, setDiscard] = useState<{ from: Memory; next: Memory | null } | null>(null);
@@ -116,7 +126,7 @@ export function MemoriesSection({ scope }: { scope: MemoryScope }) {
   };
 
   const leaveEdit = (next: Memory | null, deliberateDiscard = false) => {
-    if (busy || mustLock) return;
+    if (writing || mustLock) return;
     const from = memories.find((memory) => memory.id === editing?.id);
     if (editing && from && editing.draft !== editing.baseContent && !deliberateDiscard) {
       dialogReturn.current = () => focusMemory(editing.id, "editor");
@@ -135,6 +145,7 @@ export function MemoriesSection({ scope }: { scope: MemoryScope }) {
     setDiscard(null);
     setError(null);
     setDeleteError(null);
+    setLoadMoreFailure(null);
     setLocked(true);
     focusMemory(null);
   };
@@ -144,9 +155,9 @@ export function MemoriesSection({ scope }: { scope: MemoryScope }) {
       updateMemory(memory.id, { scope, content, version }),
     onSuccess: (result) => {
       if (result.scope.tenantId !== scope.tenantId || result.scope.userId !== scope.userId) { lock(); return; }
-      queryClient.setQueryData<MemoriesResponse>(key, (current) => current
-        ? { ...current, memories: current.memories.map((item) => item.id === result.memory.id ? result.memory : item) }
-        : current);
+      // The edited memory stays at its place in the loaded list. The server now
+      // sorts it first, so a later page does not show it again.
+      queryClient.setQueryData<MemoriesData>(key, (current) => replaceLoadedMemory(current, result.memory));
       setEditing(null);
       setError(null);
       focusMemory(result.memory.id);
@@ -180,13 +191,12 @@ export function MemoriesSection({ scope }: { scope: MemoryScope }) {
   const remove = useMutation({
     mutationFn: (memory: Memory) => deleteMemory(memory.id, scope),
     onSuccess: (_void, memory) => {
-      const current = queryClient.getQueryData<MemoriesResponse>(key)?.memories ?? [];
+      const pages = queryClient.getQueryData<MemoriesData>(key)?.pages ?? [];
+      const current = uniquePageItems(pages.map((page) => ({ items: page.memories })), (item) => item.id);
       const index = current.findIndex((item) => item.id === memory.id);
       const next = current[index + 1] ?? current[index - 1];
       dialogReturn.current = () => focusMemory(next?.id ?? null, "delete");
-      queryClient.setQueryData<MemoriesResponse>(key, (current) => current
-        ? { ...current, total: Math.max(0, current.total - 1), memories: current.memories.filter((item) => item.id !== memory.id) }
-        : current);
+      queryClient.setQueryData<MemoriesData>(key, (data) => removeLoadedMemory(data, memory.id));
       setDeleting(null);
       setDeleteError(null);
       setError(null);
@@ -205,7 +215,11 @@ export function MemoriesSection({ scope }: { scope: MemoryScope }) {
     onSettled: () => { writePending.current = false; }
   });
 
-  const busy = update.isPending || remove.isPending;
+  const writing = update.isPending || remove.isPending;
+  // A next page is built on a copy of the pages that were loaded when it started,
+  // so a save or a delete during "Load more" would come back when the page arrives.
+  // Save, Edit and Delete wait for the page, and "Load more" waits for the write.
+  const busy = writing || list.isFetchingNextPage;
   useEffect(() => {
     if (remove.isPending) deleteDialog.current?.focus();
     else if (deleteError) deleteConfirm.current?.focus();
@@ -213,6 +227,29 @@ export function MemoriesSection({ scope }: { scope: MemoryScope }) {
   const loadFailure = list.isError ? list.error : null;
   const mustLock = locked || isScopeProblem(loadFailure);
   const memories = list.data?.memories ?? [];
+  // A failed or running "Load more" is not a failed or running read of the loaded
+  // list. The query keeps one error state, which stays after a failed "Load more"
+  // until a read succeeds, so the error time tells which read failed.
+  const loadMoreFailed = list.isError && loadMoreFailure !== null && list.errorUpdatedAt === loadMoreFailure.at;
+  const refreshFailed = list.isError && !loadMoreFailed;
+  const refreshing = list.isFetching && !list.isFetchingNextPage;
+  const hasMore = list.hasNextPage;
+  const loadMore = async () => {
+    if (!hasMore || list.isFetching || writing || mustLock) return;
+    setLoadMoreFailure(null);
+    const loaded = memories.length;
+    const result = await list.fetchNextPage();
+    if (result.isFetchNextPageError) {
+      // A scope problem locks the page through `loadFailure`.
+      if (!isScopeProblem(result.error)) {
+        setLoadMoreFailure({ at: result.errorUpdatedAt, message: messageOf(result.error, "Could not load more memories. Try again.") });
+      }
+      return;
+    }
+    // Move focus to the first new memory, because the control can disappear.
+    // With no new memory, focus goes to the heading.
+    focusMemory(result.data?.memories[loaded]?.id ?? null);
+  };
   useConfirmLeave(!mustLock && editing !== null && editing.draft !== editing.baseContent);
   const retryList = () => {
     void list.refetch().then((result) => {
@@ -241,7 +278,7 @@ export function MemoriesSection({ scope }: { scope: MemoryScope }) {
       </div>
 
       {error ? <p role="alert" className="rounded-md bg-danger-surface p-3 text-sm text-danger">{error}</p> : null}
-      {!mustLock && list.isError && list.data ? (
+      {!mustLock && refreshFailed && list.data ? (
         <div role="alert" className="rounded-md bg-warning-surface p-3 text-sm text-on-surface">
           <p>Could not refresh your memories. Showing the last loaded list. Your draft is kept.</p>
           <Button className="mt-2" size="sm" variant="outline" disabled={list.isFetching} onClick={retryList}>{list.isFetching ? "Retrying…" : "Retry"}</Button>
@@ -259,9 +296,9 @@ export function MemoriesSection({ scope }: { scope: MemoryScope }) {
         </div>
       ) : list.isPending ? (
         <div aria-label="Loading memories" className="space-y-2"><Skeleton className="h-20" /><Skeleton className="h-20" /></div>
-      ) : memories.length === 0 ? (
+      ) : memories.length === 0 && !hasMore && (list.data?.total ?? 0) === 0 ? (
         <p className="rounded-lg border border-dashed border-outline-variant p-6 text-sm text-on-surface-variant">
-          {list.isError ? "The last loaded list had no saved memories. Retry to check for changes." : "No saved memories yet. When the agent proposes one, you approve its exact text in the chat, and it appears here."}
+          {refreshFailed ? "The last loaded list had no saved memories. Retry to check for changes." : "No saved memories yet. When the agent proposes one, you approve its exact text in the chat, and it appears here."}
         </p>
       ) : (
         <>
@@ -273,20 +310,20 @@ export function MemoriesSection({ scope }: { scope: MemoryScope }) {
                 edit={editing?.id === memory.id ? editing : null}
                 busy={busy}
                 saving={update.isPending && editing?.id === memory.id}
-                loadingLatest={list.isFetching}
-                latestReadFailed={list.isError}
+                loadingLatest={refreshing}
+                latestReadFailed={refreshFailed}
                 onEdit={() => leaveEdit(memory)}
                 onDraft={(draft) => setEditing((current) => current?.id === memory.id ? { ...current, draft } : current)}
                 onCancel={() => leaveEdit(null, editing?.conflict)}
                 onSave={() => {
-                  if (!writePending.current && !mustLock && editing?.id === memory.id && !editing.conflict && editing.draft.trim() && editing.draft !== editing.baseContent) {
+                  if (!writePending.current && !list.isFetchingNextPage && !mustLock && editing?.id === memory.id && !editing.conflict && editing.draft.trim() && editing.draft !== editing.baseContent) {
                     writePending.current = true;
                     update.mutate({ memory, content: editing.draft, version: editing.baseVersion });
                   }
                 }}
                 // The user has read the latest text in the conflict panel. Their text now builds on that version.
                 onReapply={() => {
-                  if (list.isError || list.isFetching || mustLock) return;
+                  if (refreshFailed || refreshing || mustLock) return;
                   setEditing((current) => current?.id === memory.id && memory.version !== current.baseVersion
                     ? { ...current, baseVersion: memory.version, baseContent: memory.content, conflict: false } : current);
                   focusMemory(memory.id, "editor");
@@ -300,11 +337,16 @@ export function MemoriesSection({ scope }: { scope: MemoryScope }) {
               />
             ))}
           </ul>
-          {list.data && list.data.total > memories.length ? (
-            <p className="text-xs text-on-surface-variant">
-              Showing your {memories.length} most recently updated memories of {list.data.total}.
-            </p>
-          ) : null}
+          <MemoriesLoadMore
+            loaded={memories.length}
+            total={list.data?.total ?? memories.length}
+            hasMore={hasMore}
+            loading={list.isFetchingNextPage}
+            disabled={refreshing || writing}
+            error={loadMoreFailed ? loadMoreFailure?.message ?? null : null}
+            onLoadMore={() => { void loadMore(); }}
+            onReload={retryList}
+          />
         </>
       )}
 
@@ -355,6 +397,56 @@ export function MemoriesSection({ scope }: { scope: MemoryScope }) {
         </AlertDialogContent>
       </AlertDialog>
     </section>
+  );
+}
+
+/**
+ * Says how much of the list is loaded, and loads the next page. A memory that
+ * changes while the user loads pages moves to the top of the server's order,
+ * so the later pages do not show it. Then the count is larger than the loaded
+ * list after the last page, and the text tells the user to read the list again.
+ */
+function MemoriesLoadMore({ loaded, total, hasMore, loading, disabled, error, onLoadMore, onReload }: {
+  loaded: number;
+  total: number;
+  hasMore: boolean;
+  loading: boolean;
+  /** The loaded pages are being read again, or a save or a delete runs. */
+  disabled: boolean;
+  error: string | null;
+  onLoadMore: () => void;
+  onReload: () => void;
+}) {
+  const partial = hasMore || total > loaded;
+  const summary = !partial ? ""
+    : hasMore
+      ? total > loaded
+        ? `Showing ${loaded} of your ${total} memories, most recently updated first.`
+        : `Showing ${loaded} memories, most recently updated first. More memories are not loaded.`
+      : `Showing ${loaded} of your ${total} memories. Reload the list to show memories that changed while it loaded.`;
+  const busy = loading || disabled;
+  // The status region stays in the page, so a screen reader announces each new summary.
+  return (
+    <div className="flex flex-col items-start gap-2">
+      <p role="status" className={partial ? HINT : "sr-only"}>{summary}</p>
+      {hasMore ? (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          aria-disabled={busy}
+          aria-busy={loading}
+          onClick={() => { if (!busy) onLoadMore(); }}
+        >
+          {loading ? "Loading…" : "Load more memories"}
+        </Button>
+      ) : partial ? (
+        <Button type="button" size="sm" variant="outline" aria-disabled={disabled} onClick={() => { if (!disabled) onReload(); }}>
+          Reload the list
+        </Button>
+      ) : null}
+      {error ? <p role="alert" className="text-sm text-danger">{error}</p> : null}
+    </div>
   );
 }
 
@@ -451,7 +543,7 @@ function MemoryCard({ memory, edit, busy, saving, loadingLatest, latestReadFaile
             ) : (
               <span className="flex gap-2">
                 <Button type="button" size="sm" variant="outline" disabled={saving} onClick={onCancel}>Cancel</Button>
-                <Button type="button" size="sm" disabled={saving || unchanged || empty} aria-busy={saving} onClick={onSave}>
+                <Button type="button" size="sm" disabled={saving || busy || unchanged || empty} aria-busy={saving} onClick={onSave}>
                   {saving ? "Saving…" : "Save"}
                 </Button>
               </span>

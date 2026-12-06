@@ -2,9 +2,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { MemoriesResponse, Memory } from "@cogniplane/shared-types";
+import type { Memory } from "@cogniplane/shared-types";
 
-import { memoriesKey } from "@/hooks/use-memories";
+import { memoriesKey, type MemoriesData } from "@/hooks/use-memories";
 import { ApiError } from "@/lib/api-client";
 import { deleteMemory, listMemories, updateMemory } from "@/lib/memories-api";
 import { formatMediumDateTime } from "@/lib/time-format";
@@ -49,7 +49,7 @@ function startEditing(text?: string) {
 }
 // The agent saved newer text in another chat, so the list now holds version 3.
 const newer = memory({ content: "The agent updated this in another chat.", version: 3, updatedAt: "2026-07-05T10:00:00.000Z" });
-const withNewer = { scope, memories: [newer, standup, legacy], total: 3 };
+const withNewer = { scope, memories: [newer, standup, legacy], total: 3, nextCursor: null };
 const conflict = () => apiError(409, "memory_conflict");
 /**
  * The page reads the list again while the editor is open. The test waits until the card shows
@@ -59,14 +59,14 @@ const conflict = () => apiError(409, "memory_conflict");
 async function refreshListWhileEditing() {
   vi.mocked(listMemories).mockResolvedValue(withNewer);
   await act(async () => { await client.refetchQueries({ queryKey: memoriesKey(scope) }); });
-  expect(client.getQueryData<MemoriesResponse>(memoriesKey(scope))!.memories[0]!.version).toBe(3);
+  expect(client.getQueryData<MemoriesData>(memoriesKey(scope))!.pages[0]!.memories[0]!.version).toBe(3);
   await screen.findByText(`Updated ${formatMediumDateTime(newer.updatedAt, "recently")}`);
 }
 
 beforeEach(() => {
   vi.resetAllMocks();
   client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  vi.mocked(listMemories).mockResolvedValue({ scope, memories: [units, standup, legacy], total: 3 });
+  vi.mocked(listMemories).mockResolvedValue({ scope, memories: [units, standup, legacy], total: 3, nextCursor: null });
   vi.mocked(updateMemory).mockResolvedValue({ scope, memory: { ...units, content: "Edited.", version: 3, provenance: "user_authored" } });
   vi.mocked(deleteMemory).mockResolvedValue(undefined);
 });
@@ -87,7 +87,7 @@ it("lists each memory with its full text and where it came from, and flags the u
 
 it("shows characters that do not display, so a hidden instruction cannot sit in a memory unseen", async () => {
   vi.mocked(listMemories).mockResolvedValue({
-    scope, total: 1, memories: [memory({ content: "Use metric\u200b units\u{e0049}" })]
+    scope, total: 1, nextCursor: null, memories: [memory({ content: "Use metric\u200b units\u{e0049}" })]
   });
   mount();
 
@@ -96,21 +96,175 @@ it("shows characters that do not display, so a hidden instruction cannot sit in 
 });
 
 it("shows the extra data that the agent attached", async () => {
-  vi.mocked(listMemories).mockResolvedValue({ scope, total: 1, memories: [memory({ metadata: { source: "chat" } })] });
+  vi.mocked(listMemories).mockResolvedValue({ scope, total: 1, nextCursor: null, memories: [memory({ metadata: { source: "chat" } })] });
   mount();
 
   expect(await screen.findByText('{"source":"chat"}')).toBeTruthy();
 });
 
-it("says so when the list holds fewer memories than the user has", async () => {
-  vi.mocked(listMemories).mockResolvedValue({ scope, memories: [units], total: 250 });
+it("says so when the last page holds fewer memories than the user has, and offers a new read", async () => {
+  vi.mocked(listMemories).mockResolvedValue({ scope, memories: [units], total: 250, nextCursor: null });
   mount();
 
-  expect(await screen.findByText("Showing your 1 most recently updated memories of 250.")).toBeTruthy();
+  expect((await screen.findByRole("status")).textContent).toBe(
+    "Showing 1 of your 250 memories. Reload the list to show memories that changed while it loaded.");
+  expect(screen.queryByRole("button", { name: "Load more memories" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Reload the list" }));
+  await waitFor(() => expect(listMemories).toHaveBeenCalledTimes(2));
+});
+
+// Two pages: the user has three memories, and the first page holds two.
+function twoPages(options: { firstPage?: Memory[]; total?: number } = {}) {
+  const first = options.firstPage ?? [units, standup];
+  vi.mocked(listMemories).mockImplementation(async (cursor) => cursor === "after-page-1"
+    ? { scope, memories: [legacy], total: options.total ?? 3, nextCursor: null }
+    : { scope, memories: first, total: options.total ?? 3, nextCursor: "after-page-1" });
+}
+
+it("loads older memories on request, so the user can reach, edit and delete every memory", async () => {
+  twoPages();
+  mount();
+
+  expect((await screen.findByRole("status")).textContent).toBe("Showing 2 of your 3 memories, most recently updated first.");
+  expect(screen.queryByText("Saved long ago.")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Load more memories" }));
+
+  expect(await screen.findByText("Saved long ago.")).toBeTruthy();
+  expect(listMemories).toHaveBeenLastCalledWith("after-page-1");
+  // The control is gone, so focus moves to the first new memory.
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit memory old-note" })));
+  expect(screen.getByRole("status").textContent).toBe("");
+  expect(screen.queryByRole("button", { name: "Load more memories" })).toBeNull();
+
+  vi.mocked(updateMemory).mockResolvedValueOnce({ scope, memory: { ...legacy, content: "Checked.", version: 2, provenance: "user_authored" } });
+  fireEvent.click(screen.getByRole("button", { name: "Edit memory old-note" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Text of memory old-note" }), { target: { value: "Checked." } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByText("Checked.")).toBeTruthy();
+  expect(updateMemory).toHaveBeenCalledWith("m3", { scope, content: "Checked.", version: 1 });
+
+  fireEvent.click(screen.getByRole("button", { name: "Delete memory old-note" }));
+  fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete memory" }));
+  await waitFor(() => expect(screen.queryByText("Checked.")).toBeNull());
+  expect(deleteMemory).toHaveBeenCalledWith("m3", scope);
+  expect(screen.getByText("Standup is at 9:30.")).toBeTruthy();
+  expect(screen.getByRole("status").textContent).toBe("");
+});
+
+it("does not say that there are no memories when the user deleted the loaded ones and more pages exist", async () => {
+  twoPages({ firstPage: [units], total: 2 });
+  mount();
+  await screen.findByText("User prefers metric units.");
+
+  fireEvent.click(screen.getByRole("button", { name: "Delete memory units" }));
+  fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete memory" }));
+  await waitFor(() => expect(screen.queryByText("User prefers metric units.")).toBeNull());
+
+  expect(screen.queryByText(/No saved memories/)).toBeNull();
+  expect(screen.getByRole("status").textContent).toBe("Showing 0 of your 1 memories, most recently updated first.");
+  fireEvent.click(screen.getByRole("button", { name: "Load more memories" }));
+  expect(await screen.findByText("Saved long ago.")).toBeTruthy();
+});
+
+it("reports a failed load of more memories at the control and keeps the loaded list usable", async () => {
+  twoPages();
+  mount();
+  await screen.findByText("User prefers metric units.");
+  vi.mocked(listMemories).mockRejectedValueOnce(new Error("offline"));
+
+  fireEvent.click(screen.getByRole("button", { name: "Load more memories" }));
+
+  expect((await screen.findByRole("alert")).textContent).toBe("offline");
+  expect(screen.queryByText(/Could not refresh your memories/)).toBeNull();
+  expect((screen.getByRole("button", { name: "Edit memory units" }) as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "Load more memories" }));
+  expect(await screen.findByText("Saved long ago.")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("does not say that there are no memories when the count shows one that is not loaded", async () => {
+  // The agent saved a memory while the user loaded the pages.
+  vi.mocked(listMemories).mockResolvedValue({ scope, memories: [units], total: 2, nextCursor: null });
+  mount();
+  await screen.findByText("User prefers metric units.");
+
+  fireEvent.click(screen.getByRole("button", { name: "Delete memory units" }));
+  fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete memory" }));
+  await waitFor(() => expect(screen.queryByText("User prefers metric units.")).toBeNull());
+
+  expect(screen.queryByText(/No saved memories/)).toBeNull();
+  expect(screen.getByRole("status").textContent).toContain("Showing 0 of your 1 memories.");
+  expect(screen.getByRole("button", { name: "Reload the list" })).toBeTruthy();
+});
+
+it("blocks a save or a delete while a page loads, because the loaded page would bring the old memory back", async () => {
+  twoPages();
+  let finish: () => void = () => {};
+  mount();
+  await screen.findByText("User prefers metric units.");
+  startEditing("Edited during the load.");
+  vi.mocked(listMemories).mockImplementationOnce(() => new Promise((resolve) => {
+    finish = () => resolve({ scope, memories: [legacy], total: 3, nextCursor: null });
+  }));
+
+  fireEvent.click(screen.getByRole("button", { name: "Load more memories" }));
+  await screen.findByRole("button", { name: "Loading…" });
+
+  expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole("button", { name: "Delete memory standup-time" }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(updateMemory).not.toHaveBeenCalled();
+
+  await act(async () => { finish(); });
+  expect(await screen.findByText("Saved long ago.")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(updateMemory).toHaveBeenCalledWith("m1", { scope, content: "Edited during the load.", version: 2 }));
+  expect(await screen.findByText("Edited.")).toBeTruthy();
+});
+
+it("does not report a failed load of more memories as a failed refresh", async () => {
+  twoPages();
+  mount();
+  await screen.findByText("User prefers metric units.");
+  vi.mocked(listMemories).mockRejectedValueOnce(new Error("offline"));
+  fireEvent.click(screen.getByRole("button", { name: "Load more memories" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("offline");
+
+  // A conflict reads the list again. The earlier failure is not a failed refresh.
+  let finish: () => void = () => {};
+  vi.mocked(listMemories).mockImplementationOnce(() => new Promise((resolve) => {
+    finish = () => resolve({ scope, memories: [units, standup], total: 3, nextCursor: "after-page-1" });
+  }));
+  vi.mocked(updateMemory).mockRejectedValueOnce(conflict());
+  startEditing("My edit.");
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByText("Loading the latest saved text…")).toBeTruthy();
+  expect(screen.queryByText(/Could not refresh your memories/)).toBeNull();
+
+  await act(async () => { finish(); });
+  await waitFor(() => expect(screen.queryByText("offline")).toBeNull());
+  expect(screen.queryByText(/Could not refresh your memories/)).toBeNull();
+});
+
+it("reads every loaded page again after a conflict, so an older memory stays in the editor", async () => {
+  twoPages();
+  mount();
+  await screen.findByText("User prefers metric units.");
+  fireEvent.click(screen.getByRole("button", { name: "Load more memories" }));
+  await screen.findByText("Saved long ago.");
+  vi.mocked(updateMemory).mockRejectedValueOnce(conflict());
+
+  fireEvent.click(screen.getByRole("button", { name: "Edit memory old-note" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Text of memory old-note" }), { target: { value: "My edit." } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+  await waitFor(() => expect(vi.mocked(listMemories).mock.calls.map(([cursor]) => cursor))
+    .toEqual([undefined, "after-page-1", undefined, "after-page-1"]));
+  expect((screen.getByRole("textbox", { name: "Text of memory old-note" }) as HTMLTextAreaElement).value).toBe("My edit.");
 });
 
 it("explains how memories arrive when there are none", async () => {
-  vi.mocked(listMemories).mockResolvedValue({ scope, memories: [], total: 0 });
+  vi.mocked(listMemories).mockResolvedValue({ scope, memories: [], total: 0, nextCursor: null });
   mount();
 
   expect(await screen.findByText(/No saved memories yet/)).toBeTruthy();
@@ -296,7 +450,7 @@ it("handles a second conflict after a reapply the same way, against the newest v
   fireEvent.click(screen.getByRole("button", { name: REAPPLY }));
 
   // Before the user saves again, the agent changes the memory once more.
-  vi.mocked(listMemories).mockResolvedValue({ scope, total: 3,
+  vi.mocked(listMemories).mockResolvedValue({ scope, total: 3, nextCursor: null,
     memories: [memory({ content: "Changed again by the agent.", version: 4 }), standup, legacy] });
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
@@ -351,7 +505,7 @@ it("shows a failed delete inside the dialog and keeps the memory", async () => {
 });
 
 it("hides every memory when the server answers for another account", async () => {
-  vi.mocked(listMemories).mockResolvedValue({ scope: { ...scope, userId: "someone-else" }, memories: [units], total: 1 });
+  vi.mocked(listMemories).mockResolvedValue({ scope: { ...scope, userId: "someone-else" }, memories: [units], total: 1, nextCursor: null });
   mount();
 
   expect((await screen.findByRole("alert")).textContent).toContain("account or organization changed");
@@ -414,7 +568,7 @@ it("exits an unchanged editor directly even after a background refresh changes t
   mount();
   await screen.findByText("User prefers metric units.");
   startEditing();
-  act(() => { client.setQueryData(memoriesKey(scope), withNewer); });
+  act(() => { client.setQueryData<MemoriesData>(memoriesKey(scope), { pages: [withNewer], pageParams: [undefined] }); });
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(screen.queryByRole("alertdialog")).toBeNull();
   expect(screen.queryByRole("textbox")).toBeNull();
@@ -441,7 +595,7 @@ it("locks and clears a dirty editor and discard decision on a scope failure duri
   startEditing("Private draft.");
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   await screen.findByRole("alertdialog");
-  vi.mocked(listMemories).mockResolvedValueOnce({ scope: { ...scope, userId: "someone-else" }, memories: [units], total: 1 });
+  vi.mocked(listMemories).mockResolvedValueOnce({ scope: { ...scope, userId: "someone-else" }, memories: [units], total: 1, nextCursor: null });
   await act(async () => { await client.invalidateQueries({ queryKey: memoriesKey(scope) }); });
   await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
   expect(screen.queryByRole("textbox")).toBeNull();
@@ -487,7 +641,7 @@ it("prevents duplicate pending deletes and returns focus to the next memory", as
 });
 
 it("moves focus to the section heading when the last memory is removed", async () => {
-  vi.mocked(listMemories).mockResolvedValue({ scope, memories: [units], total: 1 });
+  vi.mocked(listMemories).mockResolvedValue({ scope, memories: [units], total: 1, nextCursor: null });
   mount();
   await screen.findByText(units.content);
   fireEvent.click(screen.getByRole("button", { name: "Delete memory units" }));

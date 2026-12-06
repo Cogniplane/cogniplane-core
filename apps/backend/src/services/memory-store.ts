@@ -19,7 +19,7 @@ import {
 } from "@cogniplane/shared-types";
 
 import { escapeLikePattern, type Pool, withTenantScope } from "../lib/db.js";
-import { isoTimestamp, isoTimestampOrNull } from "../lib/db-mappers.js";
+import { isoTimestamp, isoTimestampOrNull, isUtcMicrosText, utcMicrosText } from "../lib/db-mappers.js";
 import { uuidv7 } from "../lib/uuid.js";
 import { AuditEventStore, type AuditEventInput } from "./audit-event-store.js";
 
@@ -40,8 +40,52 @@ export type MemoryRecord = {
 export const MEMORY_SLUG_PATTERN = MEMORY_NAME_PATTERN;
 export const MAX_MEMORY_CONTENT_LENGTH = MEMORY_CONTENT_MAX_LENGTH;
 export const MAX_MEMORY_SEARCH_LIMIT = 50;
-/** The settings list shows this many memories at most, newest first. */
+/** Largest page of the settings list. */
 export const MAX_MEMORY_LIST_LIMIT = 200;
+/** Page of the settings list when the request sets no limit. */
+export const DEFAULT_MEMORY_LIST_LIMIT = 100;
+
+/**
+ * Position after the last row of a settings list page. The list sorts by
+ * (updated_at DESC, memory_id DESC), so the cursor holds both values.
+ */
+export type MemoryListCursor = {
+  /** UTC text with microseconds. A JS Date would drop the microseconds. */
+  updatedAt: string;
+  memoryId: string;
+};
+
+// The length limits of MemoryIdSchema. PostgreSQL text cannot hold U+0000, so
+// a cursor with it would fail the query with a 500.
+function isCursorMemoryId(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 1 && value.length <= 64 && !value.includes("\u0000");
+}
+
+export function encodeMemoryListCursor(cursor: MemoryListCursor): string {
+  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+}
+
+/**
+ * A cursor is client input that goes into `$n::timestamptz` and a text
+ * comparison. The check accepts only the text that `encodeMemoryListCursor`
+ * writes, so a crafted cursor gives a 400, not a database error.
+ */
+export function decodeMemoryListCursor(raw: string): MemoryListCursor | null {
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Partial<MemoryListCursor> | null;
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      !isUtcMicrosText(parsed.updatedAt) ||
+      !isCursorMemoryId(parsed.memoryId)
+    ) {
+      return null;
+    }
+    return { updatedAt: parsed.updatedAt, memoryId: parsed.memoryId };
+  } catch {
+    return null;
+  }
+}
 
 /** The text that a stored memory holds, as the approval compared it. */
 export function memoryContentSha256(content: string): string {
@@ -243,32 +287,57 @@ export class MemoryStore {
     });
   }
 
-  /** The user's own memories for the settings view: most recent first, with the full count. */
+  /**
+   * One page of the user's own memories for the settings view: most recently
+   * updated first, with the full count. `cursor` is the position after the
+   * last row of the previous page. `nextCursor` is null on the last page.
+   *
+   * An update sets updated_at to NOW(), so a memory that changes between two
+   * pages moves above the cursor. The later pages do not show it. A new read
+   * from the first page shows it at the top.
+   */
   async list(
     tenantId: string,
     userId: string,
-    options: { limit?: number } = {}
-  ): Promise<{ memories: MemoryRecord[]; total: number }> {
+    options: { limit?: number; cursor?: MemoryListCursor | null } = {}
+  ): Promise<{ memories: MemoryRecord[]; total: number; nextCursor: MemoryListCursor | null }> {
     const limit = Math.max(
       1,
-      Math.min(MAX_MEMORY_LIST_LIMIT, Math.floor(Number(options.limit ?? MAX_MEMORY_LIST_LIMIT)) || MAX_MEMORY_LIST_LIMIT)
+      Math.min(MAX_MEMORY_LIST_LIMIT, Math.floor(Number(options.limit ?? DEFAULT_MEMORY_LIST_LIMIT)) || DEFAULT_MEMORY_LIST_LIMIT)
     );
+    const cursor = options.cursor ?? null;
     return withTenantScope(this.db, tenantId, async (client) => {
+      const params: unknown[] = [tenantId, userId];
+      let after = "";
+      if (cursor) {
+        params.push(cursor.updatedAt, cursor.memoryId);
+        // The first condition lets idx_agent_memories_tenant_user_updated start
+        // at the cursor time. The second breaks ties on the time by memory_id.
+        after = "AND updated_at <= $3::timestamptz AND (updated_at < $3::timestamptz OR memory_id < $4)";
+      }
+      // One row more than the page tells if a next page exists.
+      params.push(limit + 1);
       const found = await client.query(
         `
-          SELECT ${MEMORY_COLUMNS}
+          SELECT ${MEMORY_COLUMNS}, ${utcMicrosText("updated_at")} AS updated_at_micros
           FROM agent_memories
           WHERE tenant_id = $1 AND user_id = $2
+            ${after}
           ORDER BY updated_at DESC, memory_id DESC
-          LIMIT $3
+          LIMIT $${params.length}
         `,
-        [tenantId, userId, limit]
+        params
       );
+      const rows = found.rows.slice(0, limit);
+      const last = rows[rows.length - 1];
+      const nextCursor = found.rows.length > limit && last
+        ? { updatedAt: String(last.updated_at_micros), memoryId: String(last.memory_id) }
+        : null;
       const counted = await client.query(
         `SELECT COUNT(*)::int AS total FROM agent_memories WHERE tenant_id = $1 AND user_id = $2`,
         [tenantId, userId]
       );
-      return { memories: found.rows.map(mapMemory), total: Number(counted.rows[0]?.total ?? 0) };
+      return { memories: rows.map(mapMemory), total: Number(counted.rows[0]?.total ?? 0), nextCursor };
     });
   }
 
