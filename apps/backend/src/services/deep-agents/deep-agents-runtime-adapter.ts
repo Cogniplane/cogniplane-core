@@ -2118,8 +2118,13 @@ function clientSafeTurnFailureMessage(err: unknown): string {
   // LangChain can wrap a callback or middleware error; the cause keeps it.
   for (let cause: unknown = err; cause instanceof Error; cause = cause.cause) {
     if (cause instanceof ToolContextUnverifiedError) return cause.message;
-    // deepagents ends the run with this error when the model refuses (its
-    // refusal middleware). The error message holds provider text, so it stays out.
+    // deepagents ends the run with this error when the model of the main agent
+    // refuses (its refusal middleware). The error message holds provider text,
+    // so it stays out of the turn error.
+    // A refusal in a subagent does not come here. deepagents returns it as the
+    // result of the `task` tool, with the category and the explanation from the
+    // provider. The main model needs that text to continue, and the client gets
+    // it as a tool result. This is accepted: it is tool output, not an error.
     if (cause.name === "ModelRefusalError") return MODEL_REFUSAL_MESSAGE;
   }
   // Anthropic/OpenAI SDK errors (and LangChain's re-throws) carry `.status`;

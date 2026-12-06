@@ -172,6 +172,10 @@ A turn writes checkpoints only while its execution holds the session lease.
   `GraphRecursionError` and `ModelRefusalError` (the model refused the request;
   also when wrapped in `cause`) each have a fixed one. A 4xx status does not
   prove that provider text is safe to show.
+- A refusal in a subagent is not a turn error. deepagents returns a notice as
+  the result of the `task` tool, with the category and the explanation from the
+  provider. The main model uses it to continue, and the client gets it as a
+  tool result. The fixed refusal text does not apply there.
 
 ### Turn finalization
 
