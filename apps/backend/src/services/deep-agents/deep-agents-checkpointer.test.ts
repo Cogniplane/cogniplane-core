@@ -14,12 +14,17 @@ const checkpoint = {
 };
 const metadata = { source: "loop" as const, step: 1, parents: {} };
 
-/** A pool that records statements. The lease check finds a row only while `leaseHeld` is true. */
-function recordingPool(leaseHeld = true) {
+/**
+ * A pool that records statements. The lease check finds a row only while
+ * `leaseHeld` is true. A statement that contains a key of `failures` throws
+ * the error of that key.
+ */
+function recordingPool(leaseHeld = true, failures: Record<string, Error> = {}) {
   const statements: string[] = [];
   const release = vi.fn();
   const query = vi.fn(async (text: string) => {
     statements.push(text.trim().split(/\s+/).slice(0, 3).join(" "));
+    for (const [part, error] of Object.entries(failures)) if (text.includes(part)) throw error;
     if (text.includes("FROM session_executions")) return { rows: leaseHeld ? [{ "?column?": 1 }] : [] };
     return { rows: [] };
   });
@@ -66,13 +71,33 @@ describe("ExecutionFencedCheckpointSaver", () => {
   it("rolls back before any write when the execution no longer holds the lease", async () => {
     const { pool, statements, release } = recordingPool(false);
     const saver = new ExecutionFencedCheckpointSaver(pool);
+    const pending = { configurable: { ...config.configurable, checkpoint_id: "cp-1" } };
 
     await expect(saver.put(config, checkpoint, metadata, { messages: 1 })).rejects.toMatchObject({ code: "execution_stopped" });
-    await expect(saver.putWrites(config, [["messages", "x"]], "task-1")).rejects.toMatchObject({ code: "execution_stopped" });
+    await expect(saver.putWrites(pending, [["messages", "x"]], "task-1")).rejects.toMatchObject({ code: "execution_stopped" });
+    // A special channel: the saver opens its own transaction on a client.
+    await expect(saver.putWrites(pending, [["__interrupt__", "approve?"]], "task-1")).rejects.toMatchObject({ code: "execution_stopped" });
 
-    expect(statements.filter((statement) => statement.startsWith("INSERT"))).toEqual([]);
-    expect(statements.filter((statement) => statement === "ROLLBACK")).toHaveLength(2);
-    expect(release).toHaveBeenCalledTimes(2);
+    // The full list for each write. A write statement of any form would show here.
+    const refused = ["BEGIN", "SELECT set_config('app.current_tenant_id', $1,", "SELECT 1 FROM", "ROLLBACK"];
+    expect(statements).toEqual([...refused, ...refused, ...refused]);
+    expect(release).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps the error of the write and has the pool destroy the client when the ROLLBACK also fails", async () => {
+    const writeError = new Error("The write failed.");
+    const rollbackError = new Error("The rollback failed.");
+    const { pool, statements, release } = recordingPool(true, { checkpoint_writes: writeError, ROLLBACK: rollbackError });
+    const saver = new ExecutionFencedCheckpointSaver(pool);
+
+    await expect(saver.putWrites({ configurable: { ...config.configurable, checkpoint_id: "cp-1" } },
+      [["__interrupt__", "approve?"]], "task-1")).rejects.toBe(writeError);
+
+    expect(statements.at(-1)).toBe("ROLLBACK");
+    // pg-pool destroys a client that it gets back with an error. Without the
+    // error, this client would go back to the pool with its transaction open.
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(release).toHaveBeenCalledWith(rollbackError);
   });
 
   it("refuses a write with no fence, or with a fence of another session, before it connects", async () => {

@@ -35,7 +35,7 @@ import { PostgresSaver } from "@langchain/langgraph-checkpoint-postgres";
 
 import type { Pool, PoolClient } from "pg";
 
-import { createOperationalPool, withTransaction, type PoolErrorLogger } from "../../lib/db.js";
+import { createOperationalPool, rollbackQuietly, withTransaction, type PoolErrorLogger } from "../../lib/db.js";
 import { lockExecutionForCheckpointWrite, type CheckpointWriteFence } from "../session-execution-store.js";
 
 export const DEEP_AGENTS_CHECKPOINT_SCHEMA = "deep_agents";
@@ -78,9 +78,16 @@ function fenceOf(config: SaverConfig): CheckpointWriteFence {
 /**
  * A client that runs the fence check right after BEGIN, in the same
  * transaction, and refuses any other statement outside that transaction.
+ *
+ * The saver rolls back in a catch block, then releases the client with no
+ * error. So a ROLLBACK that fails does not throw here: the saver then throws
+ * the error of the write, and `release` gets the ROLLBACK error. The pool
+ * destroys a client that it gets back with an error, so a client with an open
+ * transaction does not go back to the pool (see rollbackQuietly).
  */
 function fencedClient(client: PoolClient, fence: CheckpointWriteFence): PoolClient {
   let fenced = false;
+  let rollbackError: Error | null = null;
   const query = async (text: unknown, values?: unknown[]) => {
     if (text === "BEGIN") {
       await client.query("BEGIN");
@@ -88,14 +95,19 @@ function fencedClient(client: PoolClient, fence: CheckpointWriteFence): PoolClie
       fenced = true;
       return { rows: [], rowCount: 0 };
     }
-    if (text === "COMMIT" || text === "ROLLBACK") {
+    if (text === "COMMIT") {
       fenced = false;
       return client.query(text);
+    }
+    if (text === "ROLLBACK") {
+      fenced = false;
+      rollbackError = await rollbackQuietly(client);
+      return { rows: [], rowCount: 0 };
     }
     if (!fenced) throw new Error("A checkpoint write ran outside its fenced transaction.");
     return client.query(text as string, values);
   };
-  return { query, release: (error?: Error | boolean) => client.release(error) } as unknown as PoolClient;
+  return { query, release: (error?: Error | boolean) => client.release(error || rollbackError || undefined) } as unknown as PoolClient;
 }
 
 /** The pool that a writer sees. Each path to the database runs the fence check first. */

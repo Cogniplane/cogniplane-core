@@ -25,7 +25,7 @@ export { Pool } from "pg";
  *    cross-tenant read, which is why this returns the error instead of
  *    swallowing it outright.
  */
-async function rollbackQuietly(client: PoolClient): Promise<Error | null> {
+export async function rollbackQuietly(client: PoolClient): Promise<Error | null> {
   try {
     await client.query("ROLLBACK");
     return null;

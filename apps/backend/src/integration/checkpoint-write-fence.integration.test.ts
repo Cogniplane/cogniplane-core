@@ -196,6 +196,9 @@ describe.skipIf(!adminDatabaseUrl())("checkpoint write fence", () => {
         .rejects.toMatchObject({ code: "execution_stopped" });
       await expect(saver!.putWrites({ configurable: { ...runConfig(fence).configurable, checkpoint_id: "cp-1" } },
         [["messages", "late"]], `late-${id}`)).rejects.toMatchObject({ code: "execution_stopped" });
+      // A special channel: the saver opens its own transaction for this write.
+      await expect(saver!.putWrites({ configurable: { ...runConfig(fence).configurable, checkpoint_id: "cp-1" } },
+        [["__interrupt__", "late"]], `late-interrupt-${id}`)).rejects.toMatchObject({ code: "execution_stopped" });
     };
 
     // Stop on another replica: the lease is `stopping` and has no authority.
