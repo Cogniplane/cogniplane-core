@@ -35,7 +35,7 @@ function Preview({ onStop }: { onStop: () => void }) {
   return <>
     <button type="button" onClick={() => setOpen(true)}>Preview report</button>
     {open ? <ArtifactPreviewModal artifactName="Report.html" mimeType="text/html"
-      content="<h1>Report</h1><a href='#notes'>Notes</a>" imageUrl={null} error={null} pdf={null}
+      content="<h1>Report</h1><a href='#notes'>Notes</a>" imageUrl={null} error={null} pdf={null} office={null}
       onClose={() => setOpen(false)} /> : null}
   </>;
 }
@@ -61,7 +61,7 @@ it("starts HTML preview on Close so Escape dismisses the preview and restores it
 
 it("announces async failure and offers an optional local retry", () => {
   const onRetry = vi.fn();
-  render(<ArtifactPreviewModal artifactName="Report.md" mimeType="text/markdown" content={null} imageUrl={null} pdf={null}
+  render(<ArtifactPreviewModal artifactName="Report.md" mimeType="text/markdown" content={null} imageUrl={null} pdf={null} office={null}
     error="The preview could not load." onClose={vi.fn()} onRetry={onRetry} />);
   expect(screen.getByRole("alert").textContent).toBe("The preview could not load.");
   fireEvent.click(screen.getByRole("button", { name: "Retry preview" }));
@@ -69,7 +69,7 @@ it("announces async failure and offers an optional local retry", () => {
 });
 
 it("keeps existing callers compatible when no local retry is supplied", () => {
-  render(<ArtifactPreviewModal artifactName="Report.md" mimeType="text/markdown" content={null} imageUrl={null} pdf={null}
+  render(<ArtifactPreviewModal artifactName="Report.md" mimeType="text/markdown" content={null} imageUrl={null} pdf={null} office={null}
     error="The preview could not load." onClose={vi.fn()} />);
   expect(screen.getByRole("alert")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Retry preview" })).toBeNull();
@@ -79,7 +79,7 @@ it("keeps the title and Close usable when the preview content fails to render", 
   vi.spyOn(console, "error").mockImplementation(() => undefined);
   const onClose = vi.fn();
   const view = render(<ArtifactPreviewModal artifactName="Notes.md" mimeType="text/markdown"
-    content={"# Notes\n\nBROKEN-RENDER"} imageUrl={null} error={null} pdf={null} onClose={onClose} />);
+    content={"# Notes\n\nBROKEN-RENDER"} imageUrl={null} error={null} pdf={null} office={null} onClose={onClose} />);
 
   const dialog = screen.getByRole("dialog", { name: "Notes.md" });
   const failure = within(dialog).getByRole("alert");
@@ -97,7 +97,7 @@ it("keeps the title and Close usable when the preview content fails to render", 
 
   // Another file in the same dialog renders: the failure belongs to the file.
   view.rerender(<ArtifactPreviewModal artifactName="Plan.md" mimeType="text/markdown"
-    content="Plan text" imageUrl={null} error={null} pdf={null} onClose={onClose} />);
+    content="Plan text" imageUrl={null} error={null} pdf={null} office={null} onClose={onClose} />);
   expect(await screen.findByText("Plan text")).toBeTruthy();
   expect(screen.queryByRole("alert")).toBeNull();
 });
@@ -105,7 +105,7 @@ it("keeps the title and Close usable when the preview content fails to render", 
 it("shows a CSV file as a table and offers the download beside it", () => {
   const onDownload = vi.fn();
   render(<ArtifactPreviewModal artifactName="people.csv" mimeType="text/csv"
-    content={'name,note\n"Smith, John","two\nlines"\n'} imageUrl={null} error={null} pdf={null}
+    content={'name,note\n"Smith, John","two\nlines"\n'} imageUrl={null} error={null} pdf={null} office={null}
     onDownload={onDownload} onClose={vi.fn()} />);
 
   const dialog = screen.getByRole("dialog", { name: "people.csv" });
@@ -121,7 +121,7 @@ it("shows a CSV file as a table and offers the download beside it", () => {
 it("tells the user when the table of an admitted CSV file is cut at the row limit", () => {
   const lines = ["id,value", ...Array.from({ length: CSV_PREVIEW_MAX_ROWS + 1 }, (_, i) => `${i},x`)];
   render(<ArtifactPreviewModal artifactName="big.csv" mimeType="text/csv" content={lines.join("\n")}
-    imageUrl={null} error={null} pdf={null} onDownload={vi.fn()} onClose={vi.fn()} />);
+    imageUrl={null} error={null} pdf={null} office={null} onDownload={vi.fn()} onClose={vi.fn()} />);
 
   expect(screen.getByRole("status").textContent).toBe(
     `This preview shows only a part of the table: the first ${CSV_PREVIEW_MAX_ROWS} of ${CSV_PREVIEW_MAX_ROWS + 1} rows. Download the file to see all of it.`
@@ -131,7 +131,7 @@ it("tells the user when the table of an admitted CSV file is cut at the row limi
 
 it("shows the loading state, not an empty table, while a CSV file loads", () => {
   render(<ArtifactPreviewModal artifactName="people.csv" mimeType="text/csv" content={null}
-    imageUrl={null} error={null} pdf={null} onClose={vi.fn()} />);
+    imageUrl={null} error={null} pdf={null} office={null} onClose={vi.fn()} />);
 
   expect(screen.getByRole("status").textContent).toBe("Loading preview…");
   expect(screen.queryByRole("table")).toBeNull();
@@ -139,7 +139,7 @@ it("shows the loading state, not an empty table, while a CSV file loads", () => 
 
 it("explains the limit of a file that is too large and offers the download", () => {
   const onDownload = vi.fn();
-  render(<ArtifactPreviewModal artifactName="huge.csv" mimeType="text/csv" content={null} imageUrl={null} pdf={null}
+  render(<ArtifactPreviewModal artifactName="huge.csv" mimeType="text/csv" content={null} imageUrl={null} pdf={null} office={null}
     error={TEXT_PREVIEW_TOO_LARGE_MESSAGE} onDownload={onDownload} onClose={vi.fn()} />);
 
   expect(screen.getByRole("alert").textContent).toBe(
@@ -154,7 +154,7 @@ it("explains the limit of a file that is too large and offers the download", () 
 
 it("shows a download failure in the dialog, with the preview still in place", () => {
   const props = { artifactName: "people.csv", mimeType: "text/csv", content: "name\nana\n", imageUrl: null,
-    error: null, pdf: null, onDownload: vi.fn(), onClose: vi.fn() };
+    error: null, pdf: null, office: null, onDownload: vi.fn(), onClose: vi.fn() };
   const view = render(<ArtifactPreviewModal {...props} />);
   expect(screen.queryByRole("alert")).toBeNull();
 
@@ -165,7 +165,7 @@ it("shows a download failure in the dialog, with the preview still in place", ()
 });
 
 it("shows a download failure beside the error of a file that it does not preview", () => {
-  render(<ArtifactPreviewModal artifactName="huge.csv" mimeType="text/csv" content={null} imageUrl={null} pdf={null}
+  render(<ArtifactPreviewModal artifactName="huge.csv" mimeType="text/csv" content={null} imageUrl={null} pdf={null} office={null}
     error={TEXT_PREVIEW_TOO_LARGE_MESSAGE} onDownload={vi.fn()} downloadError="The file is not available."
     onClose={vi.fn()} />);
 

@@ -955,6 +955,7 @@ export function ChatShell() {
           imageUrl={chatWorkspace.artifactState.previewImageUrl}
           error={chatWorkspace.artifactState.previewError}
           pdf={chatWorkspace.artifactState.previewPdfSource}
+          office={chatWorkspace.artifactState.previewOfficeSource}
           onDownload={() => {
             const artifactId = chatWorkspace.artifactState.previewArtifactId;
             if (artifactId) void chatWorkspace.artifactState.handleDownloadArtifact(artifactId);

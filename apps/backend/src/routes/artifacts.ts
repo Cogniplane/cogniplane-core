@@ -4,6 +4,8 @@ import { z } from "zod";
 import {
   ArtifactListQuerySchema,
   ArtifactRelationshipsResponseSchema,
+  isOfficePreviewMimeType,
+  OfficePreviewSchema,
   PdfPreviewInfoSchema
 } from "@cogniplane/shared-types";
 import { attachmentContentDisposition, validateArtifactFilename } from "../services/artifacts/artifact-filename.js";
@@ -20,6 +22,7 @@ import type { SessionStore } from "../services/session-store.js";
 import type { ArtifactStore } from "../services/artifacts/artifact-store.js";
 import type { ArtifactStorage } from "../services/artifacts/artifact-storage.js";
 import type { ArtifactProcessor } from "../services/artifacts/artifact-processor.js";
+import type { OfficePreviewer } from "../services/artifacts/office-previewer.js";
 import type { PdfPagePreviewer, PdfPreviewContext } from "../services/artifacts/pdf-page-previewer.js";
 import type { PiiArtifactScanEnqueuer } from "../services/pii/pii-artifact-scan-enqueuer.js";
 import type { RequestLimitsInterface } from "../services/request-limits.js";
@@ -39,6 +42,7 @@ import {
   pdfPreviewFailure,
   sendPdfPageImage
 } from "./pdf-preview-responses.js";
+import { OFFICE_PREVIEW_UNSUPPORTED_MESSAGE, officePreviewFailure } from "./office-preview-responses.js";
 
 const downloadParamsSchema = z.object({
   token: z.string().trim().min(1)
@@ -94,6 +98,7 @@ export function buildArtifactRouteStores(deps: AppDependencies) {
     storage: deps.artifactStorage,
     processor: deps.artifactProcessor,
     pdfPages: deps.pdfPagePreviewer,
+    office: deps.officePreviewer,
     piiScanEnqueuer: deps.piiScanEnqueuer,
     limits: deps.limits
   };
@@ -117,6 +122,7 @@ export type ArtifactRouteStores = {
   storage: Pick<ArtifactStorage, "put" | "openReadStream" | "delete">;
   processor: Pick<ArtifactProcessor, "extractArtifactText">;
   pdfPages: Pick<PdfPagePreviewer, "getInfo" | "renderPage">;
+  office: Pick<OfficePreviewer, "preview">;
   piiScanEnqueuer: Pick<PiiArtifactScanEnqueuer, "plan" | "enqueue">;
   limits: Pick<RequestLimitsInterface, "consumeRateLimit">;
 };
@@ -494,6 +500,55 @@ export async function registerArtifactRoutes(
     );
     if (!result.ok) return result.response;
     return sendPdfPageImage(reply, result.value);
+  });
+
+  // A read-only preview of a DOCX or XLSX artifact: its text and tables as
+  // JSON. The preview is content of the file, so the download rule applies
+  // before the extraction and again after it.
+  app.get("/artifacts/:artifactId/preview-office", async (request, reply) => {
+    const { userId, tenantId } = request.auth;
+    const paramsResult = parseRequestInput(reply, artifactIdParams, request.params);
+    if (!paramsResult.ok) {
+      return paramsResult.response;
+    }
+    const limited = await consumeResourceRead(stores.limits, request, reply);
+    if (limited) return limited;
+
+    const { artifactId } = paramsResult.value;
+    const artifact = await stores.artifacts.getReadable(tenantId, artifactId, userId);
+    if (!artifact) {
+      reply.code(404);
+      return notFoundError("artifact_not_found");
+    }
+    if (!isOfficePreviewMimeType(artifact.mimeType)) {
+      reply.code(422);
+      return apiError("office_preview_unsupported", OFFICE_PREVIEW_UNSUPPORTED_MESSAGE);
+    }
+    if (!isArtifactPiiEligible(artifact)) {
+      reply.code(422);
+      return apiError("artifact_not_ready");
+    }
+
+    const callerClosed = callerClosedSignal(reply);
+    let preview;
+    try {
+      preview = await stores.office.preview(artifact, { tenantId, signal: callerClosed });
+    } catch (error) {
+      return officePreviewFailure(reply, error, callerClosed);
+    }
+
+    const current = await stores.artifacts.getReadable(tenantId, artifactId, userId);
+    if (!current) {
+      reply.code(404);
+      return notFoundError("artifact_not_found");
+    }
+    // A block can land while the file is read.
+    if (!isArtifactPiiEligible(current)) {
+      reply.code(422);
+      return apiError("artifact_not_ready");
+    }
+    reply.header("cache-control", "private, no-store");
+    return serialize(OfficePreviewSchema, preview);
   });
 
   app.get("/downloads/:token", async (request, reply) => {

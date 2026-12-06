@@ -1,5 +1,6 @@
 import {
   ArtifactPreviewTextResponseSchema,
+  OfficePreviewSchema,
   PdfPreviewInfoSchema,
   ProjectFileSchema,
   ProjectFileHistoryResponseSchema,
@@ -12,6 +13,7 @@ import {
 } from "@cogniplane/shared-types";
 import { fetchWithAuthRetry, buildErrorMessage, requestBlob, requestJson, requestEmpty } from "./api-client";
 import { readTextWithinLimit } from "./artifact-preview";
+import type { OfficePreviewSource } from "./office-preview";
 import type { PdfPageSource } from "./pdf-page-preview";
 const path = (projectId: string) =>
   `/projects/${encodeURIComponent(projectId)}/library`;
@@ -203,6 +205,18 @@ export async function getProjectVersionPdfText(
     { signal },
   );
   return result.text;
+}
+/** The read-only preview of a DOCX or XLSX version. */
+export function projectVersionOfficePreviewSource(
+  projectId: string,
+  fileId: string,
+  versionId: string,
+): OfficePreviewSource {
+  return {
+    key: `project-version:${versionId}`,
+    load: (signal) =>
+      requestJson(`${versionPath(projectId, fileId, versionId)}/preview-office`, OfficePreviewSchema, { signal }),
+  };
 }
 /** The pages of a PDF version for the page preview: the count, one page image and the text. */
 export function projectVersionPdfPageSource(

@@ -300,7 +300,7 @@ it("the preview modal shows the page viewer for a PDF with a source, with its do
   const onDownload = vi.fn();
   const onClose = vi.fn();
   render(<ArtifactPreviewModal artifactName="Report.pdf" mimeType="application/pdf" content={null} imageUrl={null}
-    error={null} pdf={makeSource()} onDownload={onDownload} onClose={onClose} />);
+    error={null} pdf={makeSource()} office={null} onDownload={onDownload} onClose={onClose} />);
 
   const dialog = screen.getByRole("dialog", { name: "Report.pdf" });
   expect(await within(dialog).findByRole("img", { name: "Page 1 of 3 of Report.pdf" })).toBeTruthy();
@@ -313,7 +313,7 @@ it("the preview modal shows the page viewer for a PDF with a source, with its do
 
 it("the preview modal keeps the text view for a caller that supplies PDF text and no source", async () => {
   render(<ArtifactPreviewModal artifactName="Report.pdf" mimeType="application/pdf" content="Only text"
-    imageUrl={null} error={null} pdf={null} onClose={vi.fn()} />);
+    imageUrl={null} error={null} pdf={null} office={null} onClose={vi.fn()} />);
 
   expect((await screen.findByTestId("pdf-text")).textContent).toBe("Only text");
   expect(screen.queryByRole("group", { name: "PDF preview controls" })).toBeNull();

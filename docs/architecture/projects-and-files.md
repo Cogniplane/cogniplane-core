@@ -1,7 +1,7 @@
 # Projects and files
 
 Scope: projects (roles, settings, library) and artifacts (upload, storage,
-download, preview, workspace sync, PDF text, image input). Tenant isolation and
+download, preview, workspace sync, PDF text, Office preview, image input). Tenant isolation and
 retention are in [data](data.md).
 
 ## Projects
@@ -239,7 +239,8 @@ Limits:
   ([data](data.md#rate-limits-and-quotas)).
 - Preview (`apps/frontend/src/lib/artifact-preview-loader.ts`): an image
   loads from a download URL. A PDF opens in the page viewer ([PDF page
-  preview](#pdf-page-preview)). Other text types
+  preview](#pdf-page-preview)). A DOCX or XLSX file opens in the Office
+  viewer ([Office preview](#office-preview)). Other text types
   load from a download URL, up to `TEXT_PREVIEW_MAX_BYTES`
   (`apps/frontend/src/lib/artifact-preview.ts`). Over that limit, the preview
   shows no part of the file, tells the user to download it and offers the
@@ -340,6 +341,98 @@ for each request. The browser gets only images, so no PDF content runs in it.
   text and the reason. For other failures it offers a retry, the text and the
   download. It holds the images of the pages shown last
   (`PdfPageImageCache`, `apps/frontend/src/lib/pdf-page-preview.ts`).
+
+### Office preview
+
+The preview shows the text and tables of a DOCX file, and the cell values of
+the worksheets of an XLSX file. The backend extracts them
+(`OfficePreviewer`, `services/artifacts/office-previewer.ts`, and
+`extractOfficePreview`, `services/artifacts/office-preview-extract.ts`) and
+returns JSON (`OfficePreviewSchema` in `@cogniplane/shared-types`). The
+browser shows this JSON as text in React elements. No markup, style, script
+or image of the file reaches the page.
+
+- Formats: DOCX and XLSX (`OFFICE_PREVIEW_MIME_TYPES`). PPTX has no preview,
+  and the upload allowlist (`lib/allowed-mime-types.ts`) does not admit it.
+  Legacy DOC and XLS, and other Office formats, are not admitted either. A
+  password-protected file is not a zip package, so its preview fails.
+- What a DOCX preview shows: the paragraphs of the body in document order,
+  headings (from the built-in Title and Heading styles, or an outline level),
+  list items with their level, and tables as rows of cell text. A nested
+  table shows as text in its cell. It does not show: formatting, fonts,
+  images, charts, shapes, headers, footers, footnotes, comments, deleted
+  tracked changes, field codes, or the numbers of a numbered list (each list
+  item shows as a bullet). A list that a style alone sets shows as paragraphs.
+- What an XLSX preview shows: each worksheet in workbook order, hidden sheets
+  marked as hidden, with the cell values from A1. A cell shows its stored
+  value: the cached result of a formula (never the formula, and nothing is
+  calculated), numbers with up to 15 significant digits, booleans as TRUE or
+  FALSE, numbers in a date or time format as an ISO date or time, and
+  numbers in an elapsed time format (`[h]:mm`) as the total time. Other
+  number formats (currency, percent, decimals) are not applied. Chart sheets,
+  charts, images, comments and cell styles are not shown.
+- Routes: `GET /artifacts/:artifactId/preview-office` and, for a project file
+  version, the same `preview-office` route below
+  `/projects/:projectId/library/files/:fileId/versions/:versionId`. A file of
+  another type gets 422 `office_preview_unsupported`.
+- Access: as for the [PDF page preview](#pdf-page-preview). The artifact route
+  applies the download rule (`getReadable`, then `isArtifactPiiEligible`):
+  an upload that a PII verdict holds or blocked gets 422
+  `artifact_not_ready`, and no extraction runs. With the PII uploads scope
+  on, Office uploads are rejected (`unsupported_mime`, [PII](pii.md)), so
+  they are never previewed. The project route applies the access rule of the
+  version content route. Each route checks before the extraction and again
+  after it. A preview spends no download token and writes no audit event.
+- Limits (constants in `services/artifacts/office-previewer.ts` and
+  `services/artifacts/office-preview-extract.ts`):
+  - `OFFICE_PREVIEW_MAX_SOURCE_BYTES`: a larger stored file gets 422
+    `office_preview_too_large`. The read counts the bytes too.
+  - The package: at most `OFFICE_PREVIEW_MAX_ZIP_ENTRIES` entries, counted
+    before JSZip parses it. Each part is inflated in the zlib thread pool and
+    only up to its limit (`inflateZipEntryPrefix`, `lib/bounded-zip.ts`):
+    `OFFICE_PREVIEW_MAX_PART_BYTES` for one part and
+    `OFFICE_PREVIEW_MAX_TOTAL_PART_BYTES` for all of them. A larger part is
+    not refused: the preview shows what its first part holds, and says that
+    it is cut. When the total is used up, later sheets are not read.
+  - The XML scanner (`services/artifacts/office-xml.ts`) refuses a DTD, so
+    no entity is expanded, and refuses malformed markup. It yields to the
+    event loop while it scans. The text handling uses no regular expression
+    that can backtrack on file content.
+  - The answer: at most `OFFICE_PREVIEW_MAX_TEXT_CHARS` characters,
+    `OFFICE_PREVIEW_MAX_BLOCKS` blocks, `OFFICE_PREVIEW_MAX_ROWS` rows and
+    `OFFICE_PREVIEW_MAX_COLUMNS` columns per table or sheet,
+    `OFFICE_PREVIEW_MAX_SHEETS` sheets, `OFFICE_PREVIEW_MAX_CELLS` cells in
+    all tables of a document or all sheets of a workbook (empty cells that
+    fill a row count too), and `OFFICE_PREVIEW_MAX_CELL_CHARS` characters per
+    cell. Past a limit, the answer has `truncated: true` and the viewer says
+    that it shows only the first part.
+  - `OFFICE_PREVIEW_MAX_CONCURRENT` extractions at the same time in one
+    backend process (`PdfPreviewSlots`); one tenant holds at most half.
+    `OFFICE_PREVIEW_QUEUE_TIMEOUT_MS` (wait for a slot) and
+    `OFFICE_PREVIEW_READ_TIMEOUT_MS` (read of the stored file) give 503
+    `office_preview_busy` with `retry-after`. `OFFICE_PREVIEW_TIMEOUT_MS`
+    stops the extraction with `office_preview_failed`. The budget is checked
+    between slices of work, so it cannot stop one slice; the limits above
+    keep each slice short.
+  - Rate limit: each call counts against `resource_read`
+    ([data](data.md#rate-limits-and-quotas)).
+- Failures: a file that is not a valid package, has no main part, has
+  malformed XML or a DTD, or takes longer than the budget gets 422
+  `office_preview_failed`. The log has the step and the
+  reason only, never file content.
+- Process: the extraction runs in the backend process, not in a separate
+  process as the PDF tools do: a separate script would have to work in each
+  way the backend runs (tsx, the compiled output, the esbuild bundle and the
+  tests). The bounds above hold its memory, its answer size and its time.
+- Storage: the stored file is read and never changed. Nothing is saved or
+  cached (`cache-control: private, no-store`).
+- Viewer (`apps/frontend/src/components/office-preview-viewer.tsx`): the
+  preview dialog uses it in chat, in the artifact browser, in **Related
+  files** and for project file versions. It shows the limits of the preview
+  and a download button. A document shows as headings, paragraphs, lists and
+  tables. A workbook shows one sheet at a time, with column letters and row
+  numbers. A failure that can pass offers a retry; the download stays
+  available for every failure.
 
 ### Image input
 

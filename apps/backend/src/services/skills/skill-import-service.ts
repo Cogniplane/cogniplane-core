@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { inflateRawSync } from "node:zlib";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +9,12 @@ import YAML from "yaml";
 
 import type { AppConfig } from "../../config.js";
 import { AdminConfigError } from "../admin-config-error.js";
+import {
+  getZipEntryDeclaredSize,
+  inflateZipEntryBounded,
+  ZipEntryError,
+  zipEntryCountExceeds
+} from "../../lib/bounded-zip.js";
 import {
   assertDispatcherAwareFetch,
   isPrivateOrReservedHost,
@@ -84,129 +89,13 @@ async function readResponseWithLimit(
   return Buffer.concat(chunks);
 }
 
-// jszip does not expose an entry's raw compressed bytes or its compression
-// method through its public API, but it keeps both on the internal `_data`
-// object it builds while parsing the central directory. `inflateEntryBounded`
-// needs them, so this type names what we reach for. Pinned by
-// `skill-import-service.test.ts`, which builds real archives — a jszip bump
-// that reshapes these fails the suite rather than silently disabling the cap.
-type ZipEntryWithMetadata = JSZip.JSZipObject & {
-  _data?: {
-    uncompressedSize?: number;
-    compressedSize?: number;
-    compressedContent?: Uint8Array;
-    compression?: { magic?: string };
-  };
-};
-
-function getUncompressedSize(entry: JSZip.JSZipObject): number | null {
-  const value = (entry as ZipEntryWithMetadata)._data?.uncompressedSize;
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
-}
-
-function getCompressedSize(entry: JSZip.JSZipObject): number | null {
-  const value = (entry as ZipEntryWithMetadata)._data?.compressedSize;
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
-}
-
-/** Zip compression method 0 (stored) — the bytes already are the content. */
-const ZIP_METHOD_STORE_MAGIC = "\u0000\u0000";
-/** Zip compression method 8 (deflate) — the only compressed method we accept. */
-const ZIP_METHOD_DEFLATE_MAGIC = "\u0008\u0000";
-
-/**
- * Largest expansion any single entry is allowed, as a multiple of the
- * compressed bytes actually present for it.
- *
- * Generous on purpose. This is not the memory bound — `maxOutputLength` below
- * is, and it is additionally floored by the caller's per-file byte cap. The
- * ratio only rejects the shape of a bomb with a message that explains itself.
- * Measured on real content: prose 2-3x, JSON about 10x, but a legitimately
- * repetitive generated file reaches ~175x, so a tight bound here would reject
- * honest bundles for no safety gain.
- */
-const MAX_ZIP_COMPRESSION_RATIO = 1000;
-
-/**
- * Inflate one zip entry with a hard cap on how many bytes may be ALLOCATED.
- *
- * This is the zip-bomb defense, and reaching it meant discarding two designs
- * that look like they work:
- *
- *  - **Trusting `uncompressedSize`.** It comes from the central directory,
- *    which whoever built the archive wrote. Checking a size — or a ratio —
- *    against it proves nothing: a bomb declares 64 bytes and passes every such
- *    check. jszip does compare the inflated length to it, but only on the
- *    stream's "end" event, i.e. after the entry is fully in memory. That
- *    comparison reports the OOM rather than preventing it.
- *
- *  - **Counting bytes off `entry.nodeStream()` and destroying at a cap.**
- *    Measured against jszip 3.10.1: with a 20 MB entry and a 1 KB cap the
- *    internal worker still produced all 20 MB after `destroy()`, and after
- *    `_helper.pause()` too. The Readable stops delivering; the decompression
- *    does not stop running. Streaming bounds what we retain, never what the
- *    process allocates — and allocation is what an OOM is about.
- *
- * So this bypasses jszip's inflater and drives zlib directly, where
- * `maxOutputLength` is enforced inside the decompressor: it throws
- * `ERR_BUFFER_TOO_LARGE` at the limit without allocating past it. Measured on
- * an archive declaring 64 bytes for 50 MB of content, this returns with an RSS
- * delta under 1 MB where `entry.async()` grew the process by the full amount.
- *
- * The budget is the smaller of the ratio allowance and the per-file byte cap,
- * so neither can be escaped by satisfying the other.
- */
+/** Inflates one entry with the shared zip-bomb bound; see `inflateZipEntryBounded`. */
 function inflateEntryBounded(entry: JSZip.JSZipObject, maxFileBytes: number): Buffer {
-  const data = (entry as ZipEntryWithMetadata)._data;
-  const compressedContent = data?.compressedContent;
-  const magic = data?.compression?.magic;
-  const compressedSize = getCompressedSize(entry);
-
-  if (!compressedContent || compressedSize === null || typeof magic !== "string") {
-    // A jszip version that reshapes `_data` lands here. Refuse rather than
-    // fall back to the unbounded path: an import failing loudly is a far
-    // better outcome than the cap quietly ceasing to exist.
-    throw new AdminConfigError(
-      `Unable to read the compressed contents of zip entry: ${entry.name}`
-    );
-  }
-
-  const raw = Buffer.from(
-    compressedContent.buffer,
-    compressedContent.byteOffset,
-    compressedContent.byteLength
-  );
-
-  if (magic === ZIP_METHOD_STORE_MAGIC) {
-    // Stored: no expansion is possible, the bytes are the content.
-    if (raw.byteLength > maxFileBytes) {
-      throw new AdminConfigError(
-        `Zip entry ${entry.name} exceeds the maximum file size of ${maxFileBytes} bytes.`
-      );
-    }
-    return Buffer.from(raw);
-  }
-
-  if (magic !== ZIP_METHOD_DEFLATE_MAGIC) {
-    throw new AdminConfigError(
-      `Zip entry ${entry.name} uses an unsupported compression method.`
-    );
-  }
-
-  const maxOutputLength = Math.min(
-    Math.max(compressedSize, 1) * MAX_ZIP_COMPRESSION_RATIO,
-    maxFileBytes
-  );
-
   try {
-    return inflateRawSync(raw, { maxOutputLength });
+    return inflateZipEntryBounded(entry, maxFileBytes);
   } catch (error) {
-    if ((error as { code?: string }).code === "ERR_BUFFER_TOO_LARGE") {
-      throw new AdminConfigError(
-        `Zip entry ${entry.name} expands past the ${maxOutputLength}-byte limit allowed for its ${compressedSize} compressed bytes.`
-      );
-    }
-    throw new AdminConfigError(`Zip entry ${entry.name} could not be decompressed.`);
+    if (error instanceof ZipEntryError) throw new AdminConfigError(error.message);
+    throw error;
   }
 }
 
@@ -220,28 +109,10 @@ function formatValidationErrors(messages: SkillBundleValidationMessage[]): strin
     .join("\n");
 }
 
-/** Signature at the start of each central directory record ("PK\x01\x02"). */
-const ZIP_CENTRAL_DIRECTORY_SIGNATURE = Buffer.from([0x50, 0x4b, 0x01, 0x02]);
-
-/**
- * Refuse an archive with more than `maxEntries` entries before JSZip parses it.
- *
- * JSZip makes objects for every central directory record before we see any
- * entry. It reads records while their signature repeats and ignores the count
- * in the end record, so that count is no bound. Each record that JSZip reads
- * starts with the signature at a different offset, so the number of signature
- * matches in the buffer is an upper bound. File content that contains the same
- * 4 bytes can only make the count larger.
- */
+/** Refuse an archive with more than `maxEntries` entries before JSZip parses it. */
 function assertZipEntryCountWithinLimit(archiveBuffer: Buffer, maxEntries: number): void {
-  let count = 0;
-  let offset = archiveBuffer.indexOf(ZIP_CENTRAL_DIRECTORY_SIGNATURE);
-  while (offset !== -1) {
-    count += 1;
-    if (count > maxEntries) {
-      throw new AdminConfigError(`Repository archive has more than ${maxEntries} entries.`);
-    }
-    offset = archiveBuffer.indexOf(ZIP_CENTRAL_DIRECTORY_SIGNATURE, offset + 1);
+  if (zipEntryCountExceeds(archiveBuffer, maxEntries)) {
+    throw new AdminConfigError(`Repository archive has more than ${maxEntries} entries.`);
   }
 }
 
@@ -320,7 +191,7 @@ async function extractZipEntries(
     // oversized archive without touching the compressed bytes. It proves
     // nothing about a bomb — the declared value is written by whoever built
     // the archive — so `inflateEntryBounded` is what actually holds the line.
-    const uncompressedSize = getUncompressedSize(entry);
+    const uncompressedSize = getZipEntryDeclaredSize(entry);
     if (uncompressedSize === null) {
       throw new AdminConfigError(`Unable to determine uncompressed size for zip entry: ${entry.name}`);
     }

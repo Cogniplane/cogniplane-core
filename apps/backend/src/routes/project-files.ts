@@ -21,6 +21,8 @@ import {
   ProjectFolderPageSchema,
   ProjectFolderDetailSchema,
   PdfPreviewInfoSchema,
+  isOfficePreviewMimeType,
+  OfficePreviewSchema,
 } from "@cogniplane/shared-types";
 import { attachmentContentDisposition } from "../services/artifacts/artifact-filename.js";
 import { ProjectAccessError } from "../services/project-access.js";
@@ -39,6 +41,7 @@ import {
   pdfPreviewFailure,
   sendPdfPageImage,
 } from "./pdf-preview-responses.js";
+import { OFFICE_PREVIEW_UNSUPPORTED_MESSAGE, officePreviewFailure } from "./office-preview-responses.js";
 
 const projectParams = z.object({ projectId: z.string().uuid() });
 const fileParams = projectParams.extend({ fileId: z.string().uuid() });
@@ -47,7 +50,7 @@ const versionPageParams = versionParams.extend({ pageNumber: pdfPageNumberSchema
 const folderParams = projectParams.extend({ folderId: z.string().uuid() });
 export type ProjectFileRouteStores = Pick<
   AppDependencies,
-  "artifactStorage" | "artifactProcessor" | "pdfPagePreviewer" | "limits" | "projectFiles"
+  "artifactStorage" | "artifactProcessor" | "pdfPagePreviewer" | "officePreviewer" | "limits" | "projectFiles"
 >;
 
 export async function registerProjectFileRoutes(
@@ -491,6 +494,38 @@ export async function registerProjectFileRoutes(
         );
         if (!result.ok) return result.response;
         return sendPdfPageImage(reply, result.value);
+      },
+    );
+    // A read-only preview of a DOCX or XLSX version: its text and tables as
+    // JSON. `files.content` applies the access rule of the content route. It
+    // runs again after the extraction, as for the PDF previews.
+    routes.get(
+      "/projects/:projectId/library/files/:fileId/versions/:versionId/preview-office",
+      async (request, reply) => {
+        const params = parseRequestInput(reply, versionParams, request.params);
+        if (!params.ok) return params.response;
+        const limited = await consumeResourceRead(stores.limits, request, reply);
+        if (limited) return limited;
+        const { fileId, versionId } = params.value;
+        const actor = { ...request.auth, ...params.value };
+        const content = await files.content(actor, fileId, versionId);
+        if (!isOfficePreviewMimeType(content.mimeType))
+          return reply.code(422).send(apiError("office_preview_unsupported", OFFICE_PREVIEW_UNSUPPORTED_MESSAGE));
+        const callerClosed = callerClosedSignal(reply);
+        let preview;
+        try {
+          preview = await stores.officePreviewer.preview(content, {
+            tenantId: request.auth.tenantId,
+            signal: callerClosed,
+          });
+        } catch (error) {
+          return officePreviewFailure(reply, error, callerClosed);
+        }
+        const current = await files.content(actor, fileId, versionId);
+        if (current.storageKey !== content.storageKey)
+          return reply.code(409).send(apiError("project_file_changed", "The file changed. Load the preview again."));
+        reply.header("cache-control", "private, no-store");
+        return serialize(OfficePreviewSchema, preview);
       },
     );
   });

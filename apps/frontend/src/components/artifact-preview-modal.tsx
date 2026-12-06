@@ -5,10 +5,12 @@ import { useRef } from "react";
 
 import { Button } from "./ui/button";
 import { CsvTablePreview } from "./csv-table-preview";
+import { OfficePreviewViewer } from "./office-preview-viewer";
 import { PdfPageViewer } from "./pdf-page-viewer";
 import { RenderBoundary } from "./render-boundary";
 import { SafeMarkdown } from "./safe-markdown";
-import { getPreviewLanguage, isCsvArtifact, isImageArtifact, isPdfArtifact } from "../lib/artifact-preview";
+import { getPreviewLanguage, isCsvArtifact, isImageArtifact, isOfficeArtifact, isPdfArtifact } from "../lib/artifact-preview";
+import type { OfficePreviewSource } from "../lib/office-preview";
 import type { PdfPageSource } from "../lib/pdf-page-preview";
 
 // react-syntax-highlighter's default export eagerly bundles every highlight.js
@@ -37,6 +39,12 @@ export function ArtifactPreviewModal(props: {
    * null, a PDF shows `content` as text.
    */
   pdf: PdfPageSource | null;
+  /**
+   * For a DOCX or XLSX file: where the Office viewer loads the preview.
+   * Required, so each caller decides, as for `pdf`. With null, an Office file
+   * shows "Loading preview…" until `error` is set.
+   */
+  office: OfficePreviewSource | null;
   /** Downloads the file through the access checks of the caller. The page
    *  viewer and the CSV table offer it beside their controls. An error offers
    *  it too, so a file that the preview refuses stays reachable. */
@@ -90,6 +98,9 @@ export function ArtifactPreviewModal(props: {
               </div>
             ) : props.pdf && isPdfArtifact(props.mimeType) ? (
               <PdfPageViewer key={props.pdf.key} source={props.pdf} name={props.artifactName}
+                onDownload={props.onDownload} />
+            ) : props.office && isOfficeArtifact(props.mimeType) ? (
+              <OfficePreviewViewer key={props.office.key} source={props.office} name={props.artifactName}
                 onDownload={props.onDownload} />
             ) : props.content === null && props.imageUrl === null ? (
               <p role="status" className="text-sm text-on-surface-variant">Loading preview…</p>

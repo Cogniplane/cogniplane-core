@@ -3,6 +3,7 @@ import type { Artifact } from "@cogniplane/shared-types";
 import {
   createArtifactDownload,
   fetchArtifactContent,
+  fetchArtifactOfficePreview,
   fetchArtifactPdfPreviewInfo,
   fetchArtifactPdfPreviewPage,
   fetchArtifactPreviewText
@@ -11,9 +12,11 @@ import {
   ArtifactPreviewTooLargeError,
   exceedsTextPreviewLimit,
   isImageArtifact,
+  isOfficeArtifact,
   isPdfArtifact,
   TEXT_PREVIEW_MAX_BYTES
 } from "./artifact-preview";
+import type { OfficePreviewSource } from "./office-preview";
 import type { PdfPageSource } from "./pdf-page-preview";
 
 export function artifactApiBase(): string {
@@ -30,6 +33,8 @@ export function artifactApiBase(): string {
  * - pdf    → a source for the page viewer, no request yet    → { kind: "pdf", source }
  *            The viewer asks for the page count, one page image at a time,
  *            and the server-extracted text as the fallback.
+ * - office → a source for the Office viewer, no request yet  → { kind: "office", source }
+ *            The viewer asks for the text and tables that the server extracts.
  * - other  → mint a signed URL, fetch the raw text body     → { kind: "text", text }
  *            Over TEXT_PREVIEW_MAX_BYTES it throws ArtifactPreviewTooLargeError
  *            and does not show part of the file.
@@ -40,6 +45,7 @@ export function artifactApiBase(): string {
 export type ArtifactPreviewResult =
   | { kind: "image"; imageUrl: string }
   | { kind: "pdf"; source: PdfPageSource }
+  | { kind: "office"; source: OfficePreviewSource }
   | { kind: "text"; text: string };
 
 export type ArtifactPreviewLoaderDeps = {
@@ -47,6 +53,7 @@ export type ArtifactPreviewLoaderDeps = {
   fetchPreviewText: typeof fetchArtifactPreviewText;
   fetchPdfInfo: typeof fetchArtifactPdfPreviewInfo;
   fetchPdfPage: typeof fetchArtifactPdfPreviewPage;
+  fetchOffice: typeof fetchArtifactOfficePreview;
   fetchContent: typeof fetchArtifactContent;
   apiBase: () => string;
 };
@@ -56,6 +63,7 @@ const defaultDeps: ArtifactPreviewLoaderDeps = {
   fetchPreviewText: fetchArtifactPreviewText,
   fetchPdfInfo: fetchArtifactPdfPreviewInfo,
   fetchPdfPage: fetchArtifactPdfPreviewPage,
+  fetchOffice: fetchArtifactOfficePreview,
   fetchContent: fetchArtifactContent,
   apiBase: artifactApiBase
 };
@@ -80,6 +88,13 @@ export async function loadArtifactPreview(
         loadPage: (pageNumber, signal) => deps.fetchPdfPage(artifactId, pageNumber, signal),
         loadText: (signal) => deps.fetchPreviewText(artifactId, signal)
       }
+    };
+  }
+
+  if (isOfficeArtifact(mimeType)) {
+    return {
+      kind: "office",
+      source: { key: `artifact:${artifactId}`, load: (signal) => deps.fetchOffice(artifactId, signal) }
     };
   }
 

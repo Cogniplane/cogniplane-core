@@ -20,6 +20,7 @@ import { ArtifactStore, isArtifactPiiEligible, type ArtifactRecord } from "../se
 import { ProjectFileStore } from "../services/project-file-store.js";
 import { LocalArtifactStorage } from "../services/artifacts/artifact-storage.js";
 import { ArtifactProcessor } from "../services/artifacts/artifact-processor.js";
+import { OfficePreviewer } from "../services/artifacts/office-previewer.js";
 import { PdfPagePreviewer } from "../services/artifacts/pdf-page-previewer.js";
 import { fakePageImage, fakePdfTools } from "../test-helpers/fake-pdf-tools.js";
 import { registerProjectFileRoutes } from "../routes/project-files.js";
@@ -84,6 +85,7 @@ async function setup() {
     artifactStorage: storage,
     artifactProcessor: processor,
     pdfPagePreviewer,
+    officePreviewer: new OfficePreviewer({ storage }),
     limits: { consumeRateLimit: async () => null } as never,
     projectFiles: files,
   });

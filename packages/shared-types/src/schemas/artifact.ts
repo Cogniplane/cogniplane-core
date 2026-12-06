@@ -167,6 +167,62 @@ export const PdfPreviewInfoSchema = z.object({
 }).passthrough();
 export type PdfPreviewInfo = z.infer<typeof PdfPreviewInfoSchema>;
 
+export const DOCX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+export const XLSX_MIME_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+/** Office formats that have a read-only preview. PPTX has none. */
+export const OFFICE_PREVIEW_MIME_TYPES: ReadonlySet<string> = new Set([DOCX_MIME_TYPE, XLSX_MIME_TYPE]);
+
+export function isOfficePreviewMimeType(mimeType: string): boolean {
+  return OFFICE_PREVIEW_MIME_TYPES.has(mimeType);
+}
+
+const OfficeTableRowsSchema = z.array(z.array(z.string()));
+
+/**
+ * One part of the body of a DOCX file, in document order. The preview keeps
+ * the text and its structure only: no styles, images, or page layout.
+ */
+export const OfficeDocumentBlockSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("heading"), level: z.number().int().min(1).max(6), text: z.string() }),
+  z.object({ type: z.literal("paragraph"), text: z.string() }),
+  /** `level` 0 is the outermost list level. */
+  z.object({ type: z.literal("listItem"), level: z.number().int().min(0).max(8), text: z.string() }),
+  z.object({ type: z.literal("table"), rows: OfficeTableRowsSchema })
+]);
+export type OfficeDocumentBlock = z.infer<typeof OfficeDocumentBlockSchema>;
+
+/**
+ * One worksheet of an XLSX file. `rows[r][c]` is the value shown in row
+ * `r + 1`, column `c + 1`, from cell A1. A cell shows its stored value: the
+ * cached result of a formula, a date as an ISO date.
+ */
+export const OfficeSheetSchema = z.object({
+  name: z.string(),
+  hidden: z.boolean(),
+  rows: OfficeTableRowsSchema,
+  /** Rows or columns past the preview limits are not in `rows`. */
+  truncated: z.boolean()
+});
+export type OfficeSheet = z.infer<typeof OfficeSheetSchema>;
+
+/** The read-only preview of an Office file that the backend extracts. */
+export const OfficePreviewSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("document"),
+    blocks: z.array(OfficeDocumentBlockSchema),
+    /** The document is longer than the preview limits. */
+    truncated: z.boolean()
+  }),
+  z.object({
+    kind: z.literal("spreadsheet"),
+    sheets: z.array(OfficeSheetSchema),
+    /** Some sheets or cells are not in the preview. */
+    truncated: z.boolean()
+  })
+]);
+export type OfficePreview = z.infer<typeof OfficePreviewSchema>;
+
 export const ArtifactSortSchema = z.enum([
   "created_desc",
   "created_asc",

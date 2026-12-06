@@ -4,6 +4,7 @@ import { afterEach, describe, expect, onTestFinished, test, vi } from "vitest";
 
 import { handleAppError } from "../app.js";
 import { registerProjectFileRoutes } from "./project-files.js";
+import { OfficePreviewError } from "../services/artifacts/office-previewer.js";
 import { PdfPreviewError } from "../services/artifacts/pdf-page-previewer.js";
 import { ProjectAccessError } from "../services/project-access.js";
 import { RequestLimitsUnavailableError } from "../services/redis-request-limits.js";
@@ -351,5 +352,107 @@ describe("GET /projects/:projectId/library/files/:fileId/versions/:versionId/pre
     expect(response.json()).toEqual(limited);
     expect(content).not.toHaveBeenCalled();
     expect(pdfPagePreviewer.renderPage).not.toHaveBeenCalled();
+  });
+});
+
+describe("GET /projects/:projectId/library/files/:fileId/versions/:versionId/preview-office", () => {
+  const url = `/projects/${projectId}/library/files/${fileId}/versions/${versionId}/preview-office`;
+  const xlsx = { name: "budget.xlsx", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", storageKey: "stored-key" };
+  const sheetPreview = {
+    kind: "spreadsheet", truncated: false,
+    sheets: [{ name: "Budget", hidden: false, truncated: false, rows: [["Item", "Cost"], ["Laptops", "1200"]] }]
+  };
+
+  async function preview(options: {
+    content?: () => Promise<unknown>;
+    consumeRateLimit?: () => Promise<unknown>;
+    officePreview?: () => Promise<unknown>;
+  } = {}) {
+    // The store's SQL and access rules are covered by the integration suite.
+    const content = vi.fn(options.content ?? (async () => xlsx));
+    const officePreviewer = { preview: vi.fn(options.officePreview ?? (async () => sheetPreview)) };
+    const limits = { consumeRateLimit: vi.fn(options.consumeRateLimit ?? (async () => null)) };
+    const app = Fastify();
+    onTestFinished(() => app.close());
+    app.setErrorHandler(handleAppError);
+    app.decorate("db", new FakePool().asPool());
+    app.addHook("preHandler", async (request) => {
+      request.auth = auth;
+    });
+    await registerProjectFileRoutes(app, {
+      artifactStorage: {},
+      artifactProcessor: {},
+      officePreviewer,
+      limits,
+      projectFiles: { content }
+    } as never);
+    const response = await app.inject({ method: "GET", url });
+    return { response, content, officePreviewer, limits };
+  }
+
+  test("returns the preview of a version that the caller can read, and checks access again after the extraction", async () => {
+    const { response, content, officePreviewer, limits } = await preview();
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual(sheetPreview);
+    expect(response.headers["cache-control"]).toBe("private, no-store");
+    expect(content).toHaveBeenCalledTimes(2);
+    expect(content).toHaveBeenCalledWith({ ...auth, projectId, fileId, versionId }, fileId, versionId);
+    expect(officePreviewer.preview).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ storageKey: "stored-key", mimeType: xlsx.mimeType }),
+      { tenantId: "tenant-A", signal: expect.any(AbortSignal) }
+    );
+    expect(limits.consumeRateLimit).toHaveBeenCalledExactlyOnceWith({ resource: "resource_read", userId: "user-1", tenantId: "tenant-A" });
+  });
+
+  test("answers the access error of the store, without an extraction", async () => {
+    const { response, officePreviewer } = await preview({
+      content: async () => { throw new ProjectAccessError("project_not_found", "Project not found.", 404); }
+    });
+    expect(response.statusCode).toBe(404);
+    expect(officePreviewer.preview).not.toHaveBeenCalled();
+  });
+
+  test("refuses a version that is not DOCX or XLSX", async () => {
+    const { response, officePreviewer } = await preview({
+      content: async () => ({ ...xlsx, name: "deck.pptx", mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation" })
+    });
+    expect(response.statusCode).toBe(422);
+    expect(response.json().error).toBe("office_preview_unsupported");
+    expect(officePreviewer.preview).not.toHaveBeenCalled();
+  });
+
+  test("withholds the preview when access ends during the extraction", async () => {
+    let calls = 0;
+    const { response, officePreviewer } = await preview({
+      content: async () => {
+        calls += 1;
+        if (calls === 1) return xlsx;
+        throw new ProjectAccessError("project_not_found", "Project not found.", 404);
+      }
+    });
+    expect(officePreviewer.preview).toHaveBeenCalledTimes(1);
+    expect(response.statusCode).toBe(404);
+    expect(response.body).not.toContain("Laptops");
+  });
+
+  test("withholds the preview when the version changes during the extraction", async () => {
+    let calls = 0;
+    const { response } = await preview({
+      content: async () => (++calls === 1 ? xlsx : { ...xlsx, storageKey: "other-key" })
+    });
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toBe("project_file_changed");
+    expect(response.body).not.toContain("Laptops");
+  });
+
+  test.each([
+    ["too_large", 422, "office_preview_too_large"],
+    ["failed", 422, "office_preview_failed"],
+    ["busy", 503, "office_preview_busy"]
+  ] as const)("answers a %s extraction with a fixed public error", async (reason, status, code) => {
+    const { response } = await preview({ officePreview: async () => { throw new OfficePreviewError(reason, "extract"); } });
+    expect(response.statusCode).toBe(status);
+    expect(response.json().error).toBe(code);
   });
 });

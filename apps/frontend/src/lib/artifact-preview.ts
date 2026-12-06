@@ -1,4 +1,4 @@
-import type { Artifact } from "@cogniplane/shared-types";
+import { isOfficePreviewMimeType, type Artifact } from "@cogniplane/shared-types";
 
 const PREVIEWABLE_MIME_TYPES = new Set([
   "text/plain",
@@ -18,7 +18,7 @@ const PREVIEWABLE_MIME_TYPES = new Set([
 ]);
 
 export function isPreviewableMimeType(mimeType: string): boolean {
-  return PREVIEWABLE_MIME_TYPES.has(mimeType);
+  return PREVIEWABLE_MIME_TYPES.has(mimeType) || isOfficePreviewMimeType(mimeType);
 }
 
 export function canPreviewArtifact(artifact: Pick<Artifact, "mimeType" | "status">): boolean {
@@ -26,8 +26,8 @@ export function canPreviewArtifact(artifact: Pick<Artifact, "mimeType" | "status
   return isPreviewableMimeType(artifact.mimeType);
 }
 
-/** The largest text file that the preview downloads, in bytes. Images and PDF
- *  files do not use this limit. */
+/** The largest text file that the preview downloads, in bytes. Images, PDF
+ *  and Office files do not use this limit. */
 export const TEXT_PREVIEW_MAX_BYTES = 1024 * 1024;
 
 export const TEXT_PREVIEW_TOO_LARGE_MESSAGE =
@@ -45,7 +45,9 @@ export class ArtifactPreviewTooLargeError extends Error {
 /** True when the recorded size of a text artifact is over the preview limit.
  *  The download read also counts the bytes, because this size can be wrong. */
 export function exceedsTextPreviewLimit(artifact: Pick<Artifact, "mimeType" | "fileSizeBytes">): boolean {
-  if (isImageArtifact(artifact.mimeType) || isPdfArtifact(artifact.mimeType)) return false;
+  if (isImageArtifact(artifact.mimeType) || isPdfArtifact(artifact.mimeType) || isOfficeArtifact(artifact.mimeType)) {
+    return false;
+  }
   return artifact.fileSizeBytes > TEXT_PREVIEW_MAX_BYTES;
 }
 
@@ -103,6 +105,11 @@ export function isImageArtifact(mimeType: string): boolean {
 
 export function isPdfArtifact(mimeType: string): boolean {
   return mimeType === "application/pdf";
+}
+
+/** True for a DOCX or XLSX file: the backend extracts its preview. */
+export function isOfficeArtifact(mimeType: string): boolean {
+  return isOfficePreviewMimeType(mimeType);
 }
 
 /** True for a file that the preview shows as a table. */

@@ -6,16 +6,17 @@ import { createArtifactDownload } from "../lib/artifact-api";
 import type { Artifact } from "@cogniplane/shared-types";
 import { ArtifactPreviewTooLargeError, TEXT_PREVIEW_TOO_LARGE_MESSAGE } from "../lib/artifact-preview";
 import { artifactApiBase, loadArtifactPreview } from "../lib/artifact-preview-loader";
+import type { OfficePreviewSource } from "../lib/office-preview";
 import type { PdfPageSource } from "../lib/pdf-page-preview";
 
 const DOWNLOAD_FAILED_MESSAGE = "Failed to download artifact.";
 
 /**
  * Preview + download actions for a single artifact, shared by the chat artifact
- * panel and the cross-session artifact browser. Both surfaces use one 3-way
- * preview loader (image / PDF / other), one signed-URL/download flow, and one
- * request-race guard. For a PDF the loader gives a source, and the page viewer
- * in the preview modal loads the pages from it.
+ * panel and the cross-session artifact browser. Both surfaces use one
+ * preview loader (image / PDF / Office / other), one signed-URL/download flow,
+ * and one request-race guard. For a PDF or an Office file the loader gives a
+ * source, and the viewer in the preview modal loads the content from it.
  *
  * `openPreview` accepts preview metadata or an artifact id from a chat message.
  * When given an id, it resolves against the optional `artifacts` lookup the
@@ -46,6 +47,7 @@ export function useArtifactActions(input: {
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
   const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
   const [previewPdfSource, setPreviewPdfSource] = useState<PdfPageSource | null>(null);
+  const [previewOfficeSource, setPreviewOfficeSource] = useState<OfficePreviewSource | null>(null);
 
   const previewRequestRef = useRef<symbol | null>(null);
 
@@ -94,6 +96,7 @@ export function useArtifactActions(input: {
     setIsLoadingPreview(true);
     setPreviewImageUrl(null);
     setPreviewPdfSource(null);
+    setPreviewOfficeSource(null);
 
     try {
       const result = await loadArtifactPreview(artifact);
@@ -106,6 +109,9 @@ export function useArtifactActions(input: {
         } else if (result.kind === "pdf") {
           // The page viewer loads its own data from the source.
           setPreviewPdfSource(result.source);
+        } else if (result.kind === "office") {
+          // The Office viewer loads its own data from the source.
+          setPreviewOfficeSource(result.source);
         } else {
           setPreviewContent(result.text);
         }
@@ -132,6 +138,7 @@ export function useArtifactActions(input: {
     setPreviewContent(null);
     setPreviewImageUrl(null);
     setPreviewPdfSource(null);
+    setPreviewOfficeSource(null);
     setPreviewError(null);
     setDownloadError(null);
     setPreviewMimeType("");
@@ -146,6 +153,7 @@ export function useArtifactActions(input: {
     previewContent,
     previewImageUrl,
     previewPdfSource,
+    previewOfficeSource,
     previewMimeType,
     previewName,
     previewError,

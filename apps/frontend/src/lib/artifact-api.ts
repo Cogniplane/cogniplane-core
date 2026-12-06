@@ -5,6 +5,7 @@ import {
   ArtifactRelationshipsResponseSchema,
   ArtifactsListResponseSchema,
   DownloadHandleEnvelopeSchema,
+  OfficePreviewSchema,
   PdfPreviewInfoSchema
 } from "@cogniplane/shared-types";
 
@@ -16,6 +17,7 @@ import type {
   ArtifactBrowseResponse,
   ArtifactListQuery,
   DownloadHandle,
+  OfficePreview,
   PdfPreviewInfo
 } from "@cogniplane/shared-types";
 
@@ -114,6 +116,11 @@ export async function fetchArtifactPreviewText(artifactId: string, signal?: Abor
 /** The page count of a PDF artifact, for the page preview. */
 export function fetchArtifactPdfPreviewInfo(artifactId: string, signal?: AbortSignal): Promise<PdfPreviewInfo> {
   return requestJson(`/artifacts/${artifactId}/preview-pages`, PdfPreviewInfoSchema, { signal });
+}
+
+/** The read-only preview of a DOCX or XLSX artifact. The backend extracts it on each call. */
+export function fetchArtifactOfficePreview(artifactId: string, signal?: AbortSignal): Promise<OfficePreview> {
+  return requestJson(`/artifacts/${artifactId}/preview-office`, OfficePreviewSchema, { signal });
 }
 
 /** One page of a PDF artifact as a PNG image. The backend renders it on each call. */

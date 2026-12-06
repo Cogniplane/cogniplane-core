@@ -40,6 +40,11 @@ describe("canPreviewArtifact", () => {
     expect(canPreviewArtifact({ mimeType: "image/jpeg", status: "ready" })).toBe(true));
   it("returns true for application/pdf", () =>
     expect(canPreviewArtifact({ mimeType: "application/pdf", status: "ready" })).toBe(true));
+  it("returns true for DOCX and XLSX, and false for PPTX", () => {
+    expect(canPreviewArtifact({ mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", status: "ready" })).toBe(true);
+    expect(canPreviewArtifact({ mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", status: "ready" })).toBe(true);
+    expect(canPreviewArtifact({ mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation", status: "ready" })).toBe(false);
+  });
 });
 
 describe("exceedsTextPreviewLimit", () => {
@@ -51,6 +56,8 @@ describe("exceedsTextPreviewLimit", () => {
     expect(exceedsTextPreviewLimit({ mimeType: "image/png", fileSizeBytes: TEXT_PREVIEW_MAX_BYTES * 20 })).toBe(false));
   it("returns false for a large PDF", () =>
     expect(exceedsTextPreviewLimit({ mimeType: "application/pdf", fileSizeBytes: TEXT_PREVIEW_MAX_BYTES * 20 })).toBe(false));
+  it("returns false for a large Office file: the backend has its own limit", () =>
+    expect(exceedsTextPreviewLimit({ mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", fileSizeBytes: TEXT_PREVIEW_MAX_BYTES * 5 })).toBe(false));
 });
 
 describe("isImageArtifact", () => {

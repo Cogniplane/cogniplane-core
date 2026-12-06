@@ -73,7 +73,7 @@ describe("chat path", () => {
         {actions.previewArtifactId ? (
           <ArtifactPreviewModal artifactName={actions.previewName} mimeType={actions.previewMimeType}
             content={actions.previewContent} imageUrl={actions.previewImageUrl} error={actions.previewError}
-            pdf={actions.previewPdfSource} downloadError={actions.downloadError}
+            pdf={actions.previewPdfSource} office={actions.previewOfficeSource} downloadError={actions.downloadError}
             onDownload={() => {
               if (actions.previewArtifactId) void actions.handleDownloadArtifact(actions.previewArtifactId);
             }}

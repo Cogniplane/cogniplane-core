@@ -7,6 +7,7 @@ import { ArtifactEnvelopeSchema } from "@cogniplane/shared-types";
 import { handleAppError } from "../app.js";
 import { registerArtifactRoutes } from "./artifacts.js";
 import { ArtifactCursorError } from "../services/artifacts/artifact-store.js";
+import { OfficePreviewError } from "../services/artifacts/office-previewer.js";
 import { PdfPreviewError } from "../services/artifacts/pdf-page-previewer.js";
 import { FakePool } from "../test-helpers/fake-pool.js";
 import { InMemoryAuditEventStore } from "../test-helpers/in-memory-audit-events.js";
@@ -927,6 +928,145 @@ describe("GET /artifacts/:artifactId/preview-pages", () => {
     expect(response.json()).toEqual(limited);
     expect(readCount()).toBe(0);
     expect(renderPage).not.toHaveBeenCalled();
+  });
+});
+
+// ── GET /artifacts/:artifactId/preview-office (DOCX and XLSX) ────────────────
+
+describe("GET /artifacts/:artifactId/preview-office", () => {
+  const artifactId = "0196f7ca-8d4b-7a70-9f3f-555555555555";
+  const storageKey = "tenant-A/user-1/session-1/plan.docx";
+  const docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+  const officePreview = { kind: "document", truncated: false, blocks: [{ type: "paragraph", text: "SECRET PLAN" }] };
+
+  type Version = { status: string; detail: Record<string, unknown>; mimeType?: string } | null;
+
+  // `reads` are what getReadable returns on each call: the first read gates the
+  // request, the second is the check after the extraction.
+  async function preview(reads: Version[], options: {
+    consumeRateLimit?: () => Promise<unknown>;
+    officePreview?: () => Promise<unknown>;
+  } = {}) {
+    let readCount = 0;
+    const officePreviewer = { preview: vi.fn(options.officePreview ?? (async () => officePreview)) };
+    const consumeRateLimit = vi.fn(options.consumeRateLimit ?? (async () => null));
+    const stores = {
+      piiScanEnqueuer: skipUploadScan,
+      sessions: { async requireUploadAccess() { return null; }, async getReadable() { return null; } },
+      artifacts: {
+        async getReadable() {
+          const version = reads[Math.min(readCount, reads.length - 1)] as Version;
+          readCount += 1;
+          return version ? { artifactId, mimeType: docx, storageKey, ...version } : null;
+        }
+      },
+      storage: {},
+      processor: {},
+      pdfPages: {},
+      office: officePreviewer,
+      limits: { consumeRateLimit }
+    };
+    const app = Fastify();
+    app.setErrorHandler(handleAppError);
+    app.decorate("config", createTestConfig());
+    app.addHook("preHandler", async (request) => {
+      request.auth = { userId: "user-1", tenantId: "tenant-A", isAdmin: false, role: "member" };
+    });
+    await registerArtifactRoutes(app, stores as never);
+    await app.ready();
+    const response = await app.inject({ method: "GET", url: `/artifacts/${artifactId}/preview-office` });
+    await app.close();
+    return { response, officePreviewer, consumeRateLimit, readCount: () => readCount };
+  }
+
+  const ready = (detail: Record<string, unknown> = {}): Version => ({ status: "ready", detail });
+
+  test("returns the preview of a readable DOCX, never cached, and counts it as a resource read", async () => {
+    const { response, officePreviewer, consumeRateLimit, readCount } = await preview([ready({ pii: { status: "scanned" } })]);
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual(officePreview);
+    expect(response.headers["cache-control"]).toBe("private, no-store");
+    expect(officePreviewer.preview).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ storageKey, mimeType: docx }),
+      { tenantId: "tenant-A", signal: expect.any(AbortSignal) }
+    );
+    expect(readCount()).toBe(2);
+    expect(consumeRateLimit).toHaveBeenCalledExactlyOnceWith({ resource: "resource_read", userId: "user-1", tenantId: "tenant-A" });
+  });
+
+  test("answers 404 for an artifact that the caller cannot read, without an extraction", async () => {
+    const { response, officePreviewer } = await preview([null]);
+    expect(response.statusCode).toBe(404);
+    expect(response.json().error).toBe("artifact_not_found");
+    expect(officePreviewer.preview).not.toHaveBeenCalled();
+  });
+
+  test.each(["blocked", "pending", "scanning", "failed"])(
+    "withholds the preview of a ready artifact whose PII verdict is %s, without an extraction",
+    async (piiStatus) => {
+      const { response, officePreviewer } = await preview([ready({ pii: { status: piiStatus } })]);
+      expect(response.statusCode).toBe(422);
+      expect(response.json().error).toBe("artifact_not_ready");
+      expect(officePreviewer.preview).not.toHaveBeenCalled();
+    }
+  );
+
+  test.each([
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/pdf",
+    "text/plain"
+  ])("refuses a %s artifact as unsupported", async (mimeType) => {
+    const { response, officePreviewer } = await preview([{ status: "ready", detail: {}, mimeType }]);
+    expect(response.statusCode).toBe(422);
+    expect(response.json().error).toBe("office_preview_unsupported");
+    expect(officePreviewer.preview).not.toHaveBeenCalled();
+  });
+
+  test("withholds the preview when a block lands, or access ends, during the extraction", async () => {
+    const blocked = await preview([ready(), ready({ pii: { status: "blocked" } })]);
+    expect(blocked.officePreviewer.preview).toHaveBeenCalledTimes(1);
+    expect(blocked.response.statusCode).toBe(422);
+    expect(blocked.response.json().error).toBe("artifact_not_ready");
+    expect(blocked.response.body).not.toContain("SECRET PLAN");
+
+    const removed = await preview([ready(), null]);
+    expect(removed.response.statusCode).toBe(404);
+    expect(removed.response.body).not.toContain("SECRET PLAN");
+  });
+
+  test.each([
+    ["too_large", 422, "office_preview_too_large", undefined],
+    ["failed", 422, "office_preview_failed", undefined],
+    ["busy", 503, "office_preview_busy", "2"]
+  ] as const)("answers a %s extraction with a fixed public error", async (reason, status, code, retryAfter) => {
+    const { response } = await preview([ready()], {
+      officePreview: async () => { throw new OfficePreviewError(reason, "extract /tmp/private"); }
+    });
+    expect(response.statusCode).toBe(status);
+    expect(response.json().error).toBe(code);
+    expect(response.headers["retry-after"]).toBe(retryAfter);
+    expect(response.body).not.toContain("/tmp/private");
+  });
+
+  test("an unexpected storage error stays an opaque 500", async () => {
+    const { response } = await preview([ready()], {
+      officePreview: async () => { throw new Error("bucket secret-host is down"); }
+    });
+    expect(response.statusCode).toBe(500);
+    expect(response.body).not.toContain("secret-host");
+  });
+
+  test("refuses over the limit before it reads the artifact", async () => {
+    const limited = {
+      error: "limit_exceeded", limitType: "rate_limit", resource: "resource_read", scope: "user", limit: 120,
+      retryAfterMs: 4_200, resetAt: new Date(0).toISOString(), message: "User resource read rate limit exceeded."
+    };
+    const { response, officePreviewer, readCount } = await preview([ready()], { consumeRateLimit: async () => limited });
+    expect(response.statusCode).toBe(429);
+    expect(response.json()).toEqual(limited);
+    expect(readCount()).toBe(0);
+    expect(officePreviewer.preview).not.toHaveBeenCalled();
   });
 });
 

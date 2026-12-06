@@ -12,7 +12,9 @@ import { ProjectMemberStore } from "../services/project-member-store.js";
 import { SessionStore } from "../services/session-store.js";
 import { MessageStore } from "../services/message-store.js";
 import { ArtifactStore } from "../services/artifacts/artifact-store.js";
+import { OfficePreviewer } from "../services/artifacts/office-previewer.js";
 import { PdfPagePreviewer } from "../services/artifacts/pdf-page-previewer.js";
+import { buildDocx, docxParagraph } from "../test-helpers/office-fixtures.js";
 import { fakePageImage, fakePdfTools } from "../test-helpers/fake-pdf-tools.js";
 import { AuditEventStore } from "../services/audit-event-store.js";
 import { registerProjectRoutes, type ProjectRouteStores } from "../routes/projects.js";
@@ -55,6 +57,7 @@ async function setup() {
   app.addHook("preHandler", async request => { request.auth = auth; });
   const openReadStream = vi.fn(async (_key: string) => ({ stream: Readable.from(["data"]), fileSizeBytes: 4 }));
   const extractArtifactText = vi.fn(async () => "PDF text");
+  const docx = await buildDocx(docxParagraph("Shared plan"));
   // The real previewer with a fake Poppler: a document of three pages.
   const onPdfTool = vi.fn(async (_tool: string) => {});
   const pdfTools = fakePdfTools({ pageCount: 3, onTool: (tool) => onPdfTool(tool) });
@@ -63,6 +66,8 @@ async function setup() {
   await registerArtifactRoutes(app, {
     piiScanEnqueuer: skipUploadScan, sessions, artifacts,
     storage: { openReadStream, put: vi.fn(), delete: vi.fn() }, processor: { extractArtifactText }, pdfPages,
+    // The real extractor. Every stored object reads as the same DOCX file.
+    office: new OfficePreviewer({ storage: { openReadStream: async () => ({ stream: Readable.from([docx]), fileSizeBytes: docx.byteLength }) } }),
     limits: { consumeRateLimit: async () => null } });
   await registerSessionCapabilityRoutes(app, {
     sessions, activeTurns: new ActiveTurnsRegistry(), runtimeAdapter: { hasActiveTurn: () => false },
@@ -264,6 +269,41 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
     expect((await h.app.inject(`${pages}/1`)).json().error).toBe("artifact_not_ready");
     expect((await h.app.inject(pages)).json().error).toBe("artifact_not_ready");
     expect((await h.app.inject({ method: "POST", url: `/artifacts/${h.artifact.artifactId}/download-token` })).statusCode).toBe(409);
+  });
+
+  test("shows an Office preview to project members only, and follows the download rule", async () => {
+    const h = await setup();
+    const docx = await h.artifacts.create({ tenantId: h.tenantId, userId: h.userId, sessionId: h.sessionId,
+      artifactType: "upload", artifactName: "plan.docx",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      storageBackend: "local", storageKey: "shared-docx/" + h.sessionId, fileSizeBytes: 4, checksumSha256: "test",
+      status: "ready", createdByType: "user", detail: {} });
+    const url = `/artifacts/${docx.artifactId}/preview-office`;
+    // The viewer did not upload the file: project membership gives the access.
+    const shown = await h.app.inject(url);
+    expect(shown.statusCode).toBe(200);
+    expect(shown.headers["cache-control"]).toBe("private, no-store");
+    expect(shown.json()).toEqual({ kind: "document", truncated: false, blocks: [{ type: "paragraph", text: "Shared plan" }] });
+    // A preview spends no download token.
+    expect((await superuserPool().query("SELECT token FROM artifact_download_tokens WHERE artifact_id=$1", [docx.artifactId])).rows).toEqual([]);
+    // A PDF has no Office preview.
+    expect((await h.app.inject(`/artifacts/${h.artifact.artifactId}/preview-office`)).json().error).toBe("office_preview_unsupported");
+
+    // A member of the tenant with no role in the project, and a member of another tenant.
+    const outsider = await seedUser();
+    await seedMembership(h.tenantId, outsider);
+    h.authenticate(outsider);
+    expect((await h.app.inject(url)).statusCode).toBe(404);
+    h.authenticate(await seedUser(), await seedTenant());
+    expect((await h.app.inject(url)).statusCode).toBe(404);
+
+    // The download rule: a blocked PII verdict withholds the preview from the owner too.
+    h.authenticate(h.userId);
+    await superuserPool().query(
+      `UPDATE artifacts SET detail_json = '{"pii":{"status":"blocked"}}'::jsonb WHERE artifact_id=$1`, [docx.artifactId]);
+    const blocked = await h.app.inject(url);
+    expect(blocked.json().error).toBe("artifact_not_ready");
+    expect(blocked.body).not.toContain("Shared plan");
   });
 
   test("rechecks access after a page render", async () => {
