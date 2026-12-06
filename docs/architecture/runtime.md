@@ -169,8 +169,9 @@ A turn writes checkpoints only while its execution holds the session lease.
 - Error text (`clientSafeTurnFailureMessage`): `Error` instances with a 4xx
   status and `ToolContextUnverifiedError` (also when wrapped in `cause`) pass
   their message to the client. Other errors get a generic message;
-  `GraphRecursionError` has a fixed one. A 4xx status does not prove that
-  provider text is safe to show.
+  `GraphRecursionError` and `ModelRefusalError` (the model refused the request;
+  also when wrapped in `cause`) each have a fixed one. A 4xx status does not
+  prove that provider text is safe to show.
 
 ### Turn finalization
 
