@@ -49,6 +49,37 @@ export function exceedsTextPreviewLimit(artifact: Pick<Artifact, "mimeType" | "f
   return artifact.fileSizeBytes > TEXT_PREVIEW_MAX_BYTES;
 }
 
+/**
+ * Reads the body of a response as UTF-8 text, up to `maxBytes`. When
+ * Content-Length or the bytes read go over that limit, it cancels the download
+ * and throws ArtifactPreviewTooLargeError. The chat preview and the project
+ * file preview both read through it, so a file with a wrong recorded size is
+ * not buffered past the limit.
+ */
+export async function readTextWithinLimit(response: Response, maxBytes: number): Promise<string> {
+  if (Number(response.headers.get("content-length")) > maxBytes) {
+    await response.body?.cancel();
+    throw new ArtifactPreviewTooLargeError();
+  }
+  if (!response.body) return "";
+
+  // Content-Length can be missing, wrong, or the compressed size, so the loop
+  // counts the bytes that it reads.
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let bytesRead = 0;
+  let text = "";
+  for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+    bytesRead += chunk.value.byteLength;
+    if (bytesRead > maxBytes) {
+      await reader.cancel();
+      throw new ArtifactPreviewTooLargeError();
+    }
+    text += decoder.decode(chunk.value, { stream: true });
+  }
+  return text + decoder.decode();
+}
+
 // Maps previewable MIME types to their Monaco/highlight.js language identifiers.
 // text/plain is intentionally omitted — callers fall back to the "plaintext" default via the ?? operator.
 const MIME_TO_LANGUAGE: Record<string, string> = {
@@ -72,4 +103,9 @@ export function isImageArtifact(mimeType: string): boolean {
 
 export function isPdfArtifact(mimeType: string): boolean {
   return mimeType === "application/pdf";
+}
+
+/** True for a file that the preview shows as a table. */
+export function isCsvArtifact(mimeType: string): boolean {
+  return mimeType === "text/csv";
 }

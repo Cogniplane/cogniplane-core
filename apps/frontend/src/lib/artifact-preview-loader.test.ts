@@ -1,6 +1,8 @@
-import { test, expect, vi } from "vitest";
+import { afterEach, describe, it, test, expect, vi } from "vitest";
 
+import { fetchArtifactContent } from "./artifact-api";
 import { ArtifactPreviewTooLargeError, TEXT_PREVIEW_MAX_BYTES } from "./artifact-preview";
+import { countedStream, csvOfBytes } from "../test-helpers/preview-streams";
 import { loadArtifactPreview, type ArtifactPreviewLoaderDeps } from "./artifact-preview-loader";
 
 function makeDeps(overrides: Partial<ArtifactPreviewLoaderDeps> = {}): ArtifactPreviewLoaderDeps {
@@ -133,4 +135,44 @@ test("a PDF text failure reaches the viewer through the source, not the loader",
 
   if (result.kind !== "pdf") throw new Error(`expected a pdf result, got ${result.kind}`);
   await expect(result.source.loadText(new AbortController().signal)).rejects.toThrow("extraction failed");
+});
+
+// The chat path with the real download read: loader -> fetchArtifactContent ->
+// readTextWithinLimit. Only the network is a stub.
+describe("CSV artifact through the real download read", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  function serve(text: string) {
+    const body = countedStream(text, 64 * 1024);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body.stream)));
+    return body;
+  }
+
+  it("previews a CSV file of exactly the byte limit", async () => {
+    const csv = csvOfBytes(TEXT_PREVIEW_MAX_BYTES);
+    const body = serve(csv);
+    const deps = makeDeps({ fetchContent: fetchArtifactContent });
+
+    const result = await loadArtifactPreview(
+      { artifactId: "c1", mimeType: "text/csv", fileSizeBytes: TEXT_PREVIEW_MAX_BYTES },
+      deps
+    );
+
+    expect(result).toEqual({ kind: "text", text: csv });
+    expect(fetch).toHaveBeenCalledWith("https://api.test/downloads/tok", expect.anything());
+    expect(body.cancelled()).toBe(false);
+  });
+
+  it("stops a CSV stream that exceeds the limit when the recorded size is wrong", async () => {
+    const body = serve(csvOfBytes(TEXT_PREVIEW_MAX_BYTES * 3));
+    const deps = makeDeps({ fetchContent: fetchArtifactContent });
+
+    await expect(
+      // The recorded size is under the limit, so the size check passes.
+      loadArtifactPreview({ artifactId: "c2", mimeType: "text/csv", fileSizeBytes: 512 }, deps)
+    ).rejects.toBeInstanceOf(ArtifactPreviewTooLargeError);
+    expect(deps.createDownload).toHaveBeenCalledWith("c2");
+    expect(body.cancelled()).toBe(true);
+    expect(body.bytesPulled()).toBeLessThan(TEXT_PREVIEW_MAX_BYTES * 2);
+  });
 });

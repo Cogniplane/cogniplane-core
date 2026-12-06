@@ -2,11 +2,15 @@ import { describe, it, expect } from "vitest";
 import {
   canPreviewArtifact,
   exceedsTextPreviewLimit,
+  ArtifactPreviewTooLargeError,
   getPreviewLanguage,
+  isCsvArtifact,
   isImageArtifact,
   isPdfArtifact,
+  readTextWithinLimit,
   TEXT_PREVIEW_MAX_BYTES
 } from "./artifact-preview";
+import { csvOfBytes, countedStream } from "../test-helpers/preview-streams";
 
 describe("canPreviewArtifact", () => {
   it("returns true for text/plain", () =>
@@ -85,4 +89,59 @@ describe("getPreviewLanguage", () => {
 
   it("maps unknown to plaintext", () =>
     expect(getPreviewLanguage("application/octet-stream")).toBe("plaintext"));
+});
+
+describe("isCsvArtifact", () => {
+  it("returns true for text/csv", () =>
+    expect(isCsvArtifact("text/csv")).toBe(true));
+  it("returns false for text/plain", () =>
+    expect(isCsvArtifact("text/plain")).toBe(false));
+});
+
+describe("readTextWithinLimit at the text preview limit", () => {
+  it("reads a CSV body of exactly the limit", async () => {
+    const csv = csvOfBytes(TEXT_PREVIEW_MAX_BYTES);
+    const body = countedStream(csv, 64 * 1024);
+
+    const text = await readTextWithinLimit(new Response(body.stream), TEXT_PREVIEW_MAX_BYTES);
+
+    expect(text).toBe(csv);
+    expect(body.cancelled()).toBe(false);
+  });
+
+  it("stops a CSV stream that is one byte over the limit, with no Content-Length", async () => {
+    const body = countedStream(csvOfBytes(TEXT_PREVIEW_MAX_BYTES + 1), 64 * 1024);
+
+    await expect(readTextWithinLimit(new Response(body.stream), TEXT_PREVIEW_MAX_BYTES)).rejects.toBeInstanceOf(
+      ArtifactPreviewTooLargeError
+    );
+    expect(body.cancelled()).toBe(true);
+  });
+
+  it("stops a long stream before it reads all of it", async () => {
+    const body = countedStream(csvOfBytes(TEXT_PREVIEW_MAX_BYTES * 4), 64 * 1024);
+
+    await expect(readTextWithinLimit(new Response(body.stream), TEXT_PREVIEW_MAX_BYTES)).rejects.toBeInstanceOf(
+      ArtifactPreviewTooLargeError
+    );
+    expect(body.cancelled()).toBe(true);
+    // The read stops at the first chunk that passes the limit. The stream
+    // can hold one more chunk in its queue.
+    expect(body.bytesPulled()).toBeLessThanOrEqual(TEXT_PREVIEW_MAX_BYTES + 2 * 64 * 1024);
+  });
+
+  it("refuses a Content-Length over the limit and reads nothing", async () => {
+    const body = countedStream(csvOfBytes(TEXT_PREVIEW_MAX_BYTES + 1), 64 * 1024);
+    const response = new Response(body.stream, { headers: { "content-length": String(TEXT_PREVIEW_MAX_BYTES + 1) } });
+
+    await expect(readTextWithinLimit(response, TEXT_PREVIEW_MAX_BYTES)).rejects.toBeInstanceOf(
+      ArtifactPreviewTooLargeError
+    );
+    expect(body.cancelled()).toBe(true);
+    expect(body.bytesPulled()).toBeLessThanOrEqual(64 * 1024);
+  });
+
+  it("returns an empty text for a response with no body", async () => {
+    await expect(readTextWithinLimit(new Response(null), TEXT_PREVIEW_MAX_BYTES)).resolves.toBe("");
+  });
 });

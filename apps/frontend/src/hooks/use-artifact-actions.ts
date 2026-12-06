@@ -8,6 +8,8 @@ import { ArtifactPreviewTooLargeError, TEXT_PREVIEW_TOO_LARGE_MESSAGE } from "..
 import { artifactApiBase, loadArtifactPreview } from "../lib/artifact-preview-loader";
 import type { PdfPageSource } from "../lib/pdf-page-preview";
 
+const DOWNLOAD_FAILED_MESSAGE = "Failed to download artifact.";
+
 /**
  * Preview + download actions for a single artifact, shared by the chat artifact
  * panel and the cross-session artifact browser. Both surfaces use one 3-way
@@ -33,6 +35,9 @@ export function useArtifactActions(input: {
   const { onError, artifacts } = input;
 
   const [downloadArtifactId, setDownloadArtifactId] = useState<string | null>(null);
+  // The failure of the last download. `onError` reports it on the page; the
+  // preview modal shows this one, because the dialog hides the page.
+  const [downloadError, setDownloadError] = useState<string | null>(null);
   const [previewArtifactId, setPreviewArtifactId] = useState<string | null>(null);
   const [previewContent, setPreviewContent] = useState<string | null>(null);
   const [previewMimeType, setPreviewMimeType] = useState<string>("");
@@ -46,6 +51,7 @@ export function useArtifactActions(input: {
 
   const handleDownloadArtifact = useCallback(async (artifactId: string) => {
     setDownloadArtifactId(artifactId);
+    setDownloadError(null);
     try {
       const download = await createArtifactDownload(artifactId);
       // Not an internal Next route. artifactApiBase() is NEXT_PUBLIC_API_URL,
@@ -62,7 +68,8 @@ export function useArtifactActions(input: {
       // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- absolute cross-origin download URL, see above
       window.location.assign(`${artifactApiBase()}${download.url}`);
     } catch {
-      onError("Failed to download artifact.");
+      setDownloadError(DOWNLOAD_FAILED_MESSAGE);
+      onError(DOWNLOAD_FAILED_MESSAGE);
     } finally {
       setDownloadArtifactId(null);
     }
@@ -83,6 +90,7 @@ export function useArtifactActions(input: {
     setPreviewMimeType(artifact.mimeType);
     setPreviewContent(null);
     setPreviewError(null);
+    setDownloadError(null);
     setIsLoadingPreview(true);
     setPreviewImageUrl(null);
     setPreviewPdfSource(null);
@@ -125,6 +133,7 @@ export function useArtifactActions(input: {
     setPreviewImageUrl(null);
     setPreviewPdfSource(null);
     setPreviewError(null);
+    setDownloadError(null);
     setPreviewMimeType("");
     setPreviewName("");
     setIsLoadingPreview(false);
@@ -132,6 +141,7 @@ export function useArtifactActions(input: {
 
   return {
     downloadArtifactId,
+    downloadError,
     previewArtifactId,
     previewContent,
     previewImageUrl,

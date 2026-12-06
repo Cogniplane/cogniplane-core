@@ -242,9 +242,33 @@ Limits:
   preview](#pdf-page-preview)). Other text types
   load from a download URL, up to `TEXT_PREVIEW_MAX_BYTES`
   (`apps/frontend/src/lib/artifact-preview.ts`). Over that limit, the preview
-  shows no part of the file and tells the user to download it. The loader
-  checks `fileSizeBytes` before it asks for a token. The read checks
-  `Content-Length` and counts the bytes, and cancels the download at the limit.
+  shows no part of the file, tells the user to download it and offers the
+  download. The preview modal shows a download failure in the dialog, because
+  the dialog hides the page. The loader checks `fileSizeBytes` before it asks
+  for a token. The read (`readTextWithinLimit`) checks `Content-Length` and
+  counts the bytes, and cancels the download at the limit. The preview of a
+  project file version
+  (`VersionPreview`, `apps/frontend/src/components/project-files.tsx`) applies
+  the same size check and the same read to the version content route.
+- CSV preview: the preview modal shows a `text/csv` file as a table
+  (`CsvTablePreview`, `apps/frontend/src/components/csv-table-preview.tsx`),
+  for an artifact, a project file version and a skill file in the admin
+  console. The parser (`parseCsvPreview`,
+  `apps/frontend/src/lib/csv-preview.ts`) runs in the browser on the text that
+  the caller loaded:
+  - The first record is the header. A column with no header name gets the
+    name "Column N".
+  - The delimiter is a comma, a semicolon or a tab. `detectCsvDelimiter`
+    finds it from the first records, and the user can select a different one.
+  - A quoted field can hold the delimiter, a line break and a doubled quote.
+    A line with no characters is not a row.
+  - A row with fewer cells than the widest shown row gets empty cells, and
+    the table says so.
+  - A quoted field with no closing quote takes the remaining text. The table
+    says that it can be wrong.
+  - The table shows up to `CSV_PREVIEW_MAX_ROWS` rows and
+    `CSV_PREVIEW_MAX_COLUMNS` columns, and says when it shows only a part.
+  - The Text view shows the file as it is.
 
 ### PDF page preview
 

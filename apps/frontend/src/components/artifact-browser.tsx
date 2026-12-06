@@ -322,6 +322,7 @@ export function ArtifactBrowser() {
           onDownload={() => {
             if (actions.previewArtifactId) void actions.handleDownloadArtifact(actions.previewArtifactId);
           }}
+          downloadError={actions.downloadError}
           onRetry={previewTarget && canPreviewArtifact(previewTarget) && !exceedsTextPreviewLimit(previewTarget) ? () => { void actions.openPreview(previewTarget); } : undefined}
           onClose={actions.closePreview}
         />

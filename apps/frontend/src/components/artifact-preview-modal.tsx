@@ -4,10 +4,11 @@ import dynamic from "next/dynamic";
 import { useRef } from "react";
 
 import { Button } from "./ui/button";
+import { CsvTablePreview } from "./csv-table-preview";
 import { PdfPageViewer } from "./pdf-page-viewer";
 import { RenderBoundary } from "./render-boundary";
 import { SafeMarkdown } from "./safe-markdown";
-import { getPreviewLanguage, isImageArtifact, isPdfArtifact } from "../lib/artifact-preview";
+import { getPreviewLanguage, isCsvArtifact, isImageArtifact, isPdfArtifact } from "../lib/artifact-preview";
 import type { PdfPageSource } from "../lib/pdf-page-preview";
 
 // react-syntax-highlighter's default export eagerly bundles every highlight.js
@@ -36,8 +37,13 @@ export function ArtifactPreviewModal(props: {
    * null, a PDF shows `content` as text.
    */
   pdf: PdfPageSource | null;
-  /** Downloads the file. The page viewer offers it beside its controls. */
+  /** Downloads the file through the access checks of the caller. The page
+   *  viewer and the CSV table offer it beside their controls. An error offers
+   *  it too, so a file that the preview refuses stays reachable. */
   onDownload?: () => void;
+  /** Why the last download from this preview failed. The modal shows it,
+   *  because the dialog hides the page of the caller. */
+  downloadError?: string | null;
   onClose: () => void;
   onRetry?: () => void;
 }) {
@@ -63,6 +69,9 @@ export function ArtifactPreviewModal(props: {
         </DialogHeader>
 
         <div className="min-h-0 flex-1 overflow-auto p-6">
+          {props.downloadError ? (
+            <p role="alert" className="mb-4 text-sm text-danger">{props.downloadError}</p>
+          ) : null}
           {/* The renderers below read file content. When one throws, the
               title and Close stay usable. Each caller mounts the modal for one
               preview; the key also resets the boundary if the file changes. */}
@@ -72,7 +81,12 @@ export function ArtifactPreviewModal(props: {
             {props.error ? (
               <div className="space-y-3">
                 <p role="alert" className="text-sm text-danger">{props.error}</p>
-                {props.onRetry ? <Button type="button" variant="outline" size="sm" onClick={props.onRetry}>Retry preview</Button> : null}
+                {props.onRetry || props.onDownload ? (
+                  <div className="flex flex-wrap gap-2">
+                    {props.onRetry ? <Button type="button" variant="outline" size="sm" onClick={props.onRetry}>Retry preview</Button> : null}
+                    {props.onDownload ? <Button type="button" variant="outline" size="sm" onClick={props.onDownload}>Download file</Button> : null}
+                  </div>
+                ) : null}
               </div>
             ) : props.pdf && isPdfArtifact(props.mimeType) ? (
               <PdfPageViewer key={props.pdf.key} source={props.pdf} name={props.artifactName}
@@ -88,6 +102,8 @@ export function ArtifactPreviewModal(props: {
                 alt={props.artifactName}
                 className="mx-auto max-h-[calc(85dvh-7rem)] max-w-full object-contain"
               />
+            ) : isCsvArtifact(props.mimeType) && props.content !== null ? (
+              <CsvTablePreview content={props.content} name={props.artifactName} onDownload={props.onDownload} />
             ) : props.mimeType === "text/markdown" ? (
               <div className="prose prose-sm max-w-none">
                 <SafeMarkdown>{props.content!}</SafeMarkdown>

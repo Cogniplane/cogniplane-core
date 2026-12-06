@@ -9,7 +9,7 @@ import {
 } from "@cogniplane/shared-types";
 
 import { createApiHeaders, requestBlob, requestEmpty, requestJson } from "./api-client";
-import { ArtifactPreviewTooLargeError } from "./artifact-preview";
+import { readTextWithinLimit } from "./artifact-preview";
 
 import type {
   Artifact,
@@ -105,30 +105,6 @@ export async function fetchArtifactContent(downloadUrl: string, maxBytes: number
     throw new Error(`Failed to fetch artifact content: ${response.status}`);
   }
   return readTextWithinLimit(response, maxBytes);
-}
-
-async function readTextWithinLimit(response: Response, maxBytes: number): Promise<string> {
-  if (Number(response.headers.get("content-length")) > maxBytes) {
-    await response.body?.cancel();
-    throw new ArtifactPreviewTooLargeError();
-  }
-  if (!response.body) return "";
-
-  // Content-Length can be missing, wrong, or the compressed size, so the loop
-  // counts the bytes that it reads.
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let bytesRead = 0;
-  let text = "";
-  for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
-    bytesRead += chunk.value.byteLength;
-    if (bytesRead > maxBytes) {
-      await reader.cancel();
-      throw new ArtifactPreviewTooLargeError();
-    }
-    text += decoder.decode(chunk.value, { stream: true });
-  }
-  return text + decoder.decode();
 }
 
 export async function fetchArtifactPreviewText(artifactId: string, signal?: AbortSignal): Promise<string> {

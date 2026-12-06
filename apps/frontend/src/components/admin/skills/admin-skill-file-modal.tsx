@@ -1,7 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { SafeMarkdown } from "../../safe-markdown";
 
 // react-syntax-highlighter's default export eagerly bundles every highlight.js
@@ -11,9 +11,8 @@ import { SafeMarkdown } from "../../safe-markdown";
 const CodeBlock = dynamic(() => import("../../artifact-code-block"), { ssr: false });
 
 import { getSkillRevisionFile, type SkillRevisionFilePreview } from "../../../lib/admin-api";
-import { getPreviewLanguage, isImageArtifact } from "../../../lib/artifact-preview";
-import { parseCsvPreview } from "../../../lib/csv-preview";
-import { Button } from "@/components/ui/button";
+import { getPreviewLanguage, isCsvArtifact, isImageArtifact } from "../../../lib/artifact-preview";
+import { CsvTablePreview } from "../../csv-table-preview";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
 type Props = {
@@ -28,11 +27,8 @@ type LoadState =
   | { status: "ready"; file: SkillRevisionFilePreview }
   | { status: "error"; message: string };
 
-const CSV_PREVIEW_ROW_LIMIT = 100;
-
 export function AdminSkillFileModal({ skillId, skillRevisionId, path, onClose }: Props) {
   const [state, setState] = useState<LoadState>({ status: "loading" });
-  const [csvMode, setCsvMode] = useState<"table" | "raw">("table");
 
   useEffect(() => {
     let cancelled = false;
@@ -60,16 +56,6 @@ export function AdminSkillFileModal({ skillId, skillRevisionId, path, onClose }:
         <DialogHeader className="flex shrink-0 flex-row items-center justify-between border-b border-outline-variant px-6 py-4 pr-14">
           <DialogTitle className="truncate text-base">{path}</DialogTitle>
           <DialogDescription className="sr-only">Viewing the contents of {path}.</DialogDescription>
-          {state.status === "ready" && state.file.contentType === "text/csv" ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setCsvMode((mode) => (mode === "table" ? "raw" : "table"))}
-            >
-              {csvMode === "table" ? "Show raw" : "Show table"}
-            </Button>
-          ) : null}
         </DialogHeader>
 
         <div className="flex-1 overflow-auto p-6">
@@ -78,7 +64,7 @@ export function AdminSkillFileModal({ skillId, skillRevisionId, path, onClose }:
           ) : state.status === "error" ? (
             <p className="text-sm text-danger">{state.message}</p>
           ) : (
-            <FileBody file={state.file} csvMode={csvMode} />
+            <FileBody file={state.file} />
           )}
         </div>
       </DialogContent>
@@ -86,13 +72,7 @@ export function AdminSkillFileModal({ skillId, skillRevisionId, path, onClose }:
   );
 }
 
-function FileBody({
-  file,
-  csvMode
-}: {
-  file: SkillRevisionFilePreview;
-  csvMode: "table" | "raw";
-}) {
+function FileBody({ file }: { file: SkillRevisionFilePreview }) {
   const { contentType, encoding, content } = file;
 
   if (encoding === "base64" && isImageArtifact(contentType)) {
@@ -115,8 +95,9 @@ function FileBody({
     );
   }
 
-  if (contentType === "text/csv" && csvMode === "table") {
-    return <CsvTable content={content} />;
+  if (isCsvArtifact(contentType)) {
+    // The key gives each file its own Table or Text view.
+    return <CsvTablePreview key={file.path} content={content} name={file.path} />;
   }
 
   if (contentType === "text/markdown") {
@@ -128,59 +109,4 @@ function FileBody({
   }
 
   return <CodeBlock language={getPreviewLanguage(contentType)} code={content} />;
-}
-
-function CsvTable({ content }: { content: string }) {
-  const parsed = useMemo(
-    () => parseCsvPreview(content, { maxRows: CSV_PREVIEW_ROW_LIMIT }),
-    [content]
-  );
-
-  const columnCount = Math.max(
-    parsed.header.length,
-    ...parsed.rows.map((row) => row.length)
-  );
-  const columns = Array.from({ length: columnCount }, (_, index) => index);
-
-  return (
-    <div className="flex flex-col gap-2">
-      <div className="flex flex-wrap gap-1.5">
-        <span className="rounded bg-surface-container px-1.5 py-0.5 text-xs text-on-surface-variant">
-          {parsed.truncated
-            ? `Showing first ${parsed.rows.length} of ${parsed.totalRowsSeen} rows`
-            : `${parsed.rows.length} row${parsed.rows.length === 1 ? "" : "s"}`}
-        </span>
-        <span className="rounded bg-surface-container px-1.5 py-0.5 text-xs text-on-surface-variant">
-          {columnCount} columns
-        </span>
-      </div>
-      <div className="overflow-auto rounded-md border border-outline-variant">
-        <table className="w-full border-collapse text-xs">
-          <thead className="sticky top-0 bg-surface-container-low">
-            <tr>
-              {columns.map((index) => (
-                <th
-                  key={index}
-                  className="border-b border-outline-variant px-3 py-2 text-left font-mono font-semibold text-on-surface"
-                >
-                  {parsed.header[index] ?? `col${index + 1}`}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {parsed.rows.map((row, rowIndex) => (
-              <tr key={rowIndex} className="border-b border-outline-variant last:border-b-0">
-                {columns.map((index) => (
-                  <td key={index} className="px-3 py-1.5 font-mono text-on-surface-variant">
-                    {row[index] ?? ""}
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
 }
