@@ -63,6 +63,8 @@ export type DeepAgentsGraph = {
         memoryContext?: string | null;
         generativeUiContext?: string | null;
         generativeUiTransport?: "tool";
+        /** Images for this turn's prompt (turn-images-middleware.ts). Model input only. */
+        turnImages?: Array<{ name: string; mimeType: string; data: string }> | null;
       };
       signal?: AbortSignal;
     }

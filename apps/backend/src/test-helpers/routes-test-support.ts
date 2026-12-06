@@ -1024,7 +1024,7 @@ export async function createTestApp(
   } satisfies McpRouteStores);
   app.addHook("onClose", async () => { await rm(artifactStorageRoot, { recursive: true, force: true }); });
   await app.ready();
-  return { app, db, activeTurns, sessions, messages, runtimeManager, toolContexts, approvals, artifacts, auditEvents, artifactProcessor, limits };
+  return { app, db, activeTurns, sessions, messages, runtimeManager, toolContexts, approvals, artifacts, artifactStorage, auditEvents, artifactProcessor, limits };
 }
 
 export async function createTestToolContext(

@@ -1,5 +1,5 @@
 import type { ProjectApprovalMode, ProjectInstructionsSnapshot } from "@cogniplane/shared-types";
-import { customEvent } from "./deep-agents/agui-events.js";
+import { customEvent, runtimeNoticeEvent } from "./deep-agents/agui-events.js";
 // AG-UI SSE writer.
 //
 // Drives one turn through the adapter's `runMessageAGUI` method and streams AG-UI
@@ -36,6 +36,7 @@ import type { MessageStore } from "./message-store.js";
 import type { ToolExecutionContextStore } from "./auth/tool-execution-context-store.js";
 import type { ProjectRuntimeFileSnapshot } from "./project-file-store.js";
 import { buildArtifactTurnInputs } from "./turn-input-builder.js";
+import { turnImageNotice } from "./turn-images.js";
 import { syncArtifactsToWorkspace } from "./artifacts/artifact-workspace-sync.js";
 import { SseWriter, type RawSseResponse } from "./sse-writer.js";
 import { interruptedResult } from "./deep-agents/agui-events.js";
@@ -119,6 +120,12 @@ export type StreamAssistantReplyAGUIInput = {
   sessionId: string;
   userId: string;
   modelName: string;
+  /**
+   * True when the model accepts image input. Selected images then go to the
+   * model as image content (turn-images.ts). When it is false or absent, the
+   * model gets no image and the user gets a notice.
+   */
+  modelSupportsImageInput?: boolean;
   effort?: RuntimeReasoningEffort;
   prompt: string;
   projectInstructions?: ProjectInstructionsSnapshot | null;
@@ -242,6 +249,11 @@ export async function streamAssistantReplyAGUI(input: StreamAssistantReplyAGUIIn
           scanRunId: input.userMessageReplacement.scanRunId ?? null
       })
     : undefined;
+  // Tells the user which selected images the model did not get. Set by the
+  // artifact step of the turn, which runs before the runtime starts the run.
+  let imageNoticeEvent: BaseEvent | undefined;
+  // Frees the image bytes of the turn in the process budget (turn-images.ts).
+  let releaseTurnImages: (() => void) | undefined;
   // Settlement is cleanup, not part of the turn: its failure must not replace
   // a saved outcome, and it must not stop the terminal event.
   let settleStarted = false;
@@ -258,7 +270,7 @@ export async function streamAssistantReplyAGUI(input: StreamAssistantReplyAGUIIn
     }
   };
   const writePendingTurnEvents = async (): Promise<void> => {
-    if (!userMessageEvent && !userMessageReplacementEvent && !turnStartedEvent) return;
+    if (!userMessageEvent && !userMessageReplacementEvent && !turnStartedEvent && !imageNoticeEvent) return;
     if (!runStartedWritten) {
       await writeEvent(
         {
@@ -280,6 +292,13 @@ export async function streamAssistantReplyAGUI(input: StreamAssistantReplyAGUIIn
     if (userMessageReplacementEvent) {
       await writeEvent(userMessageReplacementEvent);
       userMessageReplacementEvent = undefined;
+    }
+    if (imageNoticeEvent) {
+      const notice = imageNoticeEvent;
+      imageNoticeEvent = undefined;
+      // The transcript saves the notice with the reply, so a reload shows it.
+      transcript?.apply(notice, { saveProgress: true });
+      await writeEvent(notice);
     }
   };
 
@@ -378,10 +397,23 @@ export async function streamAssistantReplyAGUI(input: StreamAssistantReplyAGUIIn
               artifactProcessor: input.artifactProcessor!,
               storage: input.storage!,
               syncedArtifacts,
-              signal
+              modelSupportsImageInput: input.modelSupportsImageInput ?? false,
+              signal,
+              logger: input.logger
             });
+            releaseTurnImages = prepared.releaseImages;
             if (signal.aborted) return;
             turnState.userInputs = prepared.userInputs;
+            const notice = turnImageNotice(prepared.skippedImages ?? []);
+            if (notice) {
+              imageNoticeEvent = runtimeNoticeEvent({
+                noticeId: `turn-images:${assistant.messageId}`,
+                level: "warning",
+                title: notice.title,
+                message: notice.message,
+                createdAt: new Date().toISOString()
+              });
+            }
           }
         : undefined;
 
@@ -521,6 +553,8 @@ export async function streamAssistantReplyAGUI(input: StreamAssistantReplyAGUIIn
     await writeEvent(terminalEventFor(failure, input.sessionId, assistantMessageId ?? uuidv7()));
   } finally {
     clearInterval(heartbeat);
+    // The runtime has ended the turn, so no model call uses the images now.
+    releaseTurnImages?.();
     // Backstop for every path that did not reach the streaming block's own drain
     // — a throw during setup, or one out of the terminal persistence below. No
     // test pins it: the timer only exists inside that block, so by construction

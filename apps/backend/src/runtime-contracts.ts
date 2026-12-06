@@ -51,7 +51,14 @@ export function resolveTurnApprovalSettings(
     autoApproveReadOnly: runtimePolicy.autoApproveReadOnlyTools
   };
 }
-export type RuntimeUserInput = { type: "text"; text: string };
+export type RuntimeTextInput = { type: "text"; text: string };
+/**
+ * One image for the model, checked and loaded by services/turn-images.ts.
+ * `data` is the base64 form of the stored bytes. It goes to the model for this
+ * turn only; do not log it or save it with a message.
+ */
+export type RuntimeImageInput = { type: "image"; name: string; mimeType: string; data: string };
+export type RuntimeUserInput = RuntimeTextInput | RuntimeImageInput;
 
 // Deep Agents is the only runtime adapter. Every method below is therefore required.
 export interface RuntimeAdapter {

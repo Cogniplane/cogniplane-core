@@ -5,7 +5,7 @@ import { ChevronDownIcon, CircleAlertIcon, LoaderCircleIcon } from "lucide-react
 
 import type { FileSourceSummary } from "./file-source-picker";
 import type { Artifact } from "@cogniplane/shared-types";
-import { canPreviewArtifact } from "../lib/artifact-preview";
+import { canPreviewArtifact, isImageArtifact } from "../lib/artifact-preview";
 import { PiiChip } from "./artifact-pii-chip";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
@@ -219,6 +219,12 @@ function CountBadge({ count, known }: { count: number; known: boolean }) {
 export type ArtifactSelectionModel = {
   visibleSelectedArtifactIds: string[];
   onToggle: (artifactId: string) => void;
+  /**
+   * False when the selected model does not accept image input. The panel then
+   * says that selected images are not sent as image content. Absent while the
+   * model is unknown: no note.
+   */
+  modelAcceptsImages?: boolean;
 };
 
 export type ArtifactTransferModel = {
@@ -259,6 +265,8 @@ export function ArtifactPanel({ inventory, selection, transfers, preview, source
   const selectedArtifacts = inventory.artifacts.filter((artifact) =>
     selectedIdSet.has(artifact.artifactId)
   );
+  const imagesNotSent = selection.modelAcceptsImages === false &&
+    selectedArtifacts.some((artifact) => isImageArtifact(artifact.mimeType));
 
   return (
     <section className={`flex min-h-0 flex-1 flex-col ${surface === "raised"
@@ -280,6 +288,14 @@ export function ArtifactPanel({ inventory, selection, transfers, preview, source
           <p className="mb-3 text-xs text-on-surface-variant">
             These sources are deterministic context for every turn. Only you can add or remove them.
           </p>
+          {imagesNotSent ? (
+            <p className="mb-3 flex items-start gap-2 text-xs text-on-surface-variant">
+              <CircleAlertIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-warning" />
+              <span>
+                The selected model does not accept image input. It does not get the selected images as image content.
+              </span>
+            </p>
+          ) : null}
           {selectedArtifacts.length ? (
             <div className="flex flex-col gap-2">
               {selectedArtifacts.map((artifact) => (

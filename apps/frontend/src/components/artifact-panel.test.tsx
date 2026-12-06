@@ -148,3 +148,28 @@ it("offers file recovery in the panel without a chat-area Retry", () => {
   fireEvent.click(retry);
   expect(onRetry).toHaveBeenCalledOnce();
 });
+
+it("says that selected images are not sent when the model does not accept image input", () => {
+  const image: Artifact = { ...artifact, artifactId: "artifact-2", artifactName: "chart.png", mimeType: "image/png" };
+  const note = /does not accept image input\. It does not get the selected images as image content\./;
+  const panel = (input: { selected: string[]; modelAcceptsImages?: boolean }) => (
+    <ArtifactPanel
+      inventory={{ artifacts: [artifact, image] }}
+      selection={{ visibleSelectedArtifactIds: input.selected, onToggle: vi.fn(), modelAcceptsImages: input.modelAcceptsImages }}
+      transfers={{ isUploading: false, downloadingId: null, onUpload: vi.fn(), onDownload: vi.fn() }}
+      preview={{ artifactId: null, isLoading: false, onOpen: vi.fn() }}
+      sources={{ sessionId: "session-1", items: [], onOpen: vi.fn() }}
+    />
+  );
+
+  const view = render(panel({ selected: ["artifact-1", "artifact-2"], modelAcceptsImages: false }));
+  expect(screen.getByText(note)).toBeTruthy();
+
+  // No note for a model that accepts images, for an unknown model, or when no image is selected.
+  view.rerender(panel({ selected: ["artifact-1", "artifact-2"], modelAcceptsImages: true }));
+  expect(screen.queryByText(note)).toBeNull();
+  view.rerender(panel({ selected: ["artifact-1", "artifact-2"] }));
+  expect(screen.queryByText(note)).toBeNull();
+  view.rerender(panel({ selected: ["artifact-1"], modelAcceptsImages: false }));
+  expect(screen.queryByText(note)).toBeNull();
+});

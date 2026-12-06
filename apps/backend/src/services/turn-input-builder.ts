@@ -1,6 +1,9 @@
+import type { FastifyBaseLogger } from "fastify";
+
 import type { RuntimeUserInput } from "../runtime-contracts.js";
 
 import { isTextReadableArtifact, readArtifactExcerpt } from "./artifacts/artifact-helpers.js";
+import { loadTurnImages, turnImagePromptLines, type SkippedTurnImage } from "./turn-images.js";
 
 const MAX_ARTIFACT_BUDGET_CHARS = 18_000;
 const PER_ARTIFACT_EXCERPT_CHARS = 6_000;
@@ -15,11 +18,25 @@ export type ArtifactTurnInput = {
   artifactProcessor: Pick<ArtifactProcessor, "extractArtifactText">;
   storage: Pick<ArtifactStorage, "openReadStream">;
   syncedArtifacts?: SyncedArtifact[];
+  /**
+   * True when the turn's model accepts image input. Selected images then go
+   * to the model as image content, within the limits of turn-images.ts.
+   */
+  modelSupportsImageInput?: boolean;
   signal?: AbortSignal;
+  logger?: Pick<FastifyBaseLogger, "warn">;
 };
 
 export type PreparedTurnInputs = {
+  /** The prompt text first, then one entry for each image that the model gets. */
   userInputs?: RuntimeUserInput[];
+  /** Selected images that the model does not get, each with its reason. */
+  skippedImages?: SkippedTurnImage[];
+  /**
+   * Gives the image bytes back to the process budget (turn-images.ts). Call
+   * it when the turn ends, also when the turn did not use the inputs.
+   */
+  releaseImages?: () => void;
 };
 
 function buildArtifactContentBlock(
@@ -123,6 +140,16 @@ export async function buildArtifactTurnInputs(
     }
   }
 
+  // Images go to the model as image content, separate from the text. A synced
+  // image is also a workspace file, as before.
+  const images = await loadTurnImages({
+    artifacts: scopedArtifacts,
+    modelSupportsImageInput: input.modelSupportsImageInput ?? false,
+    storage: input.storage,
+    signal: input.signal,
+    logger: input.logger
+  });
+
   const promptLines: (string | null)[] = ["Artifact context:"];
 
   if (hasSyncedFiles) {
@@ -150,8 +177,10 @@ export async function buildArtifactTurnInputs(
         "- Uploaded session artifacts are not stored in the runtime workspace.",
         "- Do not use shell commands or workspace file search to locate uploaded artifacts.",
         inlineArtifactBlocks.length
-          ? "- Use the embedded artifact text blocks as the primary source material for this turn."
-          : "- Answer only from the visible artifact metadata if no readable text is attached in this turn.",
+          ? `- Use the embedded artifact text blocks${images.attached.length ? " and the attached images" : ""} as the primary source material for this turn.`
+          : images.attached.length
+            ? "- Use the attached images as the source material for this turn."
+            : "- Answer only from the visible artifact metadata if no readable text is attached in this turn.",
       );
     }
 
@@ -159,6 +188,13 @@ export async function buildArtifactTurnInputs(
       promptLines.push("");
       promptLines.push(...inlineArtifactBlocks);
     }
+  }
+
+  const imageLines = turnImagePromptLines(images);
+  if (imageLines.length) {
+    // Keep the list apart from the text blocks above it.
+    if (fallbackList.length && inlineArtifactBlocks.length) promptLines.push("");
+    promptLines.push(...imageLines);
   }
 
   promptLines.push("", prompt);
@@ -172,7 +208,10 @@ export async function buildArtifactTurnInputs(
       {
         type: "text",
         text: promptText
-      }
-    ]
+      },
+      ...images.inputs
+    ],
+    skippedImages: images.skipped,
+    releaseImages: images.release
   };
 }

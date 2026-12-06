@@ -29,11 +29,14 @@ variables named here.
 - Subagents: deepagents does not add custom middleware to its default
   `general-purpose` subagent, so `deep-agents-graph.ts` redefines it. When you
   add a guard or middleware to the root agent, add it to that override too
-  (`generativeUiContextMiddleware` stays root-only on purpose).
+  (`generativeUiContextMiddleware` and `turnImagesMiddleware` stay root-only on
+  purpose).
 - The system prompt is built at session start: tenant developer instructions,
   the memory tool rule, and skill names and descriptions. Project instructions,
-  saved memories and generative-UI context enter the model input through
-  middleware, not through the system prompt.
+  saved memories, generative-UI context and the images of the turn
+  ([image input](projects-and-files.md#image-input)) enter the model input
+  through middleware, not through the system prompt. They are not saved in the
+  checkpoint.
 - `deep-agents-graph.test.ts` pins the deepagents built-in tool names. A library
   update that changes them fails this test. Update the test and the reserved
   list together.

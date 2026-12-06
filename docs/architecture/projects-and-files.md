@@ -1,8 +1,8 @@
 # Projects and files
 
 Scope: projects (roles, settings, library) and artifacts (upload, storage,
-download, preview, workspace sync, PDF text). Tenant isolation and retention
-are in [data](data.md).
+download, preview, workspace sync, PDF text, image input). Tenant isolation and
+retention are in [data](data.md).
 
 ## Projects
 
@@ -217,7 +217,9 @@ Limits:
   Files over `MAX_SYNC_FILE_BYTES`, and files whose copy fails, are not in the
   workspace. For those, the turn input (`services/turn-input-builder.ts`) gets
   an excerpt of readable text and PDF text, within `PER_ARTIFACT_EXCERPT_CHARS`
-  and `MAX_ARTIFACT_BUDGET_CHARS`, and only metadata for other formats.
+  and `MAX_ARTIFACT_BUDGET_CHARS`, and only metadata for other formats. A
+  selected image also goes to the model as image content: [image
+  input](#image-input).
 - The selection is prompt context only: the agent keeps file access to every
   artifact already copied to the workspace. In a project chat the workspace
   lasts one turn, so it holds only the artifacts selected for the current turn
@@ -235,6 +237,88 @@ Limits:
   shows no part of the file and tells the user to download it. The loader
   checks `fileSizeBytes` before it asks for a token. The read checks
   `Content-Length` and counts the bytes, and cancels the download at the limit.
+
+### Image input
+
+A selected image artifact goes to the model as image content when the turn's
+model accepts image input (`services/turn-images.ts`, called by
+`services/turn-input-builder.ts`). This section is about that path only. The
+image is also a workspace file, as other artifacts are; see [the workspace
+copy](#the-workspace-copy-of-an-image).
+
+- Access: the turn input reads only the artifacts that `POST /messages`
+  resolved for the request (`resolveEligibleArtifacts`, `routes/messages.ts`).
+  That step applies the session access of the caller and the eligibility rule
+  above. A request that selects another artifact gets 400 and no turn runs.
+- Model: `supportsImageInput` in `AVAILABLE_MODELS`
+  ([models](models.md#add-a-model-or-provider)). `/models` returns it. A custom
+  model gets no image.
+- Formats: PNG, JPEG and WebP (`TURN_IMAGE_MIME_TYPES`). GIF, SVG and animated
+  WebP are not sent.
+- Limits (constants in `services/turn-images.ts`): `MAX_TURN_IMAGES` images in
+  one turn, the first of the selection; `MAX_TURN_IMAGE_BYTES` for one image;
+  `MAX_TURN_IMAGE_TOTAL_BYTES` for all images of the turn;
+  `MAX_TURN_IMAGE_SIDE_PX` for the longest side. The size limits come from the
+  provider limits for one image and one request.
+- Memory: a turn holds its images in the backend process until it ends, also
+  while it waits for an approval. `MAX_PROCESS_TURN_IMAGE_BYTES` limits the
+  image bytes that all running turns of one process hold. At that limit a turn
+  gets no further image, and the user gets the notice below.
+- Checks and processing: the read stops at the size limit, also when the stored
+  object is larger than the size on its row. The header must be of the declared
+  format (`lib/image-info.ts`), because `write_artifact` accepts any declared
+  type. The backend reads the header only. It does not decode, resize or
+  convert the image, and it does not remove metadata such as EXIF: the model
+  gets the stored bytes.
+- Transport: the images are `image` entries of the runtime user inputs
+  (`RuntimeUserInput`, `runtime-contracts.ts`), as base64 data. No storage URL
+  and no download token goes to the model or the provider. `turnImagesMiddleware`
+  (`deep-agents/turn-images-middleware.ts`) adds them beside the prompt in each
+  model call of the turn. `deep-agents/turn-image-wire-format.test.ts` pins the
+  request format of each provider client.
+- Not saved: this path writes the images to no checkpoint, message row, turn
+  event or log. The saved prompt text names the images that the model got for
+  that turn. So a later turn sends an image again only while it is selected. In
+  a project chat, the rebuilt history has no image of an earlier turn.
+- Cost: while an image is selected, each model call of each turn sends it, and
+  the provider counts it as input each time.
+- Feedback: when the model does not get a selected image, the prompt text says
+  so with the reason, and tells the model not to describe that image. The user
+  gets a `runtime_notice` ("Images not sent to the model") with the file names
+  and reasons, in each turn that selects such an image. The notice is saved
+  with the reply, so a reload shows it. The artifact panel shows a note before
+  the turn when the selected model does not accept image input.
+- Cancellation: a stop or a lost lease aborts the storage read. The step is
+  part of the turn setup, so the turn timeout covers it
+  ([runtime](runtime.md#sessions-and-turns)).
+- PII: an image has no PII scan, and image input adds no rule to the
+  eligibility rule above. With the uploads scope on, a new upload of an image
+  is rejected ([PII](pii.md#scan-paths)). An image with no verdict stays
+  eligible: one that `write_artifact` created, or one uploaded while the scope
+  was off. Such an image goes to the model provider without a scan when it is
+  selected. The prompt scope scans the message text only.
+- Limits of this feature: subagents do not get the images (the root agent gets
+  them). A failure of the provider for an accepted image fails the turn as
+  other provider errors do.
+
+#### The workspace copy of an image
+
+The rules of image input do not apply to the workspace copy
+(`./artifacts/<name>`). The deepagents `read_file` tool returns an image file
+of up to 10 MiB as image content in a tool result (`deepagents` 1.17.1; it
+finds the type from the file extension). So:
+
+- The model can get a selected image that image input refused (a GIF, or an
+  image over a limit) when it reads the file. The prompt text tells a model
+  without image input not to read image files, and tells a model that got an
+  image not to read its file again. This is guidance, not a control.
+- A tool result is part of the conversation. An image that the model read with
+  `read_file` is saved in the checkpoint as other tool results are (the
+  backend does not turn on the deepagents option that keeps binary tool
+  results out of the conversation), and it goes to the model again in later
+  calls.
+- deepagents decides from the LangChain model profile if it removes such a
+  tool result for a model without image input, not from `supportsImageInput`.
 
 ### Bulk actions in the artifact browser
 

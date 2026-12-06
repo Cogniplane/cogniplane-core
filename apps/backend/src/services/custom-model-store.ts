@@ -38,7 +38,10 @@ export function customModelId(provider: ModelProvider, vendorModelId: string): s
   return `${provider}/${vendorModelId}`;
 }
 
-/** Custom models never advertise reasoning efforts (no per-provider wiring). */
+/**
+ * Custom models never advertise reasoning efforts (no per-provider wiring).
+ * They get no image input: the row does not record that capability.
+ */
 export function toAvailableModel(record: CustomModelRecord): AvailableModel {
   return {
     id: record.modelId,
@@ -48,7 +51,8 @@ export function toAvailableModel(record: CustomModelRecord): AvailableModel {
     provider: record.provider,
     supportedEfforts: [],
     defaultEffort: null,
-    contextWindow: record.contextWindow
+    contextWindow: record.contextWindow,
+    supportsImageInput: false
   };
 }
 
