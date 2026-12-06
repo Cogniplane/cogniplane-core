@@ -298,6 +298,73 @@ Deployment of 089:
   CONCURRENTLY` and build it again. The migration stops on an invalid index or
   one with another definition.
 
+## Admin session queries
+
+The admin session list and detail (`routes/admin/admin-session-routes.ts`,
+`routes/admin/admin-session-detail.ts`,
+`routes/admin/admin-session-timeline.ts`) read `messages`, the largest table. Their queries and responses have these limits:
+
+- List (`GET /admin/sessions`). The query selects the page first. For each
+  session that passes the filters, it reads one index entry: the time of the
+  newest message (`messages_session_timeline_idx`). It then counts and
+  aggregates the messages of the page rows only. The `status` and
+  `alert=errored` filters read `messages_session_error_idx`, which holds only
+  failed messages. The cost follows the number of sessions of the tenant, not
+  the number of messages. The sort key (last activity) is not stored on the
+  session row, so each page still reads one index entry for each session.
+- Detail (`GET /admin/sessions/:sessionId`). The header aggregate names the
+  session. The response holds the first page of three lists: messages, message
+  tool results and tool events. `nextCursors` gives a cursor for each list
+  that has more rows. `GET /admin/sessions/:sessionId/messages`,
+  `/tool-results` and `/tool-events` return the next pages.
+- A page ends at `limit` rows (default 100, at most 200) or at
+  `ADMIN_SESSION_TIMELINE_PAGE_MAX_BYTES` of text and JSON (2 MB), whichever
+  comes first. The byte budget is necessary because one tool result can hold
+  1,000,000 characters of input and as many of output
+  (`MAX_TOOL_RESULT_TEXT_LENGTH`). The budget counts the stored bytes; the
+  JSON response adds escapes and field names. A page stops before the first
+  row that starts at or after the budget, and always returns one row or more.
+  So a page holds at most the budget plus one row, and each row is complete.
+- Cursors are keyset positions `(created_at, id)` with microseconds, so rows
+  with the same timestamp are neither skipped nor repeated. A row that commits
+  with a `created_at` before the cursor is not in the later pages: reload the
+  session to read it.
+- Not paged: approvals, PII scan runs, audit events and artifacts of the
+  session. The detail returns all of them.
+- A page of tool results or tool events sorts the rows of the session
+  (measured: 4 to 5 ms for a session with 6,000 tool results or 4,000 tool
+  events). The cost follows the number of rows of one session, not of the
+  tenant. The query computes the row sizes after the row limit, so it reads
+  the JSON payloads of the page rows only. No index was added for these two
+  lists.
+- The admin session page shows the tool events and tool results as one
+  timeline, up to the end of the list that stops first. A frontend older than
+  this paging ignores `nextCursors` and shows the first page of each list
+  with no notice: deploy the frontend with the backend or before it.
+
+Measured on PostgreSQL 18 with `EXPLAIN (ANALYZE, BUFFERS)` as `app_user`, on
+a tenant with 20,000 sessions and 403,000 messages (a second tenant held
+100,000 messages), warm cache, 50 rows for each page. The list and message
+page times are from the plans and from the routes; the sizes are response
+bodies:
+
+| Request | Before | After |
+|---|---|---|
+| List, no filter | 1.4 to 3.2 s. Reads all messages of the tenant (59,000 buffers) and sorts them on disk (16 MB) | 140 to 170 ms. One index entry for each session (57,000 buffer hits, no table rows, no disk sort) |
+| List, one member (134 sessions) | 1.7 s (same tenant-wide read) | 12 ms |
+| List, `status=errored` | 1.4 s | 19 to 27 ms |
+| Detail header | 3 to 5 ms. PostgreSQL 18 already moved the session id into the aggregate | 3 ms. The same index read of one session; the query no longer depends on that planner step |
+| Detail, session with 3,000 messages and 6,000 tool results (most of 8 kB) | All rows in one response. Not measured; the stored text of these rows is 66 MB | 3.2 MB: 100 messages and the 38 tool results that fit in the byte budget |
+| Message page after a cursor | Not available | 0.3 ms, 23 buffers (`messages_session_timeline_idx`) |
+
+Migration 102 creates both indexes. Deployment is the same as for [migration
+089](#foreign-key-indexes): `CREATE INDEX` blocks writes to `messages` until
+the migration commits, so turns cannot save messages during the build. The
+file limits its own transaction to 15 minutes: a longer build fails and
+changes nothing. On a large database, build the two indexes first with
+`CREATE INDEX CONCURRENTLY` and the same names. The migration stops on an
+index that is not valid or has another definition (columns or predicate).
+
 ## Persistence
 
 - The migrations are the schema. To find the store that owns a table, run `git

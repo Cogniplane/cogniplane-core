@@ -8,7 +8,23 @@ import { parseRequestInput } from "../../lib/route-validation.js";
 import { sessionIdParams } from "../../lib/route-schemas.js";
 import { serialize } from "../../lib/serialize-response.js";
 import { withAdmin } from "../../lib/admin-guard.js";
-import { isoTimestamp } from "../../lib/db-mappers.js";
+import { adminSessionDetailQuerySchema } from "./admin-route-schemas.js";
+import {
+  readSessionMessagesPage,
+  readSessionToolEventsPage,
+  readSessionToolResultsPage,
+  toIso,
+  toJson,
+  type AdminSessionDetailMessage,
+  type AdminSessionDetailMessageToolResult,
+  type AdminSessionDetailToolEvent
+} from "./admin-session-timeline.js";
+
+export type {
+  AdminSessionDetailMessage,
+  AdminSessionDetailMessageToolResult,
+  AdminSessionDetailToolEvent
+} from "./admin-session-timeline.js";
 
 export type AdminSessionDetailOverview = {
   sessionId: string;
@@ -23,22 +39,6 @@ export type AdminSessionDetailOverview = {
   messageCount: number;
   totalCostUsd: number;
   totalTokens: number;
-};
-
-export type AdminSessionDetailMessage = {
-  messageId: string;
-  role: string;
-  status: string;
-  contentText: string;
-  reasoningContent: string;
-  planContent: string;
-  modelName: string | null;
-  inputTokens: number | null;
-  outputTokens: number | null;
-  totalTokens: number | null;
-  costUsd: number | null;
-  detailJson: unknown;
-  createdAt: string;
 };
 
 export type AdminSessionDetailApproval = {
@@ -84,36 +84,6 @@ export type AdminSessionDetailAuditEvent = {
   createdAt: string;
 };
 
-export type AdminSessionDetailToolEvent = {
-  toolCallId: string;
-  messageId: string | null;
-  approvalId: string | null;
-  kind: string;
-  title: string;
-  phase: string;
-  status: string;
-  durationMs: number | null;
-  payload: unknown;
-  createdAt: string;
-};
-
-export type AdminSessionDetailMessageToolResult = {
-  toolResultId: string;
-  messageId: string;
-  kind: string;
-  title: string;
-  status: string;
-  serverName: string;
-  toolName: string;
-  commandText: string;
-  inputText: string;
-  cwd: string;
-  outputText: string;
-  exitCode: number | null;
-  durationMs: number | null;
-  createdAt: string;
-};
-
 export type AdminSessionDetailArtifact = {
   artifactId: string;
   artifactType: string;
@@ -142,40 +112,17 @@ export type AdminSessionDetailResponse = {
   artifacts: AdminSessionDetailArtifact[];
   skills: AdminSessionDetailResourceUsage[];
   mcpServers: AdminSessionDetailResourceUsage[];
+  /** Null when the list is complete. See admin-session-timeline.ts. */
+  nextCursors: {
+    messages: string | null;
+    messageToolResults: string | null;
+    toolEvents: string | null;
+  };
 };
-
-function toIso(value: unknown): string {
-  if (value instanceof Date) return value.toISOString();
-  return isoTimestamp(value);
-}
 
 function toIsoOrNull(value: unknown): string | null {
   if (value == null) return null;
   return toIso(value);
-}
-
-function toIntOrNull(value: unknown): number | null {
-  if (value == null) return null;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : null;
-}
-
-function toFloatOrNull(value: unknown): number | null {
-  if (value == null) return null;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : null;
-}
-
-function toJson(value: unknown): unknown {
-  if (value == null) return null;
-  if (typeof value === "string") {
-    try {
-      return JSON.parse(value);
-    } catch {
-      return value;
-    }
-  }
-  return value;
 }
 
 export async function registerAdminSessionDetailRoute(app: FastifyInstance): Promise<void> {
@@ -187,8 +134,14 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
         return paramsResult.response;
       }
 
+      const queryResult = parseRequestInput(reply, adminSessionDetailQuerySchema, request.query);
+      if (!queryResult.ok) {
+        return queryResult.response;
+      }
+
       const { sessionId } = paramsResult.value;
       const { tenantId } = request.auth;
+      const firstPage = { tenantId, sessionId, cursor: null, limit: queryResult.value.limit };
 
       const detail = await withAdminAggregateScope(app.db, tenantId, async (client) => {
         const headerResult = await client.query(
@@ -218,9 +171,11 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
               ORDER BY created_at DESC, id DESC
               LIMIT 1
             ) rs ON TRUE
-            LEFT JOIN (
+            -- The aggregate names the session, so that it reads the messages
+            -- of this session only and does not depend on the planner to
+            -- push the session id into a tenant-wide GROUP BY.
+            LEFT JOIN LATERAL (
               SELECT
-                session_id,
                 MAX(created_at)                  AS last_activity_at,
                 COUNT(*)                         AS message_count,
                 COALESCE(SUM(cost_usd), 0)       AS total_cost_usd,
@@ -228,8 +183,8 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
                 BOOL_OR(status IN ('failed', 'error')) AS has_error
               FROM messages
               WHERE tenant_id = $1
-              GROUP BY session_id
-            ) m ON m.session_id = s.session_id
+                AND session_id = s.session_id
+            ) m ON TRUE
             WHERE s.tenant_id = $1
               AND s.session_id = $2
             LIMIT 1
@@ -242,28 +197,17 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
         }
 
         const [
-          messagesResult,
+          messagesPage,
           approvalsResult,
           piiResult,
           auditResult,
-          toolEventsResult,
-          messageToolResultsResult,
+          toolEventsPage,
+          messageToolResultsPage,
           artifactsResult,
           skillUsageResult,
           mcpUsageResult
         ] = await Promise.all([
-          client.query(
-            `
-              SELECT
-                message_id, role, status, content_text, reasoning_content,
-                plan_content, model_name, input_tokens, output_tokens,
-                total_tokens, cost_usd, detail_json, created_at
-              FROM messages
-              WHERE tenant_id = $1 AND session_id = $2
-              ORDER BY created_at ASC, id ASC
-            `,
-            [tenantId, sessionId]
-          ),
+          readSessionMessagesPage(client, firstPage),
           client.query(
             `
               SELECT
@@ -300,29 +244,8 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
             `,
             [tenantId, sessionId]
           ),
-          client.query(
-            `
-              SELECT
-                tool_call_id, message_id, approval_id, kind, title, phase,
-                status, duration_ms, payload, created_at
-              FROM tool_events
-              WHERE tenant_id = $1 AND session_id = $2
-              ORDER BY created_at ASC, id ASC
-            `,
-            [tenantId, sessionId]
-          ),
-          client.query(
-            `
-              SELECT
-                tool_result_id, message_id, kind, title, status,
-                server_name, tool_name, command_text, input_text, cwd,
-                output_text, exit_code, duration_ms, created_at
-              FROM message_tool_results
-              WHERE tenant_id = $1 AND session_id = $2
-              ORDER BY created_at ASC, id ASC
-            `,
-            [tenantId, sessionId]
-          ),
+          readSessionToolEventsPage(client, firstPage),
+          readSessionToolResultsPage(client, firstPage),
           client.query(
             `
               SELECT
@@ -392,22 +315,6 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
           totalTokens: Number(headerRow.total_tokens ?? 0)
         };
 
-        const messages: AdminSessionDetailMessage[] = messagesResult.rows.map((row) => ({
-          messageId: String(row.message_id),
-          role: String(row.role),
-          status: String(row.status),
-          contentText: String(row.content_text ?? ""),
-          reasoningContent: String(row.reasoning_content ?? ""),
-          planContent: String(row.plan_content ?? ""),
-          modelName: row.model_name == null ? null : String(row.model_name),
-          inputTokens: toIntOrNull(row.input_tokens),
-          outputTokens: toIntOrNull(row.output_tokens),
-          totalTokens: toIntOrNull(row.total_tokens),
-          costUsd: toFloatOrNull(row.cost_usd),
-          detailJson: toJson(row.detail_json),
-          createdAt: toIso(row.created_at)
-        }));
-
         const approvals: AdminSessionDetailApproval[] = approvalsResult.rows.map((row) => ({
           approvalId: String(row.approval_id),
           turnId: String(row.turn_id),
@@ -455,37 +362,6 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
           createdAt: toIso(row.created_at)
         }));
 
-        const toolEvents: AdminSessionDetailToolEvent[] = toolEventsResult.rows.map((row) => ({
-          toolCallId: String(row.tool_call_id),
-          messageId: row.message_id == null ? null : String(row.message_id),
-          approvalId: row.approval_id == null ? null : String(row.approval_id),
-          kind: String(row.kind),
-          title: String(row.title),
-          phase: String(row.phase),
-          status: String(row.status),
-          durationMs: toIntOrNull(row.duration_ms),
-          payload: toJson(row.payload),
-          createdAt: toIso(row.created_at)
-        }));
-
-        const messageToolResults: AdminSessionDetailMessageToolResult[] =
-          messageToolResultsResult.rows.map((row) => ({
-            toolResultId: String(row.tool_result_id),
-            messageId: String(row.message_id),
-            kind: String(row.kind),
-            title: String(row.title),
-            status: String(row.status),
-            serverName: String(row.server_name ?? ""),
-            toolName: String(row.tool_name ?? ""),
-            commandText: String(row.command_text ?? ""),
-            inputText: String(row.input_text ?? ""),
-            cwd: String(row.cwd ?? ""),
-            outputText: String(row.output_text ?? ""),
-            exitCode: toIntOrNull(row.exit_code),
-            durationMs: toIntOrNull(row.duration_ms),
-            createdAt: toIso(row.created_at)
-          }));
-
         const artifacts: AdminSessionDetailArtifact[] = artifactsResult.rows.map((row) => ({
           artifactId: String(row.artifact_id),
           artifactType: String(row.artifact_type),
@@ -509,15 +385,20 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
 
         const response: AdminSessionDetailResponse = {
           overview,
-          messages,
+          messages: messagesPage.items,
           approvals,
           piiRuns,
           auditEvents,
-          toolEvents,
-          messageToolResults,
+          toolEvents: toolEventsPage.items,
+          messageToolResults: messageToolResultsPage.items,
           artifacts,
           skills,
-          mcpServers
+          mcpServers,
+          nextCursors: {
+            messages: messagesPage.nextCursor,
+            messageToolResults: messageToolResultsPage.nextCursor,
+            toolEvents: toolEventsPage.nextCursor
+          }
         };
         return response;
       });

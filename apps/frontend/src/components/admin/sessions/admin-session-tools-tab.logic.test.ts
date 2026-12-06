@@ -7,6 +7,7 @@ import type {
 
 import {
   buildToolRows,
+  toolTimelineWindow,
   formatToolDuration
 } from "./admin-session-tools-tab.logic";
 
@@ -33,6 +34,7 @@ function makeResult(
   return {
     toolResultId: partial.toolResultId,
     messageId: partial.messageId ?? "m1",
+    messageStatus: partial.messageStatus ?? null,
     title: partial.title ?? "",
     kind: partial.kind ?? "function",
     status: partial.status ?? "completed",
@@ -78,6 +80,65 @@ describe("buildToolRows", () => {
       [makeResult({ toolResultId: "r1", createdAt: "2" })]
     );
     expect(rows.map((r) => r.source)).toEqual(["event", "result"]);
+  });
+
+  test("derives the shown status of a result from the message status that comes with the row", () => {
+    const rows = buildToolRows([], [
+      makeResult({ toolResultId: "ended", createdAt: "1", status: "in_progress", messageStatus: "completed" }),
+      makeResult({ toolResultId: "running", createdAt: "2", status: "in_progress", messageStatus: "streaming" }),
+      // An older backend sends no message status: the stored status is shown.
+      makeResult({ toolResultId: "unknown", createdAt: "3", status: "in_progress", messageStatus: null }),
+      makeResult({ toolResultId: "done", createdAt: "4", status: "failed", messageStatus: "completed" })
+    ]);
+    expect(rows.map((row) => row.source === "result" && row.displayStatus)).toEqual([
+      "interrupted", "in_progress", "in_progress", "failed"
+    ]);
+  });
+});
+
+describe("toolTimelineWindow", () => {
+  const at = (iso: string) => ({ createdAt: iso });
+  const events = [at("2026-05-09T10:00:00Z"), at("2026-05-09T10:10:00Z")];
+  const results = [at("2026-05-09T10:01:00Z"), at("2026-05-09T10:04:00Z")];
+
+  test("has no end when both lists are complete", () => {
+    expect(toolTimelineWindow({ toolEvents: events, messageToolResults: results, hasMore: { toolEvents: false, messageToolResults: false } }))
+      .toEqual({ until: null, next: [] });
+  });
+
+  test("ends at the last row of the only list that has more rows", () => {
+    // The events are complete to the end of the session. The results stop at 10:04.
+    expect(toolTimelineWindow({ toolEvents: events, messageToolResults: results, hasMore: { toolEvents: false, messageToolResults: true } }))
+      .toEqual({ until: Date.parse("2026-05-09T10:04:00Z"), next: ["messageToolResults"] });
+  });
+
+  test("ends at the list that stops first, and names that list as the next to load", () => {
+    expect(toolTimelineWindow({ toolEvents: events, messageToolResults: results, hasMore: { toolEvents: true, messageToolResults: true } }))
+      .toEqual({ until: Date.parse("2026-05-09T10:04:00Z"), next: ["messageToolResults"] });
+    expect(toolTimelineWindow({
+      toolEvents: [at("2026-05-09T10:00:00Z")], messageToolResults: results, hasMore: { toolEvents: true, messageToolResults: true }
+    })).toEqual({ until: Date.parse("2026-05-09T10:00:00Z"), next: ["toolEvents"] });
+  });
+
+  test("names both lists when they stop at the same time", () => {
+    expect(toolTimelineWindow({
+      toolEvents: [at("2026-05-09T10:04:00Z")], messageToolResults: results, hasMore: { toolEvents: true, messageToolResults: true }
+    })).toEqual({ until: Date.parse("2026-05-09T10:04:00Z"), next: ["toolEvents", "messageToolResults"] });
+  });
+
+  test("buildToolRows keeps the rows up to the end of the window, the end included", () => {
+    const rows = buildToolRows(
+      [
+        makeEvent({ toolCallId: "c1", createdAt: "2026-05-09T10:00:00Z", title: "event before" }),
+        makeEvent({ toolCallId: "c2", createdAt: "2026-05-09T10:10:00Z", title: "event after" })
+      ],
+      [
+        makeResult({ toolResultId: "r1", createdAt: "2026-05-09T10:01:00Z", title: "result before" }),
+        makeResult({ toolResultId: "r2", createdAt: "2026-05-09T10:04:00Z", title: "result at the end" })
+      ],
+      Date.parse("2026-05-09T10:04:00Z")
+    );
+    expect(rows.map((row) => row.title)).toEqual(["event before", "result before", "result at the end"]);
   });
 });
 

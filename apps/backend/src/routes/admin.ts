@@ -46,6 +46,7 @@ import {
 } from "./admin/admin-runtime-routes.js";
 import { registerAdminSessionDetailRoute } from "./admin/admin-session-detail.js";
 import { registerAdminSessionRoutes } from "./admin/admin-session-routes.js";
+import { registerAdminSessionTimelineRoutes } from "./admin/admin-session-timeline.js";
 import {
   buildAdminSkillRouteStores,
   registerAdminSkillRoutes,
@@ -126,6 +127,7 @@ export async function registerAdminRoutes(
   if (features.modelSpending) await registerAdminModelSpendingRoutes(app, features.modelSpending);
   await registerAdminSessionRoutes(app);
   await registerAdminSessionDetailRoute(app);
+  await registerAdminSessionTimelineRoutes(app);
   await registerAdminArtifactRoutes(app);
   await registerAdminRuntimeRoutes(app, features.runtime);
   if (features.pii) await registerAdminPiiRoutes(app, features.pii);

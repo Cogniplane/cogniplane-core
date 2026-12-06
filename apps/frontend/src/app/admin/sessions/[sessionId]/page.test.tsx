@@ -14,7 +14,13 @@ vi.mock("next/navigation", () => ({
   useParams: () => ({ sessionId: "s1" }),
   useSearchParams: () => new URLSearchParams(navigation.search)
 }));
-vi.mock("../../../../lib/admin-api", () => ({ getAdminSessionDetail: vi.fn() }));
+vi.mock("../../../../lib/admin-api", () => ({
+  getAdminSessionDetail: vi.fn(),
+  // The hook imports the page readers. The sidebar is mocked here, so no test calls them.
+  listAdminSessionMessages: vi.fn(),
+  listAdminSessionToolResults: vi.fn(),
+  listAdminSessionToolEvents: vi.fn()
+}));
 // The sidebar has its own tests; here it only proves that the page passed the detail on.
 vi.mock("../../../../components/admin/sessions/admin-session-detail-sidebar", () => ({
   AdminSessionDetailSidebar: (props: { detail: AdminSessionDetailResponse }) => <p>Sidebar for {props.detail.overview.sessionId}</p>
@@ -26,7 +32,9 @@ const overview: AdminSessionDetailOverview = {
   lastActivityAt: "2026-10-01T11:00:00.000Z", messageCount: 4, totalCostUsd: 0.1, totalTokens: 1200
 };
 // Only the overview is read outside the mocked sidebar.
-const detail = { overview } as AdminSessionDetailResponse;
+const detail = {
+  overview, nextCursors: { messages: null, messageToolResults: null, toolEvents: null }
+} as AdminSessionDetailResponse;
 
 const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
 beforeEach(() => { navigation.search = ""; });
@@ -128,7 +136,7 @@ it("keeps a filtered return action available while the session loads", async () 
 
 it("places return navigation before reload and copy for a long session title", async () => {
   const longTitle = `Quarterly report ${"LongTitle".repeat(60)}`;
-  vi.mocked(getAdminSessionDetail).mockResolvedValue({ overview: { ...overview, sessionName: longTitle } } as AdminSessionDetailResponse);
+  vi.mocked(getAdminSessionDetail).mockResolvedValue({ ...detail, overview: { ...overview, sessionName: longTitle } });
   renderPage();
 
   const title = await screen.findByRole("heading", { name: longTitle });

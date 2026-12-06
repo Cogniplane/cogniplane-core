@@ -209,6 +209,31 @@ test("admin sessions list — rejects malformed cursor with 400", async () => {
   await app.close();
 });
 
+test("admin sessions list — rejects a cursor time that PostgreSQL would refuse, before any query", async () => {
+  const { app, capturedQueries } = await buildApp({ isAdmin: true });
+  // Date.parse accepts both times. As `$6::timestamptz` they fail the query.
+  for (const lastActivityAt of ["1", "2026-02-31T00:00:00.000000Z"]) {
+    const cursor = Buffer.from(JSON.stringify({ lastActivityAt, sessionId: "sess-1" })).toString("base64url");
+    const res = await app.inject({ method: "GET", url: `/admin/sessions?cursor=${cursor}` });
+    expect(res.statusCode, lastActivityAt).toBe(400);
+    expect(res.json(), lastActivityAt).toEqual({ error: "invalid_cursor", message: "The pagination cursor is malformed." });
+  }
+  expect(capturedQueries.filter((query) => query.text.includes("FROM sessions s"))).toEqual([]);
+  await app.close();
+});
+
+test("admin sessions list — binds the time and the session of a cursor that the route wrote", async () => {
+  const { app, capturedQueries } = await buildApp({ isAdmin: true });
+  const cursor = Buffer.from(
+    JSON.stringify({ lastActivityAt: "2026-04-22T15:30:00.123456Z", sessionId: "sess-1" })
+  ).toString("base64url");
+  const res = await app.inject({ method: "GET", url: `/admin/sessions?cursor=${cursor}` });
+  expect(res.statusCode).toBe(200);
+  const list = capturedQueries.find((query) => query.text.includes("FROM sessions s"))!;
+  expect(list.values.slice(5, 7)).toEqual(["2026-04-22T15:30:00.123456Z", "sess-1"]);
+  await app.close();
+});
+
 test("admin sessions list — rejects unknown alert kind with 400", async () => {
   const { app } = await buildApp({ isAdmin: true });
   const res = await app.inject({

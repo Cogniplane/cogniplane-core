@@ -153,8 +153,11 @@ Sign-in types:
     ([tools](tools.md#mcp-gateway)).
   - A removed local account ends for good; its identity row stays for audit.
 - Owners and admins can read the sessions of every member of the tenant: `GET
-  /admin/sessions` and `GET /admin/sessions/:sessionId` return message text,
-  reasoning and plan (`routes/admin/admin-session-detail.ts`), and `POST
+  /admin/sessions`, `GET /admin/sessions/:sessionId` and its page routes
+  (`/messages`, `/tool-results`, `/tool-events`) return message text,
+  reasoning, plan and tool payloads (`routes/admin/admin-session-detail.ts`,
+  `routes/admin/admin-session-timeline.ts`;
+  [limits](data.md#admin-session-queries)), and `POST
   /admin/artifacts/:artifactId/download-token` downloads a member's file (with
   an audit event). The session list shows alert badges
   (`services/admin-session-alerts.ts`: PII blocks and findings, rejected or

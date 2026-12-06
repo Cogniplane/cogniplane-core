@@ -139,6 +139,10 @@ export type AdminSessionDetailToolEvent = z.infer<typeof AdminSessionDetailToolE
 export const AdminSessionDetailMessageToolResultSchema = z.object({
   toolResultId: z.string(),
   messageId: z.string(),
+  // Status of the message that owns the call. Tool results are paged apart
+  // from messages, so the row carries it (see displayedToolStatus). A backend
+  // older than this field does not send it: the stored status is then shown.
+  messageStatus: z.string().nullable().default(null),
   kind: z.string(),
   title: z.string(),
   status: z.string(),
@@ -173,6 +177,33 @@ export const AdminSessionDetailResourceUsageSchema = z.object({
 }).passthrough();
 export type AdminSessionDetailResourceUsage = z.infer<typeof AdminSessionDetailResourceUsageSchema>;
 
+// The detail response holds the first page of each of these lists. A cursor
+// that is not null reads the next page from the list's own route.
+export const AdminSessionDetailNextCursorsSchema = z.object({
+  messages: z.string().nullable(),
+  messageToolResults: z.string().nullable(),
+  toolEvents: z.string().nullable()
+}).passthrough();
+export type AdminSessionDetailNextCursors = z.infer<typeof AdminSessionDetailNextCursorsSchema>;
+
+export const AdminSessionMessagesPageSchema = z.object({
+  items: z.array(AdminSessionDetailMessageSchema),
+  nextCursor: z.string().nullable()
+}).passthrough();
+export type AdminSessionMessagesPage = z.infer<typeof AdminSessionMessagesPageSchema>;
+
+export const AdminSessionToolResultsPageSchema = z.object({
+  items: z.array(AdminSessionDetailMessageToolResultSchema),
+  nextCursor: z.string().nullable()
+}).passthrough();
+export type AdminSessionToolResultsPage = z.infer<typeof AdminSessionToolResultsPageSchema>;
+
+export const AdminSessionToolEventsPageSchema = z.object({
+  items: z.array(AdminSessionDetailToolEventSchema),
+  nextCursor: z.string().nullable()
+}).passthrough();
+export type AdminSessionToolEventsPage = z.infer<typeof AdminSessionToolEventsPageSchema>;
+
 export const AdminSessionDetailResponseSchema = z.object({
   overview: AdminSessionDetailOverviewSchema,
   messages: z.array(AdminSessionDetailMessageSchema),
@@ -183,7 +214,14 @@ export const AdminSessionDetailResponseSchema = z.object({
   messageToolResults: z.array(AdminSessionDetailMessageToolResultSchema),
   artifacts: z.array(AdminSessionDetailArtifactSchema),
   skills: z.array(AdminSessionDetailResourceUsageSchema),
-  mcpServers: z.array(AdminSessionDetailResourceUsageSchema)
+  mcpServers: z.array(AdminSessionDetailResourceUsageSchema),
+  // A backend older than this field returns all rows of each list, so the
+  // default says that no list has a next page.
+  nextCursors: AdminSessionDetailNextCursorsSchema.default({
+    messages: null,
+    messageToolResults: null,
+    toolEvents: null
+  })
 }).passthrough();
 export type AdminSessionDetailResponse = z.infer<typeof AdminSessionDetailResponseSchema>;
 

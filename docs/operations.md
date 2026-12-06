@@ -170,6 +170,10 @@ and checks all existing versions. It holds locks on both tables until commit.
 On a large installation, schedule it during a quiet period because project
 file reads and writes can wait for validation to finish.
 
+Migration 102 builds two indexes on `messages`. Turns cannot save messages
+until it commits. On a large installation, build the indexes first
+([admin session queries](architecture/data.md#admin-session-queries)).
+
 To stop a running migration, cancel it on the server. The migration rolls back:
 
 ```sql

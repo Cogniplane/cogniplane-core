@@ -2,7 +2,7 @@ import { beforeEach, expect, it, vi } from "vitest";
 
 import { DEFAULT_PII_PROTECTION, type PiiRecentResponse } from "@cogniplane/shared-types";
 
-import { changeAdminMcpWidgetDomain, changeMemberRole, getAdminMcpWidgetDomains, getAdminPiiRecent, listAdminSessions, listPolicyDecisions, saveAdminMcpConnection, updateTenantPiiProtection } from "./admin-api";
+import { changeAdminMcpWidgetDomain, changeMemberRole, getAdminMcpWidgetDomains, getAdminPiiRecent, getAdminSessionDetail, listAdminSessionMessages, listAdminSessionToolEvents, listAdminSessionToolResults, listAdminSessions, listPolicyDecisions, saveAdminMcpConnection, updateTenantPiiProtection } from "./admin-api";
 import { wireRequest as request, wireRequestOptionalOn404 as requestOptionalOn404 } from "../test-helpers/api-client-mock";
 
 vi.mock("./api-client", async () => (await import("../test-helpers/api-client-mock")).apiClientMock());
@@ -63,6 +63,43 @@ it("serializes admin session filters and skips empty ones", async () => {
   vi.mocked(request).mockClear();
   await listAdminSessions({ alert: ["pii-blocked", "approval-rejected"] });
   expect(requestedUrl().searchParams.get("alert")).toBe("pii-blocked,approval-rejected");
+});
+
+it.each([
+  ["messages", listAdminSessionMessages],
+  ["tool-results", listAdminSessionToolResults],
+  ["tool-events", listAdminSessionToolEvents]
+] as const)("reads the next page of the session %s with the cursor", async (segment, readPage) => {
+  vi.mocked(request).mockResolvedValue({ items: [], nextCursor: "next" });
+
+  expect(await readPage("s1", "c+/=")).toEqual({ items: [], nextCursor: "next" });
+
+  const url = requestedUrl();
+  expect(url.pathname).toBe(`/admin/sessions/s1/${segment}`);
+  expect(Object.fromEntries(url.searchParams)).toEqual({ cursor: "c+/=" });
+});
+
+it("reads a session detail of a backend that does not page: no list has a next page", async () => {
+  const overview = {
+    sessionId: "s1", userId: "u1", userEmail: null, tenantId: "t1", sessionName: "S", status: "active",
+    runtimeProvider: null, createdAt: "2026-10-01T10:00:00.000Z", lastActivityAt: "2026-10-01T10:00:00.000Z",
+    messageCount: 0, totalCostUsd: 0, totalTokens: 0
+  };
+  const toolResult = {
+    toolResultId: "r1", messageId: "m1", kind: "command", title: "Run", status: "in_progress", serverName: "",
+    toolName: "", commandText: "", inputText: "", cwd: "", outputText: "", exitCode: null, durationMs: null,
+    createdAt: "2026-10-01T10:00:00.000Z"
+  };
+  // The body of a backend before the paged lists: no `nextCursors`, no `messageStatus`.
+  vi.mocked(request).mockResolvedValue({
+    overview, messages: [], approvals: [], piiRuns: [], auditEvents: [], toolEvents: [],
+    messageToolResults: [toolResult], artifacts: [], skills: [], mcpServers: []
+  });
+
+  const detail = await getAdminSessionDetail("s1");
+
+  expect(detail.nextCursors).toEqual({ messages: null, messageToolResults: null, toolEvents: null });
+  expect(detail.messageToolResults[0]!.messageStatus).toBeNull();
 });
 
 const recent: PiiRecentResponse = {

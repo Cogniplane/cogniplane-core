@@ -5,7 +5,6 @@ import { formatTimestamp } from "../../../lib/time-format";
 import { useMemo, useState } from "react";
 
 import type {
-  AdminSessionDetailMessage,
   AdminSessionDetailMessageToolResult,
   AdminSessionDetailToolEvent
 } from "@cogniplane/shared-types";
@@ -33,14 +32,14 @@ function statusPillClass(status: string): string {
 export function AdminSessionToolsTab(props: {
   toolEvents: AdminSessionDetailToolEvent[];
   messageToolResults: AdminSessionDetailMessageToolResult[];
-  /** Tells whether the turn of each call has ended. */
-  messages?: Pick<AdminSessionDetailMessage, "messageId" | "status">[];
+  /** End of the complete part of the timeline (toolTimelineWindow). Null: all loaded rows. */
+  until?: number | null;
 }) {
   const [filter, setFilter] = useState("");
 
   const allRows = useMemo(
-    () => buildToolRows(props.toolEvents, props.messageToolResults, props.messages),
-    [props.toolEvents, props.messageToolResults, props.messages]
+    () => buildToolRows(props.toolEvents, props.messageToolResults, props.until ?? null),
+    [props.toolEvents, props.messageToolResults, props.until]
   );
 
   const filtered = useMemo(() => {
