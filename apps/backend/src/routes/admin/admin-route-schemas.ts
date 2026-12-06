@@ -159,6 +159,30 @@ const limitSchema = z
     return Math.min(Math.max(parsed, 1), 200);
   });
 
+/** Rows of one page of an admin session detail list when the request gives no `limit`. */
+export const ADMIN_SESSION_TIMELINE_DEFAULT_LIMIT = 100;
+/** Largest `limit` that a request can ask for. */
+export const ADMIN_SESSION_TIMELINE_MAX_LIMIT = 200;
+
+const timelineLimitSchema = z
+  .string()
+  .optional()
+  .transform((value) => {
+    const parsed = parseInt(value ?? "", 10);
+    if (!Number.isFinite(parsed)) return ADMIN_SESSION_TIMELINE_DEFAULT_LIMIT;
+    return Math.min(Math.max(parsed, 1), ADMIN_SESSION_TIMELINE_MAX_LIMIT);
+  });
+
+export const adminSessionTimelineQuerySchema = z.object({
+  cursor: z.string().trim().min(1).max(512).optional(),
+  limit: timelineLimitSchema
+});
+
+/** `GET /admin/sessions/:sessionId`: `limit` sets the first page of each list. */
+export const adminSessionDetailQuerySchema = z.object({
+  limit: timelineLimitSchema
+});
+
 export const adminSessionsListQuerySchema = z.object({
   userId: z.string().trim().min(1).max(120).optional(),
   from: optionalIsoDate,

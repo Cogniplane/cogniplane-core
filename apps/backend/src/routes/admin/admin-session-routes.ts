@@ -3,7 +3,7 @@ import type { FastifyInstance } from "fastify";
 import { AdminSessionsListResponseSchema } from "@cogniplane/shared-types";
 
 import { withAdminAggregateScope } from "../../lib/db.js";
-import { utcMicrosText } from "../../lib/db-mappers.js";
+import { isUtcMicrosText, utcMicrosText } from "../../lib/db-mappers.js";
 import { apiError } from "../../lib/http-errors.js";
 import { parseRequestInput } from "../../lib/route-validation.js";
 import { serialize } from "../../lib/serialize-response.js";
@@ -45,11 +45,9 @@ function decodeCursor(raw: string): CursorPayload | null {
   try {
     const json = Buffer.from(raw, "base64url").toString("utf8");
     const parsed = JSON.parse(json) as Partial<CursorPayload>;
-    if (
-      typeof parsed.lastActivityAt !== "string" ||
-      typeof parsed.sessionId !== "string" ||
-      Number.isNaN(Date.parse(parsed.lastActivityAt))
-    ) {
+    // The time goes into `$6::timestamptz`: accept only the text that
+    // encodeCursor writes (see isUtcMicrosText).
+    if (!isUtcMicrosText(parsed.lastActivityAt) || typeof parsed.sessionId !== "string") {
       return null;
     }
     return { lastActivityAt: parsed.lastActivityAt, sessionId: parsed.sessionId };
@@ -79,102 +77,129 @@ export async function registerAdminSessionRoutes(app: FastifyInstance): Promise<
 
       const { rows, alerts, usage } = await withAdminAggregateScope(app.db, tenantId, async (client) => {
         const alertKinds = alert ?? [];
+        // Two steps, so that the cost follows the number of sessions and not
+        // the number of messages of the tenant (plans:
+        // docs/architecture/data.md#admin-session-queries).
+        //   1. `page` selects the sessions of the page. For each candidate
+        //      session it reads one index entry: the newest message time
+        //      (messages_session_timeline_idx). The error filter reads
+        //      messages_session_error_idx.
+        //   2. The outer query aggregates the messages of the page rows only.
         const result = await client.query(
           `
+            WITH page AS (
+              SELECT
+                s.session_id,
+                s.user_id,
+                s.created_at,
+                COALESCE(la.created_at, s.created_at) AS last_activity_at
+              FROM sessions s
+              LEFT JOIN LATERAL (
+                SELECT created_at
+                FROM messages
+                WHERE tenant_id = $1
+                  AND session_id = s.session_id
+                ORDER BY created_at DESC
+                LIMIT 1
+              ) la ON TRUE
+              WHERE s.tenant_id = $1
+                AND s.status <> 'deleted'
+                AND ($2::text        IS NULL OR s.user_id = $2)
+                AND ($3::timestamptz IS NULL OR s.created_at >= $3)
+                AND ($4::timestamptz IS NULL OR s.created_at <= $4)
+                AND (
+                  $5::text IS NULL
+                  OR ($5 = 'errored') = EXISTS (
+                    SELECT 1 FROM messages me
+                    WHERE me.tenant_id = $1
+                      AND me.session_id = s.session_id
+                      AND me.status IN ('failed', 'error')
+                  )
+                )
+                AND (
+                  $6::timestamptz IS NULL
+                  OR (COALESCE(la.created_at, s.created_at), s.session_id)
+                     < ($6::timestamptz, $7::text)
+                )
+                AND (
+                  COALESCE(array_length($9::text[], 1), 0) = 0
+                  OR (
+                    ('pii-blocked' = ANY($9::text[]) AND EXISTS (
+                      SELECT 1 FROM pii_scan_runs psr
+                      WHERE psr.tenant_id = $1
+                        AND psr.source_session_id = s.session_id
+                        AND psr.status = 'blocked'
+                    ))
+                    OR ('pii-transformed' = ANY($9::text[]) AND EXISTS (
+                      SELECT 1 FROM pii_scan_runs psr
+                      WHERE psr.tenant_id = $1
+                        AND psr.source_session_id = s.session_id
+                        AND psr.status = 'transformed'
+                    ))
+                    OR ('pii-detected' = ANY($9::text[]) AND EXISTS (
+                      SELECT 1 FROM pii_scan_runs psr
+                      WHERE psr.tenant_id = $1
+                        AND psr.source_session_id = s.session_id
+                        AND psr.status = 'completed'
+                        AND jsonb_array_length(psr.findings_json) > 0
+                    ))
+                    OR ('approval-rejected' = ANY($9::text[]) AND EXISTS (
+                      SELECT 1 FROM approvals a
+                      WHERE a.tenant_id = $1
+                        AND a.session_id = s.session_id
+                        AND a.status = 'rejected'
+                    ))
+                    OR ('approval-pending' = ANY($9::text[]) AND EXISTS (
+                      SELECT 1 FROM approvals a
+                      WHERE a.tenant_id = $1
+                        AND a.session_id = s.session_id
+                        AND a.status = 'pending'
+                    ))
+                    OR ('errored' = ANY($9::text[]) AND EXISTS (
+                      SELECT 1 FROM messages me
+                      WHERE me.tenant_id = $1
+                        AND me.session_id = s.session_id
+                        AND me.status IN ('failed', 'error')
+                    ))
+                  )
+                )
+              ORDER BY last_activity_at DESC, s.session_id DESC
+              LIMIT $8
+            )
             SELECT
-              s.session_id,
-              s.user_id,
+              p.session_id,
+              p.user_id,
               u.email AS user_email,
-              s.created_at,
+              p.created_at,
               CASE
                 WHEN COALESCE(m.has_error, FALSE) THEN 'errored'
                 ELSE 'active'
               END AS admin_status,
-              COALESCE(m.last_activity_at, s.created_at) AS last_activity_at,
-              ${utcMicrosText("COALESCE(m.last_activity_at, s.created_at)")} AS cursor_last_activity_at,
+              p.last_activity_at,
+              ${utcMicrosText("p.last_activity_at")} AS cursor_last_activity_at,
               COALESCE(m.message_count, 0)::int AS message_count,
               rs.runtime_provider,
               m.last_model_name
-            FROM sessions s
-            LEFT JOIN users u ON u.user_id = s.user_id
-            LEFT JOIN (
+            FROM page p
+            LEFT JOIN users u ON u.user_id = p.user_id
+            LEFT JOIN LATERAL (
               SELECT
-                session_id,
-                MAX(created_at) AS last_activity_at,
-                COUNT(*)        AS message_count,
+                COUNT(*) AS message_count,
                 BOOL_OR(status IN ('failed', 'error')) AS has_error,
                 (ARRAY_AGG(model_name ORDER BY created_at DESC)
                   FILTER (WHERE model_name IS NOT NULL))[1] AS last_model_name
               FROM messages
               WHERE tenant_id = $1
-              GROUP BY session_id
-            ) m ON m.session_id = s.session_id
+                AND session_id = p.session_id
+            ) m ON TRUE
             LEFT JOIN LATERAL (
               SELECT runtime_provider
               FROM runtime_sessions
-              WHERE session_id = s.session_id
+              WHERE session_id = p.session_id
               ORDER BY created_at DESC, id DESC
               LIMIT 1
             ) rs ON TRUE
-            WHERE s.tenant_id = $1
-              AND s.status <> 'deleted'
-              AND ($2::text        IS NULL OR s.user_id = $2)
-              AND ($3::timestamptz IS NULL OR s.created_at >= $3)
-              AND ($4::timestamptz IS NULL OR s.created_at <= $4)
-              AND (
-                $5::text IS NULL
-                OR ($5 = 'errored' AND COALESCE(m.has_error, FALSE))
-                OR ($5 = 'active'  AND NOT COALESCE(m.has_error, FALSE))
-              )
-              AND (
-                $6::timestamptz IS NULL
-                OR (COALESCE(m.last_activity_at, s.created_at), s.session_id)
-                   < ($6::timestamptz, $7::text)
-              )
-              AND (
-                COALESCE(array_length($9::text[], 1), 0) = 0
-                OR (
-                  ('pii-blocked' = ANY($9::text[]) AND EXISTS (
-                    SELECT 1 FROM pii_scan_runs psr
-                    WHERE psr.tenant_id = $1
-                      AND psr.source_session_id = s.session_id
-                      AND psr.status = 'blocked'
-                  ))
-                  OR ('pii-transformed' = ANY($9::text[]) AND EXISTS (
-                    SELECT 1 FROM pii_scan_runs psr
-                    WHERE psr.tenant_id = $1
-                      AND psr.source_session_id = s.session_id
-                      AND psr.status = 'transformed'
-                  ))
-                  OR ('pii-detected' = ANY($9::text[]) AND EXISTS (
-                    SELECT 1 FROM pii_scan_runs psr
-                    WHERE psr.tenant_id = $1
-                      AND psr.source_session_id = s.session_id
-                      AND psr.status = 'completed'
-                      AND jsonb_array_length(psr.findings_json) > 0
-                  ))
-                  OR ('approval-rejected' = ANY($9::text[]) AND EXISTS (
-                    SELECT 1 FROM approvals a
-                    WHERE a.tenant_id = $1
-                      AND a.session_id = s.session_id
-                      AND a.status = 'rejected'
-                  ))
-                  OR ('approval-pending' = ANY($9::text[]) AND EXISTS (
-                    SELECT 1 FROM approvals a
-                    WHERE a.tenant_id = $1
-                      AND a.session_id = s.session_id
-                      AND a.status = 'pending'
-                  ))
-                  OR ('errored' = ANY($9::text[]) AND EXISTS (
-                    SELECT 1 FROM messages me
-                    WHERE me.tenant_id = $1
-                      AND me.session_id = s.session_id
-                      AND me.status IN ('failed', 'error')
-                  ))
-                )
-              )
-            ORDER BY last_activity_at DESC, s.session_id DESC
-            LIMIT $8
+            ORDER BY p.last_activity_at DESC, p.session_id DESC
           `,
           [
             tenantId,

@@ -18,7 +18,7 @@ function toolEvent(overrides: Partial<AdminSessionDetailToolEvent>): AdminSessio
 
 function toolResult(overrides: Partial<AdminSessionDetailMessageToolResult>): AdminSessionDetailMessageToolResult {
   return {
-    toolResultId: "result-1", messageId: "msg-1", kind: "command", title: "Run tests", status: "completed",
+    toolResultId: "result-1", messageId: "msg-1", messageStatus: null, kind: "command", title: "Run tests", status: "completed",
     serverName: "", toolName: "", commandText: "", inputText: "", cwd: "", outputText: "", exitCode: null,
     durationMs: 2500, createdAt: "2026-10-01T10:01:00.000Z", ...overrides
   };
@@ -107,14 +107,14 @@ it("filters calls by title", () => {
 });
 
 // The stored `in_progress` of a call that never returned is evidence. The tab derives the
-// label from the call and its message: a call of an ended turn is interrupted, a call of a running turn runs.
+// label from the call and the status of its message, which comes with the row: a call of an ended turn is
+// interrupted, a call of a running turn runs.
 it.each([
   ["interrupted", "interrupted"], ["error", "interrupted"], ["completed", "interrupted"],
   ["streaming", "in_progress"], ["pending", "in_progress"]
 ] as const)("labels an unfinished call of a %s message as %s", (messageStatus, label) => {
   render(<AdminSessionToolsTab toolEvents={[]}
-    messageToolResults={[toolResult({ status: "in_progress", messageId: "msg-1" })]}
-    messages={[{ messageId: "msg-1", status: messageStatus }]} />);
+    messageToolResults={[toolResult({ status: "in_progress", messageStatus })]} />);
 
   const pill = screen.getByText(label);
   expect(pill.className).toBe(label === "interrupted" ? PILL_AMBER : PILL_GRAY);
@@ -129,11 +129,10 @@ it.each([
 it("keeps the reported outcome of a call that returned in an ended turn", () => {
   render(<AdminSessionToolsTab toolEvents={[]}
     messageToolResults={[
-      toolResult({ toolResultId: "r1", status: "completed", title: "One" }),
-      toolResult({ toolResultId: "r2", status: "failed", title: "Two" }),
-      toolResult({ toolResultId: "r3", status: "declined", title: "Three" })
-    ]}
-    messages={[{ messageId: "msg-1", status: "interrupted" }]} />);
+      toolResult({ toolResultId: "r1", status: "completed", title: "One", messageStatus: "interrupted" }),
+      toolResult({ toolResultId: "r2", status: "failed", title: "Two", messageStatus: "interrupted" }),
+      toolResult({ toolResultId: "r3", status: "declined", title: "Three", messageStatus: "interrupted" })
+    ]} />);
 
   expect(screen.getByText("completed").className).toBe(PILL_BLUE);
   expect(screen.getByText("failed").className).toBe(PILL_RED);

@@ -96,6 +96,12 @@ Other auth rules are in the subsystem documents.
 
 - GET `/admin/sessions` (admin)
 
+## [routes/admin/admin-session-timeline.ts](../apps/backend/src/routes/admin/admin-session-timeline.ts)
+
+- GET `/admin/sessions/:sessionId/messages` (admin)
+- GET `/admin/sessions/:sessionId/tool-results` (admin)
+- GET `/admin/sessions/:sessionId/tool-events` (admin)
+
 ## [routes/admin/admin-skill-routes.ts](../apps/backend/src/routes/admin/admin-skill-routes.ts)
 
 - POST `/admin/skills/:skillId/release-impact` (admin)

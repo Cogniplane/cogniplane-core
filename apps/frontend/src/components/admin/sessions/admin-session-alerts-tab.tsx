@@ -21,12 +21,21 @@ export function AdminSessionAlertsTab(props: {
   messages: AdminSessionDetailMessage[];
   approvals: AdminSessionDetailApproval[];
   piiRuns: AdminSessionDetailPiiRun[];
+  /**
+   * True while the session has messages that are not loaded. A failed message
+   * among them is not in `messages`, so "no alerts" is not known yet.
+   */
+  messagesPartlyLoaded?: boolean;
   onJumpToMessage?: (messageId: string) => void;
 }) {
   const items = buildAlertItems(props);
 
   if (items.length === 0) {
-    return <p className={HINT}>No alerts in this session.</p>;
+    return (
+      <p className={HINT}>
+        {props.messagesPartlyLoaded ? "No alerts in the loaded part of this session." : "No alerts in this session."}
+      </p>
+    );
   }
 
   return (

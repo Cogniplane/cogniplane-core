@@ -10,6 +10,9 @@ import {
   AdminMcpWidgetDomainsResponseSchema,
   AdminRuntimeConfigSchema,
   AdminSessionDetailResponseSchema,
+  AdminSessionMessagesPageSchema,
+  AdminSessionToolEventsPageSchema,
+  AdminSessionToolResultsPageSchema,
   AdminSessionsListResponseSchema,
   AdminSkillEnvelopeSchema,
   AdminPersonAccessResponseSchema,
@@ -56,6 +59,9 @@ import type {
   AdminMcpWidgetDomains,
   AdminRuntimeConfig,
   AdminSessionDetailResponse,
+  AdminSessionMessagesPage,
+  AdminSessionToolEventsPage,
+  AdminSessionToolResultsPage,
   AdminSessionsListParams,
   AdminSessionsListResponse,
   AdminSkill,
@@ -278,6 +284,21 @@ export async function getAdminSessionDetail(
   sessionId: string
 ): Promise<AdminSessionDetailResponse> {
   return await requestJson(`/admin/sessions/${sessionId}`, AdminSessionDetailResponseSchema);
+}
+
+// The detail holds the first page of these three lists. Each function reads
+// the page after `cursor` (a `nextCursors` value of the detail, or the
+// `nextCursor` of the page before).
+export async function listAdminSessionMessages(sessionId: string, cursor: string): Promise<AdminSessionMessagesPage> {
+  return await requestJson(`/admin/sessions/${sessionId}/messages${toQueryString({ cursor })}`, AdminSessionMessagesPageSchema);
+}
+
+export async function listAdminSessionToolResults(sessionId: string, cursor: string): Promise<AdminSessionToolResultsPage> {
+  return await requestJson(`/admin/sessions/${sessionId}/tool-results${toQueryString({ cursor })}`, AdminSessionToolResultsPageSchema);
+}
+
+export async function listAdminSessionToolEvents(sessionId: string, cursor: string): Promise<AdminSessionToolEventsPage> {
+  return await requestJson(`/admin/sessions/${sessionId}/tool-events${toQueryString({ cursor })}`, AdminSessionToolEventsPageSchema);
 }
 
 export async function createAdminArtifactDownload(artifactId: string) {

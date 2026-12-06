@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useRef } from "react";
 import type { AdminSessionDetailOverview, AdminSessionDetailResponse } from "@cogniplane/shared-types";
 import { AdminSessionDetailSidebar } from "./admin-session-detail-sidebar";
+import type { AdminSessionTimelines } from "../../../hooks/use-admin-session-detail";
 import { SessionCopyButton } from "./session-copy-button";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -50,6 +51,7 @@ function HeaderStrip(props: { overview: AdminSessionDetailOverview }) {
 
 export function AdminSessionDetailView(props: {
   detail: AdminSessionDetailResponse | null;
+  timelines: AdminSessionTimelines;
   error: string | null;
   available: boolean;
   isNotFound: boolean;
@@ -58,7 +60,7 @@ export function AdminSessionDetailView(props: {
   retry: () => void;
   backHref: string;
 }) {
-  const { detail, error, available, isNotFound, isLoading, isRefreshing, retry, backHref } = props;
+  const { detail, timelines, error, available, isNotFound, isLoading, isRefreshing, retry, backHref } = props;
   const heading = useRef<HTMLHeadingElement>(null);
   const retryOwner = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
@@ -120,7 +122,7 @@ export function AdminSessionDetailView(props: {
         <>
           <HeaderStrip overview={detail.overview} />
 
-          <AdminSessionDetailSidebar key={detail.overview.sessionId} detail={detail} />
+          <AdminSessionDetailSidebar key={detail.overview.sessionId} detail={detail} timelines={timelines} />
         </>
       ) : null}
     </section>
