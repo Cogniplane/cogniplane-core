@@ -3,6 +3,7 @@ import type { BaseMessage } from "@langchain/core/messages";
 import { MemorySaver } from "@langchain/langgraph";
 import { createDeepAgentsSessionRuntime } from "./deep-agents-graph.js";
 import { createSilentLogger } from "../../test-helpers/silent-logger.js";
+import { savedMessages } from "../../test-helpers/saved-messages.js";
 
 const binding = vi.hoisted(() => ({
   tools: [] as string[][],
@@ -83,10 +84,10 @@ it("uses fresh browser UI context below system rules without saving it in the ch
     expect(text(otherSession)).not.toContain("Catalog A");
     expect(text(otherSession)).not.toContain("Catalog B");
 
-    const state = (await checkpointer.getTuple(config))!.checkpoint.channel_values;
-    expect(state.messages).toHaveLength(6);
-    expect(JSON.stringify(state.messages)).not.toContain("Catalog A");
-    expect(JSON.stringify(state.messages)).not.toContain("Catalog B");
+    const messages = await savedMessages(checkpointer, config);
+    expect(messages).toHaveLength(6);
+    expect(JSON.stringify(messages)).not.toContain("Catalog A");
+    expect(JSON.stringify(messages)).not.toContain("Catalog B");
   } finally { await runtime.dispose(); }
 });
 
@@ -123,7 +124,7 @@ it("keeps current UI entries beside the current prompt throughout a tool loop", 
     const proposalIndex = afterTool.findIndex((message) => message.getType() === "ai" && message.content !== "Earlier reply.");
     expect(afterTool[proposalIndex + 1]!.getType()).toBe("tool");
     expect(afterTool[proposalIndex + 1]).toMatchObject({ tool_call_id: "list-current" });
-    const saved = JSON.stringify((await checkpointer.getTuple(config))!.checkpoint.channel_values.messages);
+    const saved = JSON.stringify(await savedMessages(checkpointer, config));
     expect(saved).not.toContain("UI-ONLY-F");
     expect(saved).toContain("Current reply.");
   } finally { await runtime.dispose(); }

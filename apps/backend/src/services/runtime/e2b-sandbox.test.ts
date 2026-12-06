@@ -122,7 +122,7 @@ describe("E2B SDK surface used by the sandbox network policy", () => {
   });
 
   it("uses the Deep Agents version reviewed for inherited sandbox methods", () => {
-    expect(deepAgentsPackage.version).toBe("1.16.2");
+    expect(deepAgentsPackage.version).toBe("1.17.1");
   });
 
   it("accepts the recorded network report through the SDK and rejects additional DNS settings", async () => {

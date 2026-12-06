@@ -124,6 +124,25 @@ earlier release still run:
 A turn of a new backend is fenced also when an old backend replaces its lease.
 After every backend runs the new release, every checkpoint write is fenced.
 
+### Upgrade to `deepagents` 1.17
+
+This release has no migration. It changes how checkpoints store messages and
+what runs after a declined approval.
+
+- Checkpoints store the `messages` of a personal session as deltas
+  ([checkpointer](architecture/runtime.md#checkpointer)). Existing threads
+  continue. Their next turn on a new backend starts to write deltas.
+- A backend of an earlier release reads a thread with deltas only if that
+  release has `@langchain/langgraph` 1.5.1 or later (`deepagents` 1.17.0 release
+  notes). This applies during a rolling upgrade and after a rollback. An older
+  LangGraph reads such a thread as a thread with no messages. The release
+  before this one has `@langchain/langgraph` 1.7.6. This repository has no test
+  for a mix of releases.
+- Approvals: when the user declines one call of a step, the approved calls and
+  the calls that need no approval of that step now run
+  ([approvals](architecture/approvals.md)). In earlier releases they did not
+  run.
+
 ### Migration limits
 
 The migration job runs the migrations, the role setup and the grants on one

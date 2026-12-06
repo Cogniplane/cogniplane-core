@@ -1,4 +1,5 @@
 import { createSilentLogger } from "../../test-helpers/silent-logger.js";
+import { savedMessages } from "../../test-helpers/saved-messages.js";
 import { describe, expect, it, vi } from "vitest";
 import { MODEL_PROVIDER_META, MODEL_PROVIDERS, type ModelProviderMeta } from "@cogniplane/shared-types";
 import { Command, MemorySaver } from "@langchain/langgraph";
@@ -114,8 +115,7 @@ describe("policy proof handoff through HITL", () => {
   }
 
   async function toolCallArgs(checkpointer: MemorySaver) {
-    const tuple = await checkpointer.getTuple({ configurable: { thread_id: "sess-1" } });
-    const messages = (tuple!.checkpoint.channel_values as { messages: Array<{ tool_calls?: Array<{ args: unknown }> }> }).messages;
+    const messages = await savedMessages(checkpointer, { configurable: { thread_id: "sess-1" } }) as Array<{ tool_calls?: Array<{ args: unknown }> }>;
     return messages.flatMap((message) => message.tool_calls ?? []).map((call) => call.args);
   }
 
@@ -1608,8 +1608,7 @@ describe("durable write approval (memory_save)", () => {
       expect(wireRequests()).toEqual([{ arguments: memoryArgs,
         _meta: trusted({ toolContextId: "ctx", policyApprovalId: proof.approvalId }) }]);
       // The proof never enters the arguments that the checkpoint keeps.
-      const tuple = await checkpointer.getTuple({ configurable: { thread_id: "sess-1" } });
-      const messages = (tuple!.checkpoint.channel_values as { messages: Array<{ tool_calls?: Array<{ args: unknown }> }> }).messages;
+      const messages = await savedMessages(checkpointer, { configurable: { thread_id: "sess-1" } }) as Array<{ tool_calls?: Array<{ args: unknown }> }>;
       expect(messages.flatMap((message) => message.tool_calls ?? []).map((call) => call.args)).toEqual([memoryArgs]);
       // The same proof does not cover another value.
       const changed = { ...memoryArgs, content: "Changed after approval." };

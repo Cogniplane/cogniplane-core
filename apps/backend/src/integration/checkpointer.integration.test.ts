@@ -15,11 +15,15 @@
 // as app_user in the same transaction.
 
 import { afterAll, describe, expect, test } from "vitest";
+import { DeltaValue, END, MessagesDeltaValue, START, StateGraph, StateSchema } from "@langchain/langgraph";
 import type { Checkpoint, CheckpointMetadata } from "@langchain/langgraph";
+import { AIMessage, HumanMessage, type BaseMessage } from "@langchain/core/messages";
 import type pg from "pg";
 
 import { CHECKPOINT_FENCE_KEY, createDeepAgentsCheckpointer } from "../services/deep-agents/deep-agents-checkpointer.js";
+import { CurrentSkillsCheckpointer } from "../services/deep-agents/current-skills-checkpointer.js";
 import { SessionExecutionStore } from "../services/session-execution-store.js";
+import { savedMessages } from "../test-helpers/saved-messages.js";
 
 import { adminDatabaseUrl, appPool, runAppUserUrl, runRoleName } from "./support/database.js";
 import { seedMembership, seedSession, seedTenant, seedUser } from "./support/fixtures.js";
@@ -101,6 +105,39 @@ describe.skipIf(!adminDatabaseUrl())("Deep Agents checkpointer", () => {
     });
 
     expect(tuple?.checkpoint.channel_values).toEqual({ messages: ["integration checkpoint"] });
+  });
+
+  test("messages stored as deltas read back, from the writes and from a full copy", async () => {
+    // deepagents declares `messages` this way (a full copy every 50 updates).
+    // Most checkpoints then hold no `messages` value, and LangGraph reads the
+    // list through getDeltaChannelHistory: here, PostgresSaver's own queries, as
+    // app_user, behind both saver wrappers of the runtime.
+    const { config } = await leasedThread();
+    const State = new StateSchema({
+      messages: new DeltaValue(MessagesDeltaValue.valueSchema, {
+        inputSchema: MessagesDeltaValue.inputSchema, reducer: MessagesDeltaValue.reducer, snapshotFrequency: 3
+      })
+    });
+    const graph = new StateGraph(State)
+      .addNode("reply", async (state) => ({ messages: [new AIMessage(`reply ${state.messages.length}`)] }))
+      .addEdge(START, "reply").addEdge("reply", END)
+      .compile({ checkpointer: new CurrentSkillsCheckpointer(saver!) });
+    const texts = async () => ((await graph.getState(config)).values.messages as BaseMessage[]).map((message) => message.content);
+    const stored = async () => Object.hasOwn((await saver!.getTuple(config))!.checkpoint.channel_values, "messages");
+
+    const expected: string[] = [];
+    const fullCopy: boolean[] = [];
+    for (let turn = 1; turn <= 4; turn++) {
+      await graph.invoke({ messages: [new HumanMessage(`turn ${turn}`)] }, config);
+      expected.push(`turn ${turn}`, `reply ${expected.length + 1}`);
+      // Each turn starts from the saved thread, so a lost delta shows here.
+      expect(await texts()).toEqual(expected);
+      fullCopy.push(await stored());
+    }
+    // The test read both forms: a checkpoint with deltas only, and one with a full copy.
+    expect(fullCopy).toContain(false);
+    expect(fullCopy).toContain(true);
+    expect(await savedMessages(saver!, config)).toHaveLength(8);
   });
 
   test("deleteThread removes the thread's checkpoints", async () => {

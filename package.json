@@ -31,10 +31,10 @@
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
-    "@next/eslint-plugin-next": "^16.4.6",
+    "@next/eslint-plugin-next": "^16.5.0",
     "@types/node": "26.6.11",
     "@types/spdx-expression-parse": "4.0.0",
-    "@vitejs/plugin-react": "^6.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
     "@vitest/coverage-v8": "5.1.2",
     "dotenv": "^18.0.10",
     "e2b": "2.67.1",

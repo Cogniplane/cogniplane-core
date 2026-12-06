@@ -35,7 +35,7 @@ import { PostgresSaver } from "@langchain/langgraph-checkpoint-postgres";
 
 import type { Pool, PoolClient } from "pg";
 
-import { createOperationalPool, type PoolErrorLogger } from "../../lib/db.js";
+import { createOperationalPool, rollbackQuietly, withTransaction, type PoolErrorLogger } from "../../lib/db.js";
 import { lockExecutionForCheckpointWrite, type CheckpointWriteFence } from "../session-execution-store.js";
 
 export const DEEP_AGENTS_CHECKPOINT_SCHEMA = "deep_agents";
@@ -52,6 +52,7 @@ const CHECKPOINTER_POOL_MAX = 20;
 export const CHECKPOINT_FENCE_KEY = "cogniplane_checkpoint_fence";
 
 type SaverConfig = Parameters<BaseCheckpointSaver["put"]>[0];
+type DeltaChannelHistories = ReturnType<BaseCheckpointSaver["getDeltaChannelHistory"]>;
 
 function fenceOf(config: SaverConfig): CheckpointWriteFence {
   const configurable = config.configurable ?? {};
@@ -65,15 +66,28 @@ function fenceOf(config: SaverConfig): CheckpointWriteFence {
   return fence as CheckpointWriteFence;
 }
 
+// ── How the saver writes ─────────────────────────────────────────────────────
+// PostgresSaver 1.2.0 writes in two ways. The pool view (fencedPool) fences both:
+//   - one statement through `pool.query`: a `put`, and a `putWrites` of normal
+//     channels;
+//   - BEGIN, the writes, COMMIT on one client: a `putWrites` of the special
+//     channels (WRITES_IDX_MAP), and a write of more than 16,000 rows.
+// The view has no path to the database that skips the fence check. If a later
+// version writes another way, its write is fenced, or it fails here.
+
 /**
  * A client that runs the fence check right after BEGIN, in the same
  * transaction, and refuses any other statement outside that transaction.
- * PostgresSaver 1.1.3 runs `put` and `putWrites` as BEGIN, the writes, COMMIT
- * on one client. If a later version writes another way, its writes fail here
- * and are not left unfenced.
+ *
+ * The saver rolls back in a catch block, then releases the client with no
+ * error. So a ROLLBACK that fails does not throw here: the saver then throws
+ * the error of the write, and `release` gets the ROLLBACK error. The pool
+ * destroys a client that it gets back with an error, so a client with an open
+ * transaction does not go back to the pool (see rollbackQuietly).
  */
 function fencedClient(client: PoolClient, fence: CheckpointWriteFence): PoolClient {
   let fenced = false;
+  let rollbackError: Error | null = null;
   const query = async (text: unknown, values?: unknown[]) => {
     if (text === "BEGIN") {
       await client.query("BEGIN");
@@ -81,20 +95,31 @@ function fencedClient(client: PoolClient, fence: CheckpointWriteFence): PoolClie
       fenced = true;
       return { rows: [], rowCount: 0 };
     }
-    if (text === "COMMIT" || text === "ROLLBACK") {
+    if (text === "COMMIT") {
       fenced = false;
       return client.query(text);
+    }
+    if (text === "ROLLBACK") {
+      fenced = false;
+      rollbackError = await rollbackQuietly(client);
+      return { rows: [], rowCount: 0 };
     }
     if (!fenced) throw new Error("A checkpoint write ran outside its fenced transaction.");
     return client.query(text as string, values);
   };
-  return { query, release: (error?: Error | boolean) => client.release(error) } as unknown as PoolClient;
+  return { query, release: (error?: Error | boolean) => client.release(error || rollbackError || undefined) } as unknown as PoolClient;
 }
 
+/** The pool that a writer sees. Each path to the database runs the fence check first. */
 function fencedPool(pool: Pool, fence: CheckpointWriteFence): Pool {
   return {
     connect: async () => fencedClient(await pool.connect(), fence),
-    query: () => Promise.reject(new Error("A checkpoint write must run in a fenced transaction.")),
+    // The saver sends this statement with no transaction of its own. Give it
+    // one, with the fence check first, so the check and the write commit together.
+    query: (text: unknown, values?: unknown[]) => withTransaction(pool, async (client) => {
+      await lockExecutionForCheckpointWrite(client, fence);
+      return client.query(text as string, values);
+    }),
     end: () => Promise.reject(new Error("Only the shared saver closes the checkpoint pool."))
   } as unknown as Pool;
 }
@@ -120,6 +145,12 @@ export class ExecutionFencedCheckpointSaver extends BaseCheckpointSaver {
   getTuple(...args: Parameters<BaseCheckpointSaver["getTuple"]>) { return this.reader.getTuple(...args); }
   list(...args: Parameters<BaseCheckpointSaver["list"]>) { return this.reader.list(...args); }
   getNextVersion(...args: Parameters<BaseCheckpointSaver["getNextVersion"]>) { return this.reader.getNextVersion(...args); }
+  // A read. deepagents stores `messages` as deltas, and LangGraph rebuilds them
+  // through this method. The base class reads one checkpoint per ancestor;
+  // PostgresSaver reads the chain in a few queries.
+  getDeltaChannelHistory(...args: Parameters<BaseCheckpointSaver["getDeltaChannelHistory"]>): DeltaChannelHistories {
+    return this.reader.getDeltaChannelHistory(...args);
+  }
   deleteThread(threadId: string) { return this.reader.deleteThread(threadId); }
   end() { return this.reader.end(); }
 

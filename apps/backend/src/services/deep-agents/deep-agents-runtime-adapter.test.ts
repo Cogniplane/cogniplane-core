@@ -8,6 +8,7 @@ import {
 } from "@ag-ui/client";
 import { EventSchemas as AGUIEventSchemas } from "@ag-ui/core/schemas";
 import { firstValueFrom, from as rxFrom, toArray } from "rxjs";
+import { ModelRefusalError } from "@langchain/core/errors";
 
 import { createInMemoryApprovalStore } from "../../test-helpers/in-memory-approval-store.js";
 import { createTestConfig } from "../../test-helpers/test-config.js";
@@ -2308,6 +2309,29 @@ describe("DeepAgentsRuntimeAdapter runMessageAGUI (AG-UI)", () => {
       await done;
       expect(isAGUIInterruptedFinish(events.at(-1) as AGUIBaseEvent)).toBe(true);
     } finally { await adapter.close(); }
+  });
+
+  it("reports a model refusal with a fixed message, without the provider text", async () => {
+    // deepagents ends the run with ModelRefusalError when the model refuses.
+    // LangChain can wrap the error, so the cause is checked too.
+    const refusal = ModelRefusalError.fromRefusal({ type: "refusal", refusal: "PROVIDER-REFUSAL-TEXT" });
+    for (const thrown of [refusal, new Error("middleware failed", { cause: refusal })]) {
+      const { factory } = makeRuntimeFactory(async function* () {
+        yield { event: "on_chat_model_stream", metadata: {}, data: { chunk: { content: "partial " } } };
+        throw thrown;
+      });
+      const adapter = makeAdapter({ factory });
+      try {
+        const session = await adapter.createSession(sessionInput);
+        const events = await collect(adapter.runMessageAGUI(session, { prompt: "hi", toolContextId: null }));
+
+        expect(events.at(-1)).toEqual(expect.objectContaining({
+          type: AGUIEventType.RUN_ERROR,
+          message: "The model refused this request. Change the request, or select another model."
+        }));
+        expect(JSON.stringify(events)).not.toContain("PROVIDER-REFUSAL-TEXT");
+      } finally { await adapter.close(); }
+    }
   });
 
   it("translates an intentional Stop into a graceful RUN_FINISHED, not RUN_ERROR", async () => {

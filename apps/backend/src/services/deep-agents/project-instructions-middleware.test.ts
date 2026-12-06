@@ -3,6 +3,7 @@ import type { BaseMessage } from "@langchain/core/messages";
 import { MemorySaver } from "@langchain/langgraph";
 import { createDeepAgentsSessionRuntime } from "./deep-agents-graph.js";
 import { createSilentLogger } from "../../test-helpers/silent-logger.js";
+import { savedMessages } from "../../test-helpers/saved-messages.js";
 import type { ProjectInstructionsSnapshot } from "@cogniplane/shared-types";
 
 vi.mock("langchain", async (importOriginal) => {
@@ -46,9 +47,9 @@ it("uses fresh user-level project context without storing it in conversation his
     expect(cleared.text).not.toContain("Use Canadian dollars.");
     const detached = await turn(null);
     expect(detached.text).not.toContain("Saved project instructions");
-    const state = (await checkpointer.getTuple(config))!.checkpoint.channel_values;
-    expect(state.messages).toHaveLength(8);
-    expect(JSON.stringify(state.messages)).not.toContain("Write in French.");
-    expect(JSON.stringify(state.messages)).not.toContain("Use Canadian dollars.");
+    const messages = await savedMessages(checkpointer, config);
+    expect(messages).toHaveLength(8);
+    expect(JSON.stringify(messages)).not.toContain("Write in French.");
+    expect(JSON.stringify(messages)).not.toContain("Use Canadian dollars.");
   } finally { await runtime.dispose(); }
 });

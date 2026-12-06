@@ -75,6 +75,12 @@ at the next turn:
   or writes a checkpoint, it must resolve the session through the RLS-scoped
   `sessions` table and check access.
 - Idle teardown keeps the thread. Permanent session deletion purges it.
+- `deepagents` stores `messages` as deltas: a checkpoint holds a full copy only
+  every 50 updates, and LangGraph rebuilds the list from the rows of
+  `checkpoint_writes` of the earlier checkpoints
+  (`getDeltaChannelHistory`). Read messages through the graph, not from
+  `channel_values`. Delete the checkpoints of a thread only all together
+  (`deleteThread`): a thread that lost earlier rows loses messages.
 
 ### Write fence
 
@@ -89,7 +95,9 @@ A turn writes checkpoints only while its execution holds the session lease.
   same warm runtime has its own copy, so late work of an earlier turn keeps
   the earlier execution.
 - `ExecutionFencedCheckpointSaver` runs each `put` and `putWrites` in one
-  transaction. The first statement after `BEGIN` is
+  transaction. `PostgresSaver` sends most writes as one statement with no
+  transaction of its own, and the others as its own transaction; the saver
+  fences both (`fencedPool`). The first statement after `BEGIN` is
   `lockExecutionForCheckpointWrite` (`session-execution-store.ts`). It locks
   the lease row `FOR SHARE` and continues only if that execution is `active`,
   not expired, with the same owner, user and runtime. Otherwise the write rolls
@@ -161,8 +169,13 @@ A turn writes checkpoints only while its execution holds the session lease.
 - Error text (`clientSafeTurnFailureMessage`): `Error` instances with a 4xx
   status and `ToolContextUnverifiedError` (also when wrapped in `cause`) pass
   their message to the client. Other errors get a generic message;
-  `GraphRecursionError` has a fixed one. A 4xx status does not prove that
-  provider text is safe to show.
+  `GraphRecursionError` and `ModelRefusalError` (the model refused the request;
+  also when wrapped in `cause`) each have a fixed one. A 4xx status does not
+  prove that provider text is safe to show.
+- A refusal in a subagent is not a turn error. deepagents returns a notice as
+  the result of the `task` tool, with the category and the explanation from the
+  provider. The main model uses it to continue, and the client gets it as a
+  tool result. The fixed refusal text does not apply there.
 
 ### Turn finalization
 

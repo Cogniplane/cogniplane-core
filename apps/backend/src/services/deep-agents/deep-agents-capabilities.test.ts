@@ -3,6 +3,7 @@ import { CurrentSkillsCheckpointer } from "./current-skills-checkpointer.js";
 import { MemorySaver } from "@langchain/langgraph";
 import { createDeepAgentsSessionRuntime } from "./deep-agents-graph.js";
 import { createSilentLogger } from "../../test-helpers/silent-logger.js";
+import { savedMessages } from "../../test-helpers/saved-messages.js";
 import type { SkillsLibraryFiles } from "./deep-agents-skills-library.js";
 
 vi.mock("langchain", async (importOriginal) => {
@@ -48,14 +49,14 @@ it("replaces checkpointed skill metadata across selection changes and restart, r
   await runtime.refreshCapabilities({ skillsLibraryFiles: library("beta"), mcpServers: [] });
   state = await turn("Second turn");
   expect(state.skillsMetadata).toEqual([expect.objectContaining({ name: "beta" })]);
-  expect(state.messages).toHaveLength(4);
+  expect(await savedMessages(checkpointer, config)).toHaveLength(4);
   expect(modelInputs.at(-1)).toContain("beta instructions");
   expect(modelInputs.at(-1)).not.toContain("alpha instructions");
   await runtime.dispose();
   runtime = createDeepAgentsSessionRuntime({ ...init, skillsLibraryFiles: {} });
   state = await turn("Third turn");
   expect(state.skillsMetadata).toEqual([]);
-  expect(state.messages).toHaveLength(6);
+  expect(await savedMessages(checkpointer, config)).toHaveLength(6);
   expect(modelInputs.at(-1)).not.toContain("beta instructions");
   expect(modelInputs.at(-1)).not.toContain("alpha instructions");
   expect(state.files).toMatchObject({ "/notes.txt": { content: "Keep these notes" } });

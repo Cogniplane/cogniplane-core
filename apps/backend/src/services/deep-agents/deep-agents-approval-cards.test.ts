@@ -200,7 +200,7 @@ describe("inline approvals through the real graph (native HITL)", () => {
     expect(row).toEqual(expect.objectContaining(fixture.declined.rows[1]!.toolResults![0]));
   });
 
-  it("names each of two same-name calls; an approved call whose sibling is declined settles as not run", async () => {
+  it("names each of two same-name calls; when one is declined, the approved call and the ungated call run", async () => {
     script.steps = [[write("call-1", "a.txt"), write("call-2", "b.txt"), { id: "call-3", name: "ls", args: { path: "/" } }], "Done."];
     const { events, asked } = await runTurn(nativeRuntime(), {
       decide: (actions) => actions.map((action) => action.modelCallId === "call-2"
@@ -212,14 +212,18 @@ describe("inline approvals through the real graph (native HITL)", () => {
     expect(first!.toolCallId).toBeDefined();
     expect(second!.toolCallId).toBeDefined();
     expect(first!.toolCallId).not.toBe(second!.toolCallId);
-    // Only the asked calls show before the decision. The ungated `ls` never runs, so it never shows.
-    expect(toolStarts(events).map((start) => start.toolCallId)).toEqual([first!.toolCallId, second!.toolCallId]);
-    expect(toolResults(events)).toEqual([
-      expect.objectContaining({ toolCallId: second!.toolCallId, content: DENIED }),
-      expect.objectContaining({ toolCallId: first!.toolCallId,
-        content: "This action did not run: another action in the same step was not approved." })
-    ]);
-    expect(toolStatuses(events).map((status) => status.status)).toEqual(["declined", "declined"]);
+    // Only the asked calls show before the decision. The ungated `ls` shows when it starts.
+    expect(toolStarts(asked[0]!.shown).map((start) => start.toolCallId)).toEqual([first!.toolCallId, second!.toolCallId]);
+    const starts = toolStarts(events);
+    expect(starts.map((start) => start.toolCallName)).toEqual(["write_file", "write_file", "ls"]);
+    expect(starts.slice(0, 2).map((start) => start.toolCallId)).toEqual([first!.toolCallId, second!.toolCallId]);
+    // The declined call gets the model's message. The other two calls run and get their own results.
+    const results = toolResults(events);
+    expect(results[0]).toEqual(expect.objectContaining({ toolCallId: second!.toolCallId, content: DENIED }));
+    expect(results.map((result) => result.toolCallId).sort())
+      .toEqual([first!.toolCallId, second!.toolCallId, starts[2]!.toolCallId].sort());
+    expect(results.find((result) => result.toolCallId === first!.toolCallId)!.content).not.toContain("did not run");
+    expect(toolStatuses(events)).toEqual([expect.objectContaining({ toolCallId: second!.toolCallId, status: "declined" })]);
   });
 
   it("gives a repeated model call ID a new card, in later steps and in later turns", async () => {
