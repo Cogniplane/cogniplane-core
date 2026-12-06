@@ -99,7 +99,8 @@ function artifactRow(overrides: Record<string, unknown> = {}): Record<string, un
     created_by_ref: null,
     detail_json: {},
     created_at: "2026-05-31T00:00:00.000Z",
-    cursor_created_at: overrides.created_at ?? "2026-05-31T00:00:00.000Z",
+    // The list query writes this column with utcMicrosText.
+    cursor_created_at: new Date(String(overrides.created_at ?? "2026-05-31T00:00:00.000Z")).toISOString().replace("Z", "000Z"),
     updated_at: "2026-05-31T00:00:00.000Z",
     ...overrides
   };
@@ -377,6 +378,7 @@ test("ArtifactStore.listForUser round-trips its own cursor and emits the keyset 
 
   expect(db2.requiredLastQuery.text).toContain("(created_at, id) < ($");
   expect(db2.requiredLastQuery.text).toContain("::timestamptz");
+  expect(db2.requiredLastQuery.values.slice(-3)).toEqual(["2026-05-31T02:00:00.000000Z", 2, 2]);
 });
 
 test("ArtifactStore.listForUser rejects a malformed cursor", async () => {
@@ -391,39 +393,82 @@ test("ArtifactStore.listForUser rejects a malformed cursor", async () => {
 test("ArtifactStore.listForUser accepts a cursor from before the tag filter", async () => {
   const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
   const fv = encode({ q: "forecast", type: null, status: null, mimeClass: null });
-  const cursor = encode({ k: "2026-01-01T00:00:00Z", id: 1, sort: "created_desc", fv });
+  const cursor = encode({ k: "2026-01-01T00:00:00.000000Z", id: 1, sort: "created_desc", fv });
   const db = new CaptureDatabase();
   await new ArtifactStore(db as unknown as Pool).listForUser("tenant-A", "user-1", { q: "forecast", cursor });
   expect(db.requiredLastQuery.text).toContain("(created_at, id) <");
 });
 
-test("ArtifactStore.listForUser rejects a tampered cursor whose key shape does not match the sort (no SQL 500)", async () => {
-  // Hand-craft cursors with a valid sort/fv but a key of the wrong type for the
-  // sort's SQL cast. These must be rejected at decode (→ 400), never reach the
-  // `$key::timestamptz` / `::bigint` cast (→ would be a Postgres 500).
-  const encode = (cursor: unknown) =>
-    Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+// Before the cursor held UTC text with six fraction digits, it held
+// `created_at::text`: the time zone of the database session, and no zeros at
+// the end of the fraction.
+test.each([
+  ["2026-05-31 02:00:00.123456+00", "2026-05-31T02:00:00.123456Z"],
+  ["2026-05-31 02:00:00.12+00", "2026-05-31T02:00:00.120000Z"],
+  ["2026-05-31 02:00:00+00", "2026-05-31T02:00:00.000000Z"],
+  ["2026-05-30 21:00:00.123456-05", "2026-05-31T02:00:00.123456Z"],
+  ["2026-05-31 07:30:00.5+05:30", "2026-05-31T02:00:00.500000Z"],
+  ["2027-01-01 00:15:00+01", "2026-12-31T23:15:00.000000Z"]
+])("ArtifactStore.listForUser reads the older cursor time %s as %s", async (older, expected) => {
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const fv = encode({ q: null, type: null, status: null, mimeClass: null });
+  const cursor = encode({ k: older, id: 7, sort: "created_asc", fv });
+  const db = new CaptureDatabase();
+  await new ArtifactStore(db as unknown as Pool).listForUser("tenant-A", "user-1", { sort: "created_asc", cursor });
+  expect(db.requiredLastQuery.values.slice(-3)).toEqual([expected, 7, 51]);
+});
 
-  // created_desc casts k::timestamptz — a non-date string must be rejected.
-  const badTimestamp = encode({ k: "not-a-date", id: 1, sort: "created_desc", fv: "" });
-  // size_desc casts k::bigint — a string (or non-integer) must be rejected.
-  const badSize = encode({ k: "huge", id: 1, sort: "size_desc", fv: "" });
-  // name_asc seeks on text — a numeric key is the wrong shape.
-  const badName = encode({ k: 42, id: 1, sort: "name_asc", fv: "" });
+// A cursor is client input. Its key and its id go into a cast of the query
+// (`::timestamptz`, `::bigint`, `::text`). A value that PostgreSQL refuses
+// there fails the query (a 500), so the decoder accepts only the values that
+// the store writes. integration/admin-artifact-index.integration.test.ts
+// sends some of these values to PostgreSQL and shows that the cast fails.
+test.each([
+  // Not a time, or not the text that the store writes.
+  ["created_desc", { k: "not-a-date" }],
+  ["created_desc", { k: "1" }],
+  ["created_desc", { k: "Dec 6" }],
+  ["created_desc", { k: "2026-05-31" }],
+  ["created_desc", { k: "2026-05-31T02:00:00.000Z" }],
+  ["created_desc", { k: "2026-05-31 02:00:00.000000 UTC" }],
+  ["created_desc", { k: 1780192800000 }],
+  // The format is correct and the date is not real.
+  ["created_asc", { k: "2026-02-31T00:00:00.000000Z" }],
+  ["created_asc", { k: "2026-02-31 00:00:00+00" }],
+  ["created_asc", { k: "2026-05-31 24:00:00+00" }],
+  ["created_asc", { k: "2026-02-31 00:00:00-05" }],
+  ["created_asc", { k: "9999-12-31 23:00:00-05" }],
+  // Not an integer that `::bigint` reads.
+  ["size_desc", { k: "huge" }],
+  ["size_desc", { k: 1.5 }],
+  ["size_asc", { k: 1e21 }],
+  ["size_asc", { k: 1e30 }],
+  // Not text, or text with the NUL character.
+  ["name_asc", { k: 42 }],
+  ["name_desc", { k: "a\u0000b" }],
+  // The id of the row.
+  ["name_asc", { id: 1e30 }],
+  ["name_asc", { id: 1.5 }],
+  ["name_asc", { id: "1" }],
+  // A name of Object.prototype is not a sort.
+  ["created_desc", { sort: "toString" }],
+  ["created_desc", { k: undefined }]
+] as const)("ArtifactStore.listForUser rejects the edited %s cursor %j before the query", async (sort, edit) => {
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
+  const fv = encode({ q: null, type: null, status: null, mimeClass: null });
+  const valid = { created: "2026-05-31T02:00:00.000000Z", name: "a.txt", size: 5 }[sort.split("_")[0] as "created" | "name" | "size"];
+  const db = new CaptureDatabase();
+  const store = new ArtifactStore(db as unknown as Pool);
 
-  for (const [cursor, sort] of [
-    [badTimestamp, "created_desc"],
-    [badSize, "size_desc"],
-    [badName, "name_asc"]
-  ] as const) {
-    const db = new CaptureDatabase();
-    const store = new ArtifactStore(db as unknown as Pool);
-    await expect(
-      store.listForUser("tenant-A", "user-1", { sort, cursor })
-    ).rejects.toBeInstanceOf(ArtifactCursorError);
-    // The query must never run — rejection happens before any SQL is issued.
-    expect(db.lastQuery).toBeNull();
-  }
+  // The cursor without the edit is valid, so the edit is the cause.
+  await store.listForUser("tenant-A", "user-1", { sort, cursor: encode({ k: valid, id: 1, sort, fv }) });
+  expect(db.lastQuery).not.toBeNull();
+  db.lastQuery = null;
+
+  await expect(
+    store.listForUser("tenant-A", "user-1", { sort, cursor: encode({ k: valid, id: 1, sort, fv, ...edit }) })
+  ).rejects.toMatchObject({ name: "ArtifactCursorError", reason: "malformed_cursor" });
+  expect(db.lastQuery).toBeNull();
 });
 
 test("ArtifactStore.listForUser rejects a cursor minted under a different sort", async () => {
@@ -479,8 +524,8 @@ test("ArtifactStore.listForUser binds array filters as text[] ANY predicates", a
 });
 
 test.each([
-  ["created_desc", "2026-05-31 02:00:00.123456+00"],
-  ["created_asc", "2026-05-31 02:00:00.123456+00"],
+  ["created_desc", "2026-05-31T02:00:00.123456Z"],
+  ["created_asc", "2026-05-31T02:00:00.123456Z"],
   ["name_asc", "b.txt"],
   ["name_desc", "b.txt"],
   ["size_desc", 42],
@@ -488,8 +533,8 @@ test.each([
 ] as const)("ArtifactStore.listForUser keys a %s cursor on the last item's sort value", async (sort, expectedKey) => {
   const db = new CaptureDatabase();
   db.nextRows = [
-    artifactRow({ id: 9, artifact_id: "a9", artifact_name: "a.txt", file_size_bytes: 7, cursor_created_at: "2026-05-31 01:00:00.000001+00" }),
-    artifactRow({ id: 5, artifact_id: "a5", artifact_name: "b.txt", file_size_bytes: 42, cursor_created_at: "2026-05-31 02:00:00.123456+00" }),
+    artifactRow({ id: 9, artifact_id: "a9", artifact_name: "a.txt", file_size_bytes: 7, cursor_created_at: "2026-05-31T01:00:00.000001Z" }),
+    artifactRow({ id: 5, artifact_id: "a5", artifact_name: "b.txt", file_size_bytes: 42, cursor_created_at: "2026-05-31T02:00:00.123456Z" }),
     artifactRow({ id: 3, artifact_id: "a3", artifact_name: "c.txt", file_size_bytes: 99 })
   ];
 

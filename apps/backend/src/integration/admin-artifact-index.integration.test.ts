@@ -190,6 +190,67 @@ describe.skipIf(!adminDatabaseUrl())("admin file index", () => {
     expect(await h.list("cursor=not-a-cursor")).toMatchObject({ statusCode: 400, error: "malformed_cursor" });
   });
 
+  test("a cursor that the caller edited gets 400 malformed_cursor, in the admin index and in the member browser", async () => {
+    const tenant = await seedTenantWithMembers();
+    const { userId, sessionId } = tenant.first;
+    await seedArtifact(tenant.tenantId, userId, sessionId);
+    await superuserPool().query(
+      "UPDATE artifacts SET created_at = '2026-11-20T12:00:00.123400Z', file_size_bytes = 5 WHERE tenant_id = $1",
+      [tenant.tenantId]);
+    const h = await indexApp();
+    h.as(tenant.tenantId, tenant.owner.userId, "owner");
+    const member = new ArtifactStore(appPool());
+    const decode = (cursor: string) =>
+      JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as Record<string, unknown>;
+    const encode = (cursor: unknown) => Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+
+    // PostgreSQL refuses each value in the cast of the query, and a check with
+    // `Date.parse` or `Number.isInteger` accepts it. The route then returned 500.
+    const edits = [
+      { sort: "created_desc", field: "k", cast: "timestamptz", values: ["1", "Dec 6", "2026-02-31T00:00:00.000000Z"] },
+      { sort: "size_asc", field: "k", cast: "bigint", values: [1e30, 1e21] },
+      { sort: "name_asc", field: "k", cast: "text", values: ["a\u0000b"] },
+      { sort: "name_asc", field: "id", cast: "bigint", values: [1e30] }
+    ] as const;
+    for (const { cast, values } of edits) {
+      for (const value of values) {
+        await expect(appPool().query(`SELECT $1::${cast}`, [value]), `${JSON.stringify(value)}::${cast}`).rejects.toThrow();
+      }
+    }
+
+    const results: string[] = [];
+    for (const { sort, field, values } of edits) {
+      const adminCursor = decode((await h.list(`sort=${sort}&limit=1`)).nextCursor!);
+      const memberCursor = decode((await member.listForUser(tenant.tenantId, userId, { sort, limit: 1 })).nextCursor!);
+      for (const value of values) {
+        const label = `${sort} ${field}=${JSON.stringify(value)}`;
+        const response = await h.list(
+          `sort=${sort}&limit=1&cursor=${encodeURIComponent(encode({ ...adminCursor, [field]: value }))}`);
+        results.push(`admin ${label}: ${response.statusCode} ${response.error}`);
+        const error = await member
+          .listForUser(tenant.tenantId, userId, { sort, limit: 1, cursor: encode({ ...memberCursor, [field]: value }) })
+          .then(() => "no error", (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)));
+        results.push(`member ${label}: ${error}`);
+      }
+    }
+    expect(results).toEqual(edits.flatMap(({ sort, field, values }) => values.flatMap((value) => {
+      const label = `${sort} ${field}=${JSON.stringify(value)}`;
+      return [`admin ${label}: 400 malformed_cursor`, `member ${label}: malformed_cursor`];
+    })));
+
+    // The server writes the time of a cursor as UTC text with six fraction
+    // digits. A cursor from before that format (`created_at::text`: the time
+    // zone of the session, no zeros at the end of the fraction) gives the same page.
+    const first = await h.list("limit=1");
+    const cursor = decode(first.nextCursor!);
+    expect(cursor.k).toBe("2026-11-20T12:00:00.123400Z");
+    const next = await h.list(`limit=1&cursor=${encodeURIComponent(first.nextCursor!)}`);
+    expect(next.items).toHaveLength(1);
+    for (const k of ["2026-11-20 12:00:00.1234+00", "2026-11-20 17:30:00.1234+05:30"]) {
+      expect(await h.list(`limit=1&cursor=${encodeURIComponent(encode({ ...cursor, k }))}`), k).toEqual(next);
+    }
+  });
+
   test("project files stay out, also for an admin who is a project member", async () => {
     const tenant = await seedTenantWithMembers();
     const projects = new ProjectStore(appPool());

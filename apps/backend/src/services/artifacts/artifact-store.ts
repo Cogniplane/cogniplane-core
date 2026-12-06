@@ -15,7 +15,7 @@ import {
   escapeLikePattern, type Pool, withAdminAggregateScope, withTenantScope, withTransaction
 } from "../../lib/db.js";
 import { withStoredFileTransaction } from "../storage/stored-file-transaction.js";
-import { isoTimestamp } from "../../lib/db-mappers.js";
+import { isoTimestamp, isUtcMicrosText, utcMicrosText } from "../../lib/db-mappers.js";
 import { AuditEventStore, type AuditEventInput } from "../audit-event-store.js";
 import { enqueueSessionStorageGc } from "../storage/storage-gc.js";
 
@@ -327,10 +327,10 @@ const ARTIFACT_SORT_ORDER: Record<
   }
 };
 
-// The created_* sorts seek on the database's own text for created_at
-// (`cursor_created_at`). ArtifactRecord.createdAt is an ISO string with
-// milliseconds only, so rows that differ by microseconds would be skipped or
-// repeated between pages.
+// The created_* sorts seek on the microsecond text of created_at
+// (`cursor_created_at`, written by `utcMicrosText`). ArtifactRecord.createdAt
+// is an ISO string with milliseconds only, so rows that differ by microseconds
+// would be skipped or repeated between pages.
 function cursorKeyForRow(sort: ArtifactSortKey, row: ArtifactRecord, cursorCreatedAt: unknown): string | number {
   switch (sort) {
     case "created_desc":
@@ -349,55 +349,78 @@ function encodeArtifactCursor(cursor: ArtifactCursor): string {
   return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
 }
 
-// Validate that the cursor key `k` is shaped for the column the sort seeks on.
-// Without this, a tampered cursor (valid `sort`/`fv`, garbage `k`) would reach
-// the SQL cast (`$key::timestamptz` / `::bigint`) and surface as a Postgres 500
-// instead of the intended 400 malformed-cursor response.
-function isValidCursorKeyForSort(sort: ArtifactSortKey, k: unknown): boolean {
+// Before the cursor held `utcMicrosText`, it held `created_at::text`: the time
+// in the time zone of the database session, without the zeros at the end of
+// the fraction (`2026-12-06 17:15:30.4+00`, `2026-12-06 22:45:30.4+05:30`). A
+// list that a browser loaded before that change still sends such a cursor for
+// its next page.
+const LEGACY_CREATED_AT_TEXT = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?([+-])(\d{2})(?::(\d{2}))?$/;
+
+/** The time of a cursor in the format of `utcMicrosText`, or null. */
+function cursorCreatedAtText(k: string): string | null {
+  const legacy = LEGACY_CREATED_AT_TEXT.exec(k);
+  if (!legacy) return isUtcMicrosText(k) ? k : null;
+
+  const [, date, time, fraction = "", sign, hours, minutes = "00"] = legacy;
+  const micros = fraction.padEnd(6, "0");
+  // The local time must be a real time before the offset moves it to UTC.
+  const local = `${date}T${time}.${micros}Z`;
+  if (!isUtcMicrosText(local)) return null;
+  const offsetMinutes = (sign === "-" ? -1 : 1) * (Number(hours) * 60 + Number(minutes));
+  const utc = new Date(Date.parse(`${date}T${time}Z`) - offsetMinutes * 60_000);
+  if (Number.isNaN(utc.getTime())) return null;
+  const text = `${utc.toISOString().slice(0, 19)}.${micros}Z`;
+  return isUtcMicrosText(text) ? text : null;
+}
+
+/**
+ * The key `k` of a cursor as the query takes it, or null. A cursor is client
+ * input and the key goes into a cast (`ARTIFACT_SORT_ORDER.castKey`). A value
+ * that PostgreSQL refuses there would fail the query with a 500, so this
+ * accepts only the forms that `cursorKeyForRow` writes or wrote.
+ */
+function cursorKeyForSort(sort: ArtifactSortKey, k: unknown): string | number | null {
   switch (sort) {
     case "created_desc":
     case "created_asc":
-      // Must cast cleanly to timestamptz.
-      return typeof k === "string" && !Number.isNaN(Date.parse(k));
+      return typeof k === "string" ? cursorCreatedAtText(k) : null;
     case "size_desc":
     case "size_asc":
-      // Must cast cleanly to bigint (whole, finite number).
-      return typeof k === "number" && Number.isInteger(k);
+      return isCursorInteger(k) ? k : null;
     case "name_asc":
     case "name_desc":
-      return typeof k === "string";
+      // PostgreSQL text cannot hold the NUL character.
+      return typeof k === "string" && !k.includes("\u0000") ? k : null;
   }
+}
+
+// `::bigint` refuses the text of a larger number (`1e+30`). A safe integer
+// has plain digits as its text.
+function isCursorInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value);
 }
 
 function decodeArtifactCursor(raw: string): ArtifactCursor | null {
   try {
     const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as unknown;
-    if (
-      !parsed ||
-      typeof parsed !== "object" ||
-      !("k" in parsed) ||
-      !("id" in parsed) ||
-      !("sort" in parsed) ||
-      !("fv" in parsed)
-    ) {
+    if (!parsed || typeof parsed !== "object") {
       return null;
     }
     const c = parsed as Record<string, unknown>;
     if (
-      (typeof c.k !== "string" && typeof c.k !== "number") ||
-      typeof c.id !== "number" ||
-      !Number.isInteger(c.id) ||
+      !isCursorInteger(c.id) ||
       typeof c.sort !== "string" ||
       typeof c.fv !== "string" ||
-      !(c.sort in ARTIFACT_SORT_ORDER)
+      !Object.hasOwn(ARTIFACT_SORT_ORDER, c.sort)
     ) {
       return null;
     }
     const sort = c.sort as ArtifactSortKey;
-    if (!isValidCursorKeyForSort(sort, c.k)) {
+    const k = cursorKeyForSort(sort, c.k);
+    if (k === null) {
       return null;
     }
-    return { k: c.k, id: c.id, sort, fv: c.fv };
+    return { k, id: c.id, sort, fv: c.fv };
   } catch {
     return null;
   }
@@ -532,7 +555,7 @@ function artifactPageQuery(opts: ArtifactListOptions, scope: {
 
   return {
     text: `
-          SELECT ${scope.columns}, created_at::text AS cursor_created_at
+          SELECT ${scope.columns}, ${utcMicrosText("created_at")} AS cursor_created_at
           FROM artifacts
           WHERE ${conditions.join(" AND ")}
           ORDER BY ${order.orderBy}
