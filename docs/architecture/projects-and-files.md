@@ -414,6 +414,14 @@ it (`withAdmin`); a member gets 403 `admin_required`. The member browser (`GET
   cursor from another tenant returns only the caller's own files. A cursor of
   the member browser, or of another `userId`, gets 400
   `cursor_sort_filter_mismatch`.
+- The position is client input that goes into a cast of the query, so the
+  decoder (`decodeArtifactCursor`) accepts only values that the cast accepts:
+  the time as UTC text with microseconds (`utcMicrosText`), a safe integer
+  for the size and for the row id, a name without the NUL character. Any other
+  cursor gets 400 `malformed_cursor` before the query runs. This applies to
+  the member browser too. The decoder also reads the time that the store
+  wrote before (`created_at::text`), so a list that a browser loaded before
+  that change can load its next page.
 - File states:
   - Deleted files and derived records are not listed.
   - Pending, processing and failed files are listed with their status and
