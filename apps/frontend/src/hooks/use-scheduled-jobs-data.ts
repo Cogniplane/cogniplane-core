@@ -1,6 +1,6 @@
 "use client";
 
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 
 import {
@@ -14,7 +14,7 @@ import {
 } from "../lib/settings-api";
 import { toErrorMessage } from "../lib/error-utils";
 import { queryKeys } from "../lib/query-keys";
-import type { ScheduledJob } from "@cogniplane/shared-types";
+import type { ScheduledJob, ScheduledJobsListResponse } from "@cogniplane/shared-types";
 import { inferScheduleMode } from "../lib/scheduled-job-schedule";
 import {
   defaultJobDraft,
@@ -23,13 +23,37 @@ import {
   type ScheduledJobDefaults
 } from "../lib/settings-console-types";
 
+type JobPages = InfiniteData<ScheduledJobsListResponse, string | undefined>;
+
+/**
+ * The user's jobs, one page at a time (the backend sends 100 for each page).
+ * The settings navigation and the jobs page share this cache entry.
+ */
+export function useScheduledJobPages() {
+  const query = useInfiniteQuery({
+    queryKey: queryKeys.settings.scheduledJobs(),
+    queryFn: ({ pageParam }) => listScheduledJobs(pageParam),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (page) => page.nextCursor ?? undefined
+  });
+  const scheduledJobs = useMemo(() => {
+    const seen = new Set<string>();
+    return (query.data?.pages ?? []).flatMap((page) => page.scheduledJobs)
+      .filter((job) => !seen.has(job.jobId) && Boolean(seen.add(job.jobId)));
+  }, [query.data]);
+  return { query, scheduledJobs };
+}
+
+/** Applies a change to every loaded page. A new job goes on the first page: the list is newest first. */
+function updateJobPages(current: JobPages | undefined, change: (jobs: ScheduledJob[], first: boolean) => ScheduledJob[]) {
+  if (!current) return current;
+  return { ...current, pages: current.pages.map((page, index) => ({ ...page, scheduledJobs: change(page.scheduledJobs, index === 0) })) };
+}
+
 export function useScheduledJobsData() {
   const queryClient = useQueryClient();
 
-  const jobsQuery = useQuery({
-    queryKey: queryKeys.settings.scheduledJobs(),
-    queryFn: listScheduledJobs
-  });
+  const { query: jobsQuery, scheduledJobs } = useScheduledJobPages();
   const sectionsQuery = useQuery({
     queryKey: queryKeys.settings.sections(),
     queryFn: listUserSettingsSections
@@ -40,7 +64,6 @@ export function useScheduledJobsData() {
   const invalidateSections = () =>
     queryClient.invalidateQueries({ queryKey: queryKeys.settings.sections() });
 
-  const scheduledJobs = jobsQuery.data ?? [];
 
   const defaultsFromSections = useMemo<ScheduledJobDefaults>(
     () =>
@@ -119,8 +142,12 @@ export function useScheduledJobsData() {
       }
     },
     onSuccess: (saved) => {
-      queryClient.setQueryData<ScheduledJob[]>(queryKeys.settings.scheduledJobs(), current =>
-        current?.some(job => job.jobId === saved.jobId) ? current.map(job => job.jobId === saved.jobId ? saved : job) : [...(current ?? []), saved]);
+      queryClient.setQueryData<JobPages>(queryKeys.settings.scheduledJobs(), current => {
+        const known = current?.pages.some(page => page.scheduledJobs.some(job => job.jobId === saved.jobId));
+        return updateJobPages(current, (jobs, first) => known
+          ? jobs.map(job => job.jobId === saved.jobId ? saved : job)
+          : first ? [saved, ...jobs] : jobs);
+      });
       return invalidateJobs();
     }
   });
@@ -128,7 +155,8 @@ export function useScheduledJobsData() {
   const deleteJobMutation = useMutation({
     mutationFn: deleteScheduledJob,
     onSuccess: (_result, jobId) => {
-      queryClient.setQueryData<ScheduledJob[]>(queryKeys.settings.scheduledJobs(), current => current?.filter(job => job.jobId !== jobId));
+      queryClient.setQueryData<JobPages>(queryKeys.settings.scheduledJobs(), current =>
+        updateJobPages(current, jobs => jobs.filter(job => job.jobId !== jobId)));
       return invalidateJobs();
     }
   });
@@ -275,15 +303,21 @@ export function useScheduledJobsData() {
 
   return {
     scheduledJobs,
+    jobsHasMore: jobsQuery.hasNextPage,
+    jobsLoadingMore: jobsQuery.isFetchingNextPage,
+    loadMoreJobs: () => {
+      if (jobsQuery.hasNextPage && !jobsQuery.isFetchingNextPage) void jobsQuery.fetchNextPage();
+    },
+    jobsLoadMoreError: jobsQuery.isFetchNextPageError ? toErrorMessage(jobsQuery.error, "Failed to load more jobs.") : null,
     jobDirty: originalJobDraft !== null && JSON.stringify(jobDraft) !== JSON.stringify(originalJobDraft),
     defaultsLoaded,
     defaultsLoading: sectionsQuery.isFetching,
     jobsLoaded: jobsQuery.data !== undefined,
     runsLoaded: runsQuery.data !== undefined,
-    jobsRefreshing: jobsQuery.isFetching && jobsQuery.data !== undefined,
+    jobsRefreshing: jobsQuery.isFetching && !jobsQuery.isFetchingNextPage && jobsQuery.data !== undefined,
     runsRefreshing: runsQuery.isFetching && runsQuery.data !== undefined,
     jobsLoading: jobsQuery.isPending,
-    jobsLoadFailed: jobsQuery.isError,
+    jobsLoadFailed: jobsQuery.isError && !jobsQuery.isFetchNextPageError,
     retryJobs: () => jobsQuery.refetch(),
     defaultsDirty: JSON.stringify(defaultsDraft) !== JSON.stringify(defaultsFromSections),
     resetDefaults: () => { setDefaultsDraft(defaultsFromSections); setActionError(null); },

@@ -362,12 +362,12 @@ describe("ProjectStore reads", () => {
     const pool = new FakePool().onQuery("FROM projects p", () => ({ rows: [row({ agent_file_mode: "create-only" })], rowCount: 1 }));
     const store = new ProjectStore(pool.asPool());
 
-    expect((await store.list("tenant-a", "user-1", { q: "  50%_off\\  " }))[0]?.agentFileMode).toBe("create-only");
+    expect((await store.list("tenant-a", "user-1", { q: "  50%_off\\  " })).projects[0]?.agentFileMode).toBe("create-only");
     await store.list("tenant-a", "user-1", { archived: true, q: "   " });
 
     const [search, blank] = pool.queries.filter(query => query.text.includes("FROM projects p"));
-    expect(search!.values).toEqual(["tenant-a", "user-1", false, "%50\\%\\_off\\\\%"]);
-    expect(blank!.values).toEqual(["tenant-a", "user-1", true]);
+    expect(search!.values).toEqual(["tenant-a", "user-1", false, "%50\\%\\_off\\\\%", 101]);
+    expect(blank!.values).toEqual(["tenant-a", "user-1", true, 101]);
     expect(blank!.text).not.toContain("ILIKE");
   });
 

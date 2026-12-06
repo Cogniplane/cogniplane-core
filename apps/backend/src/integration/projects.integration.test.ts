@@ -162,7 +162,7 @@ describe.skipIf(!adminDatabaseUrl())("private project workspaces", () => {
       [foreignTenant, h.userId]
     ]) {
       expect(await h.projects.getOwned(tenantId, userId, h.project.projectId)).toBeNull();
-      expect(await h.projects.list(tenantId, userId)).toEqual([]);
+      expect(await h.projects.list(tenantId, userId)).toEqual({ projects: [], nextCursor: null });
       await expect(h.projects.rename(tenantId, userId, h.project.projectId, "No")).rejects.toMatchObject({ status: 404 });
       await expect(h.projects.setSession(tenantId, userId, h.project.projectId, h.first.sessionId))
         .rejects.toMatchObject({ status: 404 });
@@ -401,15 +401,15 @@ test.skipIf(!adminDatabaseUrl())(
       "UPDATE sessions SET updated_at = '2020-01-01' WHERE project_id = $1",
       [h.project.projectId]
     );
-    expect((await h.projects.list(h.tenantId, h.userId))[0].projectId).toBe(other.projectId);
+    expect((await h.projects.list(h.tenantId, h.userId)).projects[0]!.projectId).toBe(other.projectId);
     const unassigned = await h.sessions.create(h.tenantId, h.userId, "Another conversation");
     expect(await h.projects.setSession(
       h.tenantId, h.userId, h.project.projectId, unassigned.sessionId
     )).toBe(true);
-    expect((await h.projects.list(h.tenantId, h.userId))[0].projectId).toBe(h.project.projectId);
+    expect((await h.projects.list(h.tenantId, h.userId)).projects[0]!.projectId).toBe(h.project.projectId);
     await h.projects.rename(h.tenantId, h.userId, other.projectId, "Other renamed");
     await h.sessions.rename(h.tenantId, h.first.sessionId, h.userId, "Active conversation");
-    expect((await h.projects.list(h.tenantId, h.userId))[0].projectId).toBe(h.project.projectId);
+    expect((await h.projects.list(h.tenantId, h.userId)).projects[0]!.projectId).toBe(h.project.projectId);
   }
 );
 

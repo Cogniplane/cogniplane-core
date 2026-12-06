@@ -16,6 +16,12 @@ import {
   SessionsListResponseSchema
 } from "@cogniplane/shared-types";
 import { ProjectAccessError } from "../services/project-access.js";
+import {
+  decodeProjectListCursor,
+  PROJECT_LIST_DEFAULT_LIMIT,
+  PROJECT_LIST_MAX_LIMIT,
+  projectListFilter
+} from "../services/project-store.js";
 import { SessionListCursorSchema } from "../services/session-store.js";
 import type { AppDependencies } from "../app-dependencies.js";
 import { ensureUser } from "../lib/db.js";
@@ -110,19 +116,23 @@ async function registerScopedProjectRoutes(app: FastifyInstance, stores: Project
       z
         .object({
           archived: z.enum(["true", "false"]).optional(),
-          q: z.string().trim().max(200).optional()
+          q: z.string().trim().max(200).optional(),
+          limit: z.coerce.number().int().min(1).max(PROJECT_LIST_MAX_LIMIT).default(PROJECT_LIST_DEFAULT_LIMIT),
+          cursor: z.string().min(1).max(1000).optional()
         })
         .strict(),
       request.query
     );
     if (!query.ok) return query.response;
+    const filters = { archived: query.value.archived === "true", q: query.value.q };
+    const cursor = query.value.cursor ? decodeProjectListCursor(query.value.cursor) : null;
+    if (query.value.cursor && (!cursor || cursor.filter !== projectListFilter(filters))) {
+      return reply.code(400).send(apiError("invalid_cursor", "Reload the project list and try again."));
+    }
     reply.header("cache-control", "private, no-store");
-    return serialize(ProjectsResponseSchema, {
-      projects: await stores.projects.list(request.auth.tenantId, request.auth.userId, {
-        archived: query.value.archived === "true",
-        q: query.value.q
-      })
-    });
+    return serialize(ProjectsResponseSchema, await stores.projects.list(
+      request.auth.tenantId, request.auth.userId, { ...filters, limit: query.value.limit, cursor }
+    ));
   });
   app.get("/projects/:projectId/instructions/status", async (request, reply) => {
     const params = parseRequestInput(reply, projectParams, request.params);

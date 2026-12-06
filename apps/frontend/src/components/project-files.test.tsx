@@ -253,7 +253,7 @@ beforeEach(() => {
   library.pageSize = 50;
   setLibrary([published, draft], [research]);
   mockLibraryApi();
-  vi.mocked(api.getProjectFileHistory).mockResolvedValue([published.version]);
+  vi.mocked(api.getProjectFileHistory).mockResolvedValue({ versions: [published.version], nextCursor: null });
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -594,10 +594,10 @@ it("restores history as a new version using the latest displayed version as a gu
     version: { ...published.version, versionId: "v2", versionNumber: 2 },
   };
   setLibrary([current]);
-  vi.mocked(api.getProjectFileHistory).mockResolvedValue([
-    current.version,
-    published.version,
-  ]);
+  vi.mocked(api.getProjectFileHistory).mockResolvedValue({
+    versions: [current.version, published.version],
+    nextCursor: null,
+  });
   await open();
   fireEvent.click(secondaryAction("History"));
   fireEvent.click(
@@ -610,6 +610,28 @@ it("restores history as a new version using the latest displayed version as a gu
       "v1",
       "v2",
     ),
+  );
+});
+
+it("loads older versions on request and restores a version from a later page", async () => {
+  const current = {
+    ...published,
+    version: { ...published.version, versionId: "v2", versionNumber: 2 },
+  };
+  setLibrary([current]);
+  vi.mocked(api.getProjectFileHistory).mockImplementation(async (_project, _file, cursor) => cursor === "2"
+    ? { versions: [published.version], nextCursor: null }
+    : { versions: [current.version], nextCursor: "2" });
+  await open();
+  fireEvent.click(secondaryAction("History"));
+  await screen.findByText("Showing the newest 1 versions.");
+  expect(screen.queryByRole("button", { name: "Restore as new version" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Load older versions" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Restore as new version" }));
+  expect(api.getProjectFileHistory).toHaveBeenLastCalledWith("p", "f", "2");
+  expect(screen.queryByRole("button", { name: "Load older versions" })).toBeNull();
+  await waitFor(() =>
+    expect(api.restoreProjectFileVersion).toHaveBeenCalledWith("p", "f", "v1", "v2"),
   );
 });
 

@@ -47,7 +47,7 @@ beforeEach(() => {
   jobs = [job];
   section = { sectionKey: "scheduled_jobs", title: "Jobs", status: "live", version: 1,
     config: { defaultTimeZone: "America/Toronto", enableOnCreate: false }, updatedAt: null };
-  api.list.mockImplementation(async () => [...jobs]);
+  api.list.mockImplementation(async () => ({ scheduledJobs: [...jobs], nextCursor: null }));
   api.sections.mockImplementation(async () => [section]);
   api.runs.mockResolvedValue([]);
   api.preview.mockResolvedValue("2026-09-27T13:00:00.000Z");
@@ -667,7 +667,7 @@ it.each(["jobs", "defaults", "expanded defaults", "runs"] as const)("restores vi
   document.body.tabIndex = -1;
   document.body.focus();
   document.body.removeAttribute("tabindex");
-  await act(async () => resolve(kind === "jobs" ? [job] : kind === "runs" ? [] : [section]));
+  await act(async () => resolve(kind === "jobs" ? { scheduledJobs: [job], nextCursor: null } : kind === "runs" ? [] : [section]));
   await waitFor(() => expect(screen.queryByRole("button", { name })).toBeNull());
   const target = kind === "runs" ? screen.getByRole("button", { name: "Runs" }) : kind === "expanded defaults" ? screen.getByText("Defaults for new jobs") : screen.getByRole("heading", { name: "Saved jobs" });
   await waitFor(() => expect(document.activeElement).toBe(target));
@@ -687,4 +687,19 @@ it("preserves a field chosen while a defaults retry waits", async () => {
   await act(async () => resolve([section]));
   await waitFor(() => expect(screen.queryByRole("button", { name: "Retry job defaults" })).toBeNull());
   expect(document.activeElement).toBe(prompt);
+});
+
+it("says when more jobs exist and loads the next page with its cursor", async () => {
+  const older: ScheduledJob = { ...job, jobId: "job-old", jobName: "Old report" };
+  api.list.mockImplementation(async (cursor?: string) => cursor === "page-2"
+    ? { scheduledJobs: [older], nextCursor: null }
+    : { scheduledJobs: [job], nextCursor: "page-2" });
+  mount();
+  await screen.findByText("Morning digest");
+  expect(screen.getByText("Showing the newest 1 jobs.")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Load more jobs" }));
+  await screen.findByText("Old report");
+  expect(api.list).toHaveBeenLastCalledWith("page-2");
+  expect(screen.queryByRole("button", { name: "Load more jobs" })).toBeNull();
+  expect(screen.queryByText(/Showing the newest/)).toBeNull();
 });

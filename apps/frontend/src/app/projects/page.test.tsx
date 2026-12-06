@@ -71,7 +71,7 @@ beforeEach(() => {
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } }
   });
   vi.mocked(api.listProjects).mockImplementation(async (options) =>
-    Boolean(project.archivedAt) === Boolean(options?.archived) ? [{ ...project }] : []
+    ({ projects: Boolean(project.archivedAt) === Boolean(options?.archived) ? [{ ...project }] : [], nextCursor: null })
   );
   vi.mocked(api.getProject).mockImplementation(async id => {
     if (id !== project.projectId) throw new Error("Unavailable project");
@@ -125,14 +125,14 @@ it("keeps the selected project open across archive filters and saves the scope i
     "Project moved to Archived. Restore it to return its sessions to the main screen."
   );
   fireEvent.click(within(screen.getByRole("group", { name: "Project archive filter" })).getByRole("button", { name: "Archived" }));
-  await waitFor(() => expect(api.listProjects).toHaveBeenCalledWith({ archived: true, q: "" }));
+  await waitFor(() => expect(api.listProjects).toHaveBeenCalledWith({ archived: true, q: "", cursor: undefined }));
   expect(navigation.pushes.at(-1)).toBe("/projects?project=p1&view=settings&archived=true");
   expect(screen.getByRole("link", { name: "Overview" }).getAttribute("href")).toBe("/projects?project=p1&archived=true");
   fireEvent.click(screen.getByRole("button", { name: "Restore project" }));
   await screen.findByRole("button", { name: "Archive project" });
   expect(screen.getByText(/This project is outside the current Archived list/)).toBeTruthy();
   fireEvent.click(within(screen.getByRole("group", { name: "Project archive filter" })).getByRole("button", { name: "Active" }));
-  await waitFor(() => expect(api.listProjects).toHaveBeenCalledWith({ archived: false, q: "" }));
+  await waitFor(() => expect(api.listProjects).toHaveBeenCalledWith({ archived: false, q: "", cursor: undefined }));
   expect(api.archiveProject).toHaveBeenNthCalledWith(1, "p1", true);
   expect(api.archiveProject).toHaveBeenNthCalledWith(2, "p1", false);
 });
@@ -153,7 +153,7 @@ it("debounces server searches while updating the input immediately", async () =>
   await screen.findByRole("button", { name: "Archive project" });
   fireEvent.click(screen.getByRole("button", { name: "Rename" }));
   fireEvent.change(screen.getByRole("textbox", { name: "Rename project" }), { target: { value: "Unsaved name" } });
-  let finishSearch!: (projects: Project[]) => void;
+  let finishSearch!: (page: { projects: Project[]; nextCursor: string | null }) => void;
   vi.mocked(api.listProjects).mockImplementationOnce(() => new Promise((resolve) => { finishSearch = resolve; }));
   vi.useFakeTimers();
   vi.mocked(api.listProjects).mockClear();
@@ -173,9 +173,9 @@ it("debounces server searches while updating the input immediately", async () =>
   });
   vi.useRealTimers();
   await waitFor(() => expect(api.listProjects).toHaveBeenCalledTimes(1));
-  expect(api.listProjects).toHaveBeenCalledWith({ archived: false, q: "plan" });
+  expect(api.listProjects).toHaveBeenCalledWith({ archived: false, q: "plan", cursor: undefined });
   expect((screen.getByRole("textbox", { name: "Rename project" }) as HTMLInputElement).value).toBe("Unsaved name");
-  await act(async () => { finishSearch([{ ...project }]); });
+  await act(async () => { finishSearch({ projects: [{ ...project }], nextCursor: null }); });
   expect((screen.getByRole("textbox", { name: "Rename project" }) as HTMLInputElement).value).toBe("Unsaved name");
 });
 
@@ -204,12 +204,12 @@ it("keeps an open rename draft when search returns other projects or no matches"
   renderPage();
   fireEvent.click(await screen.findByRole("button", { name: "Rename" }));
   fireEvent.change(screen.getByRole("textbox", { name: "Rename project" }), { target: { value: "Keep this draft" } });
-  vi.mocked(api.listProjects).mockResolvedValue([{ ...project, projectId: "p2", name: "Other work" }]);
+  vi.mocked(api.listProjects).mockResolvedValue({ projects: [{ ...project, projectId: "p2", name: "Other work" }], nextCursor: null });
   fireEvent.change(screen.getByLabelText("Search projects and file names"), { target: { value: "Other work" } });
   await screen.findByRole("button", { name: "Other work" });
   expect(screen.getByText(/outside the current Active list and search results/)).toBeTruthy();
   expect((screen.getByRole("textbox", { name: "Rename project" }) as HTMLInputElement).value).toBe("Keep this draft");
-  vi.mocked(api.listProjects).mockResolvedValue([]);
+  vi.mocked(api.listProjects).mockResolvedValue({ projects: [], nextCursor: null });
   fireEvent.change(screen.getByLabelText("Search projects and file names"), { target: { value: "Missing" } });
   await screen.findByText("No matching projects.");
   expect((screen.getByRole("textbox", { name: "Rename project" }) as HTMLInputElement).value).toBe("Keep this draft");
@@ -226,7 +226,7 @@ it("reads archive scope from a restored URL and retains it when choosing a proje
     searchParams = "project=p1&archived=false";
     navigation.listeners.forEach(listener => listener());
   });
-  await waitFor(() => expect(api.listProjects).toHaveBeenCalledWith({ archived: false, q: "" }));
+  await waitFor(() => expect(api.listProjects).toHaveBeenCalledWith({ archived: false, q: "", cursor: undefined }));
   expect(within(screen.getByRole("group", { name: "Project archive filter" })).getByRole("button", { name: "Active" }).getAttribute("aria-pressed")).toBe("true");
   expect(screen.getByRole("heading", { name: "Planning" })).toBeTruthy();
 });
@@ -252,4 +252,17 @@ it("keeps a failed create name and prevents duplicate submissions while pending"
   await screen.findByText("Creation failed");
   expect((input as HTMLInputElement).value).toBe("New work");
   expect(screen.getByRole("button", { name: "Create project" }).hasAttribute("disabled")).toBe(false);
+});
+
+it("loads the next page of projects with the cursor of the first page", async () => {
+  vi.mocked(api.listProjects).mockImplementation(async (options) => options?.cursor === "page-2"
+    ? { projects: [{ ...project, projectId: "p2", name: "Older work" }], nextCursor: null }
+    : { projects: [{ ...project }], nextCursor: "page-2" });
+  searchParams = "project=p1";
+  renderPage();
+  await screen.findByText("Showing the first 1 projects.");
+  fireEvent.click(screen.getByRole("button", { name: "Load more projects" }));
+  await screen.findByRole("button", { name: "Older work" });
+  expect(api.listProjects).toHaveBeenLastCalledWith({ archived: false, q: "", cursor: "page-2" });
+  expect(screen.queryByRole("button", { name: "Load more projects" })).toBeNull();
 });

@@ -20,7 +20,8 @@ import { keepTabInside, makeBackgroundInert, tabbableWithin } from "../lib/inert
 import { isApplePlatform, matchesShortcut, SHORTCUTS, useShortcut } from "../lib/keyboard-shortcuts";
 import { queryKeys } from "../lib/query-keys";
 import { takeDraftResolution, type DraftResolution } from "../lib/project-draft-resolution";
-import { listProjects, setProjectSession } from "../lib/project-api";
+import { setProjectSession } from "../lib/project-api";
+import { useProjectList } from "../hooks/use-project-list";
 
 import { applyLiveTurn, latestCompletedTurn, resolveSessionStatus } from "./session-status.logic";
 import { SessionSidebar } from "./session-sidebar";
@@ -76,12 +77,8 @@ export function ChatShell() {
     enabled: !authIsLoading && Boolean(user)
   });
   const allModels = modelsQuery.data?.models ?? [];
-  const projectsQuery = useQuery({
-    queryKey: queryKeys.projects.list(),
-    queryFn: () => listProjects(),
-    enabled: !authIsLoading && Boolean(user)
-  });
-  const projects = projectsQuery.data ?? [];
+  const projectList = useProjectList({ enabled: !authIsLoading && Boolean(user) });
+  const projects = projectList.projects;
   const showEffortSelector = modelsQuery.data?.showEffortSelector ?? false;
   // /models applies both credential availability and the tenant's model policy.
   const noModelsAvailable =
@@ -575,6 +572,7 @@ export function ChatShell() {
         <SessionSidebar
           archive={{ onArchive: sessionList.archiveSession, busyId: sessionList.busySessionId }}
           projects={projects}
+          projectPages={projectList}
           onAddToProject={addSessionToProject}
           list={{
             sessions: sessionList.search?.trim()
@@ -622,6 +620,7 @@ export function ChatShell() {
         open={createDialog.open}
         onOpenChange={(open) => setCreateDialog((current) => ({ ...current, open }))}
         projects={projects}
+        projectPages={projectList}
         isCreating={sessionList.isCreatingSession}
         onCreate={sessionList.createSession}
       />

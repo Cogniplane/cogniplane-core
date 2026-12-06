@@ -290,3 +290,40 @@ it("trusts server search hits when the cached project name is stale and keeps co
   view.rerender(<SessionSidebar {...props} list={{ ...props.list, onSearch: undefined }} />);
   expect(screen.queryByRole("button", { name: /^Research notes/ })).toBeNull();
 });
+
+it("says when more projects exist and loads them on request", () => {
+  const loadMore = vi.fn();
+  render(
+    <SessionSidebar
+      projects={[project]}
+      projectPages={{ hasMore: true, isLoadingMore: false, loadMore, loadMoreError: null }}
+      list={{ sessions: [session], selectedId: null, isLoading: false, streamingIds: new Set(), errorId: null, onSelect: vi.fn(), onCreate: vi.fn(), onNewSession: vi.fn() }}
+      rename={{ busyId: null, sessionId: null, renameDraft: "", onStartRename: vi.fn(), onCancelRename: vi.fn(), onConfirmRename: vi.fn(), onRenameDraftChange: vi.fn() }}
+      deletion={{ busyId: null, onRequest: vi.fn() }}
+      pinning={{ busyId: null, ids: new Set(), onToggle: vi.fn() }}
+    />
+  );
+  expect(screen.getByText("1+").parentElement?.textContent).toBe("Projects1+");
+  expect(screen.getByText("The sidebar shows the first 1 active projects and their sessions.")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Load more projects" }));
+  expect(loadMore).toHaveBeenCalledOnce();
+});
+
+it("shows search matches in projects that are not loaded instead of No matches", () => {
+  const unloaded = { ...session, sessionId: "far", sessionName: "Budget review", projectId: "project-far" };
+  render(
+    <SessionSidebar
+      projects={[project]}
+      projectPages={{ hasMore: true, isLoadingMore: false, loadMore: vi.fn(), loadMoreError: null }}
+      list={{ sessions: [session, unloaded], selectedId: null, isLoading: false, streamingIds: new Set(), errorId: null, onSelect: vi.fn(), onCreate: vi.fn(), onNewSession: vi.fn() }}
+      rename={{ busyId: null, sessionId: null, renameDraft: "", onStartRename: vi.fn(), onCancelRename: vi.fn(), onConfirmRename: vi.fn(), onRenameDraftChange: vi.fn() }}
+      deletion={{ busyId: null, onRequest: vi.fn() }}
+      pinning={{ busyId: null, ids: new Set(), onToggle: vi.fn() }}
+    />
+  );
+  expect(screen.queryByText("In other projects")).toBeNull();
+  fireEvent.change(screen.getByRole("textbox", { name: "Search sessions" }), { target: { value: "budget" } });
+  expect(screen.getByText("In other projects")).toBeTruthy();
+  expect(screen.getByRole("button", { name: /^Budget review/ })).toBeTruthy();
+  expect(screen.queryByText("No matches")).toBeNull();
+});

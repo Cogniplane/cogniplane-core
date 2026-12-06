@@ -180,6 +180,14 @@ changes nothing. On a large installation, build the index first with `CREATE
 INDEX CONCURRENTLY` and the same name (the definition is in the migration
 file).
 
+Migration 105 builds an index on `sessions` and reads all files of project
+sessions once. Users cannot start or rename sessions until it commits, and
+uploads to projects that have files wait for its last step. On a large
+installation, build the index first ([project
+list](architecture/data.md#project-list)). After every backend runs the
+release, run `apps/backend/db/deferred/project-artifact-activity.sql` once
+with `psql` and the migration credential.
+
 To stop a running migration, cancel it on the server. The migration rolls back:
 
 ```sql

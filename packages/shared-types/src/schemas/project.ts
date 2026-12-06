@@ -27,7 +27,12 @@ export const ProjectSchema = z.object({
   updatedAt: IsoDateSchema
 });
 export type Project = z.infer<typeof ProjectSchema>;
-export const ProjectsResponseSchema = z.object({ projects: z.array(ProjectSchema) });
+export const ProjectsResponseSchema = z.object({
+  projects: z.array(ProjectSchema),
+  // Send it back as `cursor` to read the next page. Null on the last page, and
+  // from a backend that returns all projects in one response.
+  nextCursor: z.string().nullable().default(null)
+});
 export const ProjectDetailSchema = z.object({
   project: ProjectSchema,
   sessions: z.array(SessionSchema),

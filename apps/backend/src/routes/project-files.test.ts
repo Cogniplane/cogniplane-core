@@ -44,6 +44,51 @@ describe("project file route dependencies", () => {
   });
 });
 
+describe("GET /projects/:projectId/library/files/:fileId/versions", () => {
+  const stored = {
+    versionId, fileId, versionNumber: 7, mimeType: "text/plain", fileSizeBytes: 4,
+    checksumSha256: "a".repeat(64), createdBy: "user-1", createdAt: "2026-01-02T03:04:05.000Z",
+    restoredFromVersionId: null
+  };
+  async function versions(query: string) {
+    const history = vi.fn(async () => ({ versions: [stored], nextCursor: "7" }));
+    const app = Fastify();
+    onTestFinished(() => app.close());
+    app.decorate("db", new FakePool().asPool());
+    app.addHook("preHandler", async (request) => {
+      request.auth = auth;
+    });
+    await registerProjectFileRoutes(app, {
+      artifactStorage: {}, artifactProcessor: {}, limits: {}, projectFiles: { history }
+    } as never);
+    const response = await app.inject({ method: "GET", url: `/projects/${projectId}/library/files/${fileId}/versions${query}` });
+    return { response, history };
+  }
+
+  test("a request with no limit gets the array of the newest 100 versions, as before paging", async () => {
+    const { response, history } = await versions("");
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual([stored]);
+    expect(history).toHaveBeenCalledExactlyOnceWith({ ...auth, projectId, fileId }, fileId, { limit: 100 });
+  });
+
+  test("a request with a limit or a cursor gets a page and its cursor", async () => {
+    const limited = await versions("?limit=2");
+    expect(limited.response.json()).toEqual({ versions: [stored], nextCursor: "7" });
+    expect(limited.history).toHaveBeenCalledWith(expect.anything(), fileId, { limit: 2, cursor: undefined });
+    const next = await versions("?cursor=7");
+    expect(next.response.statusCode).toBe(200);
+    expect(next.history).toHaveBeenCalledWith(expect.anything(), fileId, { limit: 50, cursor: "7" });
+  });
+
+  test.each(["?limit=0", "?limit=101", "?limit=x", "?other=1", `?cursor=${"9".repeat(21)}`])(
+    "refuses %s before it reads the store", async (query) => {
+      const { response, history } = await versions(query);
+      expect(response.statusCode).toBe(400);
+      expect(history).not.toHaveBeenCalled();
+    });
+});
+
 async function download(name: string) {
   // The store's SQL is covered by the integration suite; this test is about the
   // header the route builds from the stored name.

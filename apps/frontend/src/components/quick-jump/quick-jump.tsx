@@ -9,7 +9,8 @@ import { Fragment, useEffect, useId, useMemo, useRef, useState, type KeyboardEve
 import { listAdminMcpServers, listAdminSessions, listAdminSkills, listAdminUsers } from "../../lib/admin-api";
 import { useAuth } from "../../lib/auth-context";
 import { SHORTCUTS, ariaKeyShortcut, isApplePlatform, matchesShortcut, otherOverlayOpen, shortcutKeys, useApplePlatform } from "../../lib/keyboard-shortcuts";
-import { listProjects } from "../../lib/project-api";
+import type { Project } from "@cogniplane/shared-types";
+import { useProjectList } from "../../hooks/use-project-list";
 import { queryKeys } from "../../lib/query-keys";
 import { listSessions } from "../../lib/session-api";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
@@ -120,6 +121,11 @@ const ADMIN_CATEGORIES: readonly SearchedCategory[] = ["mySessions", "projects",
 
 type CategoryState = { status: "loading" | "error" | "ready"; items: QuickJumpItem[]; retry?: () => void };
 
+function mergeProjects(loaded: readonly Project[], found: readonly Project[]): Project[] {
+  const ids = new Set(loaded.map((project) => project.projectId));
+  return [...loaded, ...found.filter((project) => !ids.has(project.projectId))];
+}
+
 function categoryState<T>(query: { data: T | undefined; isError: boolean; refetch: () => unknown }, toItems: (data: T) => QuickJumpItem[]): CategoryState {
   if (query.data !== undefined) return { status: "ready", items: toItems(query.data) };
   return { status: query.isError ? "error" : "loading", items: [], retry: () => void query.refetch() };
@@ -140,7 +146,25 @@ function QuickJumpPanel({ onClose, onNavigate }: { onClose: () => void; onNaviga
     queryKey: [...queryKeys.sessions.list(), "quick-jump"],
     queryFn: () => listSessions()
   });
-  const projects = useQuery({ queryKey: queryKeys.projects.list(), queryFn: () => listProjects() });
+  // The loaded project pages are shared with the sidebar. When more pages
+  // exist, a search also asks the server, so a project after the loaded
+  // pages can match too.
+  const projectList = useProjectList();
+  const [projectTerm, setProjectTerm] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setProjectTerm(query.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [query]);
+  const searchServer = projectList.hasMore && projectTerm !== "";
+  const projectSearch = useProjectList({ q: projectTerm, enabled: searchServer });
+  const projects = useMemo(() => ({
+    data: projectList.query.data === undefined
+      ? undefined
+      : mergeProjects(projectList.projects, searchServer ? projectSearch.projects : []),
+    isError: projectList.query.isError,
+    refetch: projectList.query.refetch
+  }), [projectList.query.data, projectList.query.isError, projectList.query.refetch, projectList.projects,
+    searchServer, projectSearch.projects]);
   const people = useQuery({ queryKey: queryKeys.admin.users(), queryFn: listAdminUsers, enabled: isAdmin });
   const skills = useQuery({ queryKey: queryKeys.admin.skills(), queryFn: listAdminSkills, enabled: isAdmin });
   const connections = useQuery({ queryKey: queryKeys.admin.mcpServers(), queryFn: listAdminMcpServers, enabled: isAdmin });

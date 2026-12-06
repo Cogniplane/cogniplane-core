@@ -365,6 +365,83 @@ changes nothing. On a large database, build the two indexes first with
 `CREATE INDEX CONCURRENTLY` and the same names. The migration stops on an
 index that is not valid or has another definition (columns or predicate).
 
+## Project list
+
+`GET /projects` (`ProjectStore.list`, `services/project-store.ts`) returns
+one page of the projects that the member can read, newest activity first.
+`limit` is 100 by default and at most 200; `nextCursor` reads the next page.
+
+- Activity is the latest of: the project row (`updated_at`), the newest
+  session change of the project, and the newest file in a project session
+  (`projects.artifact_activity_at`). `ArtifactStore.insert`
+  (`services/artifacts/artifact-store.ts`) sets `artifact_activity_at` in
+  the transaction that adds the file. The upload and generated-file paths
+  already lock the project row (`FOR UPDATE`), so the write waits for no new
+  lock. The newest session change is the last entry of
+  `sessions_project_updated_idx`.
+- The query computes the activity and the role of each project of the
+  tenant, sorts, and returns `limit` rows. So each page costs about two index
+  reads for each project of the tenant, not a read of all sessions and files.
+- The cursor is the keyset position (activity, project id) with
+  microseconds, and a fingerprint of the filters (`archived`, `q`). A cursor
+  of other filters returns 400 `invalid_cursor`. A project that gets activity
+  while the member reads later pages moves to the first page: the later pages
+  do not show it, and the frontend shows it again after its next refetch.
+- Not changed: the `q` search still reads the file names of the sessions of
+  each project that the name does not match.
+- The frontend keeps every page that it loaded. A refetch (after a project
+  change, or when the window gets focus) reads each loaded page again, one
+  after the other.
+- A frontend older than this paging shows the first 100 projects and the
+  first 100 jobs with no notice, until the new frontend runs (the
+  [upgrade](../operations.md#upgrade) rolls out the frontend after the
+  backends). A frontend that is newer than the backend reads all rows in one
+  response, as before.
+
+Version history (`GET /projects/:projectId/library/files/:fileId/versions`,
+`ProjectFileStore.history`): a request with `limit` (at most 100) or
+`cursor` gets `{ versions, nextCursor }`, newest first. The cursor is the
+last version number; numbers are unique in a file and never change. The
+unique key of `project_file_versions` gives the order, so a page reads
+`limit + 1` index entries. A request with neither parameter gets the array of
+the 100 newest versions, for a frontend older than this paging. The frontend
+reads an array from an older backend as one last page.
+
+### Scheduled job list
+
+`GET /me/scheduled-jobs` (`UserSettingsStore.listScheduledJobs`) returns one
+page of the user's jobs: `limit` 100 by default, at most 200, and
+`nextCursor`. `SCHEDULED_JOB_MAX_ACTIVE_PER_USER` counts enabled jobs only
+(only they start turns), so a user can keep any number of paused jobs. The
+order is `created_at DESC, job_id DESC`. It was `updated_at DESC`, but each
+run writes `updated_at`, so a job could move between pages. The query sorts
+the jobs of one user (`idx_scheduled_jobs_tenant`): the cost follows the
+number of jobs of that user. While more pages exist, the settings navigation
+shows no job count.
+
+Measured on PostgreSQL 18 with `EXPLAIN (ANALYZE, BUFFERS)` as `app_user`,
+warm cache. Seed: one tenant with 600 projects (500 shared with the
+organization), 30,000 project sessions and 120,000 files; the member reads
+476 projects. One file with 5,000 versions. One user with 2,000 jobs. A
+second tenant held other rows.
+
+| Request | Before | After |
+|---|---|---|
+| Project list | 246 ms, 220,000 buffers; all 476 projects. Reads all sessions and files of each project | 10 to 14 ms, 2,700 buffers; 100 projects. Later page: 8 to 16 ms |
+| File history | 2 ms; all 5,000 versions in one response | 0.1 to 0.2 ms, 4 to 6 buffers; 50 versions |
+| Job list | 2.8 ms; all 2,000 jobs (1 MB of rows) | 3.2 to 3.5 ms; 100 jobs |
+
+Migration 104 adds `projects.artifact_activity_at`. It is a separate file,
+so its exclusive lock on `projects` ends when the column exists. Migration
+105 builds `sessions_project_updated_idx`, then copies the newest file time of
+each project into the column. Until 105 commits, writes to `sessions` wait,
+and so do uploads and changes in the projects that the copy updates; reads
+continue. The file limits its own transaction to 15 minutes. On a large
+database, build the index first with `CREATE INDEX CONCURRENTLY` and the same
+name. A backend of the earlier release does not set `artifact_activity_at`:
+after the rollout, run `apps/backend/db/deferred/project-artifact-activity.sql`
+([upgrade](../operations.md#upgrade)).
+
 ## Persistence
 
 - The migrations are the schema. To find the store that owns a table, run `git

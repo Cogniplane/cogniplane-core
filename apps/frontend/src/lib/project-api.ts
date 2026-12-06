@@ -33,12 +33,19 @@ export async function listProjectSessions(id: string, options: {
   const response = await requestJson(`${projectPath(id)}/sessions?${query}`, SessionsListResponseSchema, { signal: options.signal });
   return { ...response, trashRetentionDays: response.trashRetentionDays ?? SESSION_TRASH_RETENTION_DAYS };
 }
-export async function listProjects(options: { archived?: boolean; q?: string } = {}) {
+/**
+ * One page of projects, newest activity first. Send `nextCursor` back as
+ * `cursor` for the next page. The request sends no `limit`: a backend older
+ * than paging refuses unknown parameters, and returns all projects with no
+ * cursor.
+ */
+export async function listProjects(options: { archived?: boolean; q?: string; cursor?: string } = {}) {
   const query = new URLSearchParams({
     archived: String(options.archived ?? false)
   });
   if (options.q?.trim()) query.set("q", options.q.trim());
-  return (await requestJson(`/projects?${query}`, ProjectsResponseSchema)).projects;
+  if (options.cursor) query.set("cursor", options.cursor);
+  return await requestJson(`/projects?${query}`, ProjectsResponseSchema);
 }
 export async function createProject(name: string) {
   return await requestJson("/projects", ProjectSchema, { method: "POST", body: JSON.stringify({ name }) });

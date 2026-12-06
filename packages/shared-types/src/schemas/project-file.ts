@@ -162,4 +162,24 @@ export type ProjectFileVersion = z.infer<typeof ProjectFileVersionSchema>;
 export type ProjectLibrary = z.infer<typeof ProjectLibrarySchema>;
 export type ProjectFileCreate = z.infer<typeof ProjectFileCreateSchema>;
 
+/** Response of a request with no `limit`: the newest versions only, with no cursor. */
 export const ProjectFileHistorySchema = z.array(ProjectFileVersionSchema);
+export const PROJECT_FILE_HISTORY_MAX_LIMIT = 100;
+export const ProjectFileHistoryQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(PROJECT_FILE_HISTORY_MAX_LIMIT).optional(),
+  cursor: z.string().min(1).max(20).optional(),
+}).strict();
+/** Response of a request with `limit` or `cursor`: newest version first. */
+export const ProjectFileHistoryPageSchema = z.object({
+  versions: z.array(ProjectFileVersionSchema),
+  nextCursor: z.string().nullable().default(null),
+});
+export type ProjectFileHistoryPage = z.infer<typeof ProjectFileHistoryPageSchema>;
+/**
+ * For clients that send `limit`: a backend older than paging ignores it and
+ * returns all versions as an array, which this reads as one last page.
+ */
+export const ProjectFileHistoryResponseSchema = z.union([
+  ProjectFileHistoryPageSchema,
+  ProjectFileHistorySchema.transform((versions) => ({ versions, nextCursor: null })),
+]);

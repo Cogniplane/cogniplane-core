@@ -36,15 +36,14 @@ vi.mock("next/navigation", () => ({ useSearchParams: () => ({ get: () => null })
 vi.mock("@tanstack/react-query", () => ({
   keepPreviousData: <T,>(previous: T) => previous,
   useQueryClient: () => ({ invalidateQueries: vi.fn() }),
-  useQuery: ({ queryKey }: { queryKey?: unknown[] }) => queryKey?.[0] === "projects"
-    ? { data: [], error: null }
-    : {
-      data: { models: [{ id: "model-1", displayName: "Model 1", description: "", isDefault: true, provider: "openai", supportedEfforts: [], defaultEffort: null, contextWindow: 1000 }], showEffortSelector: false },
-      error: null
-    }
+  useInfiniteQuery: () => ({ data: { pages: [{ projects: [], nextCursor: null }] }, error: null, hasNextPage: false, isFetchingNextPage: false }),
+  useQuery: () => ({
+    data: { models: [{ id: "model-1", displayName: "Model 1", description: "", isDefault: true, provider: "openai", supportedEfforts: [], defaultEffort: null, contextWindow: 1000 }], showEffortSelector: false },
+    error: null
+  })
 }));
 vi.mock("../lib/auth-context", () => ({ useAuth: () => ({ isLoading: false, user: { role: "member", userId: "user-1", tenantId: "tenant-1" } }) }));
-vi.mock("../lib/project-api", () => ({ listProjects: vi.fn(async () => []), setProjectSession: vi.fn() }));
+vi.mock("../lib/project-api", () => ({ listProjects: vi.fn(async () => ({ projects: [], nextCursor: null })), setProjectSession: vi.fn() }));
 vi.mock("../hooks/use-model-preference", () => ({ useModelPreference: () => ({ model: "model-1", setModel: vi.fn() }) }));
 vi.mock("../hooks/use-effort-preference", () => ({ useEffortPreference: () => ({ effort: null, setEffort: vi.fn() }) }));
 vi.mock("../hooks/use-file-sources", () => ({ useFileSources: () => ({ sources: [] }) }));

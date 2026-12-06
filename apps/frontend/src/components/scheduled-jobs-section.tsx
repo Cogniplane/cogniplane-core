@@ -16,6 +16,7 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { formatMediumDateTime } from "../lib/time-format";
 import { CHIP, PILL_GRAY, PILL_BLUE, PILL_RED, PILL_GREEN, HINT, LIST_ITEM } from "../lib/ui-tokens";
+import { LoadMore } from "./load-more";
 
 const TIME_ZONES = ["UTC", ...(Intl.supportedValuesOf?.("timeZone") ?? []).filter((zone) => zone !== "UTC")];
 
@@ -85,6 +86,11 @@ export function ScheduledJobsSection(input: {
   jobRuns: ScheduledJobRun[];
   busyKey: string | null;
   scheduledJobs: ScheduledJob[];
+  /** True when the backend has more jobs than `scheduledJobs`. */
+  jobsHasMore?: boolean;
+  jobsLoadingMore?: boolean;
+  loadMoreJobs?: () => void;
+  jobsLoadMoreError?: string | null;
   jobDirty: boolean;
   defaultsLoaded: boolean;
   defaultsLoading: boolean;
@@ -272,6 +278,15 @@ export function ScheduledJobsSection(input: {
               ))}
             </div>
           )}
+          <LoadMore
+            className="mt-3 flex flex-col items-start gap-2"
+            hasMore={Boolean(input.jobsHasMore)}
+            isLoading={Boolean(input.jobsLoadingMore)}
+            onLoadMore={() => input.loadMoreJobs?.()}
+            error={input.jobsLoadMoreError}
+            summary={`Showing the newest ${input.scheduledJobs.length} jobs.`}
+            label="Load more jobs"
+          />
         </CardContent>
       </Card>
 

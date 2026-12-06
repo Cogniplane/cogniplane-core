@@ -5,7 +5,9 @@ export const queryKeys = {
   },
   projects: {
     all: ["projects"] as const,
-    list: () => [...queryKeys.projects.all, "list"] as const,
+    // Without filters: the prefix of every project list key.
+    list: (filters?: { archived: boolean; q: string }) =>
+      filters ? [...queryKeys.projects.all, "list", filters] as const : [...queryKeys.projects.all, "list"] as const,
     // Every paged library key starts with this prefix, so one invalidation refreshes them all.
     library: (projectId: string) => ["projects", projectId, "library"] as const,
     libraryFiles: (projectId: string, filters: Record<string, unknown>) =>
