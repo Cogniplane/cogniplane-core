@@ -23,6 +23,7 @@ import {
   canPreviewArtifact,
   exceedsTextPreviewLimit,
   isImageArtifact,
+  isOfficeArtifact,
   isPdfArtifact,
   TEXT_PREVIEW_MAX_BYTES,
   TEXT_PREVIEW_TOO_LARGE_MESSAGE,
@@ -79,16 +80,22 @@ export function VersionPreview({
     error: string | null;
   }>({ content: null, imageUrl: null, error: null });
   const isPdf = isPdfArtifact(version.mimeType);
+  const isOffice = isOfficeArtifact(version.mimeType);
   // The page viewer in the modal loads the pages and the text of a PDF.
   const pdf = useMemo(
     () => (isPdf ? api.projectVersionPdfPageSource(projectId, file.fileId, version.versionId) : null),
     [isPdf, projectId, file.fileId, version.versionId],
   );
+  // The Office viewer in the modal loads the preview of a DOCX or XLSX file.
+  const office = useMemo(
+    () => (isOffice ? api.projectVersionOfficePreviewSource(projectId, file.fileId, version.versionId) : null),
+    [isOffice, projectId, file.fileId, version.versionId],
+  );
   // The recorded size refuses a large text file before a request. The read
   // below counts the bytes too, because the recorded size can be wrong.
   const tooLarge = exceedsTextPreviewLimit(version);
   useEffect(() => {
-    if (isPdf || tooLarge) return;
+    if (isPdf || isOffice || tooLarge) return;
     const controller = new AbortController();
     let objectUrl: string | null = null;
     // An image loads as a whole. Text stops at the preview limit, so the
@@ -131,7 +138,7 @@ export function VersionPreview({
       controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [isPdf, tooLarge, projectId, file.fileId, version.versionId, version.mimeType]);
+  }, [isPdf, isOffice, tooLarge, projectId, file.fileId, version.versionId, version.mimeType]);
   return (
     <ArtifactPreviewModal
       artifactName={`${file.name} · Version ${version.versionNumber}`}
@@ -139,6 +146,7 @@ export function VersionPreview({
       {...result}
       error={tooLarge ? TEXT_PREVIEW_TOO_LARGE_MESSAGE : result.error}
       pdf={pdf}
+      office={office}
       onDownload={onDownload}
       downloadError={downloadError}
       onClose={onClose}

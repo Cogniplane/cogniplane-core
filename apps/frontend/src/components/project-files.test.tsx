@@ -59,6 +59,10 @@ vi.mock("../lib/project-file-api", () => ({
   getProjectVersionBlob: vi.fn(),
   getProjectVersionText: vi.fn(),
   getProjectVersionPdfText: vi.fn(),
+  projectVersionOfficePreviewSource: vi.fn((_projectId: string, _fileId: string, versionId: string) => ({
+    key: `project-version:${versionId}`,
+    load: vi.fn(),
+  })),
 }));
 vi.mock("../lib/project-api", () => ({ createProjectSession: vi.fn(), listProjectArtifacts: vi.fn() }));
 vi.mock("./artifact-preview-modal", () => ({
@@ -68,11 +72,13 @@ vi.mock("./artifact-preview-modal", () => ({
     content: string | null;
     imageUrl: string | null;
     error: string | null;
+    office?: { key: string } | null;
     onDownload?: () => void;
     downloadError?: string | null;
     onClose: () => void;
   }) => (
-    <div role="dialog" aria-label={props.artifactName} data-mime-type={props.mimeType}>
+    <div role="dialog" aria-label={props.artifactName} data-mime-type={props.mimeType}
+      data-office-key={props.office?.key}>
       {props.downloadError ? <p data-testid="preview-download-error">{props.downloadError}</p> : null}
       {props.error ?? props.content ?? props.imageUrl ?? "Loading preview"}
       <button onClick={props.onDownload}>Download from preview</button>
@@ -498,17 +504,28 @@ it("loads an image version as a whole, with no text limit", async () => {
   fireEvent.click(within(dialog).getByRole("button", { name: "Close preview" }));
   expect(revokeObjectURL).toHaveBeenCalledWith("blob:image");
 });
-it("leaves Office files download-only and surfaces preview failures", async () => {
-  setLibrary([
-      {
-        ...published,
-        version: {
-          ...published.version,
-          mimeType:
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        },
-      },
-    ]);
+it("previews a DOCX or XLSX version through the Office source, and loads no content itself", async () => {
+  for (const mimeType of [
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ]) {
+    // The Office preview has its own size limit on the backend; the text limit does not apply.
+    setLibrary([{ ...published, version: { ...published.version, mimeType, fileSizeBytes: TEXT_PREVIEW_MAX_BYTES * 4 } }]);
+    await open();
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.getAttribute("data-office-key")).toBe("project-version:v1");
+    expect(api.projectVersionOfficePreviewSource).toHaveBeenLastCalledWith("p", "f", "v1");
+    expect(api.getProjectVersionText).not.toHaveBeenCalled();
+    expect(api.getProjectVersionBlob).not.toHaveBeenCalled();
+    expect(dialog.textContent).not.toContain(TEXT_PREVIEW_TOO_LARGE_MESSAGE);
+    cleanup();
+    client.clear();
+  }
+});
+it("leaves PPTX files download-only", async () => {
+  setLibrary([{ ...published, version: { ...published.version,
+    mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation" } }]);
   await open();
   expect(screen.queryByRole("button", { name: "Preview" })).toBeNull();
   expect(secondaryAction("Download")).toBeTruthy();

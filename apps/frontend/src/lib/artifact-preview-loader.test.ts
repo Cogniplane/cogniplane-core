@@ -15,6 +15,7 @@ function makeDeps(overrides: Partial<ArtifactPreviewLoaderDeps> = {}): ArtifactP
     fetchPreviewText: vi.fn(async () => "PDF TEXT"),
     fetchPdfInfo: vi.fn(async () => ({ pageCount: 3, previewPageCount: 3 })),
     fetchPdfPage: vi.fn(async () => new Blob(["PAGE"], { type: "image/png" })),
+    fetchOffice: vi.fn(async () => ({ kind: "document" as const, blocks: [], truncated: false })),
     fetchContent: vi.fn(async () => "RAW TEXT"),
     apiBase: () => "https://api.test",
     ...overrides
@@ -32,6 +33,24 @@ test("image artifact → signed download URL, no text fetch", async () => {
   expect(deps.createDownload).toHaveBeenCalledWith("a1");
   expect(deps.fetchPreviewText).not.toHaveBeenCalled();
   expect(deps.fetchContent).not.toHaveBeenCalled();
+});
+
+test("office artifact → a source that makes no request until the viewer asks, and spends no download token", async () => {
+  const deps = makeDeps();
+  const result = await loadArtifactPreview(
+    { artifactId: "a9", mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", fileSizeBytes: TEXT_PREVIEW_MAX_BYTES * 4 },
+    deps
+  );
+
+  if (result.kind !== "office") throw new Error(`expected an office result, got ${result.kind}`);
+  expect(result.source.key).toBe("artifact:a9");
+  expect(deps.fetchOffice).not.toHaveBeenCalled();
+  expect(deps.createDownload).not.toHaveBeenCalled();
+  expect(deps.fetchContent).not.toHaveBeenCalled();
+
+  const { signal } = new AbortController();
+  expect(await result.source.load(signal)).toEqual({ kind: "document", blocks: [], truncated: false });
+  expect(deps.fetchOffice).toHaveBeenCalledExactlyOnceWith("a9", signal);
 });
 
 test("pdf artifact → a page source that makes no request until the viewer asks", async () => {

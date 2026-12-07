@@ -601,12 +601,14 @@ Scheduled turns count only through the lease.
   with `TRUST_PROXY=false`, all clients have the proxy address and share one
   sign-in limit. In jwt mode, each start logs a warning while `TRUST_PROXY` is
   `false` or `true` (`registerTrustProxyWarnings` in `app.ts`).
-- `resource_read` is one budget for three member reads that do heavy work on
-  each call. The artifact and project file version PDF previews
-  (`GET .../preview-text`) run `pdftotext`. The MCP App resource route
-  (`GET /sessions/:sessionId/mcp-apps/:toolCallId`) compiles the runtime
-  config, checks policy and can send a signed `resources/read` upstream. The
-  three routes share one counter per user and one per tenant
+- `resource_read` is one budget for member reads that do heavy work on each
+  call. The artifact and project file version PDF previews
+  (`GET .../preview-text`) run `pdftotext`. The artifact and project file
+  version Office previews (`GET .../preview-office`) extract a DOCX or XLSX
+  file ([Office preview](projects-and-files.md#office-preview)). The MCP App
+  resource route (`GET /sessions/:sessionId/mcp-apps/:toolCallId`) compiles
+  the runtime config, checks policy and can send a signed `resources/read`
+  upstream. These routes share one counter per user and one per tenant
   (`RESOURCE_READ_LIMIT_PER_*_PER_WINDOW`), so a client gets no more calls by
   alternating routes. The check (`lib/resource-read-limit.ts`) runs after
   input validation and before any lookup, so a 404 or 422 also counts.

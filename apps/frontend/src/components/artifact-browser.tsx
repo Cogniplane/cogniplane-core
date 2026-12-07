@@ -319,6 +319,7 @@ export function ArtifactBrowser() {
           imageUrl={actions.previewImageUrl}
           error={actions.previewError}
           pdf={actions.previewPdfSource}
+          office={actions.previewOfficeSource}
           onDownload={() => {
             if (actions.previewArtifactId) void actions.handleDownloadArtifact(actions.previewArtifactId);
           }}

@@ -150,6 +150,7 @@ Other auth rules are in the subsystem documents.
 - GET `/artifacts/:artifactId/preview-text`
 - GET `/artifacts/:artifactId/preview-pages`
 - GET `/artifacts/:artifactId/preview-pages/:pageNumber`
+- GET `/artifacts/:artifactId/preview-office`
 - GET `/downloads/:token`
 
 ## [routes/auth-local.ts](../apps/backend/src/routes/auth-local.ts)
@@ -291,6 +292,7 @@ Other auth rules are in the subsystem documents.
 - GET `/projects/:projectId/library/files/:fileId/versions/:versionId/preview-text`
 - GET `/projects/:projectId/library/files/:fileId/versions/:versionId/preview-pages`
 - GET `/projects/:projectId/library/files/:fileId/versions/:versionId/preview-pages/:pageNumber`
+- GET `/projects/:projectId/library/files/:fileId/versions/:versionId/preview-office`
 
 ## [routes/project-members.ts](../apps/backend/src/routes/project-members.ts)
 
