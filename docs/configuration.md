@@ -146,7 +146,7 @@ from build arguments). Frontend variables are in `apps/frontend/.env.example`
 | `ARTIFACT_MAX_UPLOAD_BYTES` | number, integer, > 0 | `26214400` | [projects-and-files](architecture/projects-and-files.md), [sandbox](architecture/sandbox.md) |
 | `MAX_REQUEST_BODY_BYTES` | number, integer, > 0 | `2097152` | [security](security.md) |
 | `LOG_LEVEL` | one of ["fatal", "error", "warn", "info", "debug", "trace", "silent"] | `"info"` | [operations](operations.md) |
-| `ARTIFACT_DOWNLOAD_TTL_MS` | number, integer, > 0 | `900000` | [projects-and-files](architecture/projects-and-files.md) |
+| `ARTIFACT_DOWNLOAD_TTL_MS` | number, integer, > 0 | `900000` | [auth](architecture/auth.md), [projects-and-files](architecture/projects-and-files.md) |
 | `SKILL_BUNDLE_RETENTION_DAYS` | number, integer, minimum 0 | `30` | [skills](architecture/skills.md) |
 | `SESSION_TRASH_RETENTION_ENABLED` | boolean | `true` | [data](architecture/data.md) |
 | `SESSION_TRASH_RETENTION_DAYS` | number, integer, minimum 0 | `30` | [startup rules](#startup-rules), [data](architecture/data.md) |

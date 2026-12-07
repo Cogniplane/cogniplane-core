@@ -734,7 +734,7 @@ class InMemoryArtifactStore {
   }
   async createDownloadToken(input: { tenantId?: string; artifactId: string; sessionId: string; userId: string; storageBackend: ArtifactRecord["storageBackend"]; storageKey: string; fileName: string; contentType: string; ttlMs: number; }): Promise<ArtifactDownloadTokenRecord> {
     const now = Date.now();
-    const record: ArtifactDownloadTokenRecord = { token: `download-${this.downloadTokens.size + 1}`, tenantId: input.tenantId ?? "test-tenant", artifactId: input.artifactId, sessionId: input.sessionId, userId: input.userId, issuedByUserId: null, storageBackend: input.storageBackend, storageKey: input.storageKey, fileName: input.fileName, contentType: input.contentType, expiresAt: new Date(now + input.ttlMs).toISOString(), createdAt: new Date(now).toISOString() };
+    const record: ArtifactDownloadTokenRecord = { token: `download-${this.downloadTokens.size + 1}`, tenantId: input.tenantId ?? "test-tenant", artifactId: input.artifactId, sessionId: input.sessionId, userId: input.userId, issuedByUserId: null, projectId: null, storageBackend: input.storageBackend, storageKey: input.storageKey, fileName: input.fileName, contentType: input.contentType, expiresAt: new Date(now + input.ttlMs).toISOString(), createdAt: new Date(now).toISOString() };
     this.downloadTokens.set(record.token, record); return record;
   }
   // Shared artifact/session gating for peek and consume so the two paths can
@@ -746,9 +746,10 @@ class InMemoryArtifactStore {
     if (!downloadToken) return null;
     const artifact = this.artifacts.get(downloadToken.artifactId);
     const session = await this.sessions.getOwned(downloadToken.tenantId, downloadToken.sessionId, downloadToken.userId);
-    // As DOWNLOAD_TOKEN_GATING in artifact-store.ts: a personal artifact survives
-    // the deletion of its chat, a project session must not be deleted, and the
-    // artifact must be download-eligible now, an upload included.
+    // As DOWNLOAD_TOKEN_GATING in artifact-store.ts for a member's token: a
+    // personal artifact survives the deletion of its chat, a project session
+    // must not be deleted, and the artifact must be download-eligible now, an
+    // upload included. This fake issues no admin token, so it has no rule for one.
     if (!artifact || !session || (session.projectId && session.status === "deleted") ||
         !isArtifactPiiEligible(artifact)) {
       return null;

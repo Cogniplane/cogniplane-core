@@ -441,17 +441,29 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
     expect(h.openReadStream).not.toHaveBeenCalled();
   });
 
-  test("rejects admin minting for project artifacts without inserting tokens or success audits", async () => {
+  // The rule: admin-project-content-access.integration.test.ts.
+  test("mints an admin token for a project artifact with no project role, with the owner as the token user and the project in the audit", async () => {
     const h = await setup();
     const adminId = await seedUser();
     await seedMembership(h.tenantId, adminId, "admin");
     h.authenticate(adminId, h.tenantId, true);
-    const mintAdmin = () => h.app.inject({ method: "POST", url: `/admin/artifacts/${h.artifact.artifactId}/download-token` });
-    expect((await mintAdmin()).statusCode).toBe(404);
-    await h.members.setMember(h.actor, adminId, "viewer");
-    expect((await mintAdmin()).statusCode).toBe(404);
-    expect((await superuserPool().query("SELECT token FROM artifact_download_tokens WHERE artifact_id=$1", [h.artifact.artifactId])).rows).toEqual([]);
-    expect((await superuserPool().query("SELECT id FROM audit_events WHERE tenant_id=$1 AND event_type='admin.artifact.download_token_minted'", [h.tenantId])).rows).toEqual([]);
+    // The member routes still refuse an admin with no project role.
+    expect((await h.app.inject({ method: "POST", url: `/artifacts/${h.artifact.artifactId}/download-token` })).statusCode).toBe(404);
+    const minted = await h.app.inject({ method: "POST", url: `/admin/artifacts/${h.artifact.artifactId}/download-token` });
+    expect(minted.statusCode).toBe(200);
+    const adminToken = minted.json().download.token;
+    const persisted = await superuserPool().query("SELECT user_id, issued_by_user_id FROM artifact_download_tokens WHERE artifact_id=$1", [h.artifact.artifactId]);
+    expect(persisted.rows).toEqual([{ user_id: h.userId, issued_by_user_id: adminId }]);
+    const mintEvents = await superuserPool().query("SELECT user_id, payload FROM audit_events WHERE tenant_id=$1 AND event_type='admin.artifact.download_token_minted'", [h.tenantId]);
+    expect(mintEvents.rows).toEqual([{ user_id: adminId, payload: {
+      artifactId: h.artifact.artifactId, actorUserId: adminId, ownerUserId: h.userId, sessionId: h.sessionId, projectId: h.actor.projectId } }]);
+    expect((await h.app.inject(`/downloads/${adminToken}`)).statusCode).toBe(200);
+    const downloaded = await superuserPool().query(
+      "SELECT user_id, payload FROM audit_events WHERE tenant_id=$1 AND event_type='artifact_downloaded' ORDER BY id DESC LIMIT 1",
+      [h.tenantId]);
+    expect(downloaded.rows[0]).toMatchObject({ user_id: adminId, payload: { ownerUserId: h.userId, projectId: h.actor.projectId } });
+    // A member's token for the same file still names the member and no issuer.
+    h.authenticate(h.viewerId);
     const token = await h.mint();
     expect((await h.app.inject(`/downloads/${token}`)).statusCode).toBe(200);
   });

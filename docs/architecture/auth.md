@@ -152,42 +152,116 @@ Sign-in types:
     context lookup requires a current membership of its owner
     ([tools](tools.md#mcp-gateway)).
   - A removed local account ends for good; its identity row stays for audit.
-- Owners and admins can read the sessions of every member of the tenant: `GET
-  /admin/sessions`, `GET /admin/sessions/:sessionId` and its page routes
-  (`/messages`, `/tool-results`, `/tool-events`) return message text,
-  reasoning, plan and tool payloads (`routes/admin/admin-session-detail.ts`,
-  `routes/admin/admin-session-timeline.ts`;
-  [limits](data.md#admin-session-queries)). `GET /admin/artifacts` lists the
-  files of members' personal chats, and `POST
-  /admin/artifacts/:artifactId/download-token` downloads one (with an audit
-  event); project files are in neither ([admin file
-  index](projects-and-files.md#admin-file-index)). The session list shows alert badges
-  (`services/admin-session-alerts.ts`: PII blocks and findings, rejected or
-  pending approvals, errors). `GET /admin/users/:userId/skills-connections`
-  shows a member's skills and connections.
-  - Each request to the detail route or to one of its page routes writes one
-    `admin.session.viewed` audit event in the transaction of the read
-    (`routes/admin/admin-session-read-audit.ts`). The payload holds the
-    session, the admin, the owner, the project (null for a personal chat),
-    the part that the route returns (`detail`, `messages`, `tool_results` or
-    `tool_events`), the position that a later page starts after (`after`) and
-    the Trash state. When the event cannot be written, the
-    request fails and returns no content. The session list writes no event:
-    it returns no transcript. The event is in `audit_events`; Admin > History
-    does not show it ([audit](data.md#audit-and-observability)).
-  - A session in Trash stays readable by its id while it is in Trash: until
-    its owner restores it or the retention job deletes it
-    ([retention](data.md#retention-and-deletion); with retention off, it
-    stays). So the Admin pages that link to a session (privacy activity,
-    budget recovery, files) still open it. The detail response says that it is in Trash
-    (`overview.trashed`, `overview.trashedAt`), the session page shows "In
-    Trash" in place of "active", and the event has `trashed: true`. The
-    session list does not show sessions in Trash.
-  - No separate rule exists yet for the sessions of a project: an owner or
-    admin reads them as other sessions, also in a project that they are not a
-    member of, and the event names the project. Project files stay out of the
-    admin file index (see above).
+- Owners and admins read the sessions and the session files of every member
+  of the tenant, project sessions included: [admin access to session
+  content](#admin-access-to-session-content). `GET
+  /admin/users/:userId/skills-connections` shows a member's skills and
+  connections.
 - WorkOS role at first sign-in: [WorkOS sign-in](#workos-sign-in).
+
+### Admin access to session content
+
+An owner or admin of a tenant reads the content of each session of that
+tenant through the Admin routes. This applies to a personal chat and to a
+project chat. For a project chat, the project role of the caller and the
+visibility of the project do not change the answer: it is the same for a
+private project that the caller has no role in. Each read of content writes
+an audit event that names the project. Reason:
+[decisions](../decisions.md#d17-admins-read-project-sessions-with-an-audit-record).
+
+The answer for each action, for a caller with `withAdmin` (owner or admin):
+
+| Action | Routes | Private project, no project role | Organization project | Audit event |
+|---|---|---|---|---|
+| See the session header: owner, times, counts and alerts in the list; also the name and the project in the detail | `GET /admin/sessions`, `overview` of `GET /admin/sessions/:sessionId` | Permitted | Permitted | None for the list; the detail writes `admin.session.viewed` |
+| Read the transcript (message text, reasoning, plan, tool payloads, approvals, PII findings) | `GET /admin/sessions/:sessionId` and its page routes (`/messages`, `/tool-results`, `/tool-events`) | Permitted | Permitted | `admin.session.viewed` for each request |
+| List the files of the session | `artifacts` of `GET /admin/sessions/:sessionId`, `GET /admin/artifacts` | Permitted | Permitted | `admin.session.viewed` for the detail; none for the index |
+| Download a file | `POST /admin/artifacts/:artifactId/download-token`, then `GET /downloads/:token` | Permitted | Permitted | `admin.artifact.download_token_minted`, then `artifact_downloaded` |
+
+- Code: `routes/admin/admin-session-routes.ts`, `admin-session-detail.ts`,
+  `admin-session-timeline.ts`, `admin-artifact-routes.ts`
+  ([limits](data.md#admin-session-queries), [admin file
+  index](projects-and-files.md#admin-file-index)). The session list shows
+  alert badges (`services/admin-session-alerts.ts`: PII blocks and findings,
+  rejected or pending approvals, errors).
+- The scope is the tenant of the caller. Each query of an `/admin/*` route
+  has the tenant predicate and runs under RLS as `app_user`, so an owner or
+  admin of another tenant gets 404 for a session or file id of this tenant,
+  and the lists return no row of another tenant. A cursor holds no tenant.
+- A member gets 403 `admin_required` on each `/admin/*` route of the table,
+  also the owner of the project. A refusal writes no event and gives no
+  token.
+- `GET /downloads/:token` is public: the token is the credential, for one
+  download, until `ARTIFACT_DOWNLOAD_TTL_MS` ends
+  ([download](projects-and-files.md#artifacts)). It reads the token before
+  the tenant is known, so it runs on the privileged pool, not under RLS. Each
+  part of its condition has an explicit tenant predicate that ties the token,
+  the file, the session and the issuer to one tenant
+  (`DOWNLOAD_TOKEN_GATING`).
+- The admin role gives access through these routes only, and read access
+  only:
+  - On every other route the project role decides, for an owner or admin as
+    for a member (`requireProjectAccess`, `sessionReadAccessSql`,
+    `artifactReadAccessSql`). Without a project role, `GET
+    /sessions/:sessionId/messages`, `GET /sessions/:sessionId/artifacts`, the
+    artifact previews, `POST /artifacts/:artifactId/download-token` and `GET
+    /projects/:projectId` return 404 for a private project.
+  - An organization project gives each tenant member `organization_role`
+    ([projects](projects-and-files.md#projects)). So an owner or admin reads
+    it on the member routes as other members do.
+  - The project library, instructions, members and settings have no Admin
+    route. An owner or admin needs a project role to read or change them.
+    Content of the library that a tool read during a turn is part of the
+    transcript.
+  - Admin > Project owners is not part of this rule. It shows the names of
+    ownerless projects, and the owner or admin makes a current member the
+    owner. The owner or admin can choose themselves; they then have a project
+    role, with write access on the member routes. `project_owner_recovered`
+    records the choice ([projects](projects-and-files.md#projects)).
+- `admin.session.viewed`: each request to the detail route or to one of its
+  page routes writes one event in the transaction of the read
+  (`routes/admin/admin-session-read-audit.ts`). The payload holds the
+  session, the admin, the owner, the project (null for a personal chat),
+  the part that the route returns (`detail`, `messages`, `tool_results` or
+  `tool_events`), the position that a later page starts after (`after`) and
+  the Trash state. When the event cannot be written, the
+  request fails and returns no content. The session list writes no event:
+  it returns no transcript. The event is in `audit_events`; Admin > History
+  does not show it ([audit](data.md#audit-and-observability)).
+- File download: the token route writes
+  `admin.artifact.download_token_minted` in the transaction of the token.
+  The payload holds the file, the admin, the owner, the session and the
+  project (null for a personal chat). `GET /downloads/:token` writes
+  `artifact_downloaded` with the admin as the actor and the owner, the
+  session and the project in the payload. The token event names the project
+  of the session at the time of the token; the download event names it at
+  the time of the download. The token works while its issuer is an owner or
+  admin of the tenant and the download rule accepts the file
+  (`DOWNLOAD_TOKEN_GATING`, `services/artifacts/artifact-store.ts`). It does
+  not need a project role of the issuer or of the file owner.
+- The recent activity of a project (`GET /projects/:projectId`,
+  `AuditEventStore.listProjectActivity`) does not show the downloads of an
+  owner or admin on the admin route, as it does not show
+  `admin.session.viewed`. These reads are in `audit_events` only. A download
+  by a project member on the member route still shows.
+- A session in Trash stays readable by its id while it is in Trash: until
+  its owner restores it or the retention job deletes it
+  ([retention](data.md#retention-and-deletion); with retention off, it
+  stays). So the Admin pages that link to a session (privacy activity,
+  budget recovery, files) still open it. The detail response says that it is in Trash
+  (`overview.trashed`, `overview.trashedAt`), the session page shows "In
+  Trash" in place of "active", and the event has `trashed: true`. The
+  session list does not show sessions in Trash. The files of a session in
+  Trash stay in the admin file index and stay downloadable, for a personal
+  and for a project chat.
+- The detail response names the project (`overview.projectId`,
+  `overview.projectName`), and so does each row of the admin file index. The
+  session page and Admin > Files show the project and say that the caller
+  needs no project role.
+- Tests on PostgreSQL:
+  `integration/admin-project-content-access.integration.test.ts` (private
+  and organization projects, project members and non-members, owner and admin,
+  another tenant, the member routes, the token after a role change).
 
 ## WorkOS sign-in
 

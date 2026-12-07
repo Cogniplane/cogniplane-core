@@ -294,6 +294,8 @@ test("admin session detail — happy path returns all sections in camelCase", as
         status: "active",
         trashed: false,
         trashedAt: null,
+        projectId: null,
+        projectName: null,
         runtimeProvider: "deep-agents",
         createdAt: created.toISOString(),
         lastActivityAt: lastActivity.toISOString(),
@@ -630,7 +632,9 @@ test("admin session detail — writes one admin.session.viewed event before it r
     method: "GET", url: `/admin/sessions/${VALID_UUID}`, headers: { "x-user-id": "admin-1", "user-agent": "vitest" }
   });
   expect(res.statusCode).toBe(200);
-  expect(res.json().overview).toMatchObject({ status: "active", trashed: false, trashedAt: null });
+  expect(res.json().overview).toMatchObject({
+    status: "active", trashed: false, trashedAt: null, projectId: null, projectName: null
+  });
   expect(auditWrites(capturedQueries)).toEqual([{
     type: "admin.session.viewed",
     // The session id is in the payload, not in the session column: the event
@@ -651,12 +655,17 @@ test("admin session detail — writes one admin.session.viewed event before it r
 test("admin session detail — a session in Trash is readable, and the response and the event say that it is in Trash", async () => {
   const { app, capturedQueries } = await buildApp({
     isAdmin: true,
-    rows: { header: [{ ...READ_HEADER_ROW, project_id: "project-1", session_status: "deleted", deleted_at: new Date("2026-04-23T08:00:00Z") }] }
+    rows: { header: [{
+      ...READ_HEADER_ROW, project_id: "project-1", project_name: "Research",
+      session_status: "deleted", deleted_at: new Date("2026-04-23T08:00:00Z")
+    }] }
   });
   const res = await app.inject({ method: "GET", url: `/admin/sessions/${VALID_UUID}` });
   expect(res.statusCode).toBe(200);
   // `status` keeps its two values for an older frontend; `trashed` holds the Trash state.
   expect(res.json().overview).toMatchObject({ status: "active", trashed: true, trashedAt: "2026-04-23T08:00:00.000Z" });
+  // The header names the project of a project session.
+  expect(res.json().overview).toMatchObject({ projectId: "project-1", projectName: "Research" });
   expect(auditWrites(capturedQueries).map((event) => event.payload)).toEqual([
     expect.objectContaining({ projectId: "project-1", part: "detail", trashed: true })
   ]);

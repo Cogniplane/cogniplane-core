@@ -16,7 +16,8 @@ vi.mock("../../../lib/admin-api", () => ({ listAdminArtifacts: api.list, createA
 
 function file(overrides: Partial<AdminArtifactRow> = {}): AdminArtifactRow {
   return {
-    artifactId: "artifact-1", sessionId: "session 1", sessionName: "Forecast chat", userId: "member-1",
+    artifactId: "artifact-1", sessionId: "session 1", sessionName: "Forecast chat", projectId: null, projectName: null,
+    userId: "member-1",
     userEmail: "one@example.test", artifactType: "upload", artifactName: "forecast.csv", tags: [], description: "",
     mimeType: "text/csv", fileSizeBytes: 2048, status: "ready", pii: null, canDownload: true,
     createdAt: "2026-11-01T10:00:00.000Z", updatedAt: "2026-11-01T10:00:00.000Z", ...overrides
@@ -42,6 +43,25 @@ beforeEach(() => {
   api.list.mockResolvedValue({ items: [file(), second], nextCursor: null });
 });
 afterEach(() => { cleanup(); clients.splice(0).forEach(client => client.clear()); vi.useRealTimers(); });
+
+it("names the project of a file of a project chat, and says that project files are listed", async () => {
+  api.list.mockResolvedValue({
+    items: [
+      file({ projectId: "project-1", projectName: "Research" }),
+      // A project with no name in the response: the id shows.
+      file({ artifactId: "artifact-3", artifactName: "plan.md", projectId: "project-2", projectName: null }),
+      second
+    ],
+    nextCursor: null
+  });
+  mount();
+
+  expect(within(await waitFor(() => row("forecast.csv"))).getByText(/Project: Research/)).toBeTruthy();
+  expect(within(row("plan.md")).getByText(/Project: project-2/)).toBeTruthy();
+  // A file of a personal chat shows no project.
+  expect(within(row("notes.md")).queryByText(/Project:/)).toBeNull();
+  expect(screen.getByText(/also when you have no role in the project/)).toBeTruthy();
+});
 
 it("lists the files of two members with the owner, the session link and the file details", async () => {
   mount();

@@ -545,7 +545,7 @@ test.each([
   expect(cursor).toMatchObject({ k: expectedKey, id: 5, sort });
 });
 
-test("ArtifactStore.listForAdmin scopes to the tenant and to personal sessions, with no member predicate", async () => {
+test("ArtifactStore.listForAdmin scopes to the tenant, with no member and no project predicate", async () => {
   const db = new CaptureDatabase();
 
   await new ArtifactStore(db as unknown as Pool).listForAdmin("tenant-A", {});
@@ -553,7 +553,9 @@ test("ArtifactStore.listForAdmin scopes to the tenant and to personal sessions, 
   const { text, values } = db.requiredLastQuery;
   expect(values).toEqual(["tenant-A", 51]);
   expect(text).toContain("tenant_id = $1");
-  expect(text).toContain("personal_session.project_id IS NULL");
+  // Personal and project sessions: the list has no condition on the project.
+  expect(text).not.toContain("project_id IS NULL");
+  expect(text).not.toContain("project_memberships");
   expect(text).toContain("status <> 'deleted'");
   expect(text).toContain("artifact_type <> 'derived'");
   expect(text).not.toMatch(/AND user_id = \$/);
@@ -578,7 +580,8 @@ test("ArtifactStore.listForAdmin binds the member filter and the shared filters"
 test("ArtifactStore.listForAdmin returns each file with its owner's email and its session name", async () => {
   const db = new CaptureDatabase();
   db.nextRows = [
-    artifactRow({ id: 3, artifact_id: "a3", user_id: "member-2", user_email: "two@example.test", session_name: "Chat 2" }),
+    artifactRow({ id: 3, artifact_id: "a3", user_id: "member-2", user_email: "two@example.test", session_name: "Chat 2",
+      session_project_id: "project-1", session_project_name: "Research" }),
     artifactRow({ id: 2, artifact_id: "a2", user_id: "member-1", user_email: null, session_name: null }),
     artifactRow({ id: 1, artifact_id: "a1" })
   ];
@@ -589,6 +592,8 @@ test("ArtifactStore.listForAdmin returns each file with its owner's email and it
     ["a3", "member-2", "two@example.test", "Chat 2"],
     ["a2", "member-1", null, ""]
   ]);
+  // A file of a project session names its project; a file of a personal chat has none.
+  expect(page.items.map((item) => [item.projectId, item.projectName])).toEqual([["project-1", "Research"], [null, null]]);
   expect(page.nextCursor).toBeTruthy();
 });
 

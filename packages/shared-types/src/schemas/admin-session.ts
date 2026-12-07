@@ -58,6 +58,11 @@ export const AdminSessionDetailOverviewSchema = z.object({
   // When the session went to Trash. Null for a session that is not in Trash,
   // and for an old Trash row with no stored time.
   trashedAt: IsoDateSchema.nullable().default(null),
+  // The project of the session. Null for a personal chat. An owner or admin
+  // reads the session with or without a role in this project. Both fields
+  // have a default, so the response of an older backend parses.
+  projectId: z.string().nullable().default(null),
+  projectName: z.string().nullable().default(null),
   runtimeProvider: RuntimeProviderNullableSchema,
   createdAt: IsoDateSchema,
   lastActivityAt: IsoDateSchema,

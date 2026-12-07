@@ -41,6 +41,9 @@ export type AdminSessionDetailOverview = {
   /** True when the session is in Trash. `status` does not show it. */
   trashed: boolean;
   trashedAt: string | null;
+  /** The project of the session. Null for a personal chat. */
+  projectId: string | null;
+  projectName: string | null;
   runtimeProvider: "deep-agents" | null;
   createdAt: string;
   lastActivityAt: string;
@@ -157,6 +160,7 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
             SELECT
               ${ADMIN_SESSION_READ_SUBJECT_COLUMNS},
               u.email AS user_email,
+              p.name AS project_name,
               s.tenant_id,
               s.session_name,
               CASE
@@ -171,6 +175,7 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
               COALESCE(m.total_tokens, 0)::bigint        AS total_tokens
             FROM sessions s
             LEFT JOIN users u ON u.user_id = s.user_id
+            LEFT JOIN projects p ON p.tenant_id = s.tenant_id AND p.project_id = s.project_id
             LEFT JOIN LATERAL (
               SELECT runtime_provider
               FROM runtime_sessions
@@ -195,6 +200,10 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
             -- No filter on s.status: an admin can open a session in Trash
             -- until the retention job deletes it. The response says that it
             -- is in Trash (overview.trashed).
+            -- No filter on the project and no project role: an owner or
+            -- admin reads the sessions of each project of the tenant
+            -- (docs/architecture/auth.md, "Admin access to session content").
+            -- The response and the audit event name the project.
             WHERE s.tenant_id = $1
               AND s.session_id = $2
             LIMIT 1
@@ -321,6 +330,8 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
           status: String(headerRow.admin_status) as AdminSessionDetailOverview["status"],
           trashed: subject.trashed,
           trashedAt: subject.trashedAt ? subject.trashedAt.toISOString() : null,
+          projectId: subject.projectId,
+          projectName: headerRow.project_name == null ? null : String(headerRow.project_name),
           runtimeProvider:
             headerRow.runtime_provider == null
               ? null

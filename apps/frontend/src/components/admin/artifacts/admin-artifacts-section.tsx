@@ -47,7 +47,7 @@ import {
 } from "@/components/ui/select";
 
 const SECTION_DESCRIPTION =
-  "Find files that members uploaded or generated in their personal chats. Files of project chats and deleted files are not listed.";
+  "Find files that members uploaded or generated in their personal chats and in project chats. Files of every project are listed, also when you have no role in the project. Deleted files are not listed. Each download writes an audit event.";
 
 function AdminArtifactRowView(props: {
   artifact: AdminArtifactRow;
@@ -62,6 +62,8 @@ function AdminArtifactRowView(props: {
   const errorId = useId();
   const availability = adminArtifactAvailability(artifact);
   const member = artifact.userEmail ?? artifact.userId;
+  // A project chat names its project. A project with no name in the response still shows as a project.
+  const project = artifact.projectId ? (artifact.projectName?.trim() || artifact.projectId) : null;
   const describedBy = [availability ? availabilityId : null, props.downloadError ? errorId : null]
     .filter(Boolean).join(" ") || undefined;
 
@@ -72,6 +74,7 @@ function AdminArtifactRowView(props: {
         <p className="mt-1 break-words text-xs text-on-surface-variant [overflow-wrap:anywhere]">
           {member}
           {" · "}
+          {project ? <>Project: {project}{" · "}</> : null}
           <Link className="underline underline-offset-2 hover:text-on-surface" href={`/admin/sessions/${encodeURIComponent(artifact.sessionId)}`}>
             {artifact.sessionName.trim() || "Open session"}
           </Link>
@@ -265,7 +268,7 @@ export function AdminArtifactsSection() {
                   {hasSettledFilters ? (
                     <Button type="button" variant="outline" size="sm" onClick={clearFilters}>Clear filters</Button>
                   ) : (
-                    <p className={`mx-auto max-w-prose ${HINT}`}>Files appear here when a member uploads a file or the assistant creates one in a personal chat.</p>
+                    <p className={`mx-auto max-w-prose ${HINT}`}>Files appear here when a member uploads a file or the assistant creates one in a chat.</p>
                   )}
                 </div>
               ) : (

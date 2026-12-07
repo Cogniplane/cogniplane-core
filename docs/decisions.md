@@ -109,6 +109,21 @@ When a tenant asks to block or transform personal data, a provider error must
 not let that data through, so the check fails in those modes. Behavior per mode:
 [PII](architecture/pii.md).
 
+### D17. Admins read project sessions, with an audit record
+
+An owner or admin of a tenant reads the header, the transcript and the files
+of each session of the tenant, also in a private project that they have no
+role in. Owners and admins already read personal chats. If a private project
+were closed to them, a member could move a flagged chat into a private project
+and remove it from review, as a member could with Trash. The role is a
+governance role for the tenant, so a project does not limit it. The cost is
+that a private project is not private from the owners and admins of its tenant.
+To keep that cost visible, the access is read-only, it exists on the Admin
+routes only, and each read of a transcript and each file download writes an
+audit event that names the admin and the project. On every other route the
+project role decides. Rules for each action:
+[auth](architecture/auth.md#admin-access-to-session-content).
+
 ## Superseded
 
 | Record | Replaced by |

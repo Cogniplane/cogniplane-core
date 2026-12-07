@@ -15,7 +15,7 @@ afterEach(() => {
 
 const overview: AdminSessionDetailOverview = {
   sessionId: "s1", userId: "u1", userEmail: "ana@example.com", tenantId: "t1", sessionName: "Quarterly report",
-  status: "active", trashed: false, trashedAt: null, runtimeProvider: "deep-agents", createdAt: "2026-10-01T10:00:00.000Z",
+  status: "active", trashed: false, trashedAt: null, projectId: null, projectName: null, runtimeProvider: "deep-agents", createdAt: "2026-10-01T10:00:00.000Z",
   lastActivityAt: "2026-10-01T11:00:00.000Z", messageCount: 4, totalCostUsd: 0.12345, totalTokens: 1200
 };
 
@@ -32,6 +32,17 @@ it("shows each field, with the user's email and id together", () => {
   expect(valueOf("Message count")).toBe("4");
   expect(valueOf("Total cost")).toBe("$0.1235");
   expect(valueOf("Total tokens")).toBe((1200).toLocaleString());
+});
+
+it("shows the project of a project chat, and no Project field for a personal chat", () => {
+  const view = render(<AdminSessionOverviewTab overview={overview} />);
+  expect(screen.queryByText("Project")).toBeNull();
+
+  view.rerender(<AdminSessionOverviewTab overview={{ ...overview, projectId: "p1", projectName: "Research" }} />);
+  expect(valueOf("Project")).toBe("Research (p1)");
+
+  view.rerender(<AdminSessionOverviewTab overview={{ ...overview, projectId: "p1", projectName: null }} />);
+  expect(valueOf("Project")).toBe("p1");
 });
 
 it("shows the status, and no Trash field, for a session that is not in Trash", () => {

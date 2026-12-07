@@ -281,7 +281,10 @@ export const AdminArtifactListQuerySchema = ArtifactListQuerySchema.extend({
 export type AdminArtifactListQuery = z.infer<typeof AdminArtifactListQuerySchema>;
 
 /**
- * One file in the admin index. It has no storage fields. `canDownload` is the
+ * One file in the admin index. It has no storage fields. `projectId` and
+ * `projectName` name the project of the file's session; they are null for a
+ * personal chat, and they have a default, so the response of an older backend
+ * parses. `canDownload` is the
  * result of the download rule (`isArtifactPiiEligible`) when the page was
  * read; the download route applies the rule again.
  */
@@ -289,6 +292,8 @@ export const AdminArtifactRowSchema = z.object({
   artifactId: z.string(),
   sessionId: z.string(),
   sessionName: z.string(),
+  projectId: z.string().nullable().default(null),
+  projectName: z.string().nullable().default(null),
   userId: z.string(),
   userEmail: z.string().nullable(),
   artifactType: ArtifactBrowseTypeSchema,
