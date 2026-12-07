@@ -72,6 +72,8 @@ export function toAdminArtifactRow(record: AdminArtifactIndexRecord): Omit<Admin
     artifactId: artifact.artifactId,
     sessionId: artifact.sessionId,
     sessionName: record.sessionName,
+    projectId: record.projectId,
+    projectName: record.projectName,
     userId: artifact.userId,
     userEmail: record.userEmail,
     artifactType: artifact.artifactType,

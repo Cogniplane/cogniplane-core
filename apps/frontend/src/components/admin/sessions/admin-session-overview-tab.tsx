@@ -37,6 +37,9 @@ export function AdminSessionOverviewTab(props: { overview: AdminSessionDetailOve
       <Field label="Tenant ID" value={overview.tenantId} />
       <Field label="Session ID" value={overview.sessionId} />
       <Field label="Session name" value={overview.sessionName || "—"} />
+      {overview.projectId ? (
+        <Field label="Project" value={overview.projectName ? `${overview.projectName} (${overview.projectId})` : overview.projectId} />
+      ) : null}
       <Field label="Status" value={status} />
       {overview.trashed ? (
         <Field label="Moved to Trash" value={overview.trashedAt ? formatTimestamp(overview.trashedAt) : null} />

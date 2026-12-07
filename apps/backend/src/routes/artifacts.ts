@@ -560,8 +560,9 @@ export async function registerArtifactRoutes(
     // Public in every auth mode: the token is the credential (see
     // lib/auth-public-paths.ts), so identity comes from the token row, never
     // from `request.auth`. Single-use download, ordered so a transient storage
-    // error can't burn the token. SQL checks the token user's current session
-    // access at both steps.
+    // error can't burn the token. At both steps SQL checks the token user's
+    // current session access, or for a token of the admin route the issuer's
+    // current owner or admin role (DOWNLOAD_TOKEN_GATING).
     //
     // 1. `peekDownloadToken` validates without consuming. Unknown token,
     //    already-consumed, lost access, or unreadable artifact all return
@@ -604,13 +605,21 @@ export async function registerArtifactRoutes(
         audit: (row) => ({
           tenantId: row.tenantId,
           sessionId: row.sessionId,
-          // An admin-minted token downloads as the issuing admin.
+          // An admin-minted token downloads as the issuing admin. Its event
+          // names the owner, the session and the project of the session at
+          // the time of the download (null for a personal chat). The session
+          // id is in the payload too: the column is set to null when the
+          // session is deleted. `ownerUserId` marks an admin download; the
+          // project activity list leaves these events out
+          // (AuditEventStore.listProjectActivity).
           userId: row.issuedByUserId ?? row.userId,
           type: "artifact_downloaded",
           payload: {
             artifactId: row.artifactId,
             fileName: row.fileName,
-            ...(row.issuedByUserId ? { ownerUserId: row.userId } : {})
+            ...(row.issuedByUserId
+              ? { ownerUserId: row.userId, sessionId: row.sessionId, projectId: row.projectId }
+              : {})
           },
           ipAddress: request.ip,
           userAgent: request.headers["user-agent"] ?? null

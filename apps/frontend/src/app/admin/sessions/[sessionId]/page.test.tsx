@@ -29,7 +29,7 @@ vi.mock("../../../../components/admin/sessions/admin-session-detail-sidebar", ()
 
 const overview: AdminSessionDetailOverview = {
   sessionId: "s1", userId: "u1", userEmail: "ana@example.com", tenantId: "t1", sessionName: "Quarterly report",
-  status: "active", trashed: false, trashedAt: null, runtimeProvider: "deep-agents", createdAt: "2026-10-01T10:00:00.000Z",
+  status: "active", trashed: false, trashedAt: null, projectId: null, projectName: null, runtimeProvider: "deep-agents", createdAt: "2026-10-01T10:00:00.000Z",
   lastActivityAt: "2026-10-01T11:00:00.000Z", messageCount: 4, totalCostUsd: 0.1, totalTokens: 1200
 };
 // Only the overview is read outside the mocked sidebar.
@@ -90,6 +90,26 @@ it("tells the admin that each view is recorded, and shows no Trash state for a s
   expect(screen.getByText("active")).toBeTruthy();
   expect(screen.queryByText("In Trash")).toBeNull();
   expect(screen.queryByText(/This session (is in|went to) Trash/)).toBeNull();
+});
+
+it("names the project of a project chat and says that the admin reads it with no project role", async () => {
+  vi.mocked(getAdminSessionDetail).mockResolvedValue({
+    ...detail, overview: { ...overview, projectId: "p1", projectName: "Research" }
+  });
+  renderPage();
+
+  expect(await screen.findByText("Project: Research")).toBeTruthy();
+  expect(screen.getByText(/This is a project chat\. As an owner or admin of the organization you can read it and download its files\s+here, also when you have no role in the project\./)).toBeTruthy();
+  expect(screen.getByText("Each view of this session writes an audit event (admin.session.viewed) that names the project. The Audit events tab does not list these events.")).toBeTruthy();
+});
+
+it("shows no project for a personal chat", async () => {
+  vi.mocked(getAdminSessionDetail).mockResolvedValue(detail);
+  renderPage();
+
+  expect(await screen.findByRole("heading", { name: "Quarterly report" })).toBeTruthy();
+  expect(screen.queryByText(/^Project:/)).toBeNull();
+  expect(screen.queryByText(/This is a project chat/)).toBeNull();
 });
 
 it("shows a session in Trash as in Trash, not as active", async () => {

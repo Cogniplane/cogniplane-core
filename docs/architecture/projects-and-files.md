@@ -218,7 +218,9 @@ Limits:
 - Download: `POST /artifacts/:artifactId/download-token` issues a short-lived
   opaque token (`ARTIFACT_DOWNLOAD_TTL_MS`). `GET /downloads/:token` is public;
   it checks the token's user, current membership and session access, then
-  streams the object through the backend. No storage URL leaves the API. The
+  streams the object through the backend. A token that an owner or admin
+  issued on the admin route needs the issuer's current role in place of
+  session access ([admin file index](#admin-file-index)). No storage URL leaves the API. The
   token is spent and the `artifact_downloaded` event written in one
   transaction, before any byte goes out. When the event cannot be written, the
   route sends no file and the token stays usable.
@@ -527,16 +529,21 @@ lists files across the members of the caller's tenant. An owner or admin uses
 it (`withAdmin`); a member gets 403 `admin_required`. The member browser (`GET
 /artifacts`) stays limited to its caller.
 
-- Scope: the files of personal chats only. The index and the admin download
-  route use one condition (`adminReadableSessionSql`,
-  `services/session-access.ts`). No rule exists yet for admin access to project
-  content, so project files are not in the index and the download route
-  refuses them (404). This applies also to an admin who is a member of the
-  project, and to a personal chat after its owner moved it into a project.
+- Scope: the files of each session of the caller's tenant, for a personal
+  chat and for a project chat. The caller needs no project role, and the
+  visibility of the project changes nothing ([admin access to session
+  content](auth.md#admin-access-to-session-content)). The index, the admin
+  download route and the token gate have the tenant as their only scope, so
+  a file that the index shows is a file that the download route accepts. A
+  personal chat that its owner moves into a project stays in the index.
+- A row of a project chat names its project (`projectId`, `projectName`;
+  both null for a personal chat). The files of the project library
+  (`project_files`) are not artifacts and are not in the index.
 - The index reuses the search, filters, sort orders and keyset pages of the
   member browser (`ArtifactStore.listForAdmin`, `artifactPageQuery`). It adds
   one filter: `userId`, the member who owns the files. Each row has the owner's
-  email and the chat's name. A row has no storage key and no checksum.
+  email, the chat's name and the project. A row has no storage key and no
+  checksum.
 - A cursor holds a position and the fingerprint of the filters, not a tenant or
   a member. Each page applies the caller's tenant in the query and in RLS, so a
   cursor from another tenant returns only the caller's own files. A cursor of
@@ -557,17 +564,23 @@ it (`withAdmin`); a member gets 403 `admin_required`. The member browser (`GET
   - A file that a PII verdict holds (pending, blocked, failed scan) is listed
     with the verdict and cannot be downloaded. This includes a file whose
     stored object was released after a rejection.
-  - The files of a deleted personal chat, and of a member who was removed from
-    the tenant, stay listed and can be downloaded.
+  - The files of a chat in Trash (personal or project), and of a member who
+    was removed from the tenant, stay listed and can be downloaded. On the
+    member routes, the files of a project chat in Trash are not available.
   - `canDownload` on a row is the download rule above at the time of the read.
     It does not show that the stored object exists.
 - Download: the row uses `POST /admin/artifacts/:artifactId/download-token`.
-  That route checks the tenant, the personal chat and the download rule again,
-  and writes `admin.artifact.download_token_minted` with the token.
-  `GET /downloads/:token` checks that the issuer is still an owner or admin,
-  applies the download rule again, and writes `artifact_downloaded` with the
-  admin as the actor and the owner in the payload. A read of the index writes
-  no audit event, as for the session list.
+  That route checks the tenant and the download rule again, and writes
+  `admin.artifact.download_token_minted` with the token. The event names the
+  owner, the session and the project. The route locks the session row, so a
+  move of the chat into a project waits for the commit and the event names
+  the project that the session had. `GET /downloads/:token` checks that the
+  issuer is still an owner or admin, applies the download rule again, and
+  writes `artifact_downloaded` with the admin as the actor and the owner, the
+  session and the project in the payload. The recent activity of the project
+  does not show this event
+  ([auth](auth.md#admin-access-to-session-content)). A read of the index
+  writes no audit event, as for the session list.
 - Migration `103` adds the index `idx_artifacts_tenant_created` for the default
   order (newest first in the tenant). The name and size orders have no index of
   their own, as in the member browser. Deployment:

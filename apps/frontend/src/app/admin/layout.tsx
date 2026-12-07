@@ -28,7 +28,7 @@ const ADMIN_SECTION_TITLES: Record<AdminSectionId, { title: string; subtitle?: s
   "project-owners": { title: "Project owners", subtitle: "Find projects that have no owner and choose a new one. This gives you no access to project content." },
   history: { title: "Change history", subtitle: "See who changed what and compare recorded settings." },
   sessions: { title: "Sessions", subtitle: "Review and investigate chat sessions across the organization." },
-  artifacts: { title: "Files", subtitle: "Find and download files from members' personal chats across the organization." },
+  artifacts: { title: "Files", subtitle: "Find and download files from members' personal and project chats across the organization." },
   "token-usage": { title: "Usage", subtitle: "Model budget and token consumption across the organization." },
   "message-feedback": { title: "Message feedback", subtitle: "Ratings and notes from conversations." }
 };

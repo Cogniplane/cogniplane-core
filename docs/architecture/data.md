@@ -482,11 +482,14 @@ after the rollout, run `apps/backend/db/deferred/project-artifact-activity.sql`
   has its event. Put an owner notice in the event's `alsoInTransaction`.
 - A read of member content by an owner or admin also has its event, so that no
   content is returned without it. A session transcript: `admin.session.viewed`,
-  written in the transaction of the read ([auth](auth.md#roles)). A file:
+  written in the transaction of the read
+  ([auth](auth.md#admin-access-to-session-content)). A file:
   `admin.artifact.download_token_minted`, written in the transaction that
   creates the download token. These events have no `session_id` value; the
   session or file id is in the payload, which stays after the session is
-  deleted.
+  deleted. Each payload names the project of the session (null for a personal
+  chat). The `artifact_downloaded` event of an admin download names the
+  owner, the session and the project in its payload.
 - `auditEvents.create` writes in a transaction of its own. Use it only for an
   event that records no database change (telemetry, a refusal), or an action
   outside PostgreSQL (Redis, the runtime). `services/audit-event-sites.test.ts`

@@ -251,7 +251,8 @@ describe.skipIf(!adminDatabaseUrl())("admin file index", () => {
     }
   });
 
-  test("project files stay out, also for an admin who is a project member", async () => {
+  // The rule and its role, tenant and audit cases: admin-project-content-access.integration.test.ts.
+  test("lists project files with their project, with or without a project role, and with the member filter", async () => {
     const tenant = await seedTenantWithMembers();
     const projects = new ProjectStore(appPool());
     const artifacts = new ArtifactStore(appPool());
@@ -273,26 +274,34 @@ describe.skipIf(!adminDatabaseUrl())("admin file index", () => {
     };
     const privateFile = await projectFile("private");
     const sharedFile = await projectFile("organization");
+    const all = [...tenant.artifactIds, privateFile.artifactId, sharedFile.artifactId].sort();
     const h = await indexApp();
     h.as(tenant.tenantId, tenant.owner.userId, "owner");
 
-    expect(ids((await h.list()).items)).toEqual([...tenant.artifactIds].sort());
-    expect((await h.list("q=project")).items).toEqual([]);
-    expect(ids((await h.list(`userId=${tenant.first.userId}`)).items)).toEqual([tenant.first.artifactId]);
+    // The owner has no role in the private project.
+    expect(ids((await h.list()).items)).toEqual(all);
+    const projectRows = (await h.list("q=project&sort=name_asc")).items;
+    expect(projectRows).toMatchObject([
+      { artifactId: sharedFile.artifactId, projectId: sharedFile.projectId, projectName: "Project organization" },
+      { artifactId: privateFile.artifactId, projectId: privateFile.projectId, projectName: "Project private" }
+    ]);
+    expect(ids((await h.list(`userId=${tenant.first.userId}`)).items))
+      .toEqual([tenant.first.artifactId, privateFile.artifactId, sharedFile.artifactId].sort());
+    // A file of a personal chat has no project.
+    expect((await h.list(`userId=${tenant.second.userId}`)).items)
+      .toMatchObject([{ artifactId: tenant.second.artifactId, projectId: null, projectName: null }]);
 
-    // Project access does not add project files to the admin index.
+    // A project role changes nothing: the list and the token route give the same files.
     await new ProjectMemberStore(appPool()).setMember(
-      { tenantId: tenant.tenantId, userId: tenant.first.userId, projectId: privateFile.projectId }, tenant.owner.userId, "owner");
-    expect(ids((await h.list()).items)).toEqual([...tenant.artifactIds].sort());
+      { tenantId: tenant.tenantId, userId: tenant.first.userId, projectId: privateFile.projectId }, tenant.owner.userId, "viewer");
+    expect(ids((await h.list()).items)).toEqual(all);
     for (const file of [privateFile, sharedFile]) {
       const mint = await h.app.inject({ method: "POST", url: `/admin/artifacts/${file.artifactId}/download-token` });
-      expect(mint.statusCode).toBe(404);
+      expect(mint.statusCode).toBe(200);
     }
 
-    // A personal chat that its owner moves into a project leaves the index.
-    await superuserPool().query("UPDATE sessions SET project_id = $2 WHERE session_id = $1",
-      [tenant.second.sessionId, privateFile.projectId]);
-    expect(ids((await h.list()).items)).toEqual([tenant.owner.artifactId, tenant.first.artifactId].sort());
+    // Pages of one file visit the personal and the project files once.
+    expect((await h.all("sort=created_asc", 1)).sort()).toEqual(all);
   });
 
   test("lists each state as the download route treats it, and leaves out deleted files and derived records", async () => {

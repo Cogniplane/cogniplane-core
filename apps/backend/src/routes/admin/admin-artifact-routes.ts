@@ -18,7 +18,6 @@ import { serialize } from "../../lib/serialize-response.js";
 import { toAdminArtifactRow } from "../../services/artifacts/artifact-response.js";
 import { ArtifactCursorError, isArtifactPiiEligible, type ArtifactStore } from "../../services/artifacts/artifact-store.js";
 import { AuditEventStore } from "../../services/audit-event-store.js";
-import { adminReadableSessionSql } from "../../services/session-access.js";
 import { adminAuditEvent, withAdmin } from "../../lib/admin-guard.js";
 
 export type AdminArtifactRouteStores = {
@@ -33,10 +32,12 @@ export async function registerAdminArtifactRoutes(
   app: FastifyInstance,
   stores: AdminArtifactRouteStores
 ): Promise<void> {
-  // The admin file index: the files of every member's personal sessions in
-  // the caller's tenant. Read-only. The store owns the scope (tenant, personal
-  // sessions only) and the list rules; a download goes through the token
-  // route below, which checks the file again and writes the audit event.
+  // The admin file index: the files of every session of the caller's tenant,
+  // personal and project. An owner or admin needs no project role
+  // (docs/architecture/auth.md, "Admin access to session content").
+  // Read-only. The store owns the scope (the tenant) and the list rules; a
+  // download goes through the token route below, which checks the file again
+  // and writes the audit event.
   app.get(
     "/admin/artifacts",
     withAdmin(app, async (request, reply) => {
@@ -88,10 +89,10 @@ export async function registerAdminArtifactRoutes(
           `
             SELECT a.artifact_id, a.session_id, a.user_id, a.artifact_type,
               a.artifact_name, a.mime_type, a.storage_backend, a.storage_key, a.status,
-              a.detail_json
+              a.detail_json, s.project_id
             FROM artifacts a
             JOIN sessions s ON s.tenant_id = a.tenant_id AND s.session_id = a.session_id
-            WHERE a.tenant_id = $1 AND a.artifact_id = $2 AND ${adminReadableSessionSql("s")}
+            WHERE a.tenant_id = $1 AND a.artifact_id = $2
             LIMIT 1 FOR SHARE OF s
           `,
           [tenantId, artifactId]
@@ -108,9 +109,11 @@ export async function registerAdminArtifactRoutes(
           return { kind: "not_ready" as const };
         }
 
-        // This endpoint only handles personal artifacts. Project members use
-        // the regular endpoint, which binds the token to their own identity.
-        // The session lock prevents assignment to a project during minting.
+        // The file of a personal or of a project session: the owner or admin
+        // role is the access check, not a project role. The token names the
+        // artifact owner as its user and the admin as its issuer. The session
+        // lock keeps the project of the audit event true until the commit: a
+        // move into a project waits for it.
         const insert = await client.query(
           `
             INSERT INTO artifact_download_tokens (
@@ -146,7 +149,9 @@ export async function registerAdminArtifactRoutes(
           "admin.artifact.download_token_minted", {
             artifactId,
             actorUserId: request.auth.userId,
-            ownerUserId: String(artifact.user_id)
+            ownerUserId: String(artifact.user_id),
+            sessionId: String(artifact.session_id),
+            projectId: artifact.project_id == null ? null : String(artifact.project_id)
           }));
         return {
           kind: "ok" as const,

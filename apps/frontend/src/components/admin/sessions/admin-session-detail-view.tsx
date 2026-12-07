@@ -35,6 +35,11 @@ function HeaderStrip(props: { overview: AdminSessionDetailOverview }) {
               {overview.userEmail ?? overview.userId} · started{" "}
               {formatTimestamp(overview.createdAt)}
             </p>
+            {overview.projectId ? (
+              <p className="mt-1 text-sm text-on-surface-variant [overflow-wrap:anywhere]">
+                Project: {overview.projectName?.trim() || overview.projectId}
+              </p>
+            ) : null}
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {/* A session in Trash is not "active": show the Trash state, and keep "errored". */}
@@ -58,8 +63,17 @@ function HeaderStrip(props: { overview: AdminSessionDetailOverview }) {
             You can read it here while it is in Trash.
           </p>
         ) : null}
+        {overview.projectId ? (
+          <p className="mt-2 text-sm text-on-surface-variant">
+            This is a project chat. As an owner or admin of the organization you can read it and download its files
+            here, also when you have no role in the project.
+          </p>
+        ) : null}
         <p className={`mt-2 ${HINT}`}>
-          Each view of this session writes an audit event (admin.session.viewed). The Audit events tab does not list these events.
+          {overview.projectId
+            ? "Each view of this session writes an audit event (admin.session.viewed) that names the project."
+            : "Each view of this session writes an audit event (admin.session.viewed)."}{" "}
+          The Audit events tab does not list these events.
         </p>
       </CardContent>
     </Card>

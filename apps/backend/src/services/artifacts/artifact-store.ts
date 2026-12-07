@@ -1,6 +1,4 @@
-import {
-  sessionReadAccessSql, sessionContentReadAccessSql, artifactReadAccessSql, personalSessionArtifactSql
-} from "../session-access.js";
+import { sessionReadAccessSql, sessionContentReadAccessSql, artifactReadAccessSql } from "../session-access.js";
 import { randomBytes } from "node:crypto";
 import type { PoolClient } from "pg";
 import {
@@ -103,6 +101,8 @@ export type ArtifactDownloadTokenRecord = {
   userId: string;
   /** Admin who minted the token for the owner; null when the user minted it. */
   issuedByUserId: string | null;
+  /** The project of the file's session when the row was read. Null for a personal chat. */
+  projectId: string | null;
   storageBackend: "local" | "bucket";
   storageKey: string;
   fileName: string;
@@ -170,7 +170,8 @@ function readerArtifactColumns(alias: string, user: string): string {
   }).join(", ");
 }
 
-// Columns projected by both the peek and consume download-token queries.
+// Columns projected by the insert, peek and consume download-token queries.
+// The token row is aliased `download`.
 const DOWNLOAD_TOKEN_COLUMNS = `
   download.token,
   download.tenant_id,
@@ -178,6 +179,9 @@ const DOWNLOAD_TOKEN_COLUMNS = `
   download.session_id,
   download.user_id,
   download.issued_by_user_id,
+  (SELECT token_project.project_id FROM sessions token_project
+    WHERE token_project.tenant_id = download.tenant_id
+      AND token_project.session_id = download.session_id) AS project_id,
   download.storage_backend,
   download.storage_key,
   download.file_name,
@@ -197,8 +201,14 @@ const DOWNLOAD_TOKEN_COLUMNS = `
 // comes from the token row, so the gate repeats what the auth hook would
 // check: the holder must still be a tenant member. That is the token user,
 // or for an admin-minted token the issuing admin, who must still be an owner
-// or admin. The token user must also still be able to read the session.
-// Admin tokens exist only for personal sessions.
+// or admin.
+//
+// A member's token also needs the token user's current read access to the
+// session. An admin-minted token does not: an owner or admin reads the files
+// of each session of the tenant, personal or project, also in Trash
+// (docs/architecture/auth.md, "Admin access to session content"). The role
+// check above is its access check, and the session must still be in the
+// token's tenant.
 //
 // The artifact must also be download-eligible NOW, not only when the token was
 // minted: a PII block that lands after issuance denies an outstanding token.
@@ -211,10 +221,10 @@ const DOWNLOAD_TOKEN_GATING = `
   AND EXISTS (SELECT 1 FROM sessions token_session
     WHERE token_session.tenant_id = artifact.tenant_id
       AND token_session.session_id = artifact.session_id
-      AND CASE WHEN token_session.project_id IS NULL
-        THEN token_session.user_id = download.user_id
-        ELSE download.issued_by_user_id IS NULL
-          AND ${sessionReadAccessSql("token_session", "download.user_id")}
+      AND CASE
+        WHEN download.issued_by_user_id IS NOT NULL THEN TRUE
+        WHEN token_session.project_id IS NULL THEN token_session.user_id = download.user_id
+        ELSE ${sessionReadAccessSql("token_session", "download.user_id")}
       END)
   AND download.consumed_at IS NULL
   AND artifact.tenant_id   = download.tenant_id
@@ -233,6 +243,7 @@ function mapDownloadToken(row: Record<string, unknown>): ArtifactDownloadTokenRe
     sessionId: String(row.session_id),
     userId: String(row.user_id),
     issuedByUserId: row.issued_by_user_id ? String(row.issued_by_user_id) : null,
+    projectId: row.project_id ? String(row.project_id) : null,
     storageBackend: row.storage_backend === "bucket" ? "bucket" : "local",
     storageKey: String(row.storage_key),
     fileName: String(row.file_name),
@@ -271,6 +282,9 @@ export type AdminArtifactIndexRecord = {
   artifact: ArtifactRecord;
   userEmail: string | null;
   sessionName: string;
+  /** The project of the file's session. Null for a personal chat. */
+  projectId: string | null;
+  projectName: string | null;
 };
 
 export class ArtifactCursorError extends Error {
@@ -784,15 +798,14 @@ export class ArtifactStore {
   }
 
   /**
-   * Tenant-wide listing for the admin index: the files of every member's
-   * personal sessions, with the filters and keyset pages of `listForUser`.
-   * The caller must be an owner or admin (`withAdmin`); this method checks no
-   * role. The tenant is the caller's own: a cursor holds a position only,
-   * never a tenant or a member, and the tenant predicate and RLS apply to
-   * every page.
+   * Tenant-wide listing for the admin index: the files of every session of
+   * the tenant, personal and project, with the filters and keyset pages of
+   * `listForUser`. The caller must be an owner or admin (`withAdmin`); this
+   * method checks no role and no project role. The tenant is the caller's
+   * own: a cursor holds a position only, never a tenant or a member, and the
+   * tenant predicate and RLS apply to every page.
    *
-   * Project files are not in the index (`personalSessionArtifactSql`).
-   * Deleted files and derived records are not listed. Files that cannot be
+   * A row of a project session names its project. Deleted files and derived records are not listed. Files that cannot be
    * downloaded (pending, processing, failed, held by a PII verdict) are
    * listed with their state.
    */
@@ -801,7 +814,9 @@ export class ArtifactStore {
     opts: AdminArtifactListOptions
   ): Promise<{ items: AdminArtifactIndexRecord[]; nextCursor: string | null }> {
     const values: unknown[] = [tenantId];
-    const conditions = ["tenant_id = $1", personalSessionArtifactSql("artifacts")];
+    // The tenant is the scope. No session condition: the admin download route
+    // and the token gate accept each file that this list shows.
+    const conditions = ["tenant_id = $1"];
     if (opts.userId) {
       values.push(opts.userId);
       conditions.push(`user_id = $${values.length}`);
@@ -811,7 +826,16 @@ export class ArtifactStore {
             (SELECT owner.email FROM users owner WHERE owner.user_id = artifacts.user_id) AS user_email,
             (SELECT named_session.session_name FROM sessions named_session
               WHERE named_session.tenant_id = artifacts.tenant_id
-                AND named_session.session_id = artifacts.session_id) AS session_name`,
+                AND named_session.session_id = artifacts.session_id) AS session_name,
+            (SELECT project_session.project_id FROM sessions project_session
+              WHERE project_session.tenant_id = artifacts.tenant_id
+                AND project_session.session_id = artifacts.session_id) AS session_project_id,
+            (SELECT file_project.name FROM sessions project_session
+              JOIN projects file_project
+                ON file_project.tenant_id = project_session.tenant_id
+               AND file_project.project_id = project_session.project_id
+              WHERE project_session.tenant_id = artifacts.tenant_id
+                AND project_session.session_id = artifacts.session_id) AS session_project_name`,
       values,
       conditions,
       filterFingerprint: computeFilterFingerprint(opts, { list: "admin", userId: opts.userId ?? null })
@@ -824,7 +848,10 @@ export class ArtifactStore {
         items: items.map((artifact, index) => ({
           artifact,
           userEmail: rows[index]!.user_email == null ? null : String(rows[index]!.user_email),
-          sessionName: String(rows[index]!.session_name ?? "")
+          sessionName: String(rows[index]!.session_name ?? ""),
+          projectId: rows[index]!.session_project_id == null ? null : String(rows[index]!.session_project_id),
+          projectName:
+            rows[index]!.session_project_name == null ? null : String(rows[index]!.session_project_name)
         })),
         nextCursor
       };
@@ -1071,7 +1098,7 @@ export class ArtifactStore {
     return withTenantScope(this.db, input.tenantId, async (client) => {
       const insertedToken = await client.query(
         `
-          INSERT INTO artifact_download_tokens (
+          INSERT INTO artifact_download_tokens AS download (
             token,
             tenant_id,
             artifact_id,
@@ -1084,19 +1111,7 @@ export class ArtifactStore {
             expires_at
           )
           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW() + ($10::text || ' milliseconds')::interval)
-          RETURNING
-            token,
-            tenant_id,
-            artifact_id,
-            session_id,
-            user_id,
-            issued_by_user_id,
-            storage_backend,
-            storage_key,
-            file_name,
-            content_type,
-            expires_at,
-            created_at
+          RETURNING ${DOWNLOAD_TOKEN_COLUMNS}
         `,
         [
           token,
@@ -1125,9 +1140,11 @@ export class ArtifactStore {
   // artifact. Does NOT filter on expiry — an expired token still resolves here
   // so the route can answer 410.
   //
-  // Project tokens require the token user's current access. The
-  // /admin/artifacts/:artifactId/download-token route mints personal-session
-  // tokens only, with the artifact owner as the token user.
+  // A member's project token requires the token user's current access. A
+  // token of the /admin/artifacts/:artifactId/download-token route has the
+  // artifact owner as the token user and the admin as the issuer; it requires
+  // the issuer's current owner or admin role, for a personal and for a
+  // project session.
   async peekDownloadToken(input: { token: string }): Promise<ArtifactDownloadTokenRecord | null> {
     const tokenRows = await this.privilegedDb.query(
       `

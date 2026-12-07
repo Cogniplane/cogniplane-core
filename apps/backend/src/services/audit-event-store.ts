@@ -143,7 +143,12 @@ export class AuditEventStore {
          FROM audit_events a
          WHERE a.tenant_id=$1 AND (
            (a.event_type = ANY($3::text[]) AND a.payload->>'projectId'=$2)
-           OR (a.event_type = ANY($4::text[]) AND EXISTS (
+           OR (a.event_type = ANY($4::text[])
+             -- Not the download of an owner or admin on the admin route
+             -- (its payload has ownerUserId, routes/artifacts.ts). That read
+             -- is in the tenant audit log only, as admin.session.viewed is.
+             AND NOT (a.event_type = 'artifact_downloaded' AND a.payload ? 'ownerUserId')
+             AND EXISTS (
              SELECT 1 FROM sessions s
              WHERE s.tenant_id=a.tenant_id AND s.session_id=a.session_id AND s.project_id=$2
            ))

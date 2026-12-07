@@ -74,11 +74,30 @@ describe("admin artifact download tokens", () => {
     expect(mintEvents(pool)).toEqual([{
       tenantId: "tenant-A",
       userId: "admin-user",
-      payload: { artifactId, actorUserId: "admin-user", ownerUserId: "owner-user" }
+      payload: {
+        artifactId, actorUserId: "admin-user", ownerUserId: "owner-user", sessionId: "session-1", projectId: null
+      }
     }]);
     const texts = pool.queries.map((query) => query.text.trim());
     expect(texts.findIndex((text) => text.includes("INSERT INTO audit_events")))
       .toBeLessThan(texts.indexOf("COMMIT"));
+    await app.close();
+  });
+
+  test("mints a token for a file of a project session and names the project in the event", async () => {
+    const { app, pool } = await buildMintApp({ project_id: "project-1" });
+
+    const response = await app.inject({ method: "POST", url: `/admin/artifacts/${artifactId}/download-token` });
+
+    expect(response.statusCode).toBe(200);
+    expect(mintEvents(pool).map((event) => event.payload)).toEqual([{
+      artifactId, actorUserId: "admin-user", ownerUserId: "owner-user", sessionId: "session-1", projectId: "project-1"
+    }]);
+    // The tenant is the scope of the lookup: no condition on the project of the session.
+    const lookup = pool.queries.find((query) => query.text.includes("FROM artifacts a"))!;
+    expect(lookup.text).toContain("WHERE a.tenant_id = $1 AND a.artifact_id = $2");
+    expect(lookup.text).not.toContain("project_id IS NULL");
+    expect(lookup.values).toEqual(["tenant-A", artifactId]);
     await app.close();
   });
 
@@ -187,6 +206,8 @@ function indexRecord(overrides: Partial<ArtifactRecord> = {}, names: Partial<Adm
     },
     userEmail: "member-1@example.test",
     sessionName: "Forecast chat",
+    projectId: null,
+    projectName: null,
     ...names
   };
 }
@@ -237,7 +258,7 @@ describe("admin file index", () => {
     expect(response.headers["cache-control"]).toBe("private, no-store");
     expect(response.json()).toEqual({
       items: [{
-        artifactId, sessionId: "session-1", sessionName: "Forecast chat", userId: "member-1",
+        artifactId, sessionId: "session-1", sessionName: "Forecast chat", projectId: null, projectName: null, userId: "member-1",
         userEmail: "member-1@example.test", artifactType: "upload", artifactName: "report.txt", tags: ["finance"],
         description: "Quarterly forecast", mimeType: "text/plain", fileSizeBytes: 12, status: "ready", pii: null,
         canDownload: true, createdAt: "2026-11-01T10:00:00.000Z", updatedAt: "2026-11-01T10:00:00.000Z"
