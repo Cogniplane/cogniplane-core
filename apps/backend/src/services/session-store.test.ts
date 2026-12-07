@@ -72,3 +72,34 @@ it("does not offer restoration when the configured retention window is zero", as
   await expect(store.restoreDeleted("tenant", "session", "user")).resolves.toBeNull();
   expect(db.queries.some(({ text }) => text.includes("FROM sessions"))).toBe(false);
 });
+
+// The chat of a project schedule run that was refused before its first message
+// (scheduler-worker.ts). The SQL conditions run in project-scheduled-jobs.integration.test.ts.
+it.each([
+  ["no run chat matches", { locked: false, unused: false }, false, 1],
+  ["the chat has a message, a file or a turn", { locked: true, unused: false }, false, 2],
+  ["the chat is unused", { locked: true, unused: true }, true, 5]
+] as const)("discardUnusedProjectRunChat when %s", async (_name, state, expected, statements) => {
+  const calls: Array<{ sql: string; params: unknown[] }> = [];
+  const row = { rows: [{ session_id: "session" }], rowCount: 1 };
+  const none = { rows: [], rowCount: 0 };
+  const record = (sql: string, params: unknown[] = []) => { calls.push({ sql, params }); };
+  const maintenance = new FakePool()
+    .onQuery("FOR UPDATE OF s", (sql, params) => { record(sql, params); return state.locked ? row : none; })
+    .onQuery("NOT EXISTS (SELECT 1 FROM messages", (sql, params) => { record(sql, params); return state.unused ? row : none; })
+    .onQuery("DELETE FROM runtime_sessions", (sql, params) => { record(sql, params); return none; })
+    .onQuery("DELETE FROM session_executions", (sql, params) => { record(sql, params); return none; })
+    .onQuery("DELETE FROM sessions", (sql, params) => { record(sql, params); return { rows: [], rowCount: 1 }; });
+
+  const store = new SessionStore(new FakePool().asPool(), maintenance.asPool());
+  expect(await store.discardUnusedProjectRunChat("tenant", "session", "creator")).toBe(expected);
+
+  expect(calls).toHaveLength(statements);
+  // Every statement names the tenant and the session. The row conditions name the creator too.
+  for (const call of calls) expect(call.params.slice(0, 2)).toEqual(["tenant", "session"]);
+  for (const call of calls.filter(({ sql }) => sql.includes("sessions s"))) {
+    expect(call.params).toEqual(["tenant", "session", "creator"]);
+    for (const condition of ["s.tenant_id=$1", "s.session_id=$2", "s.user_id=$3", "s.purpose='scheduled'",
+      "s.project_id IS NOT NULL", "s.status='active'"]) expect(call.sql).toContain(condition);
+  }
+});

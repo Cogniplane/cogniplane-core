@@ -120,6 +120,10 @@ The rule follows the session's `project_id` now, not the member's role:
   its owner moves into a project keeps its old checkpoint thread, but project
   turns do not read it, and a session cannot leave a project.
 
+A [project schedule](runtime.md#project-schedules) runs in a project chat of
+this kind, as the member who created the job. Its turns get no personal
+authority either, also not that of the creator.
+
 Authorship: the rebuilt history labels each user message as from the member
 who sends the current message or from another member (`member 1`, `member 2`,
 in order of first message). The server writes the label from the author id of

@@ -13,8 +13,15 @@ import { toErrorMessage } from "../lib/error-utils";
  * sends 100 for each page). Every caller with the same filters shares the
  * cache, so a page that one view loads shows in the others too.
  */
-export function useProjectList(options: { archived?: boolean; q?: string; enabled?: boolean; keepPrevious?: boolean } = {}) {
-  const filters = { archived: options.archived ?? false, q: options.q?.trim() ?? "" };
+export function useProjectList(options: {
+  archived?: boolean; q?: string; enabled?: boolean; keepPrevious?: boolean;
+  /** Only the projects where the member is an editor or owner. */
+  editable?: boolean;
+} = {}) {
+  // `editable` is in the key only when it is set, so the lists without it keep their cache key.
+  const filters = {
+    archived: options.archived ?? false, q: options.q?.trim() ?? "", ...(options.editable ? { editable: true } : {})
+  };
   const query = useInfiniteQuery({
     queryKey: queryKeys.projects.list(filters),
     queryFn: ({ pageParam }) => listProjects({ ...filters, cursor: pageParam }),

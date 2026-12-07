@@ -49,6 +49,8 @@ export type ProjectListCursor = {
 };
 export type ProjectListOptions = {
   archived?: boolean;
+  /** Only the projects where the member is an editor or owner. Default: every readable project. */
+  editable?: boolean;
   q?: string;
   limit?: number;
   cursor?: ProjectListCursor | null;
@@ -56,9 +58,13 @@ export type ProjectListOptions = {
 export const PROJECT_LIST_DEFAULT_LIMIT = 100;
 export const PROJECT_LIST_MAX_LIMIT = 200;
 
-export function projectListFilter(options: { archived?: boolean; q?: string }): string {
+export function projectListFilter(options: { archived?: boolean; q?: string; editable?: boolean }): string {
   return createHash("sha256")
-    .update(JSON.stringify({ archived: options.archived ?? false, q: options.q?.trim() ?? "" }))
+    // `editable` is in the text only when it is set, so the cursors of the
+    // lists without it stay valid.
+    .update(JSON.stringify({
+      archived: options.archived ?? false, q: options.q?.trim() ?? "", ...(options.editable ? { editable: true } : {})
+    }))
     .digest("hex").slice(0, 24);
 }
 export function encodeProjectListCursor(cursor: ProjectListCursor): string {
@@ -171,7 +177,8 @@ export class ProjectStore {
         `SELECT ranked.*, ${utcMicrosText("ranked.updated_at")} AS cursor_at FROM (
           SELECT page.* FROM (
             SELECT ${projection} FROM projects p ${referenceJoin}
-            WHERE p.tenant_id = $1 AND ${projectRoleSql("p", "$2")} IS NOT NULL AND (p.archived_at IS NOT NULL) = $3
+            WHERE p.tenant_id = $1 AND ${projectRoleSql("p", "$2")} ${options.editable ? "IN ('owner','editor')" : "IS NOT NULL"}
+              AND (p.archived_at IS NOT NULL) = $3
               ${query ? `AND (p.name ILIKE ${search} OR EXISTS (
                 SELECT 1 FROM artifacts a JOIN sessions s ON s.session_id = a.session_id
                   AND s.tenant_id = a.tenant_id
@@ -426,15 +433,24 @@ export class ProjectStore {
     });
   }
 
-  async createSession(tenantId: string, userId: string, projectId: string, name: string) {
+  /**
+   * Creates a chat in the project for an editor or owner of the active
+   * project (throws ProjectAccessError). `purpose: "scheduled"` is the chat
+   * of one run of a project schedule (services/scheduler-worker.ts); the
+   * default is a normal chat.
+   */
+  async createSession(
+    tenantId: string, userId: string, projectId: string, name: string,
+    options: { purpose?: "normal" | "scheduled" } = {}
+  ) {
     return withTenantScope(this.db, tenantId, async (db) => {
       await this.authorize(db, tenantId, userId, projectId, "editor", true);
       const sessionId = uuidv7();
       const result = await db.query(
-        `INSERT INTO sessions (tenant_id, user_id, session_id, session_name, project_id)
-        SELECT $1, $2, $4, $5, p.project_id FROM projects p
+        `INSERT INTO sessions (tenant_id, user_id, session_id, session_name, project_id, purpose)
+        SELECT $1, $2, $4, $5, p.project_id, $6 FROM projects p
         WHERE p.tenant_id = $1 AND ${projectRoleSql("p", "$2")} IN ('owner','editor') AND p.project_id = $3 RETURNING session_id`,
-        [tenantId, userId, projectId, sessionId, name]
+        [tenantId, userId, projectId, sessionId, name, options.purpose ?? "normal"]
       );
       return result.rows[0] ? sessionId : null;
     });

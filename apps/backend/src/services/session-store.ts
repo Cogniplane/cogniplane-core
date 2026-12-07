@@ -312,7 +312,9 @@ export class SessionStore {
         selection: intersectCapabilities(selection, sessionDefaults(row).selection),
         personalUserId: row.project_id === null && row.purpose === "normal" && row.user_id === userId
           ? userId : null,
-        projectId: row.project_id !== null && row.purpose === "normal" &&
+        // The chat of a project schedule run (purpose `scheduled`) gets the
+        // project's skills, as a normal project chat does.
+        projectId: row.project_id !== null && (row.purpose === "normal" || row.purpose === "scheduled") &&
           (row.project_role === "owner" || row.project_role === "editor") ? String(row.project_id) : null,
         personalAuthority: row.project_id === null
       };
@@ -348,7 +350,8 @@ export class SessionStore {
         personalUserId: result.rows[0].project_id === null && result.rows[0].purpose === "normal" &&
           result.rows[0].user_id === userId ? userId : null,
         // Catalog context only. Runtime execution rechecks the member's current role.
-        projectId: result.rows[0].project_id !== null && result.rows[0].purpose === "normal"
+        projectId: result.rows[0].project_id !== null &&
+          (result.rows[0].purpose === "normal" || result.rows[0].purpose === "scheduled")
           ? String(result.rows[0].project_id) : null
       };
     });
@@ -767,6 +770,49 @@ export class SessionStore {
       return { ...purged, ...(await this.claimSessionGc(db, limit)) };
     });
     return this.finishSessionPurge(storage, committed, options);
+  }
+
+  /**
+   * Deletes the chat that a run of a project schedule created, when the run
+   * saved nothing in it: the run was refused before its first message (a
+   * turn limit, an unavailable PII check, a lost project role). Without the
+   * delete, each refused slot would leave an empty chat in the project, and
+   * scheduled session retention does not delete project chats.
+   *
+   * Only a chat with all of these: purpose `scheduled`, in a project, created
+   * by `userId`, active, with no message and no file, and with no turn or
+   * pending approval that holds it. Returns true when this call deleted it.
+   * A run row that named the chat keeps its outcome; its `session_id` becomes
+   * NULL (foreign key). The chat has no checkpoint thread and no stored
+   * object, so no cleanup queue gets a row.
+   *
+   * Runs on the maintenance pool as the purges do: `app_user` cannot delete a
+   * session. The `tenant_id` predicate is in every statement. Turn admission
+   * locks the session row first (SessionExecutionStore.acquire), so the
+   * second statement, which starts after this lock, sees a lease or a message
+   * that committed before it.
+   */
+  async discardUnusedProjectRunChat(tenantId: string, sessionId: string, userId: string): Promise<boolean> {
+    const runChat = `s.tenant_id=$1 AND s.session_id=$2 AND s.user_id=$3
+      AND s.purpose='scheduled' AND s.project_id IS NOT NULL AND s.status='active'`;
+    return withTransaction(this.maintenanceDb, async (db) => {
+      const locked = await db.query(`SELECT s.session_id FROM sessions s WHERE ${runChat} FOR UPDATE OF s`,
+        [tenantId, sessionId, userId]);
+      if (!locked.rows[0]) return false;
+      const unused = await db.query(
+        `SELECT s.session_id FROM sessions s WHERE ${runChat}
+           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.tenant_id=s.tenant_id AND m.session_id=s.session_id)
+           AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.tenant_id=s.tenant_id AND a.session_id=s.session_id)
+           AND NOT ${sessionBusySql("s.tenant_id", "s.session_id")}`,
+        [tenantId, sessionId, userId]);
+      if (!unused.rows[0]) return false;
+      // As in purgeLockedSessions: these foreign keys do not follow the session delete.
+      await db.query("DELETE FROM runtime_sessions WHERE tenant_id=$1 AND session_id=$2", [tenantId, sessionId]);
+      await db.query("DELETE FROM session_executions WHERE tenant_id=$1 AND session_id=$2", [tenantId, sessionId]);
+      const deleted = await db.query(
+        `DELETE FROM sessions s WHERE ${runChat}`, [tenantId, sessionId, userId]);
+      return (deleted.rowCount ?? 0) > 0;
+    });
   }
 
   /**

@@ -2541,8 +2541,8 @@ const projectToolContext = {
 };
 
 test.each([
-  { name: "scheduled turns", sessionId: "scheduled-project-tools",
-    metadata: { turnContext: "scheduled", projectContext: projectToolContext } },
+  { name: "personal scheduled turns", sessionId: "scheduled-project-tools",
+    metadata: { turnContext: "scheduled" } },
   { name: "standalone chats", sessionId: "standalone-project-tools",
     metadata: { turnContext: "interactive" } }
 ])("$name hide and reject project-category managed tools", async ({ sessionId, metadata }) => {
@@ -2574,19 +2574,20 @@ test.each([
 
   const called = await callManagedTool(app, { sid: sessionId, uid: "test-user" }, "project_read_file",
     { toolContextId: context.toolContextId });
-  expect(called.json().error.message).toMatch(/only available during interactive project turns/);
+  expect(called.json().error.message).toMatch(/only available during project turns/);
 });
 
-test("interactive project turns list project-category managed tools", async () => {
+// The turn of a project schedule has the project context too (scheduler-worker.ts).
+test.each(["interactive", "scheduled"] as const)("%s project turns list project-category managed tools", async (turnContext) => {
   const { app, toolContexts } = await createTestApp();
   onTestFinished(async () => { await app.close(); });
 
-  const sessionId = "interactive-project-tools";
+  const sessionId = `${turnContext}-project-tools`;
   await createTestToolContext(toolContexts, {
     sessionId,
     runtimeId: `runtime-${sessionId}`,
     metadata: {
-      turnContext: "interactive",
+      turnContext,
       projectContext: projectToolContext,
       runtimePolicy: {
         ...testRuntimePolicy,
@@ -3088,6 +3089,39 @@ test("a personal-scope MCP server is refused in a project chat before any upstre
   expect(called.statusCode).toBe(200);
   expect(called.json().error).toBeUndefined();
   expect(toolCallRequests(upstreamRequests).map((request) => request.headers.authorization)).toEqual(["Bearer victim-token"]);
+});
+
+// A project schedule runs as its creator in a chat of the project. Its turn gets
+// no personal authority of any member, also not of the creator: the gateway
+// reads the project of the session, whatever the purpose of the chat.
+test("the chat of a project schedule refuses the creator's personal MCP server", async () => {
+  const { upstream, upstreamUrl, upstreamRequests } = await createProxyMcpUpstream();
+  const { app, toolContexts, sessions } = await createTestApp({
+    resolveMcpServer: async (_tenant, serverId) => ({ id: serverId, description: "Personal proxy",
+      mode: "proxy", routePath: `/mcp/${serverId}`, upstreamUrl, transportKind: "http", version: 1,
+      hash: "server-hash", credentialScope: "personal", credentialBindingId: "binding-1", credentialVersion: 1,
+      upstreamAuth: { type: "bearer", secret: "creator-token" } })
+  });
+  onTestFinished(async () => { await Promise.all([app.close(), upstream.close()]); });
+  sessions.seed({ sessionId: "scheduled-project-session", userId: "creator", projectId: "project-1", purpose: "scheduled" });
+  // A context that still lists the personal server, as a stale snapshot does.
+  const context = await createTestToolContext(toolContexts, { sessionId: "scheduled-project-session", userId: "creator",
+    metadata: { turnContext: "scheduled",
+      runtimePolicy: { ...testRuntimePolicy, enabledMcpServers: ["test-proxy"] },
+      mcpServerSources: [{ id: "test-proxy", hash: "server-hash", credentialVersion: 1 }] } });
+  const headers = {
+    authorization: `Bearer ${runtimeToken({ sid: "scheduled-project-session", uid: "creator", rid: context.runtimeId })}`
+  };
+
+  for (const [method, params] of [["initialize", undefined], ["tools/list", undefined],
+    ["tools/call", { name: "search", arguments: { toolContextId: context.toolContextId } }]] as const) {
+    const response = await app.inject({ method: "POST", url: "/mcp/test-proxy", headers,
+      payload: { jsonrpc: "2.0", id: 1, method, ...(params ? { params } : {}) } });
+    expect(response.statusCode).toBe(403);
+    expect(response.json().error).toMatchObject({ code: -32000, message: "MCP server unavailable." });
+  }
+  // The creator's credential went to no upstream.
+  expect(upstreamRequests).toHaveLength(0);
 });
 
 test("an organization MCP server stays available in a project chat", async () => {

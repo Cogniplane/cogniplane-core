@@ -5,6 +5,7 @@ import { isoTimestamp, isoTimestampOrNull, isUtcMicrosText, utcMicrosText } from
 import { computeNextCronRunAt } from "../lib/cron.js";
 import { ownerSecurityVersionSql } from "./auth/security-change.js";
 import { AuditEventStore, type AuditEventInput } from "./audit-event-store.js";
+import { projectRoleSql, requireProjectAccess } from "./project-access.js";
 
 export const userSettingsSectionKeys = ["scheduled_jobs", "github", "skills", "mcp", "model"] as const;
 
@@ -91,6 +92,14 @@ export type ScheduledJobRecord = {
   input: Record<string, unknown>;
   settingsSnapshot: Record<string, unknown>;
   enabled: boolean;
+  /** The project that the job runs in. Null for a personal job. A job keeps its project. */
+  projectId: string | null;
+  /**
+   * The project's name, from the reads that serve the owner (list, get,
+   * create, update), and only while the owner can read the project. Null in
+   * every other case, also on the jobs that the scheduler lists and claims.
+   */
+  projectName: string | null;
   /** Why the job is paused. Null when the job is on, or off by the owner's choice. */
   pausedReason: ScheduledJobPausedReason | null;
   consecutiveFailures: number;
@@ -100,7 +109,14 @@ export type ScheduledJobRecord = {
   updatedAt: string;
 };
 
-export type ScheduledJobPausedReason = "security_change";
+export type ScheduledJobPausedReason = "security_change" | "project_access" | "project_archived";
+
+/** Why a project job cannot run: its creator's access, or the project's state. */
+export type ProjectJobStop = Extract<ScheduledJobPausedReason, "project_access" | "project_archived">;
+
+const PAUSED_REASONS: ReadonlySet<string> = new Set<ScheduledJobPausedReason>(
+  ["security_change", "project_access", "project_archived"]
+);
 
 /**
  * A due job as the scheduler lists it. `revision` counts the owner's saves; a
@@ -211,9 +227,12 @@ function mapScheduledJob(row: Record<string, unknown>): ScheduledJobRecord {
     input: toRecord(row.input_json),
     settingsSnapshot: toRecord(row.settings_snapshot_json),
     enabled: Boolean(row.enabled),
+    projectId: row.project_id ? String(row.project_id) : null,
+    projectName: row.project_name ? String(row.project_name) : null,
     // The reason applies only while the job is off. Older backend code can
     // turn a paused job on without clearing it (migration 080).
-    pausedReason: !row.enabled && row.paused_reason === "security_change" ? "security_change" : null,
+    pausedReason: !row.enabled && typeof row.paused_reason === "string" && PAUSED_REASONS.has(row.paused_reason)
+      ? row.paused_reason as ScheduledJobPausedReason : null,
     consecutiveFailures: Number(row.consecutive_failures ?? 0),
     lastRunAt: isoTimestampOrNull(row.last_run_at),
     nextRunAt: isoTimestampOrNull(row.next_run_at),
@@ -288,6 +307,35 @@ async function countEnabledScheduledJobs(
   );
 
   return Number(result.rows[0]?.count ?? 0);
+}
+
+/**
+ * The name of the job's project, for the job's owner. NULL for a personal job
+ * and for a project that the owner can no longer read: a name can change
+ * after the owner lost access. `job` is the alias of a `scheduled_jobs` row.
+ */
+function projectNameSql(job: string): string {
+  return `(SELECT name_project.name FROM projects name_project
+    WHERE name_project.tenant_id = ${job}.tenant_id AND name_project.project_id = ${job}.project_id
+      AND ${projectRoleSql("name_project", `${job}.user_id`)} IS NOT NULL)`;
+}
+
+/** One job of the owner with its project name, as the API returns it. */
+async function readOwnedJob(
+  client: PoolClient,
+  tenantId: string,
+  jobId: string,
+  userId: string
+): Promise<ScheduledJobRecord | null> {
+  const result = await client.query(
+    `
+      SELECT j.*, ${projectNameSql("j")} AS project_name
+      FROM scheduled_jobs j
+      WHERE j.tenant_id = $1 AND j.job_id = $2 AND j.user_id = $3
+    `,
+    [tenantId, jobId, userId]
+  );
+  return result.rows[0] ? mapScheduledJob(result.rows[0]) : null;
 }
 
 // True when the owner's local account had no security change (password change
@@ -381,7 +429,8 @@ export class UserSettingsStore {
       // The cursor text is computed after the LIMIT, for the page rows only.
       const result = await client.query(
         `
-          SELECT page.*, ${utcMicrosText("page.created_at")} AS cursor_created_at
+          SELECT page.*, ${utcMicrosText("page.created_at")} AS cursor_created_at,
+            ${projectNameSql("page")} AS project_name
           FROM (
             SELECT *
             FROM scheduled_jobs
@@ -409,18 +458,7 @@ export class UserSettingsStore {
     jobId: string,
     userId: string
   ): Promise<ScheduledJobRecord | null> {
-    return withTenantScope(this.db, tenantId, async (client) => {
-      const result = await client.query(
-        `
-          SELECT *
-          FROM scheduled_jobs
-          WHERE tenant_id = $1 AND job_id = $2 AND user_id = $3
-        `,
-        [tenantId, jobId, userId]
-      );
-
-      return result.rows[0] ? mapScheduledJob(result.rows[0]) : null;
-    });
+    return withTenantScope(this.db, tenantId, (client) => readOwnedJob(client, tenantId, jobId, userId));
   }
 
   /**
@@ -430,6 +468,12 @@ export class UserSettingsStore {
    * never blocked. Without the lock, two requests could both read 49 enabled
    * jobs and each insert one more. `audit` builds the create's audit event,
    * which commits in the same transaction.
+   *
+   * A project job needs editor access to an active project, also when the job
+   * is saved off: a job row must not show that a project exists to a member
+   * who cannot read it. Throws ProjectAccessError. The check takes no project
+   * lock: a job that is saved just after its creator lost access pauses at its
+   * first run (`projectJobStop`).
    */
   async createScheduledJob(
     input: {
@@ -446,11 +490,19 @@ export class UserSettingsStore {
       settingsSnapshot: Record<string, unknown>;
       enabled: boolean;
       nextRunAt: string | null;
+      /** Null or absent: a personal job. */
+      projectId?: string | null;
     } & ScheduledJobOwnerSession,
     admission: ScheduledJobAdmission,
     audit?: (job: ScheduledJobRecord) => AuditEventInput
   ): Promise<CreateScheduledJobResult> {
     return withTenantScope(this.db, input.tenantId, async (client) => {
+      const projectId = input.projectId ?? null;
+      if (projectId) {
+        await requireProjectAccess(
+          client, { tenantId: input.tenantId, projectId, userId: input.userId }, "editor", { active: true }
+        );
+      }
       if (input.enabled && admission.maxActive > 0) {
         await lockScheduledJobQuota(client, input.tenantId, input.userId);
         const active = await countEnabledScheduledJobs(client, input.tenantId, input.userId);
@@ -476,10 +528,11 @@ export class UserSettingsStore {
             settings_snapshot_json,
             enabled,
             next_run_at,
-            owner_security_version
+            owner_security_version,
+            project_id
           )
-          VALUES ($1, $2, $3, $4, $5, 'cron', $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14)
-          RETURNING *
+          VALUES ($1, $2, $3, $4, $5, 'cron', $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $13, $14, $15)
+          RETURNING *, ${projectNameSql("scheduled_jobs")} AS project_name
         `,
         [
           input.tenantId,
@@ -495,7 +548,8 @@ export class UserSettingsStore {
           JSON.stringify(input.settingsSnapshot),
           input.enabled,
           input.nextRunAt,
-          input.ownerSecurityVersion
+          input.ownerSecurityVersion,
+          projectId
         ]
       );
 
@@ -516,6 +570,15 @@ export class UserSettingsStore {
    * new revision with no failures: the outcome of a run claimed before the
    * edit does not count against the edited job (`finishJobRun`). `audit`
    * builds the edit's audit event, which commits in the same transaction.
+   *
+   * The edit never changes the job's project. `projectId` is the project
+   * that the caller read on the job (null or absent: a personal job), and the
+   * edit applies only to a job that has it: a value that is not the job's
+   * gives `not_found`. A save that leaves a project job on needs editor
+   * access to the active project, as a create does (throws
+   * ProjectAccessError). A save that turns the job off needs no access, so
+   * the owner can always turn off a job whose project is gone from their
+   * view.
    */
   async updateScheduledJob(
     input: {
@@ -532,11 +595,21 @@ export class UserSettingsStore {
       settingsSnapshot: Record<string, unknown>;
       enabled: boolean;
       nextRunAt: string | null;
+      /** The project of the job as the caller read it. Null or absent: a personal job. */
+      projectId?: string | null;
     } & ScheduledJobOwnerSession,
     admission: ScheduledJobAdmission,
     audit?: (job: ScheduledJobRecord) => AuditEventInput
   ): Promise<UpdateScheduledJobResult> {
     return withTenantScope(this.db, input.tenantId, async (client) => {
+      const projectId = input.projectId ?? null;
+      // The UPDATE below matches only a job of this project, so this check
+      // is for the project that the job has.
+      if (input.enabled && projectId) {
+        await requireProjectAccess(
+          client, { tenantId: input.tenantId, projectId, userId: input.userId }, "editor", { active: true }
+        );
+      }
       if (input.enabled && admission.maxActive > 0) {
         await lockScheduledJobQuota(client, input.tenantId, input.userId);
         const current = await client.query(
@@ -579,7 +652,8 @@ export class UserSettingsStore {
             revision = revision + 1,
             updated_at = NOW()
           WHERE tenant_id = $1 AND job_id = $2 AND user_id = $3
-          RETURNING *
+            AND project_id IS NOT DISTINCT FROM $15
+          RETURNING *, ${projectNameSql("scheduled_jobs")} AS project_name
         `,
         [
           input.tenantId,
@@ -595,7 +669,8 @@ export class UserSettingsStore {
           JSON.stringify(input.settingsSnapshot),
           input.enabled,
           input.nextRunAt,
-          input.ownerSecurityVersion
+          input.ownerSecurityVersion,
+          projectId
         ]
       );
 
@@ -873,6 +948,63 @@ export class UserSettingsStore {
           AND NOT (${OWNER_SECURITY_CURRENT_SQL})
       `,
       [tenantId, jobId],
+      audit
+    );
+  }
+
+  /**
+   * Why a project job cannot run now, or null when it can. The job runs with
+   * the current project access of its creator: `project_access` when the
+   * creator is not a member of the tenant or has no editor or owner role in
+   * the project, `project_archived` when the project is archived. Access comes
+   * first, so a member without access does not learn that the project is
+   * archived. A project that does not exist reads as `project_access`.
+   *
+   * This read decides only the run's recorded outcome and the pause. The
+   * controls are the project session insert and the execution lease, which
+   * both check the access under the project lock.
+   */
+  async projectJobStop(tenantId: string, userId: string, projectId: string): Promise<ProjectJobStop | null> {
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const result = await client.query<{ role: string | null; archived: boolean }>(
+        `
+          SELECT ${projectRoleSql("p", "$3")} AS role, p.archived_at IS NOT NULL AS archived
+          FROM projects p
+          WHERE p.tenant_id = $1 AND p.project_id = $2
+        `,
+        [tenantId, projectId, userId]
+      );
+      const row = result.rows[0];
+      if (!row || (row.role !== "owner" && row.role !== "editor")) return "project_access";
+      return row.archived ? "project_archived" : null;
+    });
+  }
+
+  /**
+   * Pause an enabled project job that cannot run (`projectJobStop`):
+   * enabled = FALSE, next_run_at = NULL, paused_reason = `reason`. The job
+   * and its run history stay. Applies only while the job has the claimed
+   * `revision`: a save after the claim checked the access itself. Returns
+   * true when this call paused the job. Only the creator can turn it on
+   * again, with a save that passes the access check (`updateScheduledJob`).
+   * Runs on the RLS-bypassing scheduler pool, so the `tenant_id` predicate is
+   * the sole isolation guarantee and must always be present. `audit` commits
+   * with the change, only when the job changed.
+   */
+  async pauseJobForProject(
+    tenantId: string, jobId: string, revision: number, reason: ProjectJobStop, audit?: AuditEventInput
+  ): Promise<boolean> {
+    return this.changeJobWithAudit(
+      `
+        UPDATE scheduled_jobs
+        SET enabled = FALSE, next_run_at = NULL, paused_reason = $4, updated_at = NOW()
+        WHERE tenant_id = $1
+          AND job_id = $2
+          AND enabled = TRUE
+          AND revision = $3
+          AND project_id IS NOT NULL
+      `,
+      [tenantId, jobId, revision, reason],
       audit
     );
   }

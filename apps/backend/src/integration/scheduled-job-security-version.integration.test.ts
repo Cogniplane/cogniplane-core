@@ -171,7 +171,9 @@ function scopedWorker(tenantId: string, options: {
       finishJobRun: settings.finishJobRun.bind(settings),
       sweepStaleJobRuns: async () => [],
       pauseJobForSecurityChange: settings.pauseJobForSecurityChange.bind(settings),
-      getOwnerSecurityVersion: settings.getOwnerSecurityVersion.bind(settings)
+      getOwnerSecurityVersion: settings.getOwnerSecurityVersion.bind(settings),
+      projectJobStop: settings.projectJobStop.bind(settings),
+      pauseJobForProject: settings.pauseJobForProject.bind(settings)
     },
     sessions: new SessionStore(appPool()),
     messages: new MessageStore(appPool()),

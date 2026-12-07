@@ -9,6 +9,8 @@ export type JobDraft = {
   timeZone: string;
   prompt: string;
   enabled: boolean;
+  /** The project that the job runs in. Null: a personal job. Set at creation only. */
+  projectId: string | null;
 };
 
 export type ScheduledJobDefaults = {
@@ -24,7 +26,8 @@ export function defaultJobDraft(defaults?: ScheduledJobDefaults): JobDraft {
     scheduleMode: "daily",
     timeZone: defaults?.defaultTimeZone || "UTC",
     prompt: "Summarize new artifacts, approvals, and next actions.",
-    enabled: false
+    enabled: false,
+    projectId: null
   };
 }
 

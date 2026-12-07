@@ -3179,7 +3179,12 @@ describe("turn slot release on every exit after admission", () => {
 });
 
 describe("approval bookkeeping failures (R10, R56)", () => {
-  it("rejects gated tools at once in a scheduled turn, with no approval row", async () => {
+  // The second case is the turn of a project schedule in a project with manual
+  // approval: every call is gated there, and nobody can answer.
+  it.each([
+    ["a scheduled turn", undefined],
+    ["a scheduled turn of a project with manual approval", "manual"]
+  ] as const)("rejects gated tools at once in %s, with no approval row", async (_name, projectApprovalMode) => {
     const { factory, resumes } = makeInterruptingFactory({
       rounds: [[{ interruptId: "int-1", name: "write_file", args: { file_path: "/a.txt" } }], []]
     });
@@ -3203,7 +3208,9 @@ describe("approval bookkeeping failures (R10, R56)", () => {
     );
     const session = await adapter.createSession(sessionInput);
     const events = await collect(
-      adapter.runMessageAGUI(session, { ...runMessageInput(), turnContext: "scheduled" } as never)
+      adapter.runMessageAGUI(session, {
+        ...runMessageInput(), turnContext: "scheduled", ...(projectApprovalMode ? { projectApprovalMode } : {})
+      } as never)
     );
 
     expect(create).not.toHaveBeenCalled();

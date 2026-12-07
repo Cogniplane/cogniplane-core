@@ -124,6 +124,26 @@ earlier release still run:
 A turn of a new backend is fenced also when an old backend replaces its lease.
 After every backend runs the new release, every checkpoint write is fenced.
 
+### Upgrade to project schedules
+
+Migration `106` adds `scheduled_jobs.project_id` and two pause reasons
+([project schedules](architecture/runtime.md#project-schedules)). While
+backends of the earlier release still run:
+
+- Their job routes ignore `projectId`, so a job that they save is a personal
+  job.
+- Their scheduler does not read `project_id`. It runs a project job as a
+  personal job of its creator: in a personal chat, with the creator's personal
+  tools and connections, and with no project input.
+- Their gateway offers no project tool to a scheduled turn.
+
+The scheduler of any replica can claim a due job, and no server setting turns
+project jobs off. So finish the backend rollout before members create project
+jobs. The job form of the new frontend reads its project list with
+`GET /projects?editable=true`, which an earlier backend refuses (400), so the
+selector shows no project while a request reaches such a backend. A save that
+reaches an earlier backend makes a personal job.
+
 ### Upgrade to `deepagents` 1.17
 
 This release has no migration. It changes how checkpoints store messages and

@@ -8,7 +8,8 @@ import Page from "./page";
 import { queryKeys } from "../../../lib/query-keys";
 import { useScheduledJobsData } from "../../../hooks/use-scheduled-jobs-data";
 
-const api = vi.hoisted(() => ({ list: vi.fn(), sections: vi.fn(), runs: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn(), defaults: vi.fn(), preview: vi.fn() }));
+const api = vi.hoisted(() => ({ list: vi.fn(), sections: vi.fn(), runs: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn(), defaults: vi.fn(), preview: vi.fn(), projects: vi.fn() }));
+vi.mock("../../../lib/project-api", () => ({ listProjects: api.projects }));
 vi.mock("../../../lib/settings-api", () => ({
   listScheduledJobs: api.list, listUserSettingsSections: api.sections, listScheduledJobRuns: api.runs,
   createScheduledJob: api.create, updateScheduledJob: api.update, deleteScheduledJob: api.remove,
@@ -50,6 +51,7 @@ beforeEach(() => {
   api.list.mockImplementation(async () => ({ scheduledJobs: [...jobs], nextCursor: null }));
   api.sections.mockImplementation(async () => [section]);
   api.runs.mockResolvedValue([]);
+  api.projects.mockResolvedValue({ projects: [], nextCursor: null });
   api.preview.mockResolvedValue("2026-09-27T13:00:00.000Z");
   api.update.mockImplementation(async (id, payload) => {
     jobs = jobs.map(row => row.jobId === id ? { ...row, ...payload } : row);
@@ -702,4 +704,65 @@ it("says when more jobs exist and loads the next page with its cursor", async ()
   expect(api.list).toHaveBeenLastCalledWith("page-2");
   expect(screen.queryByRole("button", { name: "Load more jobs" })).toBeNull();
   expect(screen.queryByText(/Showing the newest/)).toBeNull();
+});
+
+const project = {
+  projectId: "11111111-1111-4111-8111-111111111111", name: "Research", instructions: "", instructionsRevision: 0,
+  referenceSessionId: "reference", approvalMode: "organization_default", agentFileMode: "read-only",
+  archivedAt: null, createdAt: "2026-09-21T12:00:00Z", updatedAt: "2026-09-21T12:00:00Z"
+};
+
+it("creates a job that runs in a project and says what such a run uses", async () => {
+  api.projects.mockResolvedValue({ projects: [project], nextCursor: null });
+  mount();
+  await openNew();
+  // A personal job is the default, and its request names no project.
+  expect((screen.getByLabelText("Run in") as HTMLSelectElement).value).toBe("");
+  expect(screen.getByText(/Each run creates a private chat/)).toBeTruthy();
+  await screen.findByRole("option", { name: "Project: Research" });
+  // The selector asks only for the projects where the member can edit.
+  expect(api.projects).toHaveBeenCalledWith(expect.objectContaining({ archived: false, editable: true }));
+  change("Run in", project.projectId);
+  expect(screen.getByText(/It does not use your personal connections, memories or skills/)).toBeTruthy();
+  change("Job name", "Project digest");
+  change("Prompt", "Summarize the project files");
+  fireEvent.click(screen.getByRole("button", { name: "Save and enable" }));
+  await screen.findByText("Project digest");
+  expect(api.create).toHaveBeenCalledWith({ jobName: "Project digest", description: null,
+    cronExpression: "0 9 * * *", timeZone: "America/Toronto", targetType: "prompt",
+    input: { prompt: "Summarize the project files" }, enabled: true, projectId: project.projectId });
+});
+
+it("shows the project of a job, keeps it in an edit and sends no project with the edit", async () => {
+  jobs = [{ ...job, projectId: project.projectId, projectName: "Research" }];
+  api.projects.mockResolvedValue({ projects: [project], nextCursor: null });
+  mount();
+  expect(await screen.findByText("Project: Research")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  const runIn = screen.getByLabelText("Run in") as HTMLSelectElement;
+  expect(runIn.disabled).toBe(true);
+  expect(within(runIn).getByRole("option", { name: "Project: Research" })).toBeTruthy();
+  expect(screen.getByText(/A saved job keeps this setting/)).toBeTruthy();
+  change("Job name", "Renamed digest");
+  fireEvent.click(screen.getByRole("button", { name: "Update job" }));
+  await screen.findByText("Renamed digest");
+  expect(api.update.mock.calls[0]![1]).not.toHaveProperty("projectId");
+});
+
+it.each([
+  ["project_access", /Paused because you do not have editor access to its project/, "Project: not available to you"],
+  ["project_archived", /Paused because its project is archived/, "Project: Research"]
+] as const)("explains a %s pause and lets the owner enable the job again", async (pausedReason, text, label) => {
+  jobs = [{ ...job, enabled: false, pausedReason, projectId: project.projectId,
+    projectName: pausedReason === "project_access" ? null : "Research" }];
+  mount();
+  expect(await screen.findByText(text)).toBeTruthy();
+  expect(screen.getByText(label)).toBeTruthy();
+  // No review step: the save checks the project access again on the server.
+  expect(screen.queryByRole("button", { name: "Review" })).toBeNull();
+  api.update.mockRejectedValueOnce(new Error("This project is unavailable."));
+  fireEvent.click(screen.getByRole("button", { name: "Enable" }));
+  expect(await screen.findByText("This project is unavailable.")).toBeTruthy();
+  expect(api.update.mock.calls[0]![1]).toMatchObject({ enabled: true });
+  expect(api.update.mock.calls[0]![1]).not.toHaveProperty("projectId");
 });

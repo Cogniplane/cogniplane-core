@@ -40,6 +40,7 @@ import { loadIntegrationEnablement } from "../services/integrations/integration-
 import type { IntegrationStateStore } from "../services/integrations/integration-state-store.js";
 import { registerNotionSettingsRoutes } from "../services/integrations/notion/notion-settings-routes.js";
 import type { AuditEventInput } from "../services/audit-event-store.js";
+import { ProjectAccessError } from "../services/project-access.js";
 
 class InMemoryGithubConnectionService {
   userConnection: {
@@ -268,6 +269,14 @@ class InMemoryUserSettingsStore {
   // Recorded so route tests can check what limit the route hands to the store.
   readonly admissions: ScheduledJobAdmission[] = [];
 
+  // What the project access check of the real store answers for a project.
+  // A project that is not listed gives editor access.
+  readonly projectRefusals = new Map<string, ProjectAccessError>();
+  private requireProject(projectId: string | null | undefined): void {
+    const refusal = projectId ? this.projectRefusals.get(projectId) : undefined;
+    if (refusal) throw refusal;
+  }
+
   async getScheduledJob(
     _tenantId: string,
     jobId: string,
@@ -292,8 +301,10 @@ class InMemoryUserSettingsStore {
     enabled: boolean;
     nextRunAt: string | null;
     ownerSecurityVersion: number | null;
+    projectId?: string | null;
   }, admission: ScheduledJobAdmission, audit?: (job: ScheduledJobRecord) => AuditEventInput): Promise<CreateScheduledJobResult> {
     this.admissions.push(admission);
+    this.requireProject(input.projectId);
     if (input.enabled && admission.maxActive > 0 && this.activeCount(input.userId) >= admission.maxActive) {
       return { status: "limit_reached" };
     }
@@ -312,6 +323,8 @@ class InMemoryUserSettingsStore {
       input: input.input,
       settingsSnapshot: input.settingsSnapshot,
       enabled: input.enabled,
+      projectId: input.projectId ?? null,
+      projectName: input.projectId ? "Research" : null,
       pausedReason: null,
       consecutiveFailures: 0,
       lastRunAt: null,
@@ -346,6 +359,8 @@ class InMemoryUserSettingsStore {
     if (!current || current.userId !== input.userId) {
       return { status: "not_found" };
     }
+    // The store keeps the job's project and checks it only for a job that stays on.
+    if (input.enabled) this.requireProject(current.projectId);
     if (
       input.enabled && !current.enabled && admission.maxActive > 0 &&
       this.activeCount(input.userId) >= admission.maxActive
@@ -1853,5 +1868,125 @@ test("github and notion confirm routes pass the session's security version and m
   expect(notAttested.statusCode).toBe(409);
   expect(notAttested.json().error).toBe("notion_not_attested");
   expect(notionConnections.userConnection?.suspended).toBe(true);
+  await app.close();
+});
+
+// Project schedules: docs/architecture/runtime.md#project-schedules.
+const SCHEDULE_PROJECT_ID = "11111111-1111-4111-8111-111111111111";
+const OTHER_PROJECT_ID = "22222222-2222-4222-8222-222222222222";
+function projectJobPayload(overrides: Record<string, unknown> = {}) {
+  return {
+    jobName: "Weekly project digest",
+    cronExpression: "0 9 * * 1",
+    timeZone: "UTC",
+    targetType: "prompt",
+    input: { prompt: "Summarize the project files." },
+    enabled: true,
+    projectId: SCHEDULE_PROJECT_ID,
+    ...overrides
+  };
+}
+
+test("POST /me/scheduled-jobs saves a project job and records the project in the audit event", async () => {
+  const { app, auditEvents } = await createApp();
+
+  const created = await app.inject({ method: "POST", url: "/me/scheduled-jobs", payload: projectJobPayload() });
+  expect(created.statusCode).toBe(201);
+  expect(created.json().scheduledJob).toMatchObject({ projectId: SCHEDULE_PROJECT_ID, projectName: "Research", enabled: true });
+  expect(auditEvents.events.at(-1)).toMatchObject({
+    type: "user.scheduled_job.created",
+    payload: { jobName: "Weekly project digest", projectId: SCHEDULE_PROJECT_ID }
+  });
+
+  // A personal job keeps its event payload: no project key.
+  const personal = await app.inject({ method: "POST", url: "/me/scheduled-jobs", payload: projectJobPayload({ projectId: null }) });
+  expect(personal.statusCode).toBe(201);
+  expect(personal.json().scheduledJob).toMatchObject({ projectId: null, projectName: null });
+  expect(auditEvents.events.at(-1)?.payload).not.toHaveProperty("projectId");
+
+  await app.close();
+});
+
+test.each([
+  { name: "a project that the member cannot read", refusal: new ProjectAccessError("project_not_found", "This project is unavailable.", 404), status: 404 },
+  { name: "a project where the member is a viewer", refusal: new ProjectAccessError("project_role_required", "Your project role does not allow this action."), status: 403 },
+  { name: "an archived project", refusal: new ProjectAccessError("project_archived", "Restore the project before changing it.", 409), status: 409 }
+])("POST /me/scheduled-jobs refuses $name and saves no job", async ({ refusal, status }) => {
+  const { app, settings, auditEvents } = await createApp();
+  settings.projectRefusals.set(SCHEDULE_PROJECT_ID, refusal);
+
+  // Also for a job that is saved off: the job row must not show that the project exists.
+  for (const enabled of [true, false]) {
+    const response = await app.inject({ method: "POST", url: "/me/scheduled-jobs", payload: projectJobPayload({ enabled }) });
+    expect(response.statusCode).toBe(status);
+    expect(response.json()).toEqual({ error: refusal.code, message: refusal.message });
+  }
+  expect((await app.inject({ method: "GET", url: "/me/scheduled-jobs" })).json().scheduledJobs).toEqual([]);
+  expect(auditEvents.events).toEqual([]);
+
+  await app.close();
+});
+
+test("POST /me/scheduled-jobs refuses a project id that is not a UUID", async () => {
+  const { app } = await createApp();
+  const response = await app.inject({ method: "POST", url: "/me/scheduled-jobs", payload: projectJobPayload({ projectId: "not-a-project" }) });
+  expect(response.statusCode).toBe(400);
+  await app.close();
+});
+
+test("PUT /me/scheduled-jobs/:jobId keeps the job's project", async () => {
+  const { app } = await createApp();
+  const project = (await app.inject({ method: "POST", url: "/me/scheduled-jobs", payload: projectJobPayload() })).json().scheduledJob;
+  const personal = (await app.inject({
+    method: "POST", url: "/me/scheduled-jobs", payload: projectJobPayload({ projectId: undefined })
+  })).json().scheduledJob;
+  const put = (jobId: string, overrides: Record<string, unknown>) =>
+    app.inject({ method: "PUT", url: `/me/scheduled-jobs/${jobId}`, payload: projectJobPayload(overrides) });
+  const fixed = { error: "scheduled_job_project_fixed" };
+
+  // To another project, out of the project, and into a project.
+  for (const response of [
+    await put(project.jobId, { projectId: OTHER_PROJECT_ID }),
+    await put(project.jobId, { projectId: null }),
+    await put(personal.jobId, { projectId: SCHEDULE_PROJECT_ID })
+  ]) {
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toMatchObject(fixed);
+  }
+
+  // A request with no project, or with the same project, edits the job in its project.
+  const renamed = await put(project.jobId, { projectId: undefined, jobName: "Renamed" });
+  expect(renamed.statusCode).toBe(200);
+  expect(renamed.json().scheduledJob).toMatchObject({ jobName: "Renamed", projectId: SCHEDULE_PROJECT_ID });
+  expect((await put(project.jobId, { jobName: "Renamed again" })).statusCode).toBe(200);
+  expect((await put(personal.jobId, { projectId: null })).statusCode).toBe(200);
+
+  await app.close();
+});
+
+test("PUT /me/scheduled-jobs/:jobId checks the project again for a job that stays on, not for a job turned off", async () => {
+  const { app, settings } = await createApp();
+  const job = (await app.inject({ method: "POST", url: "/me/scheduled-jobs", payload: projectJobPayload() })).json().scheduledJob;
+  const put = (enabled: boolean) => app.inject({
+    method: "PUT", url: `/me/scheduled-jobs/${job.jobId}`, payload: projectJobPayload({ projectId: undefined, enabled })
+  });
+
+  // The creator lost the editor role after the job was saved.
+  settings.projectRefusals.set(SCHEDULE_PROJECT_ID, new ProjectAccessError("project_not_found", "This project is unavailable.", 404));
+  const refused = await put(true);
+  expect(refused.statusCode).toBe(404);
+  expect(refused.json()).toEqual({ error: "project_not_found", message: "This project is unavailable." });
+
+  // The creator can always turn the job off.
+  const off = await put(false);
+  expect(off.statusCode).toBe(200);
+  expect(off.json().scheduledJob).toMatchObject({ enabled: false, projectId: SCHEDULE_PROJECT_ID });
+
+  // With the access back, the save turns the job on again.
+  settings.projectRefusals.clear();
+  const on = await put(true);
+  expect(on.statusCode).toBe(200);
+  expect(on.json().scheduledJob).toMatchObject({ enabled: true });
+
   await app.close();
 });

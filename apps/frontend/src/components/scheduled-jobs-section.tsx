@@ -35,6 +35,22 @@ function nextRunLabel(job: ScheduledJob): string {
   }).format(new Date(job.nextRunAt))} (${job.timeZone})`;
 }
 
+const SELECT_CLASS = "h-9 w-full rounded-md border border-input bg-surface-container-lowest px-3 text-sm text-on-surface outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-70";
+
+/** Why the scheduler paused the job, and what the owner does next. */
+function pausedReasonText(reason: ScheduledJob["pausedReason"]): string | null {
+  if (reason === "security_change") return "Paused because your account security changed. Review the job to turn it on again.";
+  if (reason === "project_access") return "Paused because you do not have editor access to its project. Enable the job again when you have access.";
+  if (reason === "project_archived") return "Paused because its project is archived. Enable the job again after the project is restored.";
+  return null;
+}
+
+/** The label of the job's project. The name is absent when the member can no longer read the project. */
+function projectLabel(job: Pick<ScheduledJob, "projectId" | "projectName">): string | null {
+  if (!job.projectId) return null;
+  return job.projectName ? `Project: ${job.projectName}` : "Project: not available to you";
+}
+
 function focusInView(target: HTMLElement | null) {
   target?.focus({ preventScroll: true });
   target?.scrollIntoView({ block: "nearest" });
@@ -86,6 +102,14 @@ export function ScheduledJobsSection(input: {
   jobRuns: ScheduledJobRun[];
   busyKey: string | null;
   scheduledJobs: ScheduledJob[];
+  /** The projects that a new job can run in. */
+  projectOptions?: { projectId: string; name: string }[];
+  projectsLoading?: boolean;
+  projectsLoadFailed?: boolean;
+  projectsHasMore?: boolean;
+  projectsLoadingMore?: boolean;
+  projectsLoadMoreError?: string | null;
+  loadMoreProjects?: () => void;
   /** True when the backend has more jobs than `scheduledJobs`. */
   jobsHasMore?: boolean;
   jobsLoadingMore?: boolean;
@@ -153,6 +177,9 @@ export function ScheduledJobsSection(input: {
   }, [formOpen]);
   const isMutating = input.busyKey !== null && !input.busyKey.startsWith("runs-");
   const draft = input.jobDraft;
+  const projectOptions = input.projectOptions ?? [];
+  // A job keeps its project, so the form shows it and does not change it.
+  const editingJob = input.editingJobId ? input.scheduledJobs.find((job) => job.jobId === input.editingJobId) : undefined;
   const time = scheduleTime(draft.cronExpression);
   const weekday = scheduleWeekday(draft.cronExpression);
 
@@ -233,8 +260,9 @@ export function ScheduledJobsSection(input: {
                     <div className="flex flex-wrap items-center gap-2">
                       <strong className="text-sm font-semibold text-on-surface">{job.jobName}</strong>
                       <span className={job.enabled ? PILL_GREEN : PILL_GRAY}>{job.enabled ? "On" : "Paused"}</span>
+                      {projectLabel(job) ? <span className={CHIP}>{projectLabel(job)}</span> : null}
                     </div>
-                    {job.pausedReason === "security_change" ? <p className="mt-1 text-sm text-on-surface-variant">Paused because your account security changed. Review the job to turn it on again.</p> : null}
+                    {pausedReasonText(job.pausedReason) ? <p className="mt-1 text-sm text-on-surface-variant">{pausedReasonText(job.pausedReason)}</p> : null}
                     {job.description ? <p className="mt-1 text-sm text-on-surface-variant">{job.description}</p> : null}
                     <p className="mt-2 text-sm text-on-surface-variant">{scheduleLabel(job.cronExpression)} · {job.timeZone}</p>
                     {job.cronExpression && scheduleLabel(job.cronExpression) === "Custom schedule" ? <p className="mt-1 font-mono text-sm text-on-surface-variant">{job.cronExpression}</p> : null}
@@ -313,6 +341,36 @@ export function ScheduledJobsSection(input: {
               </div>
               {draft.scheduleMode === "weekly" ? <div className="flex flex-col gap-1.5"><Label htmlFor="schedule-day">Day</Label><select id="schedule-day" value={weekday} onChange={(event) => input.setJobDraft((current) => ({ ...current, cronExpression: cronForSchedule("weekly", scheduleTime(current.cronExpression), Number(event.target.value)) }))} className="h-9 rounded-md border border-input bg-surface-container-lowest px-3 text-sm text-on-surface outline-none focus-visible:ring-2 focus-visible:ring-ring">{WEEKDAYS.map((day, index) => <option key={day} value={index}>{day}</option>)}</select></div> : null}
               {draft.scheduleMode === "custom" ? <details className="rounded-md border border-outline-variant px-3 py-2" open><summary className="cursor-pointer text-sm font-medium">Advanced schedule</summary><div className="mt-3 flex flex-col gap-1.5"><Label htmlFor="job-cron">Cron expression</Label><Input id="job-cron" required value={draft.cronExpression} onChange={(event) => input.setJobDraft((current) => ({ ...current, cronExpression: event.target.value }))} placeholder="0 9 * * 1-5" /><p className="text-xs text-on-surface-variant">Five fields: minute hour day month weekday.</p></div></details> : null}
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="job-project">Run in</Label>
+                {input.editingJobId ? (
+                  <select id="job-project" disabled value="current" aria-describedby="job-project-hint" className={SELECT_CLASS}>
+                    <option value="current">{(editingJob ? projectLabel(editingJob) : null) ?? (draft.projectId ? "Project" : "Personal chat")}</option>
+                  </select>
+                ) : (
+                  <select id="job-project" value={draft.projectId ?? ""} aria-describedby="job-project-hint" onChange={(event) => input.setJobDraft((current) => ({ ...current, projectId: event.target.value || null }))} className={SELECT_CLASS}>
+                    <option value="">Personal chat</option>
+                    {projectOptions.map((project) => <option key={project.projectId} value={project.projectId}>Project: {project.name}</option>)}
+                  </select>
+                )}
+                <p id="job-project-hint" className="text-xs text-on-surface-variant">
+                  {draft.projectId
+                    ? "Each run creates a chat in the project, under your name. Project members can read it. The run uses the project's tools, files and organization connections. It does not use your personal connections, memories or skills. It needs your editor access to the project."
+                    : "Each run creates a private chat with your tools and connections."}
+                  {input.editingJobId ? " A saved job keeps this setting." : ""}
+                </p>
+                {!input.editingJobId && input.projectsLoading ? <p role="status" className="text-xs text-on-surface-variant">Loading projects...</p> : null}
+                {!input.editingJobId && input.projectsLoadFailed ? <p role="alert" className="text-xs text-danger">Projects could not be loaded. You can save a personal job.</p> : null}
+                {!input.editingJobId ? <LoadMore
+                  className="flex flex-col items-start gap-2"
+                  hasMore={Boolean(input.projectsHasMore)}
+                  isLoading={Boolean(input.projectsLoadingMore)}
+                  onLoadMore={() => input.loadMoreProjects?.()}
+                  error={input.projectsLoadMoreError}
+                  summary={`Showing ${projectOptions.length} projects.`}
+                  label="Load more projects"
+                /> : null}
+              </div>
               <Preview cronExpression={draft.cronExpression} timeZone={draft.timeZone} active={formOpen} />
               {input.jobError ? <p ref={saveErrorRef} tabIndex={-1} role="alert" className="scroll-m-2 text-sm text-danger">{input.jobError}</p> : null}
               <div className="flex flex-col gap-1.5"><Label htmlFor="job-prompt">Prompt</Label><Textarea id="job-prompt" required rows={5} value={draft.prompt} onChange={(event) => input.setJobDraft((current) => ({ ...current, prompt: event.target.value }))} /></div>

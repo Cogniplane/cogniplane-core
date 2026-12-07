@@ -16,6 +16,7 @@ import { toErrorMessage } from "../lib/error-utils";
 import { queryKeys } from "../lib/query-keys";
 import type { ScheduledJob, ScheduledJobsListResponse } from "@cogniplane/shared-types";
 import { inferScheduleMode } from "../lib/scheduled-job-schedule";
+import { useProjectList } from "./use-project-list";
 import {
   defaultJobDraft,
   readScheduledJobDefaults,
@@ -58,6 +59,13 @@ export function useScheduledJobsData() {
     queryKey: queryKeys.settings.sections(),
     queryFn: listUserSettingsSections
   });
+  // The projects that a new job can run in: the active projects where the
+  // member is an editor or owner. The save checks the access again.
+  const projectList = useProjectList({ editable: true });
+  const projectOptions = useMemo(
+    () => projectList.projects.map(({ projectId, name }) => ({ projectId, name })),
+    [projectList.projects]
+  );
 
   const invalidateJobs = () =>
     queryClient.invalidateQueries({ queryKey: queryKeys.settings.scheduledJobs() });
@@ -136,9 +144,10 @@ export function useScheduledJobsData() {
         enabled: input.draft.enabled
       };
       if (input.editingId) {
+        // A job keeps its project, so an edit sends none.
         return updateScheduledJob(input.editingId, payload);
       } else {
-        return createScheduledJob(payload);
+        return createScheduledJob(input.draft.projectId ? { ...payload, projectId: input.draft.projectId } : payload);
       }
     },
     onSuccess: (saved) => {
@@ -242,7 +251,8 @@ export function useScheduledJobsData() {
       scheduleMode: inferScheduleMode(job.cronExpression),
       timeZone: job.timeZone,
       prompt: job.input.prompt,
-      enabled: options?.enable ?? job.enabled
+      enabled: options?.enable ?? job.enabled,
+      projectId: job.projectId ?? null
     };
     setJobDraft(draft);
     setOriginalJobDraft(draft);
@@ -303,6 +313,13 @@ export function useScheduledJobsData() {
 
   return {
     scheduledJobs,
+    projectOptions,
+    projectsLoading: projectList.query.isPending,
+    projectsLoadFailed: projectList.query.isError && !projectList.query.isFetchNextPageError,
+    projectsHasMore: projectList.hasMore,
+    projectsLoadingMore: projectList.isLoadingMore,
+    projectsLoadMoreError: projectList.loadMoreError,
+    loadMoreProjects: projectList.loadMore,
     jobsHasMore: jobsQuery.hasNextPage,
     jobsLoadingMore: jobsQuery.isFetchingNextPage,
     loadMoreJobs: () => {

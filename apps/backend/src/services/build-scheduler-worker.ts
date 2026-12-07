@@ -19,6 +19,7 @@ import type { RequestLimitsInterface } from "./request-limits.js";
 import type { ToolExecutionContextStore } from "./auth/tool-execution-context-store.js";
 import type { UserSettingsStore } from "./user-settings-store.js";
 import type { ProjectFileStore } from "./project-file-store.js";
+import type { ProjectStore } from "./project-store.js";
 import type { ArtifactStorage } from "./artifacts/artifact-storage.js";
 import type { StorageGc } from "./storage/storage-gc.js";
 
@@ -96,7 +97,10 @@ export function buildSchedulerWorker(
     piiScanRuns?: SchedulerWorkerDeps["piiScanRuns"];
     piiScanJobs?: PiiScanJobStore;
     piiScanJobHandler?: PiiScanJobHandler;
-    projectFiles?: Pick<ProjectFileStore, "cleanupExpired">;
+    /** Project file retention, and the file snapshot of a project job's turn. */
+    projectFiles?: Pick<ProjectFileStore, "cleanupExpired" | "captureRuntimeSnapshot">;
+    /** The chat and the settings of a project job's turn. */
+    projects?: Pick<ProjectStore, "createSession" | "getReadable">;
     projectFileStorage?: Pick<ArtifactStorage, "delete">;
     sessionTrash?: Pick<SessionStore, "cleanupExpired">;
     scheduledSessions?: Pick<SessionStore, "cleanupExpiredScheduled">;
@@ -146,6 +150,10 @@ export function buildSchedulerWorker(
     {
       settings: input.userSettings,
       sessions: input.sessions,
+      // Not gated on project file retention: a project job needs the stores.
+      projectTurns: input.projects && input.projectFiles
+        ? { projects: input.projects, files: input.projectFiles, sessions: input.sessions }
+        : undefined,
       messages: input.messages,
       toolContexts: input.toolContexts,
       resolveRuntime,

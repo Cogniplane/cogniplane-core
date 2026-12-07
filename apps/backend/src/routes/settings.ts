@@ -29,6 +29,7 @@ import type { RequestLimitsInterface } from "../services/request-limits.js";
 import { PiiProtectionServiceError, type PiiProtectionService } from "../services/pii/pii-protection-service.js";
 import { scheduledJobPrompt } from "../services/scheduler-worker.js";
 import { requestSecurityVersion } from "../services/auth/security-change.js";
+import { ProjectAccessError } from "../services/project-access.js";
 import {
   decodeScheduledJobListCursor,
   SCHEDULED_JOB_LIST_DEFAULT_LIMIT,
@@ -101,8 +102,21 @@ function buildScheduledJobPersistenceInput(tenantId: string, userId: string, bod
     // version saved keeps its snapshot until its next edit.
     settingsSnapshot: {},
     enabled: body.enabled,
-    nextRunAt
+    nextRunAt,
+    // Undefined when the request names no project. A create then saves a
+    // personal job, and an update keeps the job's project.
+    projectId: body.projectId
   };
+}
+
+// The store checks the creator's editor access to the job's project in the
+// transaction of the save. The answer is the one of the project routes: 404
+// for a project that the member cannot read, 403 for a viewer, 409 for an
+// archived project.
+function projectAccessErrorReply(reply: FastifyReply, error: unknown) {
+  if (!(error instanceof ProjectAccessError)) throw error;
+  reply.code(error.status);
+  return apiError(error.code, error.message);
 }
 
 function resolveScheduledJobPersistenceInput(
@@ -366,17 +380,22 @@ export async function registerSettingsRoutes(
     // requests cannot pass the check together.
     const maxActive = stores.config.SCHEDULED_JOB_MAX_ACTIVE_PER_USER;
     // sessionId: null — this is a non-interactive (route-driven) audit event.
-    const created = await stores.settings.createScheduledJob(
-      { jobId: uuidv7(), ...persistenceInputResult.value, ...(await scheduledJobOwnerSession(request, stores)) },
-      { maxActive },
-      (saved) => ({
-        tenantId,
-        sessionId: null,
-        userId,
-        type: "user.scheduled_job.created",
-        payload: buildScheduledJobAuditPayload(saved)
-      })
-    );
+    let created: Awaited<ReturnType<SettingsRouteStores["settings"]["createScheduledJob"]>>;
+    try {
+      created = await stores.settings.createScheduledJob(
+        { jobId: uuidv7(), ...persistenceInputResult.value, ...(await scheduledJobOwnerSession(request, stores)) },
+        { maxActive },
+        (saved) => ({
+          tenantId,
+          sessionId: null,
+          userId,
+          type: "user.scheduled_job.created",
+          payload: buildScheduledJobAuditPayload(saved)
+        })
+      );
+    } catch (error) {
+      return projectAccessErrorReply(reply, error);
+    }
     if (created.status === "limit_reached") {
       reply.code(409);
       return apiError(
@@ -411,6 +430,16 @@ export async function registerSettingsRoutes(
     if (!existing) {
       reply.code(404);
       return notFoundError("scheduled_job_not_found");
+    }
+    // A job keeps its project: its runs and their chats belong to that
+    // project's audience. A request that names no project changes nothing.
+    const requestedProjectId = persistenceInputResult.value.projectId;
+    if (requestedProjectId !== undefined && requestedProjectId !== existing.projectId) {
+      reply.code(409);
+      return apiError(
+        "scheduled_job_project_fixed",
+        "A scheduled job cannot move to another project or out of its project. Create a new job."
+      );
     }
     const blocked = await rejectBlockedScheduledPrompt(
       reply, stores.piiProtection, tenantId, persistenceInputResult.value
@@ -450,21 +479,32 @@ export async function registerSettingsRoutes(
     // also confirms the job for this session: a job that the scheduler paused
     // after a security change can run again.
     const maxActive = stores.config.SCHEDULED_JOB_MAX_ACTIVE_PER_USER;
-    const updated = await stores.settings.updateScheduledJob(
-      { jobId: paramsResult.value.jobId, ...persistenceInputResult.value, ...(await scheduledJobOwnerSession(request, stores)) },
-      { maxActive },
-      // sessionId: null — this is a non-interactive (route-driven) audit event.
-      (saved) => ({
-        tenantId,
-        sessionId: null,
-        userId,
-        type: "user.scheduled_job.updated",
-        payload: {
-          ...buildScheduledJobAuditPayload(saved),
-          ...(existing.pausedReason ? { previousPausedReason: existing.pausedReason } : {})
-        }
-      })
-    );
+    let updated: Awaited<ReturnType<SettingsRouteStores["settings"]["updateScheduledJob"]>>;
+    try {
+      updated = await stores.settings.updateScheduledJob(
+        {
+          jobId: paramsResult.value.jobId,
+          ...persistenceInputResult.value,
+          // The project that the job has. The store edits only a job of it.
+          projectId: existing.projectId,
+          ...(await scheduledJobOwnerSession(request, stores))
+        },
+        { maxActive },
+        // sessionId: null — this is a non-interactive (route-driven) audit event.
+        (saved) => ({
+          tenantId,
+          sessionId: null,
+          userId,
+          type: "user.scheduled_job.updated",
+          payload: {
+            ...buildScheduledJobAuditPayload(saved),
+            ...(existing.pausedReason ? { previousPausedReason: existing.pausedReason } : {})
+          }
+        })
+      );
+    } catch (error) {
+      return projectAccessErrorReply(reply, error);
+    }
 
     if (updated.status === "not_found") {
       reply.code(404);

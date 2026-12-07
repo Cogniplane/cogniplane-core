@@ -46,11 +46,14 @@ export function buildScheduledJobAuditPayload(job: {
   jobName: string;
   enabled: boolean;
   nextRunAt: string | null;
+  projectId?: string | null;
 }) {
   return {
     jobId: job.jobId,
     jobName: job.jobName,
     enabled: job.enabled,
-    nextRunAt: job.nextRunAt
+    nextRunAt: job.nextRunAt,
+    // Only on a project job, so the events of personal jobs stay as they were.
+    ...(job.projectId ? { projectId: job.projectId } : {})
   };
 }
