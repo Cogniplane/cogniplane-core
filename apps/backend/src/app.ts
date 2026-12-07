@@ -415,6 +415,7 @@ export async function buildApp() {
     piiScanJobs: deps.piiScanJobs,
     piiScanJobHandler: deps.piiScanJobHandler,
     projectFiles: deps.projectFiles,
+    projects: deps.projects,
     projectFileStorage: deps.artifactStorage,
     sessionTrash: deps.sessions,
     scheduledSessions: deps.sessions,

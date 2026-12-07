@@ -279,7 +279,9 @@ Users manage jobs on the page `/settings/scheduled-jobs` (API
 delete). Limits: `SCHEDULED_JOB_CREATE_LIMIT_*` and
 `SCHEDULED_JOB_MAX_ACTIVE_PER_USER`. The cap counts enabled jobs only,
 because only they start turns; the number of paused jobs has no cap. So the
-list returns pages ([job list](data.md#scheduled-job-list)).
+list returns pages ([job list](data.md#scheduled-job-list)). A job is personal,
+or it runs in a project ([project schedules](#project-schedules)). The rules
+below apply to both, unless they say otherwise.
 
 - `services/scheduler-worker.ts` polls `scheduled_jobs` every
   `SCHEDULER_POLL_INTERVAL_MS` and runs each due job as an unattended agent
@@ -386,6 +388,161 @@ list returns pages ([job list](data.md#scheduled-job-list)).
   The worker does not delete the thread itself: after a stop or a lease expiry,
   a new turn of the owner can use it, and no lock keeps that turn out during a
   delete.
+
+### Project schedules
+
+A job with a `projectId` (`scheduled_jobs.project_id`, migration `106`) runs in
+that project. Each run is a turn in a new chat of the project, under the
+identity of the member who created the job (the creator) and with the access
+that the creator has to the project at that time. The run gets the limits of
+an interactive project turn and the approval rule of a scheduled turn.
+
+Save (`POST /me/scheduled-jobs` and `PUT /me/scheduled-jobs/:jobId`,
+`UserSettingsStore`):
+
+- A create with `projectId` needs editor or owner access to an active project,
+  also for a job that is saved off. The answers are those of the project
+  routes: 404 `project_not_found`, 403 `project_role_required`, 409
+  `project_archived`.
+- A job keeps its project. An update that names another project, or `null` for
+  a project job, gets 409 `scheduled_job_project_fixed`. An update with no
+  `projectId` keeps the project. The store edits only a job that has the
+  project that the route read, so an edit cannot skip the access check of the
+  job's project.
+- An update that leaves a project job on checks the access again. An update
+  that turns the job off needs no access, so the creator can always turn the
+  job off.
+- The organization rules of a personal job apply at each save: the PII policy
+  on the prompt, `SCHEDULED_JOB_CREATE_LIMIT_*` and
+  `SCHEDULED_JOB_MAX_ACTIVE_PER_USER`. A project job counts toward the cap of
+  its creator.
+- The list returns `projectId`, and `projectName` only while the creator can
+  read the project.
+- The job form offers the projects of `GET /projects?editable=true`: the
+  active projects where the member is an editor or owner. The save is the
+  control; the list is a convenience.
+
+Run (`SchedulerWorker.executeJob`):
+
+- Access. The worker creates the chat with `ProjectStore.createSession`, and
+  the turn takes its lease with `SessionExecutionStore.acquire`. Both check,
+  under the project lock, that the creator is an editor or owner of the active
+  project. During the turn, each lease renewal, each model and tool dispatch
+  and each gateway call checks the role again
+  (`sessionExecutionAccessSql`). The claim refuses a creator who left the
+  tenant, as for a personal job.
+- Organization policy. The turn compiles the runtime configuration of the
+  tenant at that time, so the enabled tools, MCP servers and models are the
+  current ones. The PII policy checks the prompt and the project instructions
+  at each run. Policy Center decides each tool call with the turn context
+  `scheduled`. The running-turn caps and the daily turn quota count the turn
+  for the creator.
+- Project input. The worker reads what `POST /messages` reads for a project
+  turn: the approval mode, the agent file mode, the instructions and a file
+  snapshot with no selected file. The project file tools get the snapshot in
+  the tool context, so the MCP gateway offers them to this turn
+  (`isProjectToolUnavailableInTurn`, `routes/mcp.ts`). A personal scheduled
+  turn has no project context and gets no project tool.
+- No personal authority. The chat has a `project_id`, so the rule of
+  [project chats](projects-and-files.md#project-chats-and-personal-data)
+  applies to every member, also to the creator: no saved memories, no
+  `read_skill_corpus`, no personal connections, no per-member MCP credentials,
+  no personal skills. Organization MCP servers, tenant-enabled managed tools,
+  project tools and project skills stay
+  (`SessionStore.getRuntimeCapabilities`).
+- Approvals. The turn cannot pause. The runtime denies each call that the
+  project's approval mode gates (all calls in `manual` mode), each enforced
+  Policy Center `require_approval` match and each call that needs user
+  consent. The model gets the refusal as a tool result and the turn goes on.
+- A worker with no project stores fails a project job with a fixed error. A
+  project job never runs as a personal job.
+
+Run outcomes:
+
+| Case | Run | Job |
+|---|---|---|
+| The creator has no editor access to the project (no role, or a viewer role) | `failed`, fixed error (`PROJECT_STOP_RUN_ERRORS`). Before the turn: no model call, and no chat stays. During the turn: the lease ends, the worker stops the runtime, and the partial reply stays `interrupted` in the chat | Paused, `paused_reason = 'project_access'` |
+| The project is archived when the run takes its chat or its lease | `failed`, fixed error, no chat stays | Paused, `paused_reason = 'project_archived'` |
+| A turn limit, the daily quota, an unavailable limit store or an outage of the PII check refuses the turn | `failed`, the fixed error of a personal job; no chat stays. Does not count toward the failure limit | Stays on; runs again at its next time |
+| The creator left the tenant | No run: the claim refuses the job | Member removal pauses the job (`security_change`) |
+| An organization connection has an expired or revoked credential | No special outcome. The upstream server refuses the call, the model gets a failed tool call, and the turn goes on ([tool errors](tools.md#tool-errors)); a server that fails at the start of the turn gives no tools. The run can complete without that data | Stays on |
+| The PII policy blocks the project instructions | `failed`, fixed error. Counts toward the failure limit | Stays on until the limit |
+
+- A pause for the project does not count toward
+  `SCHEDULER_MAX_CONSECUTIVE_FAILURES`. It applies to the claimed revision of
+  the job, and its `scheduler.job.disabled` event (with `projectId` and the
+  reason) commits with it. Only the creator turns the job on again, with a save
+  that passes the access check. A project restore alone does not.
+- After a run that did not complete, the worker reads the access again
+  (`UserSettingsStore.projectJobStop`) to record the cause. This read decides
+  the recorded error and the pause only. The controls are the chat insert, the
+  lease and the dispatch checks. The read comes before the lease release. A
+  run that a security change of the creator's account refused keeps that
+  cause, and the read does not run.
+- A project cannot be archived while a turn holds a lease in it (409
+  `project_busy`). So an archive lands before the run takes its lease, and the
+  run then does not start, or after the run released it.
+- The chat exists before the lease: the lease is a row of the chat. A run that
+  is refused before it saves a message deletes its chat
+  (`SessionStore.discardUnusedProjectRunChat`), so a job that a limit refuses
+  at each slot adds no empty chats to the project. The delete applies only to
+  a chat with no message, no file and no turn. A chat with a message stays,
+  also the chat of a blocked prompt, which has the block notice. When the
+  delete fails, the empty chat stays and an editor can move it to Trash.
+
+Output and attribution:
+
+- The chat has `purpose = 'scheduled'`, the name `[Scheduled] <job name>`, and
+  the creator as its owner (`sessions.user_id`). The prompt and the reply are
+  messages of the creator. Every member who can read the project reads the
+  chat, and the project page lists it with the other chats
+  (`PROJECT_CHAT_PURPOSES`, `routes/projects.ts`). An editor can continue it
+  with `POST /messages`; that turn is a normal interactive project turn of
+  that editor.
+- A run writes to the project library only through `project_write_file` and
+  `project_reconcile_conflict`, within the project's agent file mode. Each
+  result is a draft that the creator's turn made. No run publishes, deletes or
+  moves a file: a person promotes the draft
+  ([projects](projects-and-files.md#projects)). These tools are not read-only,
+  so an approval gate denies them: the run makes drafts only when no gate
+  applies to the call.
+- The audit events of the run (`scheduler.job.run.*`) have the creator as the
+  user, the chat as the session, and `projectId` in the payload.
+- The run row of a project job has no `summary`. The reply is project content,
+  and the run list (`GET /me/scheduled-jobs/:jobId/runs`) is the creator's own
+  list: the creator still reads it after the access to the project ended. The
+  run row has the status, the fixed or classified error, the token counts and
+  the chat id.
+- Scheduled session retention does not delete the chat of a project run. It is
+  project content: an editor moves it to Trash
+  ([retention](data.md#retention-and-deletion)).
+
+Overlapping runs and cancellation:
+
+- One run of a job at a time, as for a personal job: a slot that comes due
+  while the previous run is pending is `skipped`.
+- Each run has its own chat, runtime and sandbox, so two jobs of one project,
+  or a run and an interactive turn in another chat, run at the same time.
+- An editor or owner of the project stops a running turn with
+  `POST /sessions/:sessionId/interrupt` (the Stop control of the project
+  page). A viewer cannot. The run records `failed` with the interruption
+  message and counts as one failure; the job stays on.
+- The creator turns the job off or deletes it on `/settings/scheduled-jobs`.
+  A project owner has no control of another member's job: to stop it, the
+  owner removes the creator's editor access or archives the project. Each
+  pauses the job at its next run.
+
+Limits:
+
+- No project page lists the schedules of a project. Members see the runs as
+  chats.
+- A stop by another member counts toward the failure limit of the creator's
+  job, as a stop by the owner does for a personal job.
+- The file snapshot has no selected file, so a run reads library files with
+  the project tools and cannot resolve a draft conflict (that needs a selected
+  draft).
+- Upgrade: a backend of an earlier release runs a project job as a personal
+  job ([operations](../operations.md#upgrade-to-project-schedules)).
 
 ## Background workers
 

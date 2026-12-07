@@ -475,7 +475,9 @@ function replicaWorker(tenantId: string, replica: string, options: ReplicaOption
       // Other test files leave pending runs one hour old; sweep only older ones.
       sweepStaleJobRuns: (_olderThanMs, limit, audit) => settings.sweepStaleJobRuns(90 * 60_000, limit, audit),
       pauseJobForSecurityChange: settings.pauseJobForSecurityChange.bind(settings),
-      getOwnerSecurityVersion: settings.getOwnerSecurityVersion.bind(settings)
+      getOwnerSecurityVersion: settings.getOwnerSecurityVersion.bind(settings),
+      projectJobStop: settings.projectJobStop.bind(settings),
+      pauseJobForProject: settings.pauseJobForProject.bind(settings)
     },
     sessions: new SessionStore(appPool()),
     messages: new MessageStore(appPool()),

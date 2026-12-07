@@ -1,5 +1,10 @@
 import { uuidv7 } from "../lib/uuid.js";
-import type { TurnStopReason } from "@cogniplane/shared-types";
+import type {
+  ProjectAgentFileMode,
+  ProjectApprovalMode,
+  ProjectInstructionsSnapshot,
+  TurnStopReason
+} from "@cogniplane/shared-types";
 
 import type { ToolExecutionContextStore } from "./auth/tool-execution-context-store.js";
 import { RequestLimitsUnavailableError } from "./redis-request-limits.js";
@@ -14,7 +19,9 @@ import type { PiiScanJobHandler } from "./pii/pii-scan-job-handler.js";
 import type { PiiScanJobRecord, PiiScanJobStore } from "./pii/pii-scan-job-store.js";
 import type { ArtifactStorage } from "./artifacts/artifact-storage.js";
 import type { StorageGc } from "./storage/storage-gc.js";
-import type { ProjectFileStore } from "./project-file-store.js";
+import { ProjectAccessError } from "./project-access.js";
+import type { ProjectFileStore, ProjectRuntimeFileSnapshot } from "./project-file-store.js";
+import type { ProjectStore } from "./project-store.js";
 import type { RuntimeAdapter, RuntimeReasoningEffort } from "../runtime-contracts.js";
 import type { SessionStore, SessionTrashCleanupOptions } from "./session-store.js";
 import { redactSecrets } from "../lib/redact-secrets.js";
@@ -30,6 +37,7 @@ import type {
   ClaimedScheduledJob,
   DueScheduledJob,
   FinishJobRunResult,
+  ProjectJobStop,
   ScheduledJobRecord,
   UserSettingsStore
 } from "./user-settings-store.js";
@@ -54,6 +62,17 @@ class TurnLimitRefusal extends Error {
 }
 
 /**
+ * The PII check could not decide. A permanent error fails every run, so it
+ * counts toward the auto-disable; an outage does not.
+ */
+class PiiCheckUnavailable extends Error {
+  readonly statusCode = 400;
+  constructor(message: string, readonly permanent: boolean) {
+    super(message);
+  }
+}
+
+/**
  * The run error of an interrupted scheduled turn. The owner reads it in the
  * job's run list, so a backend stop says why (TurnStopReason).
  */
@@ -69,6 +88,25 @@ export const OWNER_SECURITY_CHANGED_RUN_ERROR =
 
 /** The run error when the backend shut down after the claim, before the turn started. */
 export const SCHEDULER_STOPPED_RUN_ERROR = "The run did not start because the scheduler stopped.";
+
+/**
+ * The run errors of a project job that cannot run in its project
+ * (`UserSettingsStore.projectJobStop`). The job is paused with the same
+ * reason, and its creator turns it on again with a save.
+ */
+export const PROJECT_STOP_RUN_ERRORS: Record<ProjectJobStop, string> = {
+  project_access: "The run stopped because you do not have editor access to the project of this job.",
+  project_archived: "The run did not start because the project of this job is archived."
+};
+
+/** The run error of a project job on a worker that has no project stores. It never runs as a personal job. */
+export const PROJECT_SCHEDULES_UNAVAILABLE_RUN_ERROR =
+  "The run did not start because project schedules are not available on this server.";
+
+/** The run error when the PII policy blocks the instructions of the job's project. */
+export const PROJECT_INSTRUCTIONS_BLOCKED_RUN_ERROR =
+  "The run did not start because the project instructions were blocked by organization policy. " +
+  "A project owner must edit them.";
 
 /** The run error when MAX_RUNNING_TURNS_PER_USER or MAX_RUNNING_TURNS_PER_TENANT refused the turn. */
 export const RUNNING_TURN_LIMIT_RUN_ERROR =
@@ -126,8 +164,21 @@ export type SchedulerWorkerDeps = {
     | "sweepStaleJobRuns"
     | "pauseJobForSecurityChange"
     | "getOwnerSecurityVersion"
+    | "projectJobStop"
+    | "pauseJobForProject"
   >;
   sessions: Pick<SessionStore, "create">;
+  /**
+   * What a project job needs: the project's chat for the run, its settings
+   * and instructions, and the file snapshot of the turn. Without it, a
+   * project job fails with a fixed error. It never runs as a personal job.
+   */
+  projectTurns?: {
+    projects: Pick<ProjectStore, "createSession" | "getReadable">;
+    files: Pick<ProjectFileStore, "captureRuntimeSnapshot">;
+    /** Removes the chat of a run that was refused before it saved a message. */
+    sessions: Pick<SessionStore, "discardUnusedProjectRunChat">;
+  };
   messages: Pick<MessageStore, "create" | "getOwned"> & TurnTranscriptMessages;
   toolContexts: Pick<ToolExecutionContextStore, "create">;
   runtimeAdapter: SchedulerRuntimeAdapter;
@@ -228,6 +279,16 @@ type ScheduledTurnHandle = {
   timedOut: boolean;
   /** The lease of the turn. Set at admission; the job keeps it until its cleanup ends. */
   lease: TurnExecutionLease | null;
+};
+
+/** What a project job's turn gets from its project, read at each run. */
+type ProjectTurn = {
+  projectId: string;
+  /** After the PII check: the text that goes to the model. */
+  instructions: ProjectInstructionsSnapshot;
+  approvalMode: ProjectApprovalMode;
+  agentFileMode: ProjectAgentFileMode;
+  snapshot: ProjectRuntimeFileSnapshot;
 };
 
 /**
@@ -912,6 +973,11 @@ export class SchedulerWorker {
     // Set when the runtime turn starts. A timeout before it is slow
     // preparation, not the job's prompt.
     let turnStarted = false;
+    // A project job only: why the project refused the run.
+    let projectStop: ProjectJobStop | null = null;
+    // The run was refused for a security change of the owner. That cause is
+    // recorded, and the job is paused for it.
+    let ownerSecurityRefused = false;
     // A watchdog timeout wins over the stream's own terminal event, because
     // the abort race can let a stray event look like success. The transcript
     // reads it until finalization ends, so the row and the run agree. A
@@ -936,6 +1002,7 @@ export class SchedulerWorker {
       if (current !== job.ownerSecurityVersion) {
         // The job is paused; the run is not the job's fault.
         countsTowardDisable = false;
+        ownerSecurityRefused = true;
         await this.pauseForSecurityChange(job);
         throw jobOwnerError(OWNER_SECURITY_CHANGED_RUN_ERROR);
       }
@@ -950,13 +1017,17 @@ export class SchedulerWorker {
       // re-implementing those guarantees.
       // Shutdown can start between the claim and this point.
       stopIfTimedOut();
-      const session = await this.deps.sessions.create(
-        job.tenantId,
-        job.userId,
-        `[Scheduled] ${job.jobName}`,
-        { purpose: "scheduled" }
-      );
-      sessionId = session.sessionId;
+      // A project job runs in a chat of its project. The insert checks the
+      // creator's editor access to the active project under the project lock.
+      const runSessionId = job.projectId
+        ? await this.createProjectRunSession(job, job.projectId)
+        : (await this.deps.sessions.create(
+            job.tenantId,
+            job.userId,
+            `[Scheduled] ${job.jobName}`,
+            { purpose: "scheduled" }
+          )).sessionId;
+      sessionId = runSessionId;
       // Expose the session id so the timeout watchdog can abort this runtime.
       turn.sessionId = sessionId;
 
@@ -1000,12 +1071,11 @@ export class SchedulerWorker {
         { tenantId: job.tenantId, sessionId, userId: job.userId, rawText: scheduledJobPrompt(job.input) }
       );
       if (pii.kind === "unavailable") {
-        // A permanent error fails every run, so it still counts.
-        countsTowardDisable = pii.permanent;
-        throw jobOwnerError(
+        throw new PiiCheckUnavailable(
           pii.permanent
             ? `The scheduled prompt could not be checked for sensitive data: ${pii.error.message}`
-            : "PII protection was unavailable, so the prompt was not sent. The job runs again at its next scheduled time."
+            : "PII protection was unavailable, so the prompt was not sent. The job runs again at its next scheduled time.",
+          pii.permanent
         );
       }
       if (pii.kind === "block") {
@@ -1031,6 +1101,10 @@ export class SchedulerWorker {
       }
       const prompt = pii.runtimePrompt;
 
+      // The project's current settings, instructions and files, as an
+      // interactive project turn reads them at each message.
+      const projectTurn = job.projectId ? await this.prepareProjectTurn(job, job.projectId, sessionId) : null;
+
       // After the PII check, as for an interactive turn: a blocked prompt does
       // not spend the quota.
       await this.consumeTurnQuota(job);
@@ -1051,7 +1125,9 @@ export class SchedulerWorker {
         userId: job.userId,
         role: "assistant",
         status: "pending",
-        content: ""
+        content: "",
+        // As an interactive project turn records them (sse-stream-writer-agui.ts).
+        ...(projectTurn ? { detail: { projectInstructions: projectTurn.instructions } } : {})
       });
       const scheduledTurn = new TurnTranscript({
         messages: this.deps.messages,
@@ -1091,7 +1167,18 @@ export class SchedulerWorker {
         // Outlive the job watchdog by a margin — a context TTL equal to the
         // timeout would let a tool call near the deadline race context expiry
         // and fail with -32000 instead of running to the watchdog.
-        ttlMs: this.options.jobTimeoutMs + 60 * 1000
+        ttlMs: this.options.jobTimeoutMs + 60 * 1000,
+        // The project file tools read the project, the agent file mode and
+        // the file snapshot from here (managed-tools/project-tools.ts).
+        ...(projectTurn ? {
+          metadata: {
+            projectContext: {
+              projectId: projectTurn.projectId,
+              agentFileMode: projectTurn.agentFileMode,
+              snapshot: projectTurn.snapshot
+            }
+          }
+        } : {})
       });
 
       // Scheduled turns intentionally use the organization default: they are
@@ -1107,7 +1194,13 @@ export class SchedulerWorker {
         turnContext: "scheduled",
         assistantMessageId: assistantMessage.messageId,
         model: resolution.modelId ?? undefined,
-        effort: resolution.effort
+        effort: resolution.effort,
+        // The project's approval mode sets which calls are gated. A scheduled
+        // turn cannot answer a prompt, so the runtime denies each gated call.
+        ...(projectTurn ? {
+          projectInstructions: projectTurn.instructions,
+          projectApprovalMode: projectTurn.approvalMode
+        } : {})
       });
 
       // No mid-turn progress writes: nobody watches a scheduled turn live, so
@@ -1117,6 +1210,12 @@ export class SchedulerWorker {
       }
     } catch (error) {
       if (error instanceof TurnLimitRefusal) countsTowardDisable = false;
+      if (error instanceof PiiCheckUnavailable) countsTowardDisable = error.permanent;
+      // The project session insert and the lease refuse a creator without
+      // editor access, and an archived project.
+      if (job.projectId && error instanceof ProjectAccessError) {
+        projectStop = error.code === "project_archived" ? "project_archived" : "project_access";
+      }
       // Classify before persisting. The message is written to the assistant
       // row and scheduled_job_runs, put into the scheduler.job.run.failed audit
       // payload, and returned to the job owner by
@@ -1147,6 +1246,19 @@ export class SchedulerWorker {
       }
 
       await this.reclaimScheduledSession(job, sessionId, turn);
+
+      // A project job that did not complete: when the creator's access or the
+      // project's state is the cause (also during the turn, when the lease
+      // ended for it), the run records that cause and the job is paused. It
+      // is not a failure of the job's prompt. The read comes before the lease
+      // release: a project with a lease cannot be archived, so "archived"
+      // here means that the run did not get its lease. A security change of
+      // the owner keeps its own cause and its own pause.
+      const securityStop = ownerSecurityRefused ||
+        (outcome.status === "interrupted" && outcome.reason === "security_change");
+      if (job.projectId && outcome.status !== "completed" && !securityStop) {
+        projectStop ??= await this.readProjectJobStop(job, job.projectId);
+      }
     } finally {
       await turn.lease?.release();
     }
@@ -1158,11 +1270,25 @@ export class SchedulerWorker {
     // job for review; a failure-limit disable must not take its place.
     if (outcome.status === "interrupted" && outcome.reason === "security_change") countsTowardDisable = false;
 
+    if (projectStop) {
+      countsTowardDisable = false;
+      await this.pauseForProject(job, projectStop);
+    }
+    // A project run that was refused before it saved a message leaves no chat
+    // in the project. The lease is released, so the chat is not busy.
+    if (job.projectId && sessionId && outcome.status !== "completed" &&
+        await this.discardUnusedProjectChat(job, sessionId)) {
+      sessionId = null;
+    }
+
     const durationMs = Date.now() - startTime;
     // The job owner reads the summary from the run ledger. Redact the full
     // text before the cut, so a secret across the 500-character limit still
     // matches. `responseText` stays raw for the transcript offsets.
-    const summary = responseText.length > 0 ? redactSecrets(responseText).slice(0, 500) : null;
+    // A project run keeps no summary: the reply is project content, and the
+    // run ledger is the creator's own list, which stays readable after the
+    // creator loses access to the project. The reply is in the project chat.
+    const summary = !job.projectId && responseText.length > 0 ? redactSecrets(responseText).slice(0, 500) : null;
 
     await this.recordJobOutcome(job, {
       runId,
@@ -1170,16 +1296,148 @@ export class SchedulerWorker {
       status: outcome.status === "completed" ? "completed" : "failed",
       durationMs,
       errorMessage:
-        outcome.status === "error"
-          ? outcome.message
-          : outcome.status === "interrupted"
-            ? scheduledInterruptionMessage(outcome.reason)
-            : null,
+        projectStop
+          ? PROJECT_STOP_RUN_ERRORS[projectStop]
+          : outcome.status === "error"
+            ? outcome.message
+            : outcome.status === "interrupted"
+              ? scheduledInterruptionMessage(outcome.reason)
+              : null,
       summary,
       inputTokens,
       outputTokens,
       countsTowardDisable
     });
+  }
+
+  /**
+   * Creates the chat of one run of a project job, in the job's project and
+   * under the creator's identity. Project members read it as other project
+   * chats. Throws ProjectAccessError when the creator has no editor access or
+   * the project is archived.
+   */
+  private async createProjectRunSession(job: ClaimedScheduledJob, projectId: string): Promise<string> {
+    const projectTurns = this.deps.projectTurns;
+    if (!projectTurns) throw jobOwnerError(PROJECT_SCHEDULES_UNAVAILABLE_RUN_ERROR);
+    const sessionId = await projectTurns.projects.createSession(
+      job.tenantId, job.userId, projectId, `[Scheduled] ${job.jobName}`, { purpose: "scheduled" }
+    );
+    // The role check and the insert are two statements; a role can end between them.
+    if (!sessionId) throw new ProjectAccessError("project_not_found", "This project is unavailable.", 404);
+    return sessionId;
+  }
+
+  /**
+   * Reads what an interactive project turn reads for each message
+   * (routes/messages.ts): the project's approval mode and agent file mode, its
+   * instructions after the PII check, and the file snapshot of the turn. No
+   * file is selected: a schedule has no file selection.
+   */
+  private async prepareProjectTurn(
+    job: ClaimedScheduledJob,
+    projectId: string,
+    sessionId: string
+  ): Promise<ProjectTurn> {
+    const projectTurns = this.deps.projectTurns;
+    if (!projectTurns) throw jobOwnerError(PROJECT_SCHEDULES_UNAVAILABLE_RUN_ERROR);
+    const actor = { tenantId: job.tenantId, userId: job.userId, projectId };
+    const project = await projectTurns.projects.getReadable(job.tenantId, job.userId, projectId);
+    if (!project) throw new ProjectAccessError("project_not_found", "This project is unavailable.", 404);
+
+    let instructions: ProjectInstructionsSnapshot = {
+      projectId, revision: project.instructionsRevision, instructions: project.instructions
+    };
+    if (instructions.instructions) {
+      const pii = await gateChatPrompt(
+        {
+          piiProtection: this.deps.piiProtection,
+          piiScanRuns: this.deps.piiScanRuns,
+          auditEvents: this.deps.auditEvents,
+          logger: this.deps.logger
+        },
+        {
+          tenantId: job.tenantId, sessionId, userId: job.userId, rawText: instructions.instructions,
+          projectInstructions: { projectId, revision: instructions.revision }
+        }
+      );
+      if (pii.kind === "unavailable") {
+        throw new PiiCheckUnavailable(
+          pii.permanent
+            ? `The project instructions could not be checked for sensitive data: ${pii.error.message}`
+            : "PII protection was unavailable, so the prompt was not sent. The job runs again at its next scheduled time.",
+          pii.permanent
+        );
+      }
+      if (pii.kind === "block") throw jobOwnerError(PROJECT_INSTRUCTIONS_BLOCKED_RUN_ERROR);
+      instructions = { ...instructions, instructions: pii.runtimePrompt };
+    }
+
+    const snapshot = await projectTurns.files.captureRuntimeSnapshot(actor, []);
+    return {
+      projectId,
+      instructions,
+      approvalMode: project.approvalMode,
+      agentFileMode: project.agentFileMode,
+      snapshot
+    };
+  }
+
+  /**
+   * Deletes the chat of a project run that saved no message in it. Returns
+   * true when the chat is gone. The store decides; a chat with a message, a
+   * file or a turn stays. Best-effort: after a failure the empty chat stays,
+   * and an editor of the project can move it to Trash.
+   */
+  private async discardUnusedProjectChat(job: ClaimedScheduledJob, sessionId: string): Promise<boolean> {
+    const sessions = this.deps.projectTurns?.sessions;
+    if (!sessions) return false;
+    try {
+      return await sessions.discardUnusedProjectRunChat(job.tenantId, sessionId, job.userId);
+    } catch (error) {
+      this.deps.logger.error({ error, jobId: job.jobId, sessionId }, "Failed to delete the unused chat of a project job run");
+      return false;
+    }
+  }
+
+  /**
+   * Why the project refuses the job now, or null. A failed read is null: the
+   * run keeps its own error, and the next run checks again.
+   */
+  private async readProjectJobStop(job: ClaimedScheduledJob, projectId: string): Promise<ProjectJobStop | null> {
+    try {
+      return await this.deps.settings.projectJobStop(job.tenantId, job.userId, projectId);
+    } catch (error) {
+      this.deps.logger.error({ error, jobId: job.jobId, projectId }, "Failed to read the project access of a scheduled job");
+      return null;
+    }
+  }
+
+  /**
+   * Pause a project job whose creator has no editor access to the project,
+   * or whose project is archived, and write an audit event. Best-effort:
+   * after a failure the job stays on, and its next run is refused and tries
+   * the pause again.
+   */
+  private async pauseForProject(job: ClaimedScheduledJob, reason: ProjectJobStop): Promise<void> {
+    let paused: boolean;
+    try {
+      paused = await this.deps.settings.pauseJobForProject(job.tenantId, job.jobId, job.revision, reason, {
+        tenantId: job.tenantId,
+        sessionId: null,
+        userId: job.userId,
+        type: "scheduler.job.disabled",
+        payload: { jobId: job.jobId, projectId: job.projectId, reason, disabled: true }
+      });
+    } catch (error) {
+      this.deps.logger.error({ error, jobId: job.jobId, reason }, "Failed to pause a scheduled job of a project");
+      return;
+    }
+    if (!paused) return;
+
+    this.deps.logger.warn(
+      { jobId: job.jobId, tenantId: job.tenantId, userId: job.userId, projectId: job.projectId, reason },
+      "Scheduled job paused: its project refused the run"
+    );
   }
 
   /**
@@ -1380,6 +1638,7 @@ export class SchedulerWorker {
             runId,
             scheduledFor: job.scheduledFor,
             durationMs,
+            ...(job.projectId ? { projectId: job.projectId } : {}),
             ...(errorMessage ? { errorMessage } : {})
           }
         }];

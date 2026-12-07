@@ -242,6 +242,69 @@ describe("UserSettingsStore – scheduler methods", () => {
     });
   });
 
+  describe("project jobs", () => {
+    it.each([
+      ["an editor of an active project", { role: "editor", archived: false }, null],
+      ["an owner of an active project", { role: "owner", archived: false }, null],
+      ["a viewer", { role: "viewer", archived: false }, "project_access"],
+      ["a member with no role", { role: null, archived: false }, "project_access"],
+      // Access first: a member without access does not learn that the project is archived.
+      ["a member with no role in an archived project", { role: null, archived: true }, "project_access"],
+      ["an editor of an archived project", { role: "editor", archived: true }, "project_archived"]
+    ] as const)("projectJobStop for %s", async (_name, row, expected) => {
+      db.onQuery((sql) => sql.includes("FROM projects p") ? { rows: [row], rowCount: 1 } : { rows: [], rowCount: 0 });
+
+      expect(await store.projectJobStop("tenant-1", "user-1", "project-1")).toBe(expected);
+
+      const call = db.calls.find((entry) => entry.sql.includes("FROM projects p"));
+      expect(call?.sql).toContain("p.tenant_id = $1 AND p.project_id = $2");
+      expect(call?.params).toEqual(["tenant-1", "project-1", "user-1"]);
+    });
+
+    it("projectJobStop reads a project that does not exist as no access", async () => {
+      expect(await store.projectJobStop("tenant-1", "user-1", "project-none")).toBe("project_access");
+    });
+
+    it("pauses only an enabled project job of the claimed revision in its tenant, with its event", async () => {
+      db.onQuery(() => ({ rows: [], rowCount: 1 }));
+
+      expect(await store.pauseJobForProject("tenant-1", "job-1", 3, "project_archived", jobAudit)).toBe(true);
+
+      const [update, audit] = workCalls(db);
+      expect(update?.sql).toContain("enabled = FALSE, next_run_at = NULL, paused_reason = $4");
+      for (const guard of ["tenant_id = $1", "job_id = $2", "enabled = TRUE", "revision = $3", "project_id IS NOT NULL"]) {
+        expect(update?.sql).toContain(guard);
+      }
+      expect(update?.params).toEqual(["tenant-1", "job-1", 3, "project_archived"]);
+      expect(audit?.sql).toContain("INSERT INTO audit_events");
+    });
+
+    it("writes no event when the pause matched no job", async () => {
+      db.onQuery(() => ({ rows: [], rowCount: 0 }));
+
+      expect(await store.pauseJobForProject("tenant-1", "job-1", 3, "project_access", jobAudit)).toBe(false);
+      expect(workCalls(db)).toHaveLength(1);
+    });
+
+    it.each(["project_access", "project_archived", "security_change"] as const)(
+      "reads the pause reason %s of a job that is off", async (reason) => {
+        db.onQuery(() => ({
+          rows: [fakeJobRow({ enabled: false, paused_reason: reason, project_id: "project-1", project_name: "Research" })],
+          rowCount: 1
+        }));
+
+        expect(await store.getScheduledJob("tenant-1", "job-1", "user-1"))
+          .toMatchObject({ pausedReason: reason, projectId: "project-1", projectName: "Research" });
+      });
+
+    it("reads no pause reason for a job that is on, and no project for a personal job", async () => {
+      db.onQuery(() => ({ rows: [fakeJobRow({ enabled: true, paused_reason: "project_access" })], rowCount: 1 }));
+
+      expect(await store.getScheduledJob("tenant-1", "job-1", "user-1"))
+        .toMatchObject({ pausedReason: null, projectId: null, projectName: null });
+    });
+  });
+
   describe("attachJobRunSession + finishJobRun", () => {
     const finishInput = {
       tenantId: "test-tenant",
@@ -552,6 +615,90 @@ describe("UserSettingsStore – scheduled job admission", () => {
       await store.createScheduledJob({ ...jobInput(), userId: "user-2" }, { maxActive: 5 });
 
       expect(statements()[1]).toBe(`lock:${JSON.stringify(["scheduled-job-quota", "tenant-1", "user-2"])}`);
+    });
+  });
+
+  describe("project job saves", () => {
+    // `role` and `archived` answer the project access read (requireProjectAccess).
+    function projectStore(project: { role: string | null; archived?: boolean } | null) {
+      const db = new FakeDatabase();
+      db.onQuery((sql) => {
+        if (sql.includes("FROM projects p WHERE")) {
+          return project
+            ? { rows: [{ role: project.role, archived_at: project.archived ? new Date() : null,
+                visibility: "private", organization_role: "viewer" }], rowCount: 1 }
+            : { rows: [], rowCount: 0 };
+        }
+        if (sql.includes("INSERT INTO scheduled_jobs") || sql.includes("UPDATE scheduled_jobs")) {
+          return { rows: [fakeJobRow({ tenant_id: "tenant-1", project_id: "project-1", project_name: "Research" })], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      });
+      const writes = () => db.calls.filter(({ sql }) => /^\s*(INSERT|UPDATE)/.test(sql)).length;
+      return { store: new UserSettingsStore(db as never), db, writes };
+    }
+    const projectInput = (enabled = true) => ({ ...jobInput({ enabled }), projectId: "project-1" });
+
+    it("creates a project job for an editor, with the project in the row", async () => {
+      const { store, db } = projectStore({ role: "editor" });
+
+      const result = await store.createScheduledJob(projectInput(), { maxActive: 0 });
+
+      expect(result).toMatchObject({ status: "created", job: { projectId: "project-1", projectName: "Research" } });
+      const insert = db.calls.find(({ sql }) => sql.includes("INSERT INTO scheduled_jobs"));
+      expect(insert?.params.at(-1)).toBe("project-1");
+      // The access read comes before the insert, for the job's tenant, project and creator.
+      const access = db.calls.findIndex(({ sql }) => sql.includes("FROM projects p WHERE"));
+      expect(access).toBeGreaterThan(-1);
+      expect(access).toBeLessThan(db.calls.indexOf(insert!));
+      expect(db.calls[access]!.params).toEqual(["tenant-1", "project-1", "user-1"]);
+    });
+
+    it.each([
+      ["a project that the member cannot read", null, "project_not_found"],
+      ["a viewer", { role: "viewer" }, "project_role_required"],
+      ["an archived project", { role: "owner", archived: true }, "project_archived"]
+    ] as const)("refuses a create for %s, also for a job that is saved off, and writes nothing", async (_name, project, code) => {
+      for (const enabled of [true, false]) {
+        const { store, writes } = projectStore(project);
+        await expect(store.createScheduledJob(projectInput(enabled), { maxActive: 50 })).rejects.toMatchObject({ code });
+        expect(writes()).toBe(0);
+      }
+    });
+
+    it("an edit that leaves the job on checks the project and matches only a job of that project", async () => {
+      const { store, db } = projectStore({ role: "editor" });
+
+      expect((await store.updateScheduledJob(projectInput(), { maxActive: 0 })).status).toBe("updated");
+
+      const update = db.calls.find(({ sql }) => sql.includes("UPDATE scheduled_jobs"));
+      expect(update?.sql).toContain("project_id IS NOT DISTINCT FROM $15");
+      // The SET list does not name the project: an edit never changes it.
+      const setList = update!.sql.slice(update!.sql.indexOf("SET"), update!.sql.indexOf("WHERE tenant_id"));
+      expect(setList).toContain("job_name = $4");
+      expect(setList).not.toContain("project_id");
+      expect(update?.params.at(-1)).toBe("project-1");
+    });
+
+    it("refuses an edit that leaves the job on without access, and lets the owner turn the job off", async () => {
+      const refused = projectStore({ role: "viewer" });
+      await expect(refused.store.updateScheduledJob(projectInput(true), { maxActive: 0 }))
+        .rejects.toMatchObject({ code: "project_role_required" });
+      expect(refused.writes()).toBe(0);
+
+      const off = projectStore({ role: null });
+      expect((await off.store.updateScheduledJob(projectInput(false), { maxActive: 0 })).status).toBe("updated");
+      // No access read for a job that is turned off.
+      expect(off.db.calls.some(({ sql }) => sql.includes("FROM projects p WHERE"))).toBe(false);
+    });
+
+    it("an edit of a personal job matches only a job with no project", async () => {
+      const { store, db } = projectStore(null);
+
+      await store.updateScheduledJob(jobInput(), { maxActive: 0 });
+
+      expect(db.calls.find(({ sql }) => sql.includes("UPDATE scheduled_jobs"))?.params.at(-1)).toBeNull();
+      expect(db.calls.some(({ sql }) => sql.includes("FROM projects p WHERE"))).toBe(false);
     });
   });
 

@@ -39,6 +39,10 @@ export type ProjectRouteStores = Pick<
   | "limits"
   | "auditEvents"
 >;
+// The chats that a project lists: normal chats, and the chats of the runs of
+// a project schedule (docs/architecture/runtime.md#project-schedules), so the
+// members read each run and an editor can stop or delete it.
+const PROJECT_CHAT_PURPOSES = ["normal", "scheduled"];
 const projectParams = z.object({ projectId: z.string().uuid() });
 const projectSessionsQuery = z.object({
   status: z.enum(["active", "archived", "deleted"]).default("active"),
@@ -116,6 +120,9 @@ async function registerScopedProjectRoutes(app: FastifyInstance, stores: Project
       z
         .object({
           archived: z.enum(["true", "false"]).optional(),
+          // Only the projects where the member is an editor or owner: the
+          // projects that a scheduled job of the member can run in.
+          editable: z.enum(["true", "false"]).optional(),
           q: z.string().trim().max(200).optional(),
           limit: z.coerce.number().int().min(1).max(PROJECT_LIST_MAX_LIMIT).default(PROJECT_LIST_DEFAULT_LIMIT),
           cursor: z.string().min(1).max(1000).optional()
@@ -124,7 +131,10 @@ async function registerScopedProjectRoutes(app: FastifyInstance, stores: Project
       request.query
     );
     if (!query.ok) return query.response;
-    const filters = { archived: query.value.archived === "true", q: query.value.q };
+    const filters = {
+      archived: query.value.archived === "true", q: query.value.q,
+      ...(query.value.editable === "true" ? { editable: true } : {})
+    };
     const cursor = query.value.cursor ? decodeProjectListCursor(query.value.cursor) : null;
     if (query.value.cursor && (!cursor || cursor.filter !== projectListFilter(filters))) {
       return reply.code(400).send(apiError("invalid_cursor", "Reload the project list and try again."));
@@ -244,7 +254,7 @@ async function registerScopedProjectRoutes(app: FastifyInstance, stores: Project
     const page = query.value.status === "deleted" && trashRetentionDays === 0
       ? { sessions: [], nextCursor: null }
       : await stores.sessions.listPage(tenantId, userId, {
-        ...query.value, projectId: project.projectId, purposes: ["normal"]
+        ...query.value, projectId: project.projectId, purposes: PROJECT_CHAT_PURPOSES
       });
     reply.header("cache-control", "private, no-store");
     return serialize(SessionsListResponseSchema, { ...page, trashRetentionDays });
@@ -268,11 +278,11 @@ async function registerScopedProjectRoutes(app: FastifyInstance, stores: Project
     if (!project) return reply.code(404).send(notFoundError("project_not_found"));
     const [activeSessions, archivedSessions, files] = await Promise.all([
       stores.sessions.listPage(tenantId, userId, {
-        purposes: ["normal"],
+        purposes: PROJECT_CHAT_PURPOSES,
         projectId: project.projectId
       }),
       stores.sessions.listPage(tenantId, userId, {
-        purposes: ["normal"],
+        purposes: PROJECT_CHAT_PURPOSES,
         status: "archived",
         projectId: project.projectId
       }),
@@ -281,7 +291,7 @@ async function registerScopedProjectRoutes(app: FastifyInstance, stores: Project
     const trashRetentionDays = stores.sessions.getRetentionDays?.() ?? SESSION_TRASH_RETENTION_DAYS;
     const trash = project.canEdit && trashRetentionDays > 0
       ? await stores.sessions.listPage(tenantId, userId, {
-        purposes: ["normal"],
+        purposes: PROJECT_CHAT_PURPOSES,
         status: "deleted",
         projectId: project.projectId,
       })

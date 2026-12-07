@@ -39,10 +39,12 @@ export async function listProjectSessions(id: string, options: {
  * than paging refuses unknown parameters, and returns all projects with no
  * cursor.
  */
-export async function listProjects(options: { archived?: boolean; q?: string; cursor?: string } = {}) {
+export async function listProjects(options: { archived?: boolean; q?: string; cursor?: string; editable?: boolean } = {}) {
   const query = new URLSearchParams({
     archived: String(options.archived ?? false)
   });
+  // Only the projects where the member is an editor or owner.
+  if (options.editable) query.set("editable", "true");
   if (options.q?.trim()) query.set("q", options.q.trim());
   if (options.cursor) query.set("cursor", options.cursor);
   return await requestJson(`/projects?${query}`, ProjectsResponseSchema);

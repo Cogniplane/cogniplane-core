@@ -7,7 +7,9 @@ import { AGUI_INTERRUPTED_RESULT } from "./deep-agents/agui-events.js";
 import type { SessionRecord } from "./session-store.js";
 import type { MessageRecord, ToolResultRecord } from "./message-store.js";
 import type { ToolExecutionContext } from "./auth/tool-execution-context-store.js";
-import type { ClaimJobResult, ClaimedScheduledJob, OrphanedJobRunRecord } from "./user-settings-store.js";
+import type { ClaimJobResult, ClaimedScheduledJob, OrphanedJobRunRecord, ProjectJobStop } from "./user-settings-store.js";
+import { ProjectAccessError } from "./project-access.js";
+import type { ProjectStore } from "./project-store.js";
 import type { AuditEventInput } from "./audit-event-store.js";
 import type { ExecutionActor, SessionExecution } from "./session-execution-store.js";
 import type { LimitExceededErrorPayload } from "./request-limits.js";
@@ -19,6 +21,9 @@ import { SessionExecutionError } from "./session-execution-store.js";
 import { RequestLimitsUnavailableError } from "./redis-request-limits.js";
 import {
   OWNER_SECURITY_CHANGED_RUN_ERROR,
+  PROJECT_INSTRUCTIONS_BLOCKED_RUN_ERROR,
+  PROJECT_SCHEDULES_UNAVAILABLE_RUN_ERROR,
+  PROJECT_STOP_RUN_ERRORS,
   RUNNING_TURN_LIMIT_RUN_ERROR,
   SCHEDULER_STOPPED_RUN_ERROR,
   TURN_LIMITS_UNAVAILABLE_RUN_ERROR,
@@ -74,6 +79,8 @@ function makeFakeJob(overrides: Partial<ClaimedScheduledJob> = {}): ClaimedSched
     input: { prompt: "Generate the daily report" },
     settingsSnapshot: {},
     enabled: true,
+    projectId: null,
+    projectName: null,
     pausedReason: null,
     consecutiveFailures: 0,
     lastRunAt: null,
@@ -179,6 +186,21 @@ function createFakeDeps(options?: {
   heartbeatImpl?: () => Promise<boolean>;
   /** What `stoppedBySecurityChange` answers. Default false. */
   stoppedBySecurityChange?: boolean;
+  /** The project stores of a project job. */
+  project?: {
+    /** Replace the project chat insert (default: a new chat id). */
+    createSessionImpl?: () => Promise<string | null>;
+    /** The project as the creator reads it, or null (default: an active project). */
+    readable?: Partial<Awaited<ReturnType<ProjectStore["getReadable"]>>> | null;
+    /** What `projectJobStop` answers. Default null (the job can run). */
+    stop?: () => ProjectJobStop | null;
+    /** What `pauseJobForProject` answers. Default true (this call paused the job). */
+    pauseReturns?: boolean;
+    /** Make the delete of an unused run chat fail. */
+    discardError?: Error;
+  };
+  /** A worker built with no project stores. */
+  withoutProjectTurns?: boolean;
 }) {
   const dueJobs = options?.dueJobs ?? [];
   const claimReturns = options?.claimReturns ?? dueJobs.map((j) => j);
@@ -244,7 +266,15 @@ function createFakeDeps(options?: {
     ttlMs: number;
   }> = [];
   const runtimeSessionsCreated: Array<{ sessionId: string; userId: string }> = [];
-  const runMessageCalls: Array<{ sessionId: string; prompt: string; model?: string }> = [];
+  const runMessageCalls: Array<{
+    sessionId: string; prompt: string; model?: string;
+    turnContext?: string; projectApprovalMode?: string; projectInstructions?: unknown;
+  }> = [];
+  const projectSessionsCreated: Array<{ userId: string; projectId: string; sessionName: string; purpose?: string }> = [];
+  const projectSnapshotCalls: Array<{ actor: unknown; selected: string[] | undefined }> = [];
+  const projectStopReads: Array<{ tenantId: string; userId: string; projectId: string }> = [];
+  const projectPauseCalls: Array<{ tenantId: string; jobId: string; revision: number; reason: ProjectJobStop }> = [];
+  const projectChatDiscards: Array<{ sessionId: string; userId: string; deleted: boolean }> = [];
   const abortSessionCalls: Array<{ tenantId: string; sessionId: string; userId: string; executionId?: string }> = [];
   const purgeSessionDataCalls: Array<{ tenantId: string; sessionId: string; userId: string }> = [];
   const resolveRuntimeCalls: string[] = [];
@@ -280,7 +310,10 @@ function createFakeDeps(options?: {
     },
     runMessageAGUI: function (_session, input) {
       order.push("run");
-      runMessageCalls.push({ sessionId: _session.sessionId, prompt: input.prompt, model: input.model });
+      runMessageCalls.push({
+        sessionId: _session.sessionId, prompt: input.prompt, model: input.model, turnContext: input.turnContext,
+        projectApprovalMode: input.projectApprovalMode, projectInstructions: input.projectInstructions
+      });
       if (options?.runMessageImpl) {
         return options.runMessageImpl(_session, { prompt: input.prompt });
       }
@@ -425,8 +458,63 @@ function createFakeDeps(options?: {
       getOwnerSecurityVersion: async (tenantId: string, userId: string) => {
         ownerVersionReads.push({ tenantId, userId });
         return options?.ownerSecurityVersion?.() ?? null;
+      },
+      projectJobStop: async (tenantId: string, userId: string, projectId: string) => {
+        order.push("projectStop");
+        projectStopReads.push({ tenantId, userId, projectId });
+        return options?.project?.stop?.() ?? null;
+      },
+      // Like the store, the audit event commits with a pause that matched the job.
+      pauseJobForProject: async (tenantId, jobId, revision, reason, audit) => {
+        projectPauseCalls.push({ tenantId, jobId, revision, reason });
+        const paused = options?.project?.pauseReturns ?? true;
+        if (paused && audit) auditEvents.push(audit);
+        return paused;
       }
     },
+    ...(options?.withoutProjectTurns ? {} : {
+      projectTurns: {
+        projects: {
+          createSession: async (_tenantId, userId, projectId, sessionName, sessionOptions) => {
+            order.push("projectSession");
+            projectSessionsCreated.push({ userId, projectId, sessionName, purpose: sessionOptions?.purpose });
+            if (options?.project?.createSessionImpl) return options.project.createSessionImpl();
+            return `project-session-${projectSessionsCreated.length}`;
+          },
+          getReadable: async (_tenantId, _userId, projectId) => options?.project?.readable === null ? null : {
+            projectId,
+            name: "Research",
+            instructions: "",
+            instructionsRevision: 3,
+            referenceSessionId: "reference-session",
+            approvalMode: "organization_default" as const,
+            agentFileMode: "create-only" as const,
+            archivedAt: null,
+            createdAt: "2026-01-01T00:00:00.000Z",
+            updatedAt: "2026-01-01T00:00:00.000Z",
+            canManage: false,
+            canEdit: true,
+            ...options?.project?.readable
+          }
+        },
+        files: {
+          captureRuntimeSnapshot: async (actor, selected) => {
+            projectSnapshotCalls.push({ actor, selected });
+            return { projectId: actor.projectId, capturedAt: "2026-01-01T09:00:00.000Z", files: [], truncated: false };
+          }
+        },
+        sessions: {
+          // Like the store: only a chat with no message is deleted.
+          discardUnusedProjectRunChat: async (_tenantId, sessionId, userId) => {
+            order.push("discardChat");
+            if (options?.project?.discardError) throw options.project.discardError;
+            const deleted = !messagesCreated.some((message) => message.sessionId === sessionId);
+            projectChatDiscards.push({ sessionId, userId, deleted });
+            return deleted;
+          }
+        }
+      }
+    }),
     sessions: {
       create: async (
         _tenantId: string,
@@ -561,6 +649,11 @@ function createFakeDeps(options?: {
     toolContextsCreated,
     runtimeSessionsCreated,
     runMessageCalls,
+    projectSessionsCreated,
+    projectSnapshotCalls,
+    projectStopReads,
+    projectPauseCalls,
+    projectChatDiscards,
     abortSessionCalls,
     purgeSessionDataCalls,
     resolveRuntimeCalls,
@@ -3314,5 +3407,334 @@ describe("SchedulerWorker PII claim interval", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// A job with a project runs in a chat of that project, as its creator and with
+// the creator's current project access (docs/architecture/runtime.md#project-schedules).
+describe("SchedulerWorker project schedules", () => {
+  const PROJECT_ID = "11111111-1111-4111-8111-111111111111";
+  const options: SchedulerWorkerOptions = { maxConcurrentJobs: 1, jobTimeoutMs: 60_000, maxConsecutiveFailures: 3 };
+  const QUOTA_REFUSAL: LimitExceededErrorPayload = {
+    error: "limit_exceeded", limitType: "usage_quota", resource: "message_turn", scope: "user", limit: 200,
+    retryAfterMs: 1_000, resetAt: "2026-01-02T00:00:00.000Z", message: "Daily turn quota exceeded"
+  };
+  const projectJob = (overrides: Partial<ClaimedScheduledJob> = {}) =>
+    makeFakeJob({ projectId: PROJECT_ID, revision: 4, ...overrides });
+
+  beforeEach(() => {
+    messageIdCounter = 0;
+  });
+
+  test("an allowed run uses a chat of the project, the creator's identity and the project's settings", async () => {
+    const fake = createFakeDeps({
+      dueJobs: [projectJob()],
+      project: { readable: { instructions: "Write in French.", approvalMode: "manual", agentFileMode: "read-write" } }
+    });
+    await new SchedulerWorker(fake.deps, options).tick();
+
+    // No personal chat: the run's chat is in the project, with the scheduled purpose.
+    expect(fake.sessionsCreated).toEqual([]);
+    expect(fake.projectSessionsCreated).toEqual([
+      { userId: "user-1", projectId: PROJECT_ID, sessionName: "[Scheduled] Daily report", purpose: "scheduled" }
+    ]);
+    expect(fake.runSessionsAttached).toEqual([
+      { tenantId: "test-tenant", runId: expect.any(String), sessionId: "project-session-1" }
+    ]);
+    // The lease is the creator's, for the project chat. It checks the project access under the project lock.
+    expect(fake.acquireCalls[0]).toMatchObject({
+      actor: { tenantId: "test-tenant", sessionId: "project-session-1", userId: "user-1" },
+      turnContext: "scheduled"
+    });
+    // The creator is the author of the prompt and of the reply.
+    expect(fake.messagesCreated.map((m) => [m.role, m.userId, m.sessionId])).toEqual([
+      ["user", "user-1", "project-session-1"],
+      ["assistant", "user-1", "project-session-1"]
+    ]);
+    const instructions = { projectId: PROJECT_ID, revision: 3, instructions: "Write in French." };
+    expect(fake.messagesCreated[1]!.detail).toEqual({ projectInstructions: instructions });
+    // The project file tools get the project, its agent file mode and a snapshot with no selected file.
+    expect(fake.projectSnapshotCalls).toEqual([
+      { actor: { tenantId: "test-tenant", userId: "user-1", projectId: PROJECT_ID }, selected: [] }
+    ]);
+    expect(fake.toolContextsCreated[0]!.metadata).toMatchObject({
+      turnContext: "scheduled",
+      projectContext: {
+        projectId: PROJECT_ID,
+        agentFileMode: "read-write",
+        snapshot: { projectId: PROJECT_ID, files: [], truncated: false }
+      }
+    });
+    // An unattended turn: the runtime denies each call that the project's approval mode gates.
+    expect(fake.runMessageCalls).toEqual([expect.objectContaining({
+      sessionId: "project-session-1",
+      turnContext: "scheduled",
+      projectApprovalMode: "manual",
+      projectInstructions: instructions
+    })]);
+
+    expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "completed", errorMessage: null });
+    expect(fake.auditEvents.find((e) => e.type === "scheduler.job.run.completed")).toMatchObject({
+      userId: "user-1", sessionId: "project-session-1", payload: { jobId: "job-1", projectId: PROJECT_ID }
+    });
+    // A completed run reads no access again, pauses nothing and keeps its chat.
+    expect(fake.projectStopReads).toEqual([]);
+    expect(fake.projectPauseCalls).toEqual([]);
+    expect(fake.projectChatDiscards).toEqual([]);
+    // The reply is project content: the creator's run list keeps no copy of it.
+    expect(fake.messagesUpdated.at(-1)).toMatchObject({ status: "completed", content: "Hello from scheduler" });
+    expect(fake.jobRunsCompleted[0]!.summary).toBeNull();
+  });
+
+  test("a personal job reads no project and gets no project settings", async () => {
+    const fake = createFakeDeps({
+      dueJobs: [makeFakeJob()],
+      runtimeEvents: [[{ type: EventType.RUN_ERROR, message: "boom" } as BaseEvent]]
+    });
+    await new SchedulerWorker(fake.deps, options).tick();
+
+    expect(fake.sessionsCreated).toHaveLength(1);
+    expect(fake.projectSessionsCreated).toEqual([]);
+    expect(fake.projectSnapshotCalls).toEqual([]);
+    expect(fake.toolContextsCreated[0]!.metadata).not.toHaveProperty("projectContext");
+    expect(fake.runMessageCalls[0]).toMatchObject({ projectApprovalMode: undefined, projectInstructions: undefined });
+    expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "failed" });
+    expect(fake.projectStopReads).toEqual([]);
+    expect(fake.projectPauseCalls).toEqual([]);
+  });
+
+  test.each([
+    { name: "a creator without access", error: new ProjectAccessError("project_not_found", "This project is unavailable.", 404), reason: "project_access" },
+    { name: "a creator who is only a viewer", error: new ProjectAccessError("project_role_required", "Your project role does not allow this action."), reason: "project_access" },
+    { name: "an archived project", error: new ProjectAccessError("project_archived", "Restore the project before changing it.", 409), reason: "project_archived" }
+  ] as const)("$name gets no chat and no turn; the run fails and the job is paused", async ({ error, reason }) => {
+    const fake = createFakeDeps({
+      dueJobs: [projectJob()],
+      project: { createSessionImpl: async () => { throw error; } }
+    });
+    await new SchedulerWorker(fake.deps, options).tick();
+
+    expect(fake.acquireCalls).toEqual([]);
+    expect(fake.messagesCreated).toEqual([]);
+    expect(fake.runtimeSessionsCreated).toEqual([]);
+    expect(fake.runMessageCalls).toEqual([]);
+    expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "failed", errorMessage: PROJECT_STOP_RUN_ERRORS[reason] });
+    // The pause applies to the claimed revision only, and its event commits with it.
+    expect(fake.projectPauseCalls).toEqual([{ tenantId: "test-tenant", jobId: "job-1", revision: 4, reason }]);
+    expect(fake.auditEvents.find((e) => e.type === "scheduler.job.disabled")).toMatchObject({
+      userId: "user-1", payload: { jobId: "job-1", projectId: PROJECT_ID, reason, disabled: true }
+    });
+    // Not a failure of the job's prompt: the failure limit does not count it.
+    expect(fake.finishCalls[0]).toMatchObject({ counts: false });
+    expect(fake.recordOutcomeCalls).toEqual([]);
+  });
+
+  test("a lease that refuses the creator fails the run for the project access and starts no turn", async () => {
+    // The role ended after the chat insert: the lease check runs under the project lock.
+    const fake = createFakeDeps({
+      dueJobs: [projectJob()],
+      acquireImpl: async () => { throw new SessionExecutionError("session_unavailable", 404); },
+      project: { stop: () => "project_access" }
+    });
+    await new SchedulerWorker(fake.deps, options).tick();
+
+    expect(fake.runMessageCalls).toEqual([]);
+    expect(fake.projectStopReads).toEqual([{ tenantId: "test-tenant", userId: "user-1", projectId: PROJECT_ID }]);
+    expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "failed", errorMessage: PROJECT_STOP_RUN_ERRORS.project_access });
+    expect(fake.projectPauseCalls).toEqual([expect.objectContaining({ reason: "project_access" })]);
+    expect(fake.finishCalls[0]).toMatchObject({ counts: false });
+    // The chat that the run made before the lease is gone, so the run names no chat.
+    expect(fake.projectChatDiscards).toEqual([{ sessionId: "project-session-1", userId: "user-1", deleted: true }]);
+    expect(fake.auditEvents.find((e) => e.type === "scheduler.job.run.failed")).toMatchObject({ sessionId: null });
+  });
+
+  test.each([
+    { name: "the daily turn quota", quotaImpl: async () => QUOTA_REFUSAL, error: TURN_QUOTA_RUN_ERROR },
+    { name: "an unavailable limit store", quotaImpl: async () => { throw new RequestLimitsUnavailableError(new Error("down")); }, error: TURN_LIMITS_UNAVAILABLE_RUN_ERROR }
+  ])("a run that $name refuses leaves no empty chat in the project", async ({ quotaImpl, error }) => {
+    // These refusals do not count toward the failure limit, so the job runs
+    // again at each slot: each one must not add a chat to the project.
+    const fake = createFakeDeps({ dueJobs: [projectJob()], quotaImpl });
+    await new SchedulerWorker(fake.deps, options).tick();
+
+    expect(fake.messagesCreated).toEqual([]);
+    expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "failed", errorMessage: error });
+    expect(fake.finishCalls[0]).toMatchObject({ counts: false });
+    expect(fake.projectPauseCalls).toEqual([]);
+    expect(fake.projectChatDiscards).toEqual([{ sessionId: "project-session-1", userId: "user-1", deleted: true }]);
+    // After the lease release, so the chat is not busy when the store checks it.
+    expect(fake.order.indexOf("discardChat")).toBeGreaterThan(fake.order.indexOf("release"));
+    expect(fake.auditEvents.find((e) => e.type === "scheduler.job.run.failed")).toMatchObject({ sessionId: null });
+  });
+
+  test("a failed delete of the unused chat does not change the run's outcome", async () => {
+    const fake = createFakeDeps({
+      dueJobs: [projectJob()],
+      quotaImpl: async () => QUOTA_REFUSAL,
+      project: { discardError: new Error("database unavailable") }
+    });
+    await new SchedulerWorker(fake.deps, options).tick();
+
+    expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "failed", errorMessage: TURN_QUOTA_RUN_ERROR });
+    // The chat stays, so the run still names it.
+    expect(fake.auditEvents.find((e) => e.type === "scheduler.job.run.failed")).toMatchObject({ sessionId: "project-session-1" });
+  });
+
+  test("a security change of the owner keeps its own cause; the project is not read", async () => {
+    let version = 1;
+    const fake = createFakeDeps({
+      dueJobs: [projectJob({ ownerSecurityVersion: 1 })],
+      ownerSecurityVersion: () => version,
+      pauseReturns: true,
+      project: { stop: () => "project_access" }
+    });
+    // The account changes while the run prepares, after the claim.
+    version = 2;
+    await new SchedulerWorker(fake.deps, options).tick();
+
+    expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "failed", errorMessage: OWNER_SECURITY_CHANGED_RUN_ERROR });
+    expect(fake.pauseCalls).toHaveLength(1);
+    expect(fake.projectStopReads).toEqual([]);
+    expect(fake.projectPauseCalls).toEqual([]);
+  });
+
+  /** A turn that runs until its runtime is aborted, on a worker whose lease renewal fails. */
+  async function runUntilLeaseLost(stop: () => ProjectJobStop | null) {
+    let unblock!: () => void;
+    const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+    const fake = createFakeDeps({
+      dueJobs: [projectJob()],
+      heartbeatImpl: async () => false,
+      project: { stop },
+      runMessageImpl: async function* () {
+        yield { type: EventType.RUN_STARTED, threadId: "project-session-1", runId: "resp-1" } as BaseEvent;
+        yield { type: EventType.TEXT_MESSAGE_CONTENT, messageId: "msg-1", delta: "Partial" } as BaseEvent;
+        await blocked;
+        yield {
+          type: EventType.RUN_FINISHED, threadId: "project-session-1", runId: "resp-1", result: AGUI_INTERRUPTED_RESULT
+        } as BaseEvent;
+      }
+    });
+    fake.turnAdmission.heartbeatMs = 5;
+    fake.runtimeAdapter.abortSession = async (input) => {
+      fake.abortSessionCalls.push(input);
+      unblock();
+    };
+    await new SchedulerWorker(fake.deps, options).tick();
+    return fake;
+  }
+
+  test("access that ends during the turn stops the turn, fails the run for that cause and pauses the job", async () => {
+    const fake = await runUntilLeaseLost(() => "project_access");
+
+    // The lease renewal checks the creator's project role; the worker stops the runtime of that execution.
+    expect(fake.abortSessionCalls[0]).toMatchObject({ sessionId: "project-session-1", executionId: "execution-1" });
+    expect(fake.messagesUpdated.at(-1)).toMatchObject({ status: "interrupted", content: "Partial" });
+    expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "failed", errorMessage: PROJECT_STOP_RUN_ERRORS.project_access });
+    expect(fake.projectPauseCalls).toEqual([expect.objectContaining({ jobId: "job-1", reason: "project_access" })]);
+    expect(fake.finishCalls[0]).toMatchObject({ counts: false });
+    // The cause is read while the turn still holds its lease: a project with a
+    // lease cannot be archived, so the recorded cause is the one of this run.
+    expect(fake.order.indexOf("projectStop")).toBeGreaterThan(-1);
+    expect(fake.order.indexOf("projectStop")).toBeLessThan(fake.order.indexOf("release"));
+    // The chat has the prompt and the partial reply, so it stays in the project.
+    expect(fake.projectChatDiscards).toEqual([{ sessionId: "project-session-1", userId: "user-1", deleted: false }]);
+    expect(fake.auditEvents.find((e) => e.type === "scheduler.job.run.failed")).toMatchObject({ sessionId: "project-session-1" });
+  });
+
+  test("a project editor who stops the turn cancels the run and leaves the job on", async () => {
+    // The stop route ends the lease; the creator still has access.
+    const fake = await runUntilLeaseLost(() => null);
+
+    expect(fake.abortSessionCalls[0]).toMatchObject({ sessionId: "project-session-1", executionId: "execution-1" });
+    expect(fake.messagesUpdated.at(-1)).toMatchObject({ status: "interrupted", content: "Partial" });
+    expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "failed", errorMessage: "Scheduled job was interrupted." });
+    expect(fake.projectStopReads).toHaveLength(1);
+    expect(fake.projectPauseCalls).toEqual([]);
+    expect(fake.releaseCalls).toEqual(["execution-1"]);
+  });
+
+  test("a turn failure with the project access intact keeps its own error and counts", async () => {
+    const fake = createFakeDeps({
+      dueJobs: [projectJob()],
+      runtimeEvents: [[{ type: EventType.RUN_ERROR, message: "boom" } as BaseEvent]]
+    });
+    await new SchedulerWorker(fake.deps, options).tick();
+
+    expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "failed" });
+    expect(fake.jobRunsCompleted[0]!.errorMessage).not.toBe(PROJECT_STOP_RUN_ERRORS.project_access);
+    expect(fake.projectPauseCalls).toEqual([]);
+    expect(fake.finishCalls[0]).toMatchObject({ counts: true });
+  });
+
+  test("a failed access read after a failure keeps the run's own error and pauses nothing", async () => {
+    const fake = createFakeDeps({
+      dueJobs: [projectJob()],
+      runtimeEvents: [[{ type: EventType.RUN_ERROR, message: "boom" } as BaseEvent]],
+      project: { stop: () => { throw new Error("database unavailable"); } }
+    });
+    await new SchedulerWorker(fake.deps, options).tick();
+
+    expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "failed", errorMessage: "boom" });
+    expect(fake.projectPauseCalls).toEqual([]);
+  });
+
+  test("a project that the creator cannot read after admission starts no turn", async () => {
+    const fake = createFakeDeps({ dueJobs: [projectJob()], project: { readable: null } });
+    await new SchedulerWorker(fake.deps, options).tick();
+
+    expect(fake.quotaCalls).toEqual([]);
+    expect(fake.runMessageCalls).toEqual([]);
+    expect(fake.releaseCalls).toEqual(["execution-1"]);
+    expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "failed", errorMessage: PROJECT_STOP_RUN_ERRORS.project_access });
+    expect(fake.projectPauseCalls).toEqual([expect.objectContaining({ reason: "project_access" })]);
+  });
+
+  test("blocked project instructions fail the run before the quota and the model", async () => {
+    const fake = createFakeDeps({
+      dueJobs: [projectJob()],
+      project: { readable: { instructions: "Contact jane@example.com" } }
+    });
+    const checked: string[] = [];
+    fake.deps.piiProtection = textEvaluation(async (input) => {
+      checked.push(input.text);
+      return input.text === "Contact jane@example.com"
+        ? {
+            action: "block", blockReason: "email", providerType: null, providerModel: null,
+            findings: [{ entityType: "email", value: "jane@example.com", start: 8, end: 24, confidence: "high" }]
+          }
+        : { action: "allow", reason: "no_findings" };
+    }, { mode: "block", revision: 6 });
+    await new SchedulerWorker(fake.deps, options).tick();
+
+    // The current policy checks the prompt and then the instructions, at each run.
+    expect(checked).toEqual(["Generate the daily report", "Contact jane@example.com"]);
+    expect(fake.quotaCalls).toEqual([]);
+    expect(fake.runMessageCalls).toEqual([]);
+    expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "failed", errorMessage: PROJECT_INSTRUCTIONS_BLOCKED_RUN_ERROR });
+    // The creator keeps access, so the job is not paused for its project.
+    expect(fake.projectPauseCalls).toEqual([]);
+  });
+
+  test("a worker with no project stores fails a project job; it never runs as a personal job", async () => {
+    const fake = createFakeDeps({ dueJobs: [projectJob()], withoutProjectTurns: true });
+    await new SchedulerWorker(fake.deps, options).tick();
+
+    expect(fake.sessionsCreated).toEqual([]);
+    expect(fake.acquireCalls).toEqual([]);
+    expect(fake.runMessageCalls).toEqual([]);
+    expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "failed", errorMessage: PROJECT_SCHEDULES_UNAVAILABLE_RUN_ERROR });
+  });
+
+  test("a pause that fails leaves the run's outcome saved", async () => {
+    const fake = createFakeDeps({
+      dueJobs: [projectJob()],
+      project: { createSessionImpl: async () => { throw new ProjectAccessError("project_archived", "Restore the project before changing it.", 409); } }
+    });
+    fake.deps.settings.pauseJobForProject = async () => { throw new Error("database unavailable"); };
+    await new SchedulerWorker(fake.deps, options).tick();
+
+    expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "failed", errorMessage: PROJECT_STOP_RUN_ERRORS.project_archived });
+    expect(fake.finishCalls[0]).toMatchObject({ counts: false });
   });
 });

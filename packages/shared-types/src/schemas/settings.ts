@@ -103,6 +103,9 @@ export const UserSettingsSectionSchema = z.object({
 }).passthrough();
 export type UserSettingsSection = z.infer<typeof UserSettingsSectionSchema>;
 
+export const ScheduledJobPausedReasonSchema = z.enum(["security_change", "project_access", "project_archived"]);
+export type ScheduledJobPausedReason = z.infer<typeof ScheduledJobPausedReasonSchema>;
+
 export const ScheduledJobSchema = z.object({
   jobId: z.string(),
   userId: z.string(),
@@ -118,10 +121,16 @@ export const ScheduledJobSchema = z.object({
   }).passthrough(),
   settingsSnapshot: z.record(z.string(), z.unknown()),
   enabled: z.boolean(),
+  // The project that the job runs in. Null or absent: a personal job. The
+  // name is null when the member can no longer read the project.
+  projectId: z.string().nullable().optional(),
+  projectName: z.string().nullable().optional(),
   // Why the scheduler paused the job. `security_change`: the owner's account
   // security changed (for example a password change) after the job was saved.
-  // The owner turns the job on again with an edit.
-  pausedReason: z.enum(["security_change"]).nullable().optional(),
+  // `project_access`: the owner has no editor access to the job's project.
+  // `project_archived`: the job's project is archived. The owner turns the
+  // job on again with an edit.
+  pausedReason: ScheduledJobPausedReasonSchema.nullable().optional(),
   lastRunAt: IsoDateSchema.nullable(),
   nextRunAt: IsoDateSchema.nullable(),
   createdAt: IsoDateSchema,
@@ -139,7 +148,11 @@ export const ScheduledJobRequestSchema = z.object({
   input: z.object({
     prompt: z.string().trim().min(1).max(4_000)
   }),
-  enabled: z.boolean().default(true)
+  enabled: z.boolean().default(true),
+  // Create: the project that the job runs in; null or absent for a personal
+  // job. Update: absent, or the project that the job already has. A job
+  // cannot move to another project.
+  projectId: z.string().uuid().nullable().optional()
 });
 export type ScheduledJobRequest = z.input<typeof ScheduledJobRequestSchema>;
 

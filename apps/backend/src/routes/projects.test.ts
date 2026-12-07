@@ -55,3 +55,16 @@ test.each(["?limit=0", "?limit=201", "?limit=x", "?page=2"])("the project list r
   expect(response.statusCode).toBe(400);
   expect(list).not.toHaveBeenCalled();
 });
+
+test("the project list passes the editable filter to the store, and a cursor follows its filter", async () => {
+  const { response, list } = await listProjects("?editable=true");
+  expect(response.statusCode).toBe(200);
+  expect(list).toHaveBeenCalledExactlyOnceWith(TENANT_ID, USER_ID,
+    { archived: false, q: undefined, editable: true, limit: 100, cursor: null });
+
+  // A cursor of the list of all readable projects is not a cursor of the editable list.
+  const cursor = encodeProjectListCursor({ at, projectId: "p1", filter: projectListFilter({}) });
+  expect((await listProjects(`?editable=true&cursor=${cursor}`)).response.statusCode).toBe(400);
+  expect((await listProjects(`?editable=false&cursor=${cursor}`)).response.statusCode).toBe(200);
+  expect((await listProjects("?editable=yes")).response.statusCode).toBe(400);
+});

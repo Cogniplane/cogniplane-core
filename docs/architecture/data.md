@@ -172,6 +172,10 @@ Fields that agents change most often (the full list is `TenantSettingsSchema` in
   `SCHEDULED_SESSION_RETENTION_ENABLED` is on, the worker deletes such a
   session `SCHEDULED_SESSION_RETENTION_DAYS` after its last activity. The purge
   is the same as for trash (`SessionStore.cleanupExpiredScheduled`).
+  - This applies to the chats of personal jobs. The chat of a
+    [project schedule](runtime.md#project-schedules) run is project content:
+    retention keeps it (`scheduledSessionExpiredSql` requires no project),
+    and an editor of the project moves it to Trash.
   - The run does not delete its checkpoint thread
     ([scheduler](runtime.md#scheduler)), so each run keeps one thread until
     this purge. With `SCHEDULED_SESSION_RETENTION_ENABLED` off, the thread
@@ -417,7 +421,9 @@ order is `created_at DESC, job_id DESC`. It was `updated_at DESC`, but each
 run writes `updated_at`, so a job could move between pages. The query sorts
 the jobs of one user (`idx_scheduled_jobs_tenant`): the cost follows the
 number of jobs of that user. While more pages exist, the settings navigation
-shows no job count.
+shows no job count. For a project job, each row also reads the project name
+with the creator's role in that project (one primary key read for each job
+of the page).
 
 Measured on PostgreSQL 18 with `EXPLAIN (ANALYZE, BUFFERS)` as `app_user`,
 warm cache. Seed: one tenant with 600 projects (500 shared with the

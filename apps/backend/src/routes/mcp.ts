@@ -788,7 +788,7 @@ async function handleManagedToolCall(
     const runtimePolicy = requireMcpServerAllowed(serverId, context);
     requireManagedToolAllowed(tool.name, runtimePolicy);
     if (isProjectToolUnavailableInTurn(tool, context)) {
-      throw new ToolCallError("Project tools are only available during interactive project turns.");
+      throw new ToolCallError("Project tools are only available during project turns.");
     }
     // A session in a project gets no personal authority (memories, own chats,
     // personal connections). The runtime policy snapshot can still list such a
@@ -962,15 +962,16 @@ function mcpAppResultMeta(
   };
 }
 
-// Project tools need the project snapshot that an interactive project turn
-// writes into the tool context. Hide them from scheduled turns and from
-// standalone chats, where the handler can only fail.
+// Project tools need the project snapshot that a project turn writes into the
+// tool context: an interactive project turn (sse-stream-writer-agui.ts) and
+// the turn of a project schedule (scheduler-worker.ts). Hide them from every
+// other turn (a standalone chat, a personal scheduled job), where the handler
+// can only fail. The server writes the context; no caller supplies it.
 function isProjectToolUnavailableInTurn(
   tool: ManagedToolDefinition,
   context: Pick<ToolExecutionContext, "metadata">
 ): boolean {
-  return tool.category === "project" &&
-    (context.metadata.turnContext === "scheduled" || !context.metadata.projectContext);
+  return tool.category === "project" && !context.metadata.projectContext;
 }
 
 async function getVisibleManagedTools(input: {

@@ -223,7 +223,9 @@ function worker(options: { maxConcurrentJobs: number; schedulerDb?: pg.Pool; hol
       // The suite database holds pending runs of other test files.
       sweepStaleJobRuns: async () => [],
       pauseJobForSecurityChange: settings.pauseJobForSecurityChange.bind(settings),
-      getOwnerSecurityVersion: settings.getOwnerSecurityVersion.bind(settings)
+      getOwnerSecurityVersion: settings.getOwnerSecurityVersion.bind(settings),
+      projectJobStop: settings.projectJobStop.bind(settings),
+      pauseJobForProject: settings.pauseJobForProject.bind(settings)
     },
     sessions: new SessionStore(appPool()),
     messages: new MessageStore(appPool()),

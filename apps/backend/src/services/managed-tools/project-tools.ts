@@ -15,7 +15,7 @@ const MAX_READ_CHARS = 50_000;
 export const PROJECT_TOOL_CATALOG = [
   {
     name: "project_list_files",
-    description: "List project files in the stable snapshot for this interactive turn. Selected files are prioritized; truncated is true when the snapshot does not contain the whole library.",
+    description: "List project files in the stable snapshot for this project turn. Selected files are prioritized; truncated is true when the snapshot does not contain the whole library.",
     readOnly: true,
     inputSchema: {
       type: "object",
@@ -26,7 +26,7 @@ export const PROJECT_TOOL_CATALOG = [
   },
   {
     name: "project_read_file",
-    description: "Read a text project file from the stable version captured when this interactive project turn started.",
+    description: "Read a text project file from the stable version captured when this project turn started.",
     readOnly: true,
     inputSchema: {
       type: "object",
@@ -70,7 +70,7 @@ export const PROJECT_TOOL_CATALOG = [
   },
   {
     name: "project_write_file",
-    description: "Create a project draft during an interactive project turn. Read-write mode can propose an update with a target and base version; no agent call publishes, deletes, or changes folders.",
+    description: "Create a project draft during a project turn. Read-write mode can propose an update with a target and base version; no agent call publishes, deletes, or changes folders.",
     readOnly: false,
     inputSchema: {
       type: "object",
