@@ -163,6 +163,94 @@ what runs after a declined approval.
   ([approvals](architecture/approvals.md)). In earlier releases they did not
   run.
 
+### Upgrade to native agent threads (staged transition)
+
+Migration `107` adds three RLS-enforced tables in `public` (`agent_threads`,
+`agent_thread_messages`, `agent_thread_files`) to hold personal-session state
+under `app_user` (`services/agent-runtime/thread-store.ts`). It is strictly
+additive: `deep_agents.*` and its `app_user` checkpoint grants stay unchanged,
+and the existing Deep Agents runtime continues to serve all turns while the
+native store and backfill are verified.
+
+#### Write ownership during backfill
+
+- **Sole writer during Stage 1 and backfill**: the legacy Deep Agents runtime
+  owns all live personal-session writes (`deep_agents.*`). No replica dispatches
+  turns to the native runtime, and there is no dual-writing between
+  `deep_agents.*` and `agent_threads*`.
+- **Single-writer cutover rule (later release)**: when a later release enables
+  native dispatch, `PostgresAgentThreadStore.appendStep` and `compactSummary`
+  set `agent_threads.native_owned = true` on the first native write. Once
+  `native_owned = true`, the native runtime owns that session's thread writes
+  and backfill will never overwrite it.
+
+#### Running and retrying backfill
+
+Run the backfill command with the migration credential after migration `107` has
+been applied:
+
+```bash
+MIGRATION_DATABASE_URL=... pnpm --filter @cogniplane/backend db:backfill-agent-threads
+```
+
+In the backend image, run
+`node apps/backend/dist/scripts/backfill-agent-threads.js`. Flags:
+`--tenant-id <id>`, `--batch-size <n>` (default `100`), `--lock-timeout-ms <ms>`
+(default `5000`), `--dry-run`, and `--fail-on-busy`.
+
+How retries avoid duplicate or missing state:
+
+- **Scope**: only personal sessions (`sessions.project_id IS NULL`) that have a
+  root checkpoint (`checkpoint_ns = ''`) in `deep_agents.checkpoints`. Project
+  sessions rebuild history from `public.messages` and are skipped.
+- **Per-session atomic transactions**: each session converts inside one
+  transaction (`services/agent-runtime/legacy-thread-backfill.ts`). An
+  interrupted process, lock timeout, or mid-session error rolls back that
+  session completely, leaving no partial messages, todos, or files. Earlier
+  committed sessions stay intact.
+- **Lock order and quiescence**: each transaction locks `tenants`
+  (`FOR KEY SHARE`), `sessions` (`FOR SHARE`), and any `session_executions` row
+  (`FOR UPDATE`), then checks for an active or stopping unexpired lease or a
+  pending unexpired approval. Busy sessions are skipped (`skipped_busy`) rather
+  than reading an in-flight turn.
+- **Idempotency and catch-up**: `agent_threads.legacy_checkpoint_id` records the
+  root `deep_agents.checkpoints.checkpoint_id` last imported.
+  - Re-running when the legacy checkpoint has not moved skips the session
+    (`skipped_up_to_date`) with no writes and no duplicate rows.
+  - Re-running after additional legacy turns on a session whose
+    `native_owned = false` atomically replaces `agent_thread_messages`,
+    `agent_thread_files`, and the `agent_threads` head row in one transaction
+    (`updated`), capturing the newer turns without duplicates or missing rows.
+  - Re-running after a session has `native_owned = true` skips it
+    (`skipped_native_owned`), preserving native turns.
+- **Pre-cutover final pass (later release)**: before switching traffic to the
+  native runtime, drain legacy replicas so no legacy turns are active and re-run
+  with `--fail-on-busy` until `skippedBusy = 0` and `failed = 0`.
+
+#### When rollback is safe
+
+- **Before native dispatch is enabled (this stage, during or after backfill)**:
+  rollback to the legacy Deep Agents runtime is lossless and safe at any time.
+  Backfill never mutates or deletes `deep_agents.*`, and migration `107` keeps
+  all `deep_agents.*` tables and `app_user` grants intact. Returning to the old
+  runtime preserves all legacy messages, tool exchanges, todos, summaries, and
+  virtual files.
+- **After a future release switches dispatch to the native runtime**:
+  `deep_agents.*` remains intact until a separate retirement release, so
+  switching dispatch back to the legacy runtime immediately restores every
+  session to its last **pre-cutover** legacy checkpoint without schema changes.
+  Turns executed *after* cutover by the native runtime are written to
+  `agent_threads*` (and the visible chat transcript in `public.messages`), not
+  back to `deep_agents.*`: rolling back after native turns ran therefore drops
+  post-cutover native-only context (internal tool exchanges, updated todos, and
+  virtual files written after cutover) for those sessions until moving forward
+  again, while keeping all pre-cutover checkpoint state and the saved
+  `public.messages` transcript intact.
+- **Legacy schema retirement**: do not drop `deep_agents.*` or remove
+  `APP_USER_CHECKPOINT_GRANTS` until a later release after native cutover is
+  verified, the rollback window has closed, and every legacy replica has
+  drained.
+
 ### Migration limits
 
 The migration job runs the migrations, the role setup and the grants on one

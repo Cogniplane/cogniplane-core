@@ -3,6 +3,9 @@ import { describe, expect, test } from "vitest";
 import { adminDatabaseUrl, superuserPool } from "./support/database.js";
 
 const EXPECTED_SESSION_CHILDREN = [
+  "agent_thread_files",
+  "agent_thread_messages",
+  "agent_threads",
   "approvals",
   "artifact_download_tokens",
   "artifacts",

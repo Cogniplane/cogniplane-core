@@ -43,6 +43,7 @@ import { afterAll, beforeEach, describe, expect, test } from "vitest";
 
 import { withTenantScope } from "../lib/db.js";
 import { ActivationTracker } from "../services/activation-tracker.js";
+import { PostgresAgentThreadStore } from "../services/agent-runtime/thread-store.js";
 import type { StoredArtifact } from "../services/artifacts/artifact-storage.js";
 import { ArtifactStore } from "../services/artifacts/artifact-store.js";
 import { AuditEventStore } from "../services/audit-event-store.js";
@@ -258,6 +259,46 @@ const storage = once(async () => {
 const session = once(async () => {
   const { owner } = await people();
   return (await new SessionStore(appPool()).create(owner.tenantId, owner.userId, "Write paths")).sessionId;
+});
+
+const nativeThread = once(async () => {
+  const { owner } = await people();
+  const created = await new SessionStore(appPool()).create(owner.tenantId, owner.userId, "Native thread write paths");
+  const executions = new SessionExecutionStore(appPool(), "rls-write-paths");
+  const execution = await executions.acquire(
+    { tenantId: owner.tenantId, sessionId: created.sessionId, userId: owner.userId },
+    30_000
+  );
+  const threadRuntimeId = unique("runtime");
+  await executions.bindRuntime(execution, threadRuntimeId);
+  try {
+    await new PostgresAgentThreadStore(appPool()).appendStep(
+      {
+        tenantId: owner.tenantId,
+        sessionId: created.sessionId,
+        userId: owner.userId,
+        executionId: execution.executionId,
+        ownerId: execution.ownerId,
+        runtimeId: threadRuntimeId
+      },
+      created.sessionId,
+      {
+        messages: [{ role: "user", content: "Write paths native thread" }],
+        todos: [{ content: "Probe RLS", status: "in_progress" }],
+        fileMutations: [
+          {
+            op: "write",
+            path: "/rls-probe.txt",
+            content: new TextEncoder().encode("probe"),
+            mimeType: "text/plain"
+          }
+        ]
+      }
+    );
+  } finally {
+    await executions.release(execution);
+  }
+  return { sessionId: created.sessionId };
 });
 
 const runtimeId = once(async () => {
@@ -1340,6 +1381,22 @@ const WRITE_PATHS: Record<string, WritePath> = {
       if (claimed.status !== "claimed") throw new Error("claimJob did not claim the job");
       return { run_id: runId };
     }
+  },
+
+  agent_threads: {
+    path: "PostgresAgentThreadStore.appendStep",
+    writer: "app",
+    write: async () => ({ session_id: (await nativeThread()).sessionId })
+  },
+  agent_thread_messages: {
+    path: "PostgresAgentThreadStore.appendStep",
+    writer: "app",
+    write: async () => ({ session_id: (await nativeThread()).sessionId, seq: 1 })
+  },
+  agent_thread_files: {
+    path: "PostgresAgentThreadStore.appendStep",
+    writer: "app",
+    write: async () => ({ session_id: (await nativeThread()).sessionId, path: "/rls-probe.txt" })
   },
 
   user_github_connections: {
