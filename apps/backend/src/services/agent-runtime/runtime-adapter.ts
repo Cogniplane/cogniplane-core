@@ -154,6 +154,8 @@ export class NativeRuntimeAdapter implements RuntimeAdapter {
       policyService: Pick<PolicyService, "evaluate">;
       /** Native RLS Postgres ThreadStore. */
       threadStore?: ThreadStore;
+      /** Cleans residual legacy `deep_agents.*` rows during staged coexistence. */
+      purgeLegacyThread?: (tenantId: string, sessionId: string) => Promise<void>;
       messages?: Pick<MessageStore, "addTokenUsage">;
       modelSpending: Pick<ModelSpendingStore, "reserve" | "startCall" | "completeCall" | "failCall" | "finish">;
       skillBundles?: Pick<SkillBundleStorage, "materializeBundle">;
@@ -1190,6 +1192,7 @@ export class NativeRuntimeAdapter implements RuntimeAdapter {
   async purgeSessionData(input: { tenantId: string; sessionId: string; userId: string }): Promise<void> {
     try {
       await this.stores.threadStore?.deleteThread(input.tenantId, input.sessionId);
+      await this.stores.purgeLegacyThread?.(input.tenantId, input.sessionId);
     } finally {
       this.clearPendingWorkspaceResetNotice(input.sessionId);
     }

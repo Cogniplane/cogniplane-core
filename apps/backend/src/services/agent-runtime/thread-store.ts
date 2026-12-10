@@ -622,3 +622,26 @@ export function deserializeMessage(role: "user" | "assistant" | "tool", raw: unk
     ...(rec.isError === true ? { isError: true } : {})
   };
 }
+
+/**
+ * Removes residual LangGraph checkpoint rows in `deep_agents.*` when a session
+ * that originally ran on the legacy runtime is purged under the native runtime.
+ * Uses `app_user`'s existing DML grants on `deep_agents.*` without allocating a
+ * second pool or importing LangGraph, and becomes a safe no-op once the legacy
+ * schema is retired.
+ */
+export async function purgeLegacyDeepAgentsThread(
+  pool: Pool,
+  tenantId: string,
+  sessionId: string
+): Promise<void> {
+  await withTenantScope(pool, tenantId, async (client) => {
+    const check = await client.query<{ reg: string | null }>(
+      "SELECT to_regclass('deep_agents.checkpoints') AS reg"
+    );
+    if (!check.rows[0]?.reg) return;
+    await client.query("DELETE FROM deep_agents.checkpoint_writes WHERE thread_id = $1", [sessionId]);
+    await client.query("DELETE FROM deep_agents.checkpoint_blobs WHERE thread_id = $1", [sessionId]);
+    await client.query("DELETE FROM deep_agents.checkpoints WHERE thread_id = $1", [sessionId]);
+  });
+}

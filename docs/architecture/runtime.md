@@ -91,8 +91,16 @@ at the next turn:
   (`services/agent-runtime/thread-store.ts`). Writes take the same execution
   fence (`lockExecutionForCheckpointWrite`) in global lock order (`tenants` ->
   `sessions` -> `session_executions`), and composite `(tenant_id, session_id)`
-  foreign keys cascade on session and tenant deletion. Backfill ownership and
-  rollback rules: [native agent threads
+  foreign keys cascade on session and tenant deletion.
+- Runtime selection (`AGENT_RUNTIME`): defaults to `deep-agents`. Setting
+  `AGENT_RUNTIME=native` selects `NativeRuntimeAdapter`
+  (`services/runtime/build-runtime-adapters.ts`, `services/agent-runtime/`),
+  which serves personal and project turns through direct provider streaming
+  codecs without LangChain/LangGraph and uses `PostgresAgentThreadStore` on the
+  shared `app_user` pool. During staged coexistence, session purge under
+  `AGENT_RUNTIME=native` also deletes residual `deep_agents.*` rows
+  (`purgeLegacyDeepAgentsThread`) without opening a second pool. Backfill
+  ownership, cutover, and rollback rules: [native agent threads
   upgrade](../operations.md#upgrade-to-native-agent-threads-staged-transition).
 
 ### Write fence

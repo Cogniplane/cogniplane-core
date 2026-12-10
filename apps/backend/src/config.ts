@@ -100,6 +100,10 @@ export const envSchema = z.object({
   UTILITY_LLM_WIRE_FORMAT: z.enum(["openai", "ollama"]).default("ollama"),
   UTILITY_LLM_DISABLE_THINKING: booleanFromEnvSchema.default(false),
   UTILITY_LLM_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+  // Selects which in-process agent runtime serves turns across the backend.
+  // Defaults to "deep-agents" during the staged transition; switch all replicas
+  // to "native" after migration 107 and a final `db:backfill-agent-threads` pass.
+  AGENT_RUNTIME: z.enum(["deep-agents", "native"]).default("deep-agents"),
   RUNTIME_GATEWAY_BASE_URL: z.string().url().default("http://localhost:3001"),
   RUNTIME_IDLE_TIMEOUT_MS: z.coerce.number().int().positive().default(5 * 60 * 1000),
   // Watchdog on a single turn's wall-clock duration. A

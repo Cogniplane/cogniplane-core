@@ -174,15 +174,19 @@ native store and backfill are verified.
 
 #### Write ownership during backfill
 
-- **Sole writer during Stage 1 and backfill**: the legacy Deep Agents runtime
-  owns all live personal-session writes (`deep_agents.*`). No replica dispatches
-  turns to the native runtime, and there is no dual-writing between
-  `deep_agents.*` and `agent_threads*`.
-- **Single-writer cutover rule (later release)**: when a later release enables
-  native dispatch, `PostgresAgentThreadStore.appendStep` and `compactSummary`
-  set `agent_threads.native_owned = true` on the first native write. Once
-  `native_owned = true`, the native runtime owns that session's thread writes
-  and backfill will never overwrite it.
+- **Sole writer before cutover (`AGENT_RUNTIME=deep-agents`, default)**: the
+  legacy Deep Agents runtime owns all live personal-session writes
+  (`deep_agents.*`). Keep all replicas on `AGENT_RUNTIME=deep-agents` during
+  backfill; never mix `deep-agents` and `native` replicas against the same
+  database, and never dual-write between `deep_agents.*` and `agent_threads*`.
+- **Single-writer cutover (`AGENT_RUNTIME=native`)**: after draining legacy
+  replicas and completing a final `--fail-on-busy` backfill pass, start all
+  backend replicas with `AGENT_RUNTIME=native`. On each session's first native
+  write, `PostgresAgentThreadStore.appendStep` and `compactSummary` set
+  `agent_threads.native_owned = true`. Once `native_owned = true`, the native
+  runtime owns that session's thread writes and backfill will never overwrite
+  it. Permanent session deletion under `AGENT_RUNTIME=native` removes both
+  `agent_threads*` and any residual pre-cutover `deep_agents.*` rows.
 
 #### Running and retrying backfill
 
@@ -223,22 +227,23 @@ How retries avoid duplicate or missing state:
     (`updated`), capturing the newer turns without duplicates or missing rows.
   - Re-running after a session has `native_owned = true` skips it
     (`skipped_native_owned`), preserving native turns.
-- **Pre-cutover final pass (later release)**: before switching traffic to the
-  native runtime, drain legacy replicas so no legacy turns are active and re-run
-  with `--fail-on-busy` until `skippedBusy = 0` and `failed = 0`.
+- **Pre-cutover final pass**: before switching replicas to
+  `AGENT_RUNTIME=native`, drain legacy replicas so no legacy turns are active
+  and re-run with `--fail-on-busy` until `skippedBusy = 0` and `failed = 0`.
 
 #### When rollback is safe
 
-- **Before native dispatch is enabled (this stage, during or after backfill)**:
+- **Before enabling `AGENT_RUNTIME=native` (during or after backfill)**:
   rollback to the legacy Deep Agents runtime is lossless and safe at any time.
   Backfill never mutates or deletes `deep_agents.*`, and migration `107` keeps
   all `deep_agents.*` tables and `app_user` grants intact. Returning to the old
   runtime preserves all legacy messages, tool exchanges, todos, summaries, and
   virtual files.
-- **After a future release switches dispatch to the native runtime**:
+- **After switching dispatch to `AGENT_RUNTIME=native`**:
   `deep_agents.*` remains intact until a separate retirement release, so
-  switching dispatch back to the legacy runtime immediately restores every
-  session to its last **pre-cutover** legacy checkpoint without schema changes.
+  switching all replicas back to `AGENT_RUNTIME=deep-agents` immediately
+  restores every session to its last **pre-cutover** legacy checkpoint without
+  schema changes.
   Turns executed *after* cutover by the native runtime are written to
   `agent_threads*` (and the visible chat transcript in `public.messages`), not
   back to `deep_agents.*`: rolling back after native turns ran therefore drops

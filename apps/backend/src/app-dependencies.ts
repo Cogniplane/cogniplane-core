@@ -74,6 +74,7 @@ export function buildAppDependencies(input: {
 
   const { deepAgentsAdapter } = buildRuntimeAdapter({
     config,
+    db,
     logger,
     stores,
     dynamicConfig: bootstrap.dynamicConfig,
