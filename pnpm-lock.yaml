@@ -121,11 +121,11 @@ importers:
         specifier: 1.0.5
         version: 1.0.5(zod@4.6.7)
       '@aws-sdk/client-s3':
-        specifier: ^3.1185.0
-        version: 3.1185.0
+        specifier: ^3.1186.0
+        version: 3.1186.0
       '@aws-sdk/lib-storage':
         specifier: ^3.1185.0
-        version: 3.1185.0(@aws-sdk/client-s3@3.1185.0)
+        version: 3.1185.0(@aws-sdk/client-s3@3.1186.0)
       '@cogniplane/shared-types':
         specifier: workspace:*
         version: link:../../packages/shared-types
@@ -591,8 +591,8 @@ packages:
     resolution: {integrity: sha512-kqwNBIGNxGVhINwgN/UQfdsQkaMjbu9PFV2EhATWouV+RT60uMjK9JENgLDwbgJmEVbbnPsh9HaZ5KKwPSdiDg==}
     engines: {node: '>=20.0.0'}
 
-  '@aws-sdk/client-s3@3.1185.0':
-    resolution: {integrity: sha512-bKxPVMUeCJjCp6laUWj31+cczGKNwSOOZ9Nmdcw5bkLRVo9nQ6XhLBNpypfgBIbF//Eta9xj9xQVKTNjRhF5Hw==}
+  '@aws-sdk/client-s3@3.1186.0':
+    resolution: {integrity: sha512-W1cFauCb/lz1tWgvt01jHex8Ro2hOBAAdHrxjg8eeqdPWzZxncZAtC0Kl5FUOMmWkAll79K00w1p8n2CH1bM1A==}
     engines: {node: '>=20.0.0'}
 
   '@aws-sdk/client-s3@3.984.0':
@@ -7511,7 +7511,7 @@ snapshots:
       '@smithy/util-waiter': 4.6.2
       tslib: 2.9.1
 
-  '@aws-sdk/client-s3@3.1185.0':
+  '@aws-sdk/client-s3@3.1186.0':
     dependencies:
       '@aws-sdk/checksums': 3.1002.8
       '@aws-sdk/core': 3.981.3
@@ -7734,9 +7734,9 @@ snapshots:
       mnemonist: 0.38.3
       tslib: 2.9.1
 
-  '@aws-sdk/lib-storage@3.1185.0(@aws-sdk/client-s3@3.1185.0)':
+  '@aws-sdk/lib-storage@3.1185.0(@aws-sdk/client-s3@3.1186.0)':
     dependencies:
-      '@aws-sdk/client-s3': 3.1185.0
+      '@aws-sdk/client-s3': 3.1186.0
       '@smithy/core': 3.42.0
       '@smithy/types': 4.21.0
       buffer: 5.6.0
