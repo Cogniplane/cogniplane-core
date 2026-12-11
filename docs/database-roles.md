@@ -46,7 +46,12 @@ New tables and sequences receive no automatic grant.
 - `schema_migrations`, deep_agents.checkpoint_migrations,
   `tenant_deletion_receipts` and `tenant_deletion_cleanup` have no application
   grant. At startup, `app_user` reads filenames through the
-  `applied_migration_versions` view. The checkpointer has access only to its three runtime tables.
+  `applied_migration_versions` view. The legacy checkpointer keeps access to its
+  three runtime tables while `deep_agents` remains active, and `app_user` also
+  holds explicit RLS-scoped DML grants on the additive native thread tables
+  (`agent_threads`, `agent_thread_messages`, `agent_thread_files`). Backfill
+  from `deep_agents.*` into `public.agent_threads*` uses the migration role
+  ([operations](operations.md#upgrade-to-native-agent-threads-staged-transition)).
 - The application can enqueue storage cleanup work. Only the maintenance role
   reads and drains the queues. Retention DELETE operations stay on that role.
 - For permanent deletion from project Trash, `app_user` can delete a trashed

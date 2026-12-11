@@ -21,10 +21,11 @@ export const APP_USER_GRANTS = {
     "tool_execution_contexts", "user_settings_sections"
   ],
   "SELECT, INSERT, DELETE": [
-    "personal_skill_revisions", "project_skill_revisions", "tenant_custom_models"
+    "agent_thread_messages", "personal_skill_revisions", "project_skill_revisions", "tenant_custom_models"
   ],
   "SELECT, INSERT, UPDATE, DELETE": [
-    "admin_mcp_app_csp_approvals", "admin_skill_revisions", "agent_memories", "auth_action_tokens",
+    "admin_mcp_app_csp_approvals", "admin_skill_revisions", "agent_memories", "agent_thread_files",
+    "agent_threads", "auth_action_tokens",
     "local_passwords", "personal_skills", "policy_rule", "project_files", "project_memberships", "project_skills", "scheduled_jobs",
     "tenant_memberships", "user_github_connections", "user_jira_cleanups", "user_jira_connections", "user_microsoft_connections",
     "user_notion_connections", "user_passkeys", "user_recovery_codes", "user_totp_factors"

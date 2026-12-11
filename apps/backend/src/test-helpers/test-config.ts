@@ -13,6 +13,7 @@ const baseTestConfig: AppConfig = {
   TRUST_PROXY: "false",
   SESSION_TITLER_CLAUDE_MODEL: "claude-haiku-5-5",
   SESSION_TITLER_TIMEOUT_MS: 2000,
+  AGENT_RUNTIME: "deep-agents",
   RUNTIME_GATEWAY_BASE_URL: "http://localhost:3001",
   RUNTIME_IDLE_TIMEOUT_MS: 300_000,
   RUNTIME_TURN_TIMEOUT_MS: 20 * 60 * 1000,

@@ -5,8 +5,9 @@
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "build:bundle": "esbuild src/server.ts src/scripts/migrate.ts src/scripts/delete-tenant.ts src/scripts/auth-bootstrap.ts src/scripts/auth-recover-owner.ts --bundle --packages=external --platform=node --format=esm --outdir=bundle --outbase=src --alias:@cogniplane-private/sharepoint-overlay-backend=../../private/sharepoint-overlay-backend/src/index.ts",
+    "build:bundle": "esbuild src/server.ts src/scripts/migrate.ts src/scripts/delete-tenant.ts src/scripts/auth-bootstrap.ts src/scripts/auth-recover-owner.ts src/scripts/backfill-agent-threads.ts --bundle --packages=external --platform=node --format=esm --outdir=bundle --outbase=src --alias:@cogniplane-private/sharepoint-overlay-backend=../../private/sharepoint-overlay-backend/src/index.ts",
     "db:migrate": "tsx src/scripts/migrate.ts",
+    "db:backfill-agent-threads": "tsx src/scripts/backfill-agent-threads.ts",
     "db:seed-dev": "tsx src/scripts/seed-dev-data.ts",
     "tenant:delete": "tsx src/scripts/delete-tenant.ts",
     "auth:bootstrap": "tsx src/scripts/auth-bootstrap.ts",
