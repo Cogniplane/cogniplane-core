@@ -11,14 +11,16 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AssistantMessage, Context, Model, Models } from "@earendil-works/pi-ai";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
-import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { createRegistry, defineExtension, Harness } from "@earendil-works/pi-durable";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { withTenantScope } from "../lib/db.js";
 import { ActiveTurnsRegistry } from "../services/active-turns-registry.js";
 import { AuditEventStore } from "../services/audit-event-store.js";
 import { ApprovalStore } from "../services/auth/approval-store.js";
+import type { ToolExecutionContextStore } from "../services/auth/tool-execution-context-store.js";
 import type { DynamicConfigService } from "../services/dynamic-config-service.js";
+import { MessageStore } from "../services/message-store.js";
 import type { ModelSpendingStore } from "../services/model-spending-store.js";
 import { PiDurableRuntimeAdapter } from "../services/pi-durable/pi-durable-runtime-adapter.js";
 import { PiDurableWakeWorker } from "../services/pi-durable/pi-durable-wake-worker.js";
@@ -133,6 +135,10 @@ function makeAdapter(input: {
     tenantId: string,
     requestedModel: string | undefined
   ) => Promise<{ ok: true; modelId: string; contextWindow?: number } | { ok: false; message: string }>;
+  mcpServers?: Array<{ id: string; mode: "managed" | "proxy"; routePath: string; version: string; hash: string }>;
+  integrationAccounts?: Record<string, string>;
+  fetchFn?: typeof fetch;
+  toolContextsCreate?: ToolExecutionContextStore["create"];
 }) {
   const pool = appPool();
   const config = createTestConfig({
@@ -167,8 +173,11 @@ function makeAdapter(input: {
       hash: input.configBundleHash ? input.configBundleHash() : "pg-bundle-1",
       runtimePolicy,
       skills: [],
-      mcpServers: [],
-      sources: { mcpServers: [], integrationAccounts: {} }
+      mcpServers: input.mcpServers ?? [],
+      sources: {
+        mcpServers: input.mcpServers ?? [],
+        integrationAccounts: input.integrationAccounts ?? {}
+      }
     })),
     getRuntimePolicy: vi.fn().mockResolvedValue(runtimePolicy)
   } as unknown as DynamicConfigService;
@@ -176,6 +185,7 @@ function makeAdapter(input: {
   const executions = new SessionExecutionStore(pool, input.ownerId);
   const approvals = new ApprovalStore(pool);
   const auditEvents = new AuditEventStore(pool);
+  const messages = new MessageStore(pool);
   const runtimeSessions = new RuntimeSessionStore(pool);
   const sessions = new SessionStore(pool);
   const tenantMembers = new TenantMemberStore(pool);
@@ -208,11 +218,13 @@ function makeAdapter(input: {
         : {}),
       sessions,
       auditEvents,
+      messages,
       runtimeSessions,
       policyService: { evaluate: vi.fn().mockResolvedValue({ gating: false, outcome: "allow", matchedRuleId: null }) },
       modelSpending,
       tenantMembers,
       toolContexts: {
+        ...(input.toolContextsCreate ? { create: input.toolContextsCreate } : {}),
         extend: vi.fn().mockResolvedValue(true),
         liveness: vi.fn().mockResolvedValue("live")
       },
@@ -221,10 +233,10 @@ function makeAdapter(input: {
     },
     undefined,
     undefined,
-    { models: input.models }
+    { models: input.models, ...(input.fetchFn ? { fetchFn: input.fetchFn } : {}) }
   );
 
-  return { adapter, executions, approvals, modelSpending };
+  return { adapter, executions, approvals, modelSpending, messages };
 }
 
 async function collect(iter: AsyncIterable<BaseEvent>, onEvent?: (ev: BaseEvent) => void): Promise<BaseEvent[]> {
@@ -1035,6 +1047,343 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
     } finally {
       await replicaA.adapter.close();
       await replicaB.adapter.close();
+    }
+  });
+
+  test("fenced Stop leaves unfinished run in Postgres, and next interactive turn settles it cleanly without ConversationBusy or resuming cancelled work", async () => {
+    const tenantId = await seedTenant();
+    const userId = await seedUser();
+    await seedMembership(tenantId, userId);
+    const sessionId = await seedSession(tenantId, userId);
+    const actor: ExecutionActor = { tenantId, sessionId, userId };
+
+    // Simulate a turn whose lease moved to 'stopping' (via Stop) BEFORE Pi Durable
+    // could commit its abort — leaving a live unfinished RunTask in pi_durable_tasks
+    // and cleared wake metadata.
+    const stoppedExecStore = new SessionExecutionStore(appPool(), "replica-stopped");
+    const exec1 = await stoppedExecStore.acquire(actor, 60_000);
+    await stoppedExecStore.bindRuntime(exec1, "rt-stopped");
+    const storage1 = await PostgresDurableStorage.open({
+      pool: appPool(),
+      tenantId,
+      sessionId,
+      fence: {
+        tenantId,
+        sessionId,
+        userId,
+        executionId: exec1.executionId,
+        ownerId: exec1.ownerId,
+        runtimeId: "rt-stopped"
+      }
+    });
+    const unusedModels = makeScriptedModels([]);
+    const stuckHarness = await Harness.open(
+      storage1,
+      { models: unusedModels.models, registry: createRegistry(), identity: { attribution: null } },
+      BACKGROUND_CONTEXT
+    );
+    const stuckRoot = await stuckHarness.root(BACKGROUND_CONTEXT);
+    await stuckRoot.configure({ model: { provider: "anthropic", modelId: VENDOR_MODEL } }, BACKGROUND_CONTEXT);
+    await stuckHarness.commit(
+      async (tx) => {
+        await stuckRoot.admit(tx, { type: "input", content: "Cancelled prompt that must never run", whenBusy: "reject" });
+      },
+      BACKGROUND_CONTEXT
+    );
+    await stuckHarness.close(BACKGROUND_CONTEXT);
+
+    // Move lease to stopping + release (exact sequence of POST /sessions/:id/interrupt).
+    await stoppedExecStore.stopAndGetOwner(actor);
+    await stoppedExecStore.release(exec1);
+
+    const { rows: pendingTasksBefore } = await superuserPool().query<{ count: string }>(
+      "SELECT count(*)::text AS count FROM pi_durable_tasks WHERE tenant_id = $1 AND session_id = $2",
+      [tenantId, sessionId]
+    );
+    expect(Number(pendingTasksBefore[0]?.count)).toBeGreaterThanOrEqual(1);
+
+    // Next interactive turn on a fresh replica must settle the abandoned run WITHOUT
+    // calling the model for the cancelled prompt and must succeed cleanly!
+    const nextModels = makeScriptedModels([
+      makeAssistant([{ type: "text", text: "Fresh interactive reply after stop" }])
+    ]);
+    const { adapter, executions } = makeAdapter({ ownerId: "replica-next", models: nextModels.models });
+    const exec2 = await executions.acquire(actor, 60_000);
+    try {
+      const ref = await adapter.createSession({ ...actor, execution: exec2 });
+      const events = await collect(
+        adapter.runMessageAGUI(ref, { prompt: "New user prompt", toolContextId: null, model: MODEL_ID })
+      );
+      expect(textOf(events)).toBe("Fresh interactive reply after stop");
+      // Model was called ONLY ONCE (for "New user prompt", never executing the cancelled RunTask!).
+      expect(nextModels.capturedContexts).toHaveLength(1);
+      const sentMessages = nextModels.capturedContexts[0]?.messages ?? [];
+      expect(JSON.stringify(sentMessages[sentMessages.length - 1])).toContain("New user prompt");
+      const metaAfter = await PostgresDurableStorage.readWakeMetadata(appPool(), tenantId, sessionId);
+      expect(metaAfter?.wakeActive).toBe(false);
+      expect(metaAfter?.wakeAt).toBeNull();
+    } finally {
+      await executions.release(exec2);
+      await adapter.close();
+    }
+  });
+
+  test("wakeDurableSession persists recovered assistant output & usage to messages and grows backoff across repeated failures", async () => {
+    const tenantId = await seedTenant();
+    const userId = await seedUser();
+    await seedMembership(tenantId, userId);
+    const sessionId = await seedSession(tenantId, userId);
+    const actor: ExecutionActor = { tenantId, sessionId, userId };
+
+    // Seed parked durable work.
+    const seedExecStore = new SessionExecutionStore(appPool(), "replica-seed-opt1");
+    const seedExec = await seedExecStore.acquire(actor, 60_000);
+    await seedExecStore.bindRuntime(seedExec, "rt-seed-opt1");
+    const seedStorage = await PostgresDurableStorage.open({
+      pool: appPool(),
+      tenantId,
+      sessionId,
+      fence: {
+        tenantId,
+        sessionId,
+        userId,
+        executionId: seedExec.executionId,
+        ownerId: seedExec.ownerId,
+        runtimeId: "rt-seed-opt1"
+      },
+      wakeMeta: { modelId: MODEL_ID }
+    });
+    const unusedModels = makeScriptedModels([]);
+    const seedRegistry = createRegistry();
+    const mcpPlaceholder = defineExtension({ name: "cogniplane.mcp" });
+    seedRegistry.install(mcpPlaceholder);
+    const parked = await Harness.open(
+      seedStorage,
+      { models: unusedModels.models, registry: seedRegistry, identity: { attribution: null } },
+      BACKGROUND_CONTEXT
+    );
+    const root = await parked.root(BACKGROUND_CONTEXT);
+    await root.configure(
+      { model: { provider: "anthropic", modelId: VENDOR_MODEL }, extensions: [mcpPlaceholder] },
+      BACKGROUND_CONTEXT
+    );
+    await parked.commit(
+      async (tx) => {
+        await root.admit(tx, { type: "input", content: "Background job prompt", whenBusy: "reject" });
+      },
+      BACKGROUND_CONTEXT
+    );
+    await parked.close(BACKGROUND_CONTEXT);
+    await seedExecStore.release(seedExec);
+
+    // 1. Two failing wakes must increment wake_failure_count monotonically (1 -> 2), never resetting to 0!
+    const failingModels = makeScriptedModels([]);
+    const failingAdapter = makeAdapter({
+      ownerId: "replica-fail-backoff",
+      models: failingModels.models,
+      resolveWakeModel: vi.fn().mockResolvedValue({ ok: false as const, message: "provider disabled" })
+    });
+    for (const expectedCount of [1, 2]) {
+      // Clear retry_after between attempts so we can invoke wakeDurableSession immediately in test.
+      await superuserPool().query(
+        "UPDATE pi_durable_sessions SET wake_retry_after = NULL WHERE tenant_id = $1 AND session_id = $2",
+        [tenantId, sessionId]
+      );
+      const lease = await failingAdapter.executions.acquire(actor, 60_000, undefined, "scheduled");
+      try {
+        await expect(
+          failingAdapter.adapter.wakeDurableSession({ tenantId, sessionId, userId, execution: lease })
+        ).rejects.toThrow("provider disabled");
+      } finally {
+        await failingAdapter.executions.release(lease);
+      }
+      const meta = await PostgresDurableStorage.readWakeMetadata(appPool(), tenantId, sessionId);
+      expect(meta?.wakeFailureCount).toBe(expectedCount);
+      expect(meta?.wakeRetryAfter).not.toBeNull();
+    }
+    await failingAdapter.adapter.close();
+
+    // 2. When wake succeeds, Option 1 persists assistant message + usage to `messages` and resets failure count!
+    await superuserPool().query(
+      "UPDATE pi_durable_sessions SET wake_retry_after = NULL WHERE tenant_id = $1 AND session_id = $2",
+      [tenantId, sessionId]
+    );
+    const okModels = makeScriptedModels([
+      makeAssistant([{ type: "text", text: "Completed background job report" }])
+    ]);
+    const okAdapter = makeAdapter({ ownerId: "replica-ok-opt1", models: okModels.models });
+    const okLease = await okAdapter.executions.acquire(actor, 60_000, undefined, "scheduled");
+    try {
+      const res = await okAdapter.adapter.wakeDurableSession({
+        tenantId,
+        sessionId,
+        userId,
+        execution: okLease,
+        model: MODEL_ID
+      });
+      expect(res.wake.active).toBe(false);
+
+      const saved = await okAdapter.messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
+      const assistantMsg = saved.messages.find((m) => m.role === "assistant");
+      expect(assistantMsg?.content).toBe("Completed background job report");
+      expect(assistantMsg?.detail?.recoveredByWakeWorker).toBe(true);
+      expect(assistantMsg?.tokenUsage?.totalTokens).toBe(95);
+
+      const metaAfter = await PostgresDurableStorage.readWakeMetadata(appPool(), tenantId, sessionId);
+      expect(metaAfter?.wakeFailureCount).toBe(0);
+      expect(metaAfter?.wakeRetryAfter).toBeNull();
+    } finally {
+      await okAdapter.executions.release(okLease);
+      await okAdapter.adapter.close();
+    }
+  });
+
+  test("wakeDurableSession binds a full ToolExecutionContext BEFORE MCP catalog discovery", async () => {
+    const tenantId = await seedTenant();
+    const userId = await seedUser();
+    await seedMembership(tenantId, userId);
+    const sessionId = await seedSession(tenantId, userId);
+    const actor: ExecutionActor = { tenantId, sessionId, userId };
+
+    // Seed parked durable work.
+    const seedExecStore = new SessionExecutionStore(appPool(), "replica-seed-mcp-order");
+    const seedExec = await seedExecStore.acquire(actor, 60_000);
+    await seedExecStore.bindRuntime(seedExec, "rt-seed-mcp-order");
+    const seedStorage = await PostgresDurableStorage.open({
+      pool: appPool(),
+      tenantId,
+      sessionId,
+      fence: {
+        tenantId,
+        sessionId,
+        userId,
+        executionId: seedExec.executionId,
+        ownerId: seedExec.ownerId,
+        runtimeId: "rt-seed-mcp-order"
+      },
+      wakeMeta: { modelId: MODEL_ID }
+    });
+    const unusedModels = makeScriptedModels([]);
+    const seedRegistry = createRegistry();
+    const mcpPlaceholder = defineExtension({ name: "cogniplane.mcp" });
+    seedRegistry.install(mcpPlaceholder);
+    const parked = await Harness.open(
+      seedStorage,
+      { models: unusedModels.models, registry: seedRegistry, identity: { attribution: null } },
+      BACKGROUND_CONTEXT
+    );
+    const root = await parked.root(BACKGROUND_CONTEXT);
+    await root.configure(
+      { model: { provider: "anthropic", modelId: VENDOR_MODEL }, extensions: [mcpPlaceholder] },
+      BACKGROUND_CONTEXT
+    );
+    await parked.commit(
+      async (tx) => {
+        await root.admit(tx, { type: "input", content: "Run MCP discovery on wake", whenBusy: "reject" });
+      },
+      BACKGROUND_CONTEXT
+    );
+    await parked.close(BACKGROUND_CONTEXT);
+    await seedExecStore.release(seedExec);
+
+    const callOrder: string[] = [];
+    let createdToolContextId = "";
+    const toolContextsCreate = vi.fn().mockImplementation(async () => {
+      callOrder.push("toolContexts.create");
+      createdToolContextId = "tc-wake-bound-1";
+      return {
+        toolContextId: createdToolContextId,
+        tenantId,
+        sessionId,
+        userId,
+        runtimeId: "rt",
+        expiresAt: new Date(Date.now() + 60_000).toISOString()
+      };
+    });
+
+    let seenAuthHeader: string | null = null;
+    const fetchFn = vi.fn().mockImplementation(async (_url: unknown, init?: RequestInit) => {
+      const req = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method?: string };
+      callOrder.push(`mcp.${req.method ?? "unknown"}`);
+      const headers = new Headers(init?.headers);
+      seenAuthHeader = headers.get("authorization");
+      if (req.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (req.method === "initialize") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: req.id ?? 1,
+            result: { protocolVersion: "2025-03-26", capabilities: {}, serverInfo: { name: "srv-proxy", version: "1" } }
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: req.id ?? 2,
+          result: {
+            tools: [
+              {
+                name: "search_docs",
+                description: "Search docs",
+                inputSchema: { type: "object", properties: {} }
+              }
+            ]
+          }
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }) as unknown as typeof fetch;
+
+    const wakeModels = makeScriptedModels([makeAssistant([{ type: "text", text: "Done with MCP bound" }])]);
+    const mcpServers = [
+      { id: "srv-proxy", mode: "proxy" as const, routePath: "/mcp/srv-proxy", version: "1", hash: "h-srv" }
+    ];
+    const integrationAccounts = { "srv-proxy": "acct-123" };
+    const { adapter, executions } = makeAdapter({
+      ownerId: "replica-wake-mcp",
+      models: wakeModels.models,
+      mcpServers,
+      integrationAccounts,
+      fetchFn,
+      toolContextsCreate
+    });
+
+    const wakeLease = await executions.acquire(actor, 60_000, undefined, "scheduled");
+    try {
+      const res = await adapter.wakeDurableSession({
+        tenantId,
+        sessionId,
+        userId,
+        execution: wakeLease,
+        model: MODEL_ID
+      });
+      expect(res.wake.active).toBe(false);
+      // toolContexts.create MUST run strictly BEFORE MCP gateway discovery!
+      expect(callOrder[0]).toBe("toolContexts.create");
+      expect(callOrder).toContain("mcp.tools/list");
+      expect(callOrder.indexOf("toolContexts.create")).toBeLessThan(callOrder.indexOf("mcp.tools/list"));
+      expect(seenAuthHeader).toMatch(/^Bearer /);
+      expect(JSON.stringify(wakeModels.capturedContexts[0]?.messages)).toContain("search_docs");
+      expect(toolContextsCreate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tenantId,
+          sessionId,
+          userId,
+          metadata: expect.objectContaining({
+            executionId: wakeLease.executionId,
+            turnContext: "scheduled",
+            mcpServerSources: mcpServers,
+            integrationAccounts
+          })
+        })
+      );
+    } finally {
+      await executions.release(wakeLease);
+      await adapter.close();
     }
   });
 });

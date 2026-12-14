@@ -158,7 +158,7 @@ function buildPiModel(ctx: ActiveTurnModelContext): Model<Api> {
     api,
     provider: ctx.provider,
     baseUrl: ctx.baseUrl ?? defaultBaseUrlForProvider(ctx.provider),
-    reasoning: ctx.provider === "anthropic" || ctx.provider === "openai" || ctx.provider === "google",
+    reasoning: true,
     input: ctx.supportsImageInput ? ["text", "image"] : ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: ctx.contextWindow,
@@ -236,12 +236,20 @@ function normalizeEventToolCallIds(event: AssistantMessageEvent): AssistantMessa
 function classifyProviderError(provider: ModelProvider, errorMessage: string | undefined): Error | undefined {
   if (!errorMessage) return undefined;
   const lower = errorMessage.toLowerCase();
-  if (lower.includes("refusal") || lower.includes("content_filter") || lower.includes("safety")) {
+  if (
+    lower.includes("refusal") ||
+    lower.includes("content_filter") ||
+    lower.includes("prohibited_content") ||
+    lower.includes("safety filter") ||
+    lower.includes("blocked by safety")
+  ) {
     return new ModelRefusalError("refusal", errorMessage);
   }
-  const statusMatch = /\b(4\d\d)\b/.exec(errorMessage);
-  if (statusMatch) {
-    const status = Number(statusMatch[1]);
+  const explicitHttpMatch =
+    /\b(?:http|status(?:\s+code)?)\s*[:=]?\s*(4\d\d)\b/i.exec(errorMessage) ??
+    /\b(401|403|429)\b/.exec(errorMessage);
+  if (explicitHttpMatch) {
+    const status = Number(explicitHttpMatch[1]);
     if (status >= 400 && status < 500) {
       return new ProviderHttpError(status, errorMessage, provider);
     }
@@ -300,6 +308,16 @@ export function createMeteredModels(options: {
   ): AssistantMessageEventStream => {
     const out = createAssistantMessageEventStream();
     const ctx = options.getTurnContext();
+    // Never invoke any provider stream when no active turn context is bound
+    // (for example, while settling an abandoned/cancelled prior run via `root.abort()`).
+    if (!ctx) {
+      const abortedMsg = makeErrorMessage(model, new Error("No active turn context"), true);
+      queueMicrotask(() => {
+        out.push({ type: "error", reason: "aborted", error: abortedMsg });
+        out.end(abortedMsg);
+      });
+      return out;
+    }
     const target = ensureDynamicProvider(ctx);
     const modelRunId = `pi-run-${++modelRunCounter}`;
 

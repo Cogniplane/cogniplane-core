@@ -61,10 +61,9 @@ function isTextMime(mimeType: string): boolean {
 }
 
 /**
- * In-memory virtual filesystem used when command execution is off (replacing
- * deepagents `StateBackend`) and as the backing reader for read-only `/skills/`.
- * Tracks dirty mutations so the agent loop persists changed files atomically in
- * `agent_thread_files` under RLS.
+ * In-memory virtual filesystem used when command execution is off and as the
+ * backing reader for read-only `/skills/`. Tracks dirty mutations so Pi Durable
+ * persists changed files atomically in `CogniplaneVirtualFilesDoc` under RLS.
  */
 export class StateWorkspace implements Workspace {
   readonly supportsExecute = false;

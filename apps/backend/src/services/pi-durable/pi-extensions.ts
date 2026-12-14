@@ -13,6 +13,7 @@
 //   extensions while excluding `render_ui` and nested `task`)
 
 import type { ProjectInstructionsSnapshot } from "@cogniplane/shared-types";
+import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { ImageContent, Message, TextContent, Tool, ToolCall } from "@earendil-works/pi-ai";
 import { validateToolArguments } from "@earendil-works/pi-ai/utils/validation";
@@ -37,6 +38,7 @@ import {
   type JsonObject,
   type SignalToken,
   type TaskId,
+  type ToolExecutionApi,
   type ToolExecutionResult
 } from "@earendil-works/pi-durable";
 
@@ -119,7 +121,7 @@ export const CogniplaneVirtualFilesDoc = defineDoc<{
   history: "rewindable",
   fork: "asOf",
   initial: () => ({ files: {} }),
-  checkpointWhen: () => false
+  checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 16
 });
 
 export type StepApprovalSignalValue = {
@@ -363,7 +365,7 @@ export function createApprovalsExtension(
       hook(ToolTask, {
         beforeTool: async (call, api, context) => {
           const ctx = getContext();
-          if (!ctx) return undefined;
+          if (!ctx) return { block: "No active turn context." };
 
           const runGuards = async (): Promise<void> => {
             try {
@@ -582,6 +584,31 @@ export function createApprovalsExtension(
   });
 }
 
+async function flushStateWorkspaceMutations(
+  ctx: ActiveTurnExtensionContext,
+  api: Pick<ToolExecutionApi, "commit">,
+  context: Context
+): Promise<void> {
+  if (!ctx.stateWorkspace) return;
+  const mutations = ctx.stateWorkspace.peekMutations();
+  if (mutations.length === 0) return;
+  await api.commit(async (tx) => {
+    const doc = await tx.doc(CogniplaneVirtualFilesDoc, ROOT_CONVERSATION_ID);
+    for (const m of mutations) {
+      if (m.op === "delete") {
+        delete doc.files[m.path];
+      } else {
+        doc.files[m.path] = {
+          contentBase64: Buffer.from(m.content).toString("base64"),
+          mimeType: m.mimeType,
+          updatedAt: new Date().toISOString()
+        };
+      }
+    }
+  }, context);
+  ctx.stateWorkspace.acknowledgeMutations(mutations);
+}
+
 /**
  * Built-in workspace tools (`ls`, `read_file`, `write_file`, `edit_file`, `glob`,
  * `grep`, and `execute` when command execution is enabled).
@@ -627,26 +654,7 @@ export function createWorkspaceExtension(
           // Persist StateWorkspace virtual file mutations into the root conversation's
           // durable document so subagent writes survive restart, clearing pending entries
           // only after the commit succeeds.
-          if (ctx.stateWorkspace) {
-            const mutations = ctx.stateWorkspace.peekMutations();
-            if (mutations.length > 0) {
-              await api.commit(async (tx) => {
-                const doc = await tx.doc(CogniplaneVirtualFilesDoc, ROOT_CONVERSATION_ID);
-                for (const m of mutations) {
-                  if (m.op === "delete") {
-                    delete doc.files[m.path];
-                  } else {
-                    doc.files[m.path] = {
-                      contentBase64: Buffer.from(m.content).toString("base64"),
-                      mimeType: m.mimeType,
-                      updatedAt: new Date().toISOString()
-                    };
-                  }
-                }
-              }, context);
-              ctx.stateWorkspace.acknowledgeMutations(mutations);
-            }
-          }
+          await flushStateWorkspaceMutations(ctx, api, context);
 
           return {
             output: toPiToolContent(offloaded),
@@ -752,7 +760,7 @@ export function createMcpExtension(
       description: descriptor.description,
       parameters: descriptor.inputSchema,
       replay: "unsafe",
-      execute: async (rawArgs, api): Promise<ToolExecutionResult> => {
+      execute: async (rawArgs, api, context): Promise<ToolExecutionResult> => {
         const ctx = getContext();
         if (!ctx || !ctx.mcpClient) {
           return {
@@ -773,6 +781,7 @@ export function createMcpExtension(
             serverId: descriptor.serverId,
             name: descriptor.name,
             args: cleanArgs,
+            signal: context.abortSignal,
             ...(effectiveToolContextId || proof
               ? {
                   invocation: {
@@ -789,6 +798,7 @@ export function createMcpExtension(
             descriptor.name,
             formatted.text
           );
+          await flushStateWorkspaceMutations(ctx, api, context);
           return {
             output: toPiToolContent(offloaded),
             isError: formatted.isError,
@@ -800,6 +810,9 @@ export function createMcpExtension(
             }
           };
         } catch (error) {
+          if (context.abortSignal?.aborted) {
+            throw error;
+          }
           const msg = redactSecrets(error instanceof Error ? error.message : String(error));
           return {
             output: [{ type: "text", text: `Error calling tool ${descriptor.name}: ${msg}` }],
@@ -840,10 +853,11 @@ export function createRenderUiExtension(
           : {};
       let cardId = api.callId;
       if (ctx && api.conversationId === ROOT_CONVERSATION_ID) {
+        // Prefer the most recent step entry matching `:${api.callId}` so reused
+        // provider call IDs across turns never bind to an older step's card.
         for (const [k, v] of ctx.cardIds) {
           if (k.endsWith(`:${api.callId}`)) {
             cardId = v;
-            break;
           }
         }
       }

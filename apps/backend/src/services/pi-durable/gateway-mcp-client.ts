@@ -12,6 +12,7 @@ import { readSseStream } from "./sse.js";
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_LIST_PAGES = 50;
+const DEFAULT_TOOL_CALL_TIMEOUT_MS = 120_000;
 
 export type GatewayMcpServer = {
   id: string;
@@ -63,6 +64,8 @@ export class GatewayMcpClient {
       logger: Logger;
       sessionId: string;
       fetchFn?: typeof fetch;
+      /** Per-RPC timeout for `tools/call` so a hung upstream never wedges a turn. */
+      toolCallTimeoutMs?: number;
     }
   ) {
     for (const server of options.servers) {
@@ -163,7 +166,9 @@ export class GatewayMcpClient {
     const server = this.servers.get(input.serverId);
     if (!server) throw new Error(`Unknown MCP gateway server: ${input.serverId}`);
 
-    const signal = combineSignals(this.abortController.signal, input.signal);
+    const timeoutMs = this.options.toolCallTimeoutMs ?? DEFAULT_TOOL_CALL_TIMEOUT_MS;
+    const timeoutSignal = timeoutMs > 0 ? AbortSignal.timeout(timeoutMs) : undefined;
+    const signal = combineSignals(this.abortController.signal, input.signal, timeoutSignal);
     const params: Record<string, unknown> = {
       name: input.name,
       arguments: input.args,
@@ -308,9 +313,11 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<st
   return new TextDecoder().decode(merged);
 }
 
-function combineSignals(a: AbortSignal, b?: AbortSignal): AbortSignal {
-  if (!b) return a;
-  if (a.aborted) return a;
-  if (b.aborted) return b;
-  return AbortSignal.any([a, b]);
+function combineSignals(...signals: Array<AbortSignal | undefined>): AbortSignal {
+  const active = signals.filter((s): s is AbortSignal => s !== undefined);
+  if (active.length === 1) return active[0]!;
+  for (const s of active) {
+    if (s.aborted) return s;
+  }
+  return AbortSignal.any(active);
 }

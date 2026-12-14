@@ -114,15 +114,23 @@ at the next turn:
     round-robin per-tenant candidate selection.
   - Account security changes (`releaseAccountSandboxes`) and explicit stops
     (`stopAndGetOwner`) atomically clear `wake_active` and `wake_at` inside
-    the same transaction in `session-execution-store.ts`.
+    the same transaction in `session-execution-store.ts`. On the next
+    interactive turn after a fenced stop, crash, or lease expiry,
+    `PiDurableRuntimeAdapter` settles any unfinished Pi Durable run cleanly via
+    `root.abort(..., { background: true })` (with model/tool contexts unbound so
+    no cancelled side effects execute) before admitting the new prompt.
   - Each wake acquires a fenced `SessionExecutionStore` lease with
     `turnContext = "scheduled"` under `app_user` + RLS, aborts immediately if
-    heartbeating loses the lease, verifies owner identity status and
-    `security_version`, restores the saved `wake_model_id` through tenant
-    model/key policy and `ModelSpendingStore` metering, prepares E2B/MCP
-    capabilities, rejects approval-gated calls non-interactively, and records
-    exponential retry backoff (`wake_failure_count`, `wake_retry_after`) under
-    `app_user` + RLS on failure.
+    heartbeating loses the lease or the anchored lease deadline expires,
+    verifies owner identity status and `security_version`, restores the saved
+    `wake_model_id` through tenant model/key policy and `ModelSpendingStore`
+    metering, binds a full `ToolExecutionContext` (`executionId`,
+    `mcpServerSources`, `integrationAccounts`) before MCP catalog discovery,
+    prepares E2B/MCP capabilities, rejects approval-gated calls
+    non-interactively, persists newly completed assistant output and token usage
+    to `messages` (`detail.recoveredByWakeWorker = true`), and records
+    exponential retry backoff (`wake_failure_count`, `wake_retry_after`, capped
+    at `MAX_WAKE_FAILURES = 8`) under `app_user` + RLS on failure.
 
 ### Write fence
 

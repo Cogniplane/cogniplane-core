@@ -72,6 +72,7 @@ const INITIAL_NEXT_ID = 2; // ROOT_CONVERSATION_ID = 1
 const INITIAL_NEXT_SEQ = 1;
 const DEFAULT_WAKE_BACKOFF_BASE_MS = 5_000;
 const DEFAULT_WAKE_BACKOFF_MAX_MS = 15 * 60_000;
+export const MAX_WAKE_FAILURES = 8;
 
 export type { CheckpointWriteFence };
 
@@ -391,14 +392,23 @@ export class PostgresDurableStorage implements Storage {
    * Persists HarnessOptions.onWake(wake) state under the execution write fence so
    * multi-replica schedulers can claim and resume parked/background sessions.
    * Deduplicates unchanged wake writes to avoid redundant per-step commits.
+   *
+   * Failure counters (`wake_failure_count`, `wake_retry_after`) are ONLY reset
+   * when transitioning cleanly to idle (`!hasWakeWork` / `clearExecution`) or
+   * when `resetFailures: true` is explicitly passed after a successful turn/wake.
    */
-  async setWake(wake: Wake, options?: { force?: boolean; clearExecution?: boolean }): Promise<void> {
+  async setWake(
+    wake: Wake,
+    options?: { force?: boolean; clearExecution?: boolean; resetFailures?: boolean }
+  ): Promise<void> {
     this.assertOpen();
     const wakeAtMs = wake.at === undefined ? null : wake.at;
     const hasWakeWork = wake.active || wakeAtMs !== null;
     const targetExecutionId = options?.clearExecution || !hasWakeWork ? null : this.fence.executionId;
+    const resetFailures = Boolean(options?.resetFailures || options?.clearExecution || !hasWakeWork);
     if (
       !options?.force &&
+      !options?.resetFailures &&
       this.lastPersistedWake &&
       this.lastPersistedWake.active === wake.active &&
       this.lastPersistedWake.atMs === wakeAtMs &&
@@ -420,8 +430,8 @@ export class PostgresDurableStorage implements Storage {
              wake_execution_id = $5,
              wake_owner_security_version = COALESCE($6, wake_owner_security_version),
              wake_model_id = COALESCE($7, wake_model_id),
-             wake_failure_count = 0,
-             wake_retry_after = NULL,
+             wake_failure_count = CASE WHEN $8 THEN 0 ELSE wake_failure_count END,
+             wake_retry_after = CASE WHEN $8 THEN NULL ELSE wake_retry_after END,
              updated_at = now()
          WHERE tenant_id = $1 AND session_id = $2`,
         [
@@ -431,7 +441,8 @@ export class PostgresDurableStorage implements Storage {
           wakeAt,
           targetExecutionId,
           ownerSecurityVersion,
-          modelId
+          modelId,
+          resetFailures
         ]
       );
     });
@@ -445,48 +456,97 @@ export class PostgresDurableStorage implements Storage {
   /**
    * Records a failed background wake attempt under the active execution write
    * fence so `PiDurableWakeWorker` backs off exponentially instead of hot-looping
-   * and starving other tenants.
+   * and starving other tenants. Once `wake_failure_count` reaches
+   * `MAX_WAKE_FAILURES`, clears `wake_active`/`wake_at` so permanently broken
+   * sessions stop consuming wake worker slots.
    */
-  async recordWakeFailure(options?: { backoffMs?: number }): Promise<{ failureCount: number; retryAfter: Date }> {
+  async recordWakeFailure(options?: {
+    backoffMs?: number;
+    maxFailures?: number;
+  }): Promise<{ failureCount: number; retryAfter: Date | null; exhausted: boolean }> {
     this.assertOpen();
     const explicitBackoffMs =
       options?.backoffMs !== undefined ? Math.max(0, Math.floor(options.backoffMs)) : null;
+    const maxFailures = Math.max(1, options?.maxFailures ?? MAX_WAKE_FAILURES);
     const result = await withTenantScope(this.pool, this.tenantId, async (client) => {
       await lockParentsAndExecution(client, this.fence);
       await ensureAndLockSessionHeader(client, this.tenantId, this.sessionId);
       if (explicitBackoffMs !== null) {
-        const res = await client.query<{ wake_failure_count: number; wake_retry_after: Date }>(
+        const res = await client.query<{
+          wake_failure_count: number;
+          wake_retry_after: Date | null;
+          wake_active: boolean;
+        }>(
           `UPDATE pi_durable_sessions
            SET wake_failure_count = wake_failure_count + 1,
-               wake_retry_after = now() + ($3::bigint * interval '1 millisecond'),
+               wake_active = CASE WHEN wake_failure_count + 1 >= $4 THEN false ELSE wake_active END,
+               wake_at = CASE WHEN wake_failure_count + 1 >= $4 THEN NULL ELSE wake_at END,
+               wake_execution_id = CASE WHEN wake_failure_count + 1 >= $4 THEN NULL ELSE wake_execution_id END,
+               wake_retry_after = CASE
+                 WHEN wake_failure_count + 1 >= $4 THEN NULL
+                 ELSE now() + ($3::bigint * interval '1 millisecond')
+               END,
                updated_at = now()
            WHERE tenant_id = $1 AND session_id = $2
-           RETURNING wake_failure_count, wake_retry_after`,
-          [this.tenantId, this.sessionId, explicitBackoffMs]
+           RETURNING wake_failure_count, wake_retry_after, wake_active`,
+          [this.tenantId, this.sessionId, explicitBackoffMs, maxFailures]
         );
         return res.rows[0]!;
       }
-      const res = await client.query<{ wake_failure_count: number; wake_retry_after: Date }>(
+      const res = await client.query<{
+        wake_failure_count: number;
+        wake_retry_after: Date | null;
+        wake_active: boolean;
+      }>(
         `UPDATE pi_durable_sessions
          SET wake_failure_count = wake_failure_count + 1,
-             wake_retry_after = now() + (
-               LEAST(
-                 $3::bigint,
-                 ($4::bigint * POWER(2, LEAST(wake_failure_count, 10)))::bigint
-               ) * interval '1 millisecond'
-             ),
+             wake_active = CASE WHEN wake_failure_count + 1 >= $5 THEN false ELSE wake_active END,
+             wake_at = CASE WHEN wake_failure_count + 1 >= $5 THEN NULL ELSE wake_at END,
+             wake_execution_id = CASE WHEN wake_failure_count + 1 >= $5 THEN NULL ELSE wake_execution_id END,
+             wake_retry_after = CASE
+               WHEN wake_failure_count + 1 >= $5 THEN NULL
+               ELSE now() + (
+                 LEAST(
+                   $3::bigint,
+                   ($4::bigint * POWER(2, LEAST(wake_failure_count, 10)))::bigint
+                 ) * interval '1 millisecond'
+               )
+             END,
              updated_at = now()
          WHERE tenant_id = $1 AND session_id = $2
-         RETURNING wake_failure_count, wake_retry_after`,
-        [this.tenantId, this.sessionId, DEFAULT_WAKE_BACKOFF_MAX_MS, DEFAULT_WAKE_BACKOFF_BASE_MS]
+         RETURNING wake_failure_count, wake_retry_after, wake_active`,
+        [this.tenantId, this.sessionId, DEFAULT_WAKE_BACKOFF_MAX_MS, DEFAULT_WAKE_BACKOFF_BASE_MS, maxFailures]
       );
       return res.rows[0]!;
     });
     this.lastPersistedWake = null;
     return {
       failureCount: result.wake_failure_count,
-      retryAfter: result.wake_retry_after
+      retryAfter: result.wake_retry_after,
+      exhausted: result.wake_failure_count >= maxFailures
     };
+  }
+
+  /**
+   * Convenience static helper to record wake failure backoff using a temporary
+   * fenced storage handle when setup fails before the wake Harness opens.
+   */
+  static async recordWakeFailureFenced(
+    pool: Pool,
+    fence: CheckpointWriteFence,
+    options?: { backoffMs?: number; maxFailures?: number }
+  ): Promise<{ failureCount: number; retryAfter: Date | null; exhausted: boolean }> {
+    const temp = await PostgresDurableStorage.open({
+      pool,
+      tenantId: fence.tenantId,
+      sessionId: fence.sessionId,
+      fence
+    });
+    try {
+      return await temp.recordWakeFailure(options);
+    } finally {
+      await temp.close({ abortSignal: undefined } as Context).catch(() => {});
+    }
   }
 
   /** Reads the persisted wakeup state of this session (for tests and scheduler inspection). */
@@ -619,8 +679,6 @@ export class PostgresDurableStorage implements Storage {
                  wake_execution_id = $7,
                  wake_owner_security_version = COALESCE($8, wake_owner_security_version),
                  wake_model_id = COALESCE($9, wake_model_id),
-                 wake_failure_count = 0,
-                 wake_retry_after = NULL,
                  updated_at = now()
              WHERE tenant_id = $1 AND session_id = $2`,
             [

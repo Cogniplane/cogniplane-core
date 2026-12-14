@@ -23,6 +23,7 @@ import {
   AssistantEntry,
   createRegistry,
   Harness,
+  LiveDoc,
   MemoryStorage,
   ProviderDoc,
   ROOT_CONVERSATION_ID,
@@ -96,6 +97,7 @@ import type { SessionStore } from "../session-store.js";
 import type { SkillBundleStorage } from "../skills/skill-bundle-storage.js";
 import type { TenantMemberStore } from "../tenant-member-store.js";
 import { calculateCostUsd } from "../token-cost-calculator.js";
+import { bindTurnToolContext } from "../turn-execution.js";
 import { AguiTurnEmitter } from "./agui-emitter.js";
 import { approvalRequiredEvent, interruptedResult, runtimeNoticeEvent, turnStopReasonOf } from "./agui-events.js";
 import type {
@@ -166,6 +168,7 @@ const LIVENESS_READ_RETRY_DELAYS_MS = [100, 250];
 const MODEL_REFUSAL_MESSAGE = "The model refused this request. Change the request, or select another model.";
 const WORKSPACE_WRITE_TOOLS = new Set(["write_file", "edit_file", "execute"]);
 const ROOT_MAX_TURNS = 100;
+const MAX_CUTOVER_SEED_MESSAGES = 200;
 const APPROVAL_SIBLING_DECLINED_MESSAGE =
   "This action did not run: another action in the same step was not approved.";
 
@@ -335,7 +338,7 @@ export type PiDurableRuntimeStores = {
   runtimeSessions?: RuntimeSessionStore;
   memories?: MemoryStore;
   policyService: Pick<PolicyService, "evaluate">;
-  messages?: Pick<MessageStore, "addTokenUsage">;
+  messages?: Pick<MessageStore, "addTokenUsage"> & Partial<Pick<MessageStore, "create">>;
   modelSpending: Pick<ModelSpendingStore, "reserve" | "startCall" | "completeCall" | "failCall" | "finish">;
   skillBundles?: Pick<SkillBundleStorage, "materializeBundle">;
   tenantMembers: Pick<TenantMemberStore, "isUserBetaTester"> &
@@ -458,7 +461,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       userId: string;
       execution?: SessionExecution;
     },
-    options?: { allowScheduledSandboxBinding?: boolean }
+    options?: { allowScheduledSandboxBinding?: boolean; callerHoldsActiveTurn?: boolean }
   ): Promise<RuntimeSessionRef> {
     const { sessionId } = input;
     await this.requireRuntimeSessionAccess(input);
@@ -472,7 +475,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       ) {
         throw new SessionExecutionError("execution_stopped", 403);
       }
-      if (this.activeTurns.has(sessionId)) throw new SessionBusyError(sessionId);
+      if (!options?.callerHoldsActiveTurn && this.activeTurns.has(sessionId)) throw new SessionBusyError(sessionId);
       const previous = this.sessions.get(sessionId);
       if (previous && previous.tenantId !== input.tenantId) throw sessionOwnershipMismatch();
       if (previous?.execution?.executionId === input.execution.executionId && !previous.abortController.signal.aborted) {
@@ -512,7 +515,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       if (existing.tenantId !== input.tenantId || existing.userId !== input.userId) {
         throw sessionOwnershipMismatch();
       }
-      if (this.activeTurns.has(sessionId)) throw new SessionBusyError(sessionId);
+      if (!options?.callerHoldsActiveTurn && this.activeTurns.has(sessionId)) throw new SessionBusyError(sessionId);
       const beta = await this.stores.tenantMembers.isUserBetaTester(input.tenantId, input.userId);
       const bundle = await this.dynamicConfig.compileRuntimeConfig(input.tenantId, beta, {
         sessionId,
@@ -660,7 +663,8 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       servers: input.servers,
       logger: this.log,
       sessionId: input.sessionId,
-      fetchFn: this.options.fetchFn
+      fetchFn: this.options.fetchFn,
+      toolCallTimeoutMs: this.config.DEEP_AGENTS_EXECUTE_TIMEOUT_MS
     });
 
     const loaded = await client.loadTools();
@@ -1293,10 +1297,12 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
 
       producerPromise = (async () => {
         let harness: Harness | null = null;
+        let pgStorage: PostgresDurableStorage | null = null;
         let observation: Observation<ConversationView> | null = null;
         let bridge: PiLiveToAguiBridge | null = null;
         let wakeChain: Promise<void> = Promise.resolve();
         let enqueueWake: ((wake: Wake) => void) | undefined;
+        let resolveTurnWakeIdle: (() => void) | null = null;
         let activeWarmEntry: WarmHarnessEntry | null = null;
         let turnFailed = false;
         try {
@@ -1613,7 +1619,6 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
             }
           };
 
-          let pgStorage: PostgresDurableStorage | null = null;
           let reusedWarm = false;
           let extensions: Extension[] = [];
 
@@ -1635,6 +1640,11 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
                   modelId
                 });
                 enqueueWake = (wake: Wake) => {
+                  if (!wake.active && resolveTurnWakeIdle) {
+                    const resolve = resolveTurnWakeIdle;
+                    resolveTurnWakeIdle = null;
+                    resolve();
+                  }
                   const targetStorage = pgStorage!;
                   wakeChain = wakeChain
                     .then(() => targetStorage.setWake(wake))
@@ -1680,12 +1690,20 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
               storage = new MemoryStorage();
             }
 
-            const modelCtxRef: { current: ActiveTurnModelContext | null } = { current: activeTurnModelCtx };
-            const extCtxRef: { current: ActiveTurnExtensionContext | null } = { current: activeTurnExtCtx };
+            // Keep turn contexts unbound until any abandoned/cancelled prior run on
+            // `root` has been cleanly settled via `root.abort()`, guaranteeing zero
+            // model or tool execution from an earlier stopped/crashed turn.
+            const modelCtxRef: { current: ActiveTurnModelContext | null } = { current: null };
+            const extCtxRef: { current: ActiveTurnExtensionContext | null } = { current: null };
             const wakeEnqueueRef: { current: ((wake: Wake) => void) | null } = { current: null };
 
             enqueueWake = pgStorage
               ? (wake: Wake) => {
+                  if (!wake.active && resolveTurnWakeIdle) {
+                    const resolve = resolveTurnWakeIdle;
+                    resolveTurnWakeIdle = null;
+                    resolve();
+                  }
                   const targetStorage = pgStorage!;
                   wakeChain = wakeChain
                     .then(() => targetStorage.setWake(wake))
@@ -1698,17 +1716,17 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
 
             const registry = createRegistry();
             extensions = [
-              createPromptExtension(() => extCtxRef.current!),
-              createApprovalsExtension(() => extCtxRef.current!),
-              createWorkspaceExtension(() => extCtxRef.current!, {
+              createPromptExtension(() => extCtxRef.current),
+              createApprovalsExtension(() => extCtxRef.current),
+              createWorkspaceExtension(() => extCtxRef.current, {
                 allowCommandExecution: state.allowCommandExecution
               }),
-              createTodosExtension(() => extCtxRef.current!),
-              createMcpExtension(() => extCtxRef.current!, state.mcpTools),
+              createTodosExtension(() => extCtxRef.current),
+              createMcpExtension(() => extCtxRef.current, state.mcpTools),
               createSubagentExtension()
             ];
             if (renderUiEnabled) {
-              extensions.push(createRenderUiExtension(() => extCtxRef.current!));
+              extensions.push(createRenderUiExtension(() => extCtxRef.current));
             }
             for (const ext of extensions) {
               registry.install(ext);
@@ -1741,6 +1759,25 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
               },
               BACKGROUND_CONTEXT
             );
+
+            // If a prior turn ended via fenced Stop, security change, crash, or lease
+            // expiry before Pi Durable could commit its abort, settle that unfinished
+            // run cleanly under this turn's active fence BEFORE binding the new turn
+            // contexts or submitting new user input (prevents `ConversationBusy` and
+            // prevents cancelled work from resuming).
+            const initialRoot = await harness.root(BACKGROUND_CONTEXT);
+            const liveDoc = await harness.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+            const openWake = harness.wake();
+            if (liveDoc?.run !== undefined || openWake.active || openWake.at !== undefined) {
+              this.log.info(
+                { sessionId: state.sessionId, hasLiveRun: liveDoc?.run !== undefined },
+                "Settling abandoned prior Pi Durable run before starting new interactive turn"
+              );
+              await initialRoot.abort(BACKGROUND_CONTEXT, { background: true });
+            }
+
+            modelCtxRef.current = activeTurnModelCtx;
+            extCtxRef.current = activeTurnExtCtx;
 
             if (!isProjectSession && pgStorage) {
               activeWarmEntry = {
@@ -1799,10 +1836,10 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
           }
 
           // Seed ephemeral MemoryStorage with author-labeled project history, OR seed a
-          // pre-cutover personal session once from Postgres `messages` when Pi Durable has
-          // no prior entries yet (clean-cutover continuity after dropping `deep_agents`).
+          // pre-cutover personal session atomically from Postgres `messages` when Pi Durable
+          // has no prior entries yet (clean-cutover continuity after dropping `deep_agents`).
           if (isProjectSession && conversationMessages.length > 0) {
-            await this.seedConversationEntries(root, conversationMessages, modelSpec.provider, vendorModel);
+            await this.seedConversationEntries(activeHarness, conversationMessages, modelSpec.provider, vendorModel);
           } else if (!isProjectSession && !reusedWarm && this.stores.conversationMessages) {
             const existingEntries = await root.entries({}, 1, undefined, BACKGROUND_CONTEXT);
             if (existingEntries.items.length === 0) {
@@ -1823,7 +1860,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
                 )
                 .map(({ role, content }) => ({ role, content }));
               if (priorPersonalMessages.length > 0) {
-                await this.seedConversationEntries(root, priorPersonalMessages, modelSpec.provider, vendorModel);
+                await this.seedConversationEntries(activeHarness, priorPersonalMessages, modelSpec.provider, vendorModel);
               }
             }
           }
@@ -1913,6 +1950,11 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
                     : `Turn ended without an answer (${settled.reason}).`;
               throw new Error(detailText);
             }
+            // Wait for the root conversation scheduler to settle its RunTask to idle
+            // so `harness.wake().active` reflects the completed turn before teardown.
+            if (!turnAbort.signal.aborted) {
+              await root.waitForIdle(withAbortSignal(turnAbort.signal, BACKGROUND_CONTEXT));
+            }
           } finally {
             if (turnAbort.signal.aborted) {
               await withUsageFlushDeadline(triggerRootAbort(), 2_000);
@@ -1971,18 +2013,45 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         } finally {
           abortActiveHarness = null;
           observation?.detach();
-          if (harness && enqueueWake) {
+          // Allow Pi Durable's post-run reconcile pass to finish decrementing
+          // `#reconcilingWork` and emit `{ active: false }` before detaching
+          // `wakeEnqueueRef` and persisting the final wake state.
+          if (harness && pgStorage && !turnFailed && !turnAbort.signal.aborted && harness.wake().active) {
+            await new Promise<void>((resolve) => {
+              let settled = false;
+              const finish = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolveTurnWakeIdle = null;
+                resolve();
+              };
+              const timer = setTimeout(finish, 250);
+              timer.unref?.();
+              resolveTurnWakeIdle = finish;
+              if (!harness!.wake().active) finish();
+            });
+          }
+          if (activeWarmEntry) {
+            activeWarmEntry.wakeEnqueueRef.current = null;
+          }
+          // Drain any queued in-turn wake writes, then explicitly persist the final
+          // wake state before releasing control so an idle session never races with
+          // lease release and keeps a stale `wake_active = true`.
+          await wakeChain;
+          if (harness && pgStorage) {
             try {
-              enqueueWake(harness.wake());
-            } catch {
-              // Harness may already be unusable on fatal storage error.
+              const finalWake = harness.wake();
+              await pgStorage.setWake(finalWake, {
+                resetFailures: !turnFailed && !turnAbort.signal.aborted
+              });
+            } catch (wakeErr) {
+              this.log.warn({ err: wakeErr, sessionId: state.sessionId }, "Failed to persist final Pi Durable wake state");
             }
           }
-          await wakeChain;
           if (activeWarmEntry) {
             activeWarmEntry.modelCtxRef.current = null;
             activeWarmEntry.extCtxRef.current = null;
-            activeWarmEntry.wakeEnqueueRef.current = null;
           }
           const keepWarm =
             Boolean(activeWarmEntry) &&
@@ -2010,6 +2079,13 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
           await flushUsage();
         }
         yield event;
+      }
+      // Wait for producer teardown (`wakeChain`, final `setWake`, warm-harness caching)
+      // BEFORE entering `finally`, which aborts `turnAbort` for early-exit consumers.
+      if (producerPromise) {
+        const pendingProducer = producerPromise;
+        producerPromise = null;
+        await pendingProducer.catch(() => undefined);
       }
     } finally {
       endSandboxTurn();
@@ -2109,55 +2185,56 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
   }
 
   private async seedConversationEntries(
-    root: Awaited<ReturnType<Harness["root"]>>,
+    activeHarness: Harness,
     messages: ReadonlyArray<{ role: "user" | "assistant"; content: string }>,
     provider: ModelProvider,
     vendorModel: string
   ): Promise<void> {
+    if (messages.length === 0) return;
+    const bounded =
+      messages.length > MAX_CUTOVER_SEED_MESSAGES
+        ? messages.slice(messages.length - MAX_CUTOVER_SEED_MESSAGES)
+        : messages;
     const nowTs = this.options.now ? this.options.now() : Date.now();
-    for (const msg of messages) {
-      if (msg.role === "user") {
-        const userMsg: UserMessage = {
-          role: "user",
-          content: msg.content,
-          timestamp: nowTs
-        };
-        const sub = await root.submit(
-          {
-            type: "write",
-            entry: { kind: UserEntry.kind, model: [userMsg] }
-          },
-          BACKGROUND_CONTEXT
-        );
-        await sub.wait(BACKGROUND_CONTEXT);
-      } else {
-        const assistantMsg: AssistantMessage = {
-          role: "assistant",
-          content: [{ type: "text", text: msg.content }],
-          api: "openai-responses",
-          provider,
-          model: vendorModel,
-          usage: {
-            input: 0,
-            output: 0,
-            cacheRead: 0,
-            cacheWrite: 0,
-            totalTokens: 0,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
-          },
-          stopReason: "stop",
-          timestamp: nowTs
-        };
-        const sub = await root.submit(
-          {
-            type: "write",
-            entry: { kind: AssistantEntry.kind, model: [assistantMsg] }
-          },
-          BACKGROUND_CONTEXT
-        );
-        await sub.wait(BACKGROUND_CONTEXT);
+    // Persist all seeded history entries in ONE atomic commit so a partial failure
+    // never truncates pre-cutover history permanently.
+    await activeHarness.commit(async (tx) => {
+      for (const msg of bounded) {
+        if (msg.role === "user") {
+          const userMsg: UserMessage = {
+            role: "user",
+            content: msg.content,
+            timestamp: nowTs
+          };
+          await tx.appendEntry(ROOT_CONVERSATION_ID, {
+            kind: UserEntry.kind,
+            model: [userMsg]
+          });
+        } else {
+          const assistantMsg: AssistantMessage = {
+            role: "assistant",
+            content: [{ type: "text", text: msg.content }],
+            api: "openai-responses",
+            provider,
+            model: vendorModel,
+            usage: {
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 0,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
+            },
+            stopReason: "stop",
+            timestamp: nowTs
+          };
+          await tx.appendEntry(ROOT_CONVERSATION_ID, {
+            kind: AssistantEntry.kind,
+            model: [assistantMsg]
+          });
+        }
       }
-    }
+    }, BACKGROUND_CONTEXT);
   }
 
   private async recordTurnMaterialization(state: PiSessionState, responseId: string): Promise<void> {
@@ -2256,7 +2333,11 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
 
   private async ensureStateWorkspaceHydrated(state: PiSessionState): Promise<void> {
     if (!state.stateWorkspace || state.execution?.projectId) return;
-    if (state.warmHarness) {
+    // Never probe/close the warm Harness while a turn is actively running on this
+    // session (mid-turn managed tool calls can read files while a commit is in flight).
+    if (this.activeTurns.has(state.sessionId)) {
+      if (state.stateWorkspaceHydrated) return;
+    } else if (state.warmHarness) {
       const currentSeq = await state.warmHarness.storage.readCurrentNextSeq();
       if (currentSeq === state.warmHarness.storage.getLastCommittedSeq()) {
         if (state.stateWorkspaceHydrated) return;
@@ -2291,12 +2372,14 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
             })
           : state.fallbackMemoryStorage!;
       const tempRegistry = createRegistry();
+      // Open read-only so hydration never triggers Pi Durable recovery or consumes `restartLimit`.
       const tempHarness = await Harness.open(
         storage,
         {
           models: createMeteredModels({ getTurnContext: () => null, baseModels: this.options.models }),
           registry: tempRegistry,
-          identity: { attribution: null }
+          identity: { attribution: null },
+          readOnly: true
         },
         BACKGROUND_CONTEXT
       );
@@ -2412,70 +2495,84 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       throw new SessionBusyError(input.sessionId);
     }
 
-    const ref = await this.createOrRefreshSession(
-      {
-        tenantId: input.tenantId,
-        sessionId: input.sessionId,
-        userId: input.userId,
-        execution: input.execution
-      },
-      { allowScheduledSandboxBinding: true }
-    );
-    const state = this.requireSessionState(ref.sessionId);
-    if (state.runtimeId !== ref.runtimeId || state.abortController.signal.aborted) {
-      throw new SessionExecutionError("execution_stopped", 403);
-    }
-
-    const fence: CheckpointWriteFence = {
-      tenantId: input.execution.tenantId,
-      sessionId: input.execution.sessionId,
-      userId: input.execution.userId,
-      executionId: input.execution.executionId,
-      ownerId: input.execution.ownerId,
-      runtimeId: state.runtimeId
-    };
-
+    const wakeRunId = uuidv7();
     const wakeAbort = new AbortController();
     const onExternalAbort = () => wakeAbort.abort(input.signal?.reason);
-    const onSessionAbort = () => wakeAbort.abort(state.abortController.signal.reason);
     if (input.signal?.aborted) wakeAbort.abort(input.signal.reason);
     else input.signal?.addEventListener("abort", onExternalAbort, { once: true });
-    if (state.abortController.signal.aborted) wakeAbort.abort(state.abortController.signal.reason);
-    else state.abortController.signal.addEventListener("abort", onSessionAbort, { once: true });
 
+    let timedOut = false;
     const timeoutMs = input.timeoutMs ?? this.config.RUNTIME_TURN_TIMEOUT_MS;
     let timeoutTimer: NodeJS.Timeout | null = null;
     if (timeoutMs > 0) {
-      timeoutTimer = setTimeout(() => wakeAbort.abort(new Error("Durable wake timed out")), timeoutMs);
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        wakeAbort.abort(new Error("Durable wake timed out"));
+      }, timeoutMs);
       timeoutTimer.unref?.();
     }
 
-    const wakeRunId = uuidv7();
+    let state: PiSessionState | null = null;
+    let onSessionAbort: (() => void) | null = null;
+    let fence: CheckpointWriteFence | null = null;
     let spendingMeter: SpendingMeter | undefined;
     const finishSpending = async () => {
       try {
         await spendingMeter?.finish();
       } catch (err) {
-        this.log.error({ err, wakeRunId, sessionId: state.sessionId }, "Failed to settle model spending after durable wake");
+        this.log.error({ err, wakeRunId, sessionId: input.sessionId }, "Failed to settle model spending after durable wake");
       }
     };
 
-    const requireExecutionGuard = async (): Promise<void> => {
-      await this.requireCurrentExecution(state);
+    const usageTotals: TokenUsageRecord = {
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      reasoningOutputTokens: 0,
+      totalTokens: 0
     };
-    const requireLiveToolContextGuard = async (): Promise<void> => {
-      await this.requireLiveToolContext(state.sessionId, state.runtimeId);
-    };
+    const usageCost: { usd: number | null } = { usd: 0 };
 
     let endSandboxTurn: () => void = () => {};
     let harness: Harness | null = null;
     let activeStorage: PostgresDurableStorage | null = null;
-    this.activeTurns.add(state.sessionId);
+    let wakeChain: Promise<void> = Promise.resolve();
+    this.activeTurns.add(input.sessionId);
     try {
+      const ref = await this.createOrRefreshSession(
+        {
+          tenantId: input.tenantId,
+          sessionId: input.sessionId,
+          userId: input.userId,
+          execution: input.execution
+        },
+        { allowScheduledSandboxBinding: true, callerHoldsActiveTurn: true }
+      );
+      state = this.requireSessionState(ref.sessionId);
+      if (state.runtimeId !== ref.runtimeId || state.abortController.signal.aborted) {
+        throw new SessionExecutionError("execution_stopped", 403);
+      }
+      const sessionState = state;
+      onSessionAbort = () => wakeAbort.abort(sessionState.abortController.signal.reason);
+      if (sessionState.abortController.signal.aborted) {
+        wakeAbort.abort(sessionState.abortController.signal.reason);
+      } else {
+        sessionState.abortController.signal.addEventListener("abort", onSessionAbort, { once: true });
+      }
+
+      fence = {
+        tenantId: input.execution.tenantId,
+        sessionId: input.execution.sessionId,
+        userId: input.execution.userId,
+        executionId: input.execution.executionId,
+        ownerId: input.execution.ownerId,
+        runtimeId: sessionState.runtimeId
+      };
+
       const wakeMeta = await PostgresDurableStorage.readWakeMetadata(
         this.stores.pool,
-        state.tenantId,
-        state.sessionId
+        sessionState.tenantId,
+        sessionState.sessionId
       );
       const nowMs = this.options.now ? this.options.now() : Date.now();
       const wakeIsDue =
@@ -2495,20 +2592,20 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         };
       }
 
-      const ownerIdentity = await this.readOwnerIdentityState(state.tenantId, state.userId);
+      const ownerIdentity = await this.readOwnerIdentityState(sessionState.tenantId, sessionState.userId);
       const identityRevoked =
         (ownerIdentity !== null && ownerIdentity.status !== "active") ||
         (wakeMeta.wakeOwnerSecurityVersion != null &&
           (!ownerIdentity || ownerIdentity.securityVersion !== wakeMeta.wakeOwnerSecurityVersion));
       if (identityRevoked) {
         this.log.warn(
-          { tenantId: state.tenantId, sessionId: state.sessionId, userId: state.userId },
+          { tenantId: sessionState.tenantId, sessionId: sessionState.sessionId, userId: sessionState.userId },
           "Discarding pending Pi Durable wake because owner identity was disabled or rotated"
         );
         const clearStorage = await PostgresDurableStorage.open({
           pool: this.stores.pool,
-          tenantId: state.tenantId,
-          sessionId: state.sessionId,
+          tenantId: sessionState.tenantId,
+          sessionId: sessionState.sessionId,
           fence
         });
         try {
@@ -2523,7 +2620,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       let modelId: string;
       let resolvedContextWindow: number | undefined;
       if (this.stores.resolveWakeModel) {
-        const resolved = await this.stores.resolveWakeModel(state.tenantId, requestedModel);
+        const resolved = await this.stores.resolveWakeModel(sessionState.tenantId, requestedModel);
         if (!resolved.ok) {
           throw Object.assign(new Error(resolved.message), { statusCode: 403 });
         }
@@ -2534,15 +2631,21 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       }
 
       const modelSpec = resolveModelConstruction(modelId);
-      const apiKey = await this.resolveProviderApiKey(state.tenantId, modelSpec.provider);
+      const apiKey = await this.resolveProviderApiKey(sessionState.tenantId, modelSpec.provider);
+      const requireExecutionGuard = async (): Promise<void> => {
+        await this.requireCurrentExecution(sessionState);
+      };
+      const requireLiveToolContextGuard = async (): Promise<void> => {
+        await this.requireLiveToolContext(sessionState.sessionId, sessionState.runtimeId);
+      };
 
-      await this.closeWarmHarness(state);
-      state.stateWorkspaceHydrated = false;
+      await this.closeWarmHarness(sessionState);
+      sessionState.stateWorkspaceHydrated = false;
 
       const reservation = await this.stores.modelSpending.reserve({
-        tenantId: state.tenantId,
-        userId: state.userId,
-        sessionId: state.sessionId,
+        tenantId: sessionState.tenantId,
+        userId: sessionState.userId,
+        sessionId: sessionState.sessionId,
         reservationId: wakeRunId,
         turnContext: "scheduled",
         modelName: modelSpec.vendorModel
@@ -2557,57 +2660,76 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         );
       }
 
-      if (state.e2bWorkspace) {
-        endSandboxTurn = state.e2bWorkspace.beginTurn(wakeAbort.signal);
+      if (sessionState.e2bWorkspace) {
+        endSandboxTurn = sessionState.e2bWorkspace.beginTurn(wakeAbort.signal);
         try {
-          await this.waitForTurnSetup(state.e2bWorkspace.extendTimeout(), wakeAbort.signal);
+          await this.waitForTurnSetup(sessionState.e2bWorkspace.extendTimeout(), wakeAbort.signal);
         } catch (err) {
-          this.log.warn({ err, sessionId: state.sessionId }, "Failed to extend sandbox lifetime at durable wake; continuing");
+          this.log.warn({ err, sessionId: sessionState.sessionId }, "Failed to extend sandbox lifetime at durable wake; continuing");
         }
       }
 
-      if (!wakeAbort.signal.aborted) {
-        await this.waitForTurnSetup(this.ensureMcpCatalogLoaded(state), wakeAbort.signal);
-      }
-
+      // Create the bound ToolExecutionContext (with executionId, mcpServerSources,
+      // and integrationAccounts via `bindTurnToolContext`) BEFORE calling
+      // `ensureMcpCatalogLoaded` so gateway MCP discovery sees the live context.
       let wakeToolContextId: string | null = null;
       if (typeof this.stores.toolContexts.create === "function") {
-        const createdCtx = await this.stores.toolContexts.create({
-          tenantId: state.tenantId,
-          sessionId: state.sessionId,
-          userId: state.userId,
-          runtimeId: state.runtimeId,
-          runtimePolicyId: state.configBundle.runtimePolicy.id,
-          messageId: null,
-          metadata: {
+        const createdCtx = await bindTurnToolContext(
+          { create: this.stores.toolContexts.create.bind(this.stores.toolContexts) },
+          {
+            tenantId: sessionState.tenantId,
+            sessionId: sessionState.sessionId,
+            userId: sessionState.userId,
+            runtimeSession: ref,
+            messageId: wakeRunId,
+            execution: input.execution,
             turnContext: "scheduled",
-            runtimePolicy: state.configBundle.runtimePolicy
-          },
-          ownerSecurityVersion: ownerIdentity?.securityVersion ?? wakeMeta.wakeOwnerSecurityVersion ?? null,
-          ttlMs: this.config.TOOL_CONTEXT_TTL_MS
-        });
+            ownerSecurityVersion: ownerIdentity?.securityVersion ?? wakeMeta.wakeOwnerSecurityVersion ?? null,
+            ttlMs: this.config.TOOL_CONTEXT_TTL_MS
+          }
+        );
         wakeToolContextId = createdCtx.toolContextId;
       }
-      state.toolContextRef.current = wakeToolContextId;
+      sessionState.toolContextRef.current = wakeToolContextId;
       const wakePolicyContext: TurnPolicyContext | null = wakeToolContextId
         ? {
             toolContextId: wakeToolContextId,
             turnContext: "scheduled",
-            enforcementMode: state.configBundle.runtimePolicy.policyEnforcementMode
+            enforcementMode: sessionState.configBundle.runtimePolicy.policyEnforcementMode
           }
         : null;
-      state.policyContextRef.current = wakePolicyContext;
+      sessionState.policyContextRef.current = wakePolicyContext;
+
+      // If MCP servers are configured and no tools were loaded yet, reload now that
+      // the live ToolExecutionContext exists in Postgres.
+      if (sessionState.mcpServerConfigs.length > 0 && sessionState.mcpTools.length === 0) {
+        sessionState.mcpLoaded = false;
+      }
+      if (!wakeAbort.signal.aborted) {
+        await this.waitForTurnSetup(this.ensureMcpCatalogLoaded(sessionState), wakeAbort.signal);
+      }
 
       activeStorage = await PostgresDurableStorage.open({
         pool: this.stores.pool,
-        tenantId: state.tenantId,
-        sessionId: state.sessionId,
+        tenantId: sessionState.tenantId,
+        sessionId: sessionState.sessionId,
         fence,
         wakeMeta: {
           ownerSecurityVersion: ownerIdentity?.securityVersion ?? wakeMeta.wakeOwnerSecurityVersion ?? null,
           modelId
         }
       });
+
+      const onUsage = (callUsage: NormalizedUsage | null) => {
+        if (!callUsage) return;
+        usageTotals.inputTokens += callUsage.inputTokens;
+        usageTotals.cachedInputTokens += callUsage.cachedInputTokens;
+        usageTotals.outputTokens += callUsage.outputTokens;
+        usageTotals.reasoningOutputTokens += callUsage.reasoningOutputTokens;
+        usageTotals.totalTokens += callUsage.totalTokens;
+        const callCost = calculateCostUsd(modelSpec.vendorModel, callUsage);
+        usageCost.usd = usageCost.usd === null || callCost === null ? null : usageCost.usd + callCost;
+      };
 
       const activeTurnModelCtx: ActiveTurnModelContext = {
         cogniplaneModelId: modelId,
@@ -2618,23 +2740,24 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         contextWindow: resolvedContextWindow ?? modelSpec.contextWindow,
         supportsImageInput: true,
         spendingMeter,
+        onUsage,
         requireExecution: requireExecutionGuard,
         requireLiveToolContext: wakeToolContextId ? requireLiveToolContextGuard : undefined
       };
 
-      const toolSchemas = this.buildToolSchemas(state, false);
+      const toolSchemas = this.buildToolSchemas(sessionState, false);
       const activeTurnExtCtx: ActiveTurnExtensionContext = {
-        tenantId: state.tenantId,
-        sessionId: state.sessionId,
-        allowCommandExecution: state.allowCommandExecution,
-        workspace: state.workspace,
-        stateWorkspace: state.stateWorkspace,
-        mcpClient: state.mcpClient,
-        mcpToolNames: state.mcpToolNames,
-        mcpToolServers: state.mcpToolServers,
-        mcpToolFacts: state.mcpToolFacts,
+        tenantId: sessionState.tenantId,
+        sessionId: sessionState.sessionId,
+        allowCommandExecution: sessionState.allowCommandExecution,
+        workspace: sessionState.workspace,
+        stateWorkspace: sessionState.stateWorkspace,
+        mcpClient: sessionState.mcpClient,
+        mcpToolNames: sessionState.mcpToolNames,
+        mcpToolServers: sessionState.mcpToolServers,
+        mcpToolFacts: sessionState.mcpToolFacts,
         toolSchemas,
-        approvals: state.approvals,
+        approvals: sessionState.approvals,
         policyService: this.stores.policyService,
         policyContext: wakePolicyContext,
         toolContextId: wakeToolContextId,
@@ -2643,12 +2766,12 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         renderUiCalls: [],
         policyProofs: new Map(),
         cardIds: new Map(),
-        getSystemPrompt: () => state.systemPrompt,
+        getSystemPrompt: () => sessionState.systemPrompt,
         getWorkspaceNote: () =>
-          state.allowCommandExecution
+          sessionState.allowCommandExecution
             ? "Command execution and a sandboxed workspace are available for this session."
             : "A virtual in-session workspace is available for reading and writing text files.",
-        getSkillsPromptSection: () => state.skillsPromptSection,
+        getSkillsPromptSection: () => sessionState.skillsPromptSection,
         requireExecution: requireExecutionGuard,
         requireLiveToolContext: wakeToolContextId ? requireLiveToolContextGuard : undefined,
         requireSpendingAllowance: spendingMeter
@@ -2689,10 +2812,10 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         createPromptExtension(() => activeTurnExtCtx),
         createApprovalsExtension(() => activeTurnExtCtx),
         createWorkspaceExtension(() => activeTurnExtCtx, {
-          allowCommandExecution: state.allowCommandExecution
+          allowCommandExecution: sessionState.allowCommandExecution
         }),
         createTodosExtension(() => activeTurnExtCtx),
-        createMcpExtension(() => activeTurnExtCtx, state.mcpTools),
+        createMcpExtension(() => activeTurnExtCtx, sessionState.mcpTools),
         createSubagentExtension()
       ];
       for (const ext of extensions) registry.install(ext);
@@ -2703,7 +2826,6 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       });
 
       const storageRef = activeStorage;
-      let wakeChain: Promise<void> = Promise.resolve();
       let resolveWakeIdle: (() => void) | null = null;
       const enqueueWake = (wake: Wake) => {
         if (!wake.active && resolveWakeIdle) {
@@ -2714,7 +2836,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         wakeChain = wakeChain
           .then(() => storageRef.setWake(wake))
           .catch((err: unknown) => {
-            this.log.warn({ err, sessionId: state.sessionId }, "Failed to persist wake state during durable wake");
+            this.log.warn({ err, sessionId: sessionState.sessionId }, "Failed to persist wake state during durable wake");
           });
       };
 
@@ -2733,22 +2855,26 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
           ...(this.options.now ? { now: this.options.now } : {}),
           onWake: enqueueWake,
           onReport: (err) => {
-            this.log.warn({ err, sessionId: state.sessionId }, "Pi Durable wake harness report");
+            this.log.warn({ err, sessionId: sessionState.sessionId }, "Pi Durable wake harness report");
           }
         },
         BACKGROUND_CONTEXT
       );
 
-      if (state.stateWorkspace) {
+      if (sessionState.stateWorkspace) {
         const virtualDoc = await harness.snapshot(
           CogniplaneVirtualFilesDoc,
           ROOT_CONVERSATION_ID,
           BACKGROUND_CONTEXT
         );
         const restored = deserializeVirtualFilesDoc(virtualDoc);
-        state.stateWorkspace.hydrate(restored);
-        state.stateWorkspaceHydrated = true;
+        sessionState.stateWorkspace.hydrate(restored);
+        sessionState.stateWorkspaceHydrated = true;
       }
+
+      const root = await harness.root(BACKGROUND_CONTEXT);
+      const beforePage = await root.entries({ order: "descending" }, 1, undefined, BACKGROUND_CONTEXT);
+      const lastEntryIdBefore = beforePage.items[0]?.id ?? 0;
 
       harness.resume();
       await harness.waitForIdle(withAbortSignal(wakeAbort.signal, BACKGROUND_CONTEXT)).catch((err: unknown) => {
@@ -2757,6 +2883,9 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
 
       if (activeTurnModelCtx.fatalError) {
         throw activeTurnModelCtx.fatalError;
+      }
+      if (timedOut) {
+        throw new Error("Durable wake timed out");
       }
 
       // Wait for any trailing open/reconcile pass or background task so `harness.wake().active`
@@ -2777,33 +2906,101 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       if (activeTurnModelCtx.fatalError) {
         throw activeTurnModelCtx.fatalError;
       }
+      if (timedOut) {
+        throw new Error("Durable wake timed out");
+      }
 
-      const finalWake = harness.wake();
-      enqueueWake(finalWake);
-      await wakeChain;
-      return { wake: finalWake };
-    } catch (err) {
-      if (!wakeAbort.signal.aborted) {
-        if (activeStorage) {
-          await activeStorage.recordWakeFailure().catch((recordErr: unknown) => {
-            this.log.warn({ err: recordErr, sessionId: state.sessionId }, "Failed to record Pi Durable wake failure backoff");
-          });
-        } else {
-          const failStorage = await PostgresDurableStorage.open({
-            pool: this.stores.pool,
-            tenantId: state.tenantId,
-            sessionId: state.sessionId,
-            fence
-          }).catch(() => null);
-          if (failStorage) {
-            try {
-              await failStorage.recordWakeFailure().catch((recordErr: unknown) => {
-                this.log.warn({ err: recordErr, sessionId: state.sessionId }, "Failed to record Pi Durable wake setup failure backoff");
-              });
-            } finally {
-              await failStorage.close(BACKGROUND_CONTEXT).catch(() => {});
+      // Option 1: Persist any newly completed assistant output + token usage produced
+      // during background recovery to `messages` so the user sees it in chat history.
+      if (this.stores.messages?.create && !wakeAbort.signal.aborted) {
+        const assistantTexts: string[] = [];
+        let cursor: Parameters<typeof root.entries>[2] = undefined;
+        for (let pageIndex = 0; pageIndex < 20; pageIndex++) {
+          const newEntries = await root.entries(
+            { order: "ascending", minEntryId: (lastEntryIdBefore + 1) as EntryId },
+            100,
+            cursor,
+            BACKGROUND_CONTEXT
+          );
+          for (const entry of newEntries.items) {
+            if (!AssistantEntry.is(entry)) continue;
+            const msg = entry.model?.[0];
+            if (msg?.role !== "assistant" || msg.stopReason === "aborted" || msg.stopReason === "error") continue;
+            const text = msg.content
+              .filter((b): b is { type: "text"; text: string } => b.type === "text" && typeof b.text === "string")
+              .map((b) => b.text)
+              .join("");
+            if (text.trim()) {
+              assistantTexts.push(text);
             }
           }
+          if (!newEntries.next) break;
+          cursor = newEntries.next;
+        }
+        const recoveredContent = assistantTexts.join("\n\n");
+        if (recoveredContent || usageTotals.totalTokens > 0) {
+          try {
+            const created = await this.stores.messages.create({
+              tenantId: sessionState.tenantId,
+              sessionId: sessionState.sessionId,
+              userId: sessionState.userId,
+              role: "assistant",
+              status: "completed",
+              content: recoveredContent,
+              detail: { recoveredByWakeWorker: true }
+            });
+            await this.persistTurnUsage(
+              sessionState,
+              created.messageId,
+              usageTotals,
+              modelSpec.vendorModel,
+              usageCost.usd
+            );
+          } catch (persistErr) {
+            this.log.warn(
+              { err: persistErr, sessionId: sessionState.sessionId },
+              "Failed to persist recovered assistant message to messages table"
+            );
+          }
+        }
+      }
+
+      const finalWake = harness.wake();
+      await wakeChain;
+      await storageRef.setWake(finalWake, { resetFailures: !wakeAbort.signal.aborted });
+      return { wake: finalWake };
+    } catch (err) {
+      // Drain any queued wake writes BEFORE recording backoff so a trailing `setWake`
+      // cannot race with and erase `wake_failure_count` / `wake_retry_after`.
+      await wakeChain;
+      const stoppedExternally =
+        Boolean(input.signal?.aborted) || Boolean(state?.abortController.signal.aborted);
+      if (!stoppedExternally || timedOut) {
+        if (activeStorage) {
+          await activeStorage.recordWakeFailure().catch((recordErr: unknown) => {
+            this.log.warn({ err: recordErr, sessionId: input.sessionId }, "Failed to record Pi Durable wake failure backoff");
+          });
+        } else if (fence) {
+          await PostgresDurableStorage.recordWakeFailureFenced(this.stores.pool, fence).catch((recordErr: unknown) => {
+            this.log.warn({ err: recordErr, sessionId: input.sessionId }, "Failed to record Pi Durable wake setup failure backoff");
+          });
+        } else if (this.stores.executions?.bindRuntime) {
+          const tempRuntimeId = `wake-backoff-${wakeRunId}`;
+          await this.stores.executions
+            .bindRuntime(input.execution, tempRuntimeId)
+            .then(() =>
+              PostgresDurableStorage.recordWakeFailureFenced(this.stores.pool!, {
+                tenantId: input.execution.tenantId,
+                sessionId: input.execution.sessionId,
+                userId: input.execution.userId,
+                executionId: input.execution.executionId,
+                ownerId: input.execution.ownerId,
+                runtimeId: tempRuntimeId
+              })
+            )
+            .catch((recordErr: unknown) => {
+              this.log.warn({ err: recordErr, sessionId: input.sessionId }, "Failed to record Pi Durable wake pre-session failure backoff");
+            });
         }
       }
       throw err;
@@ -2811,19 +3008,23 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       endSandboxTurn();
       if (timeoutTimer) clearTimeout(timeoutTimer);
       input.signal?.removeEventListener("abort", onExternalAbort);
-      state.abortController.signal.removeEventListener("abort", onSessionAbort);
-      state.toolContextRef.current = null;
-      state.policyContextRef.current = null;
+      if (state && onSessionAbort) {
+        state.abortController.signal.removeEventListener("abort", onSessionAbort);
+      }
+      if (state) {
+        state.toolContextRef.current = null;
+        state.policyContextRef.current = null;
+      }
       if (harness) {
         await harness.close(BACKGROUND_CONTEXT).catch((closeErr: unknown) => {
-          this.log.warn({ err: closeErr, sessionId: state.sessionId }, "Failed to close Pi Durable wake harness");
+          this.log.warn({ err: closeErr, sessionId: input.sessionId }, "Failed to close Pi Durable wake harness");
         });
       } else if (activeStorage) {
         await activeStorage.close(BACKGROUND_CONTEXT).catch(() => {});
       }
       await withUsageFlushDeadline(finishSpending());
-      this.activeTurns.delete(state.sessionId);
-      if (this.sessions.get(state.sessionId) === state && !state.abortController.signal.aborted) {
+      this.activeTurns.delete(input.sessionId);
+      if (state && this.sessions.get(state.sessionId) === state && !state.abortController.signal.aborted) {
         this.scheduleIdleTeardown(state);
       }
     }

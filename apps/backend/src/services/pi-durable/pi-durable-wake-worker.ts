@@ -132,14 +132,15 @@ export class PiDurableWakeWorker {
       let dispatched = 0;
       for (const candidate of candidates) {
         if (this.stopped) break;
-        if (this.inFlight.has(candidate.sessionId)) continue;
+        const inFlightKey = `${candidate.tenantId}:${candidate.sessionId}`;
+        if (this.inFlight.has(inFlightKey)) continue;
         if (this.inFlight.size >= this.maxConcurrent) break;
 
         dispatched++;
         const run = this.wakeOne(candidate).finally(() => {
-          this.inFlight.delete(candidate.sessionId);
+          this.inFlight.delete(inFlightKey);
         });
-        this.inFlight.set(candidate.sessionId, run);
+        this.inFlight.set(inFlightKey, run);
       }
       return dispatched;
     } catch (err) {
@@ -230,6 +231,7 @@ export class PiDurableWakeWorker {
   }
 
   private async wakeOne(candidate: DueDurableWake): Promise<void> {
+    const acquireStartedAt = Date.now();
     let lease: SessionExecution;
     try {
       lease = await this.deps.executions.acquire(
@@ -244,7 +246,10 @@ export class PiDurableWakeWorker {
       );
     } catch (err) {
       if (err instanceof SessionExecutionError) {
-        // Another replica won the lease or session became unavailable.
+        this.deps.logger.debug(
+          { code: err.code, tenantId: candidate.tenantId, sessionId: candidate.sessionId },
+          "Skipped Pi Durable wake candidate because execution lease could not be acquired"
+        );
         return;
       }
       this.deps.logger.warn(
@@ -262,10 +267,15 @@ export class PiDurableWakeWorker {
       this.stopAbort.signal.addEventListener("abort", onStopAbort, { once: true });
     }
 
+    const safetyMarginMs = Math.min(250, Math.floor(this.deps.leaseMs / 4));
     let heartbeatInFlight = false;
     let leaseDeadlineTimer: NodeJS.Timeout | null = null;
-    const armLeaseDeadline = () => {
+    // Anchor the deadline to when the acquire/heartbeat request STARTED (before
+    // DB round-trip latency), never when the response arrived, so a slow
+    // heartbeat cannot extend the local deadline past PostgreSQL's `expires_at`.
+    const armLeaseDeadline = (leaseStartedAt: number) => {
       if (leaseDeadlineTimer) clearTimeout(leaseDeadlineTimer);
+      const remainingMs = Math.max(1, leaseStartedAt + this.deps.leaseMs - Date.now() - safetyMarginMs);
       leaseDeadlineTimer = setTimeout(() => {
         if (!wakeAbort.signal.aborted) {
           this.deps.logger.warn(
@@ -274,19 +284,20 @@ export class PiDurableWakeWorker {
           );
           wakeAbort.abort(new Error("Pi Durable wake execution lease deadline exceeded"));
         }
-      }, Math.max(1, this.deps.leaseMs));
+      }, remainingMs);
       leaseDeadlineTimer.unref?.();
     };
-    armLeaseDeadline();
+    armLeaseDeadline(acquireStartedAt);
 
     const heartbeatTimer = setInterval(() => {
       if (wakeAbort.signal.aborted || heartbeatInFlight) return;
       heartbeatInFlight = true;
+      const attemptStartedAt = Date.now();
       void this.deps.executions
         .heartbeat(lease, this.deps.leaseMs)
         .then((alive) => {
           if (alive) {
-            if (!wakeAbort.signal.aborted) armLeaseDeadline();
+            if (!wakeAbort.signal.aborted) armLeaseDeadline(attemptStartedAt);
             return;
           }
           this.deps.logger.warn(
