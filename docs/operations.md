@@ -150,6 +150,9 @@ This release replaces LangChain/LangGraph/Deep Agents with Pi Durable storage
 in `public.pi_durable_*` (migrations `107` and `109`) and drops the legacy
 `deep_agents` schema (migration `108`).
 
+- Backup first: take a verified PostgreSQL backup (`pg_dump` or snapshot)
+  before running the migration job; migration `108` runs
+  `DROP SCHEMA IF EXISTS deep_agents CASCADE` and cannot be reversed in place.
 - Clean cutover: drain and stop all older Deep Agents backend replicas before
   running the migration job. Migration `108` drops the `deep_agents` schema and
   its tables; older replicas cannot serve turns once `108` commits.

@@ -114,23 +114,28 @@ at the next turn:
     round-robin per-tenant candidate selection.
   - Account security changes (`releaseAccountSandboxes`) and explicit stops
     (`stopAndGetOwner`) atomically clear `wake_active` and `wake_at` inside
-    the same transaction in `session-execution-store.ts`. On the next
-    interactive turn after a fenced stop, crash, or lease expiry,
-    `PiDurableRuntimeAdapter` settles any unfinished Pi Durable run cleanly via
-    `root.abort(..., { background: true })` (with model/tool contexts unbound so
-    no cancelled side effects execute) before admitting the new prompt.
+    the same transaction in `session-execution-store.ts`. Product rule for
+    interactive turns: sending a new interactive message supersedes any
+    unfinished or parked prior run on that session; on cold open,
+    `PiDurableRuntimeAdapter` settles it via `root.abort(..., { background:
+    true })` (bounded by a 5s deadline, with model/tool contexts unbound so no
+    cancelled side effects execute) before admitting the new prompt.
   - Each wake acquires a fenced `SessionExecutionStore` lease with
     `turnContext = "scheduled"` under `app_user` + RLS, aborts immediately if
     heartbeating loses the lease or the anchored lease deadline expires,
     verifies owner identity status and `security_version`, restores the saved
     `wake_model_id` through tenant model/key policy and `ModelSpendingStore`
-    metering, binds a full `ToolExecutionContext` (`executionId`,
-    `mcpServerSources`, `integrationAccounts`) before MCP catalog discovery,
-    prepares E2B/MCP capabilities, rejects approval-gated calls
-    non-interactively, persists newly completed assistant output and token usage
-    to `messages` (`detail.recoveredByWakeWorker = true`), and records
-    exponential retry backoff (`wake_failure_count`, `wake_retry_after`, capped
-    at `MAX_WAKE_FAILURES = 8`) under `app_user` + RLS on failure.
+    metering, binds a full `ToolExecutionContext` (`messageId: null`,
+    `executionId`, `mcpServerSources`, `integrationAccounts`) before MCP catalog
+    discovery, prepares E2B/MCP capabilities, rejects approval-gated calls
+    non-interactively, and durably and idempotently publishes completed
+    assistant output and token usage past `CogniplaneWakePublishDoc` to
+    `messages` (`detail.recoveredByWakeWorker = true`, `wakeLastEntryId`) before
+    clearing `wake_active`. A turn timeout that made durable progress continues
+    on the next tick without counting as a failure; failures without progress
+    record exponential retry backoff (`wake_failure_count`, `wake_retry_after`,
+    capped at `MAX_WAKE_FAILURES = 8` with error logging and a user-visible
+    error message in `messages` on exhaustion) under `app_user` + RLS.
 
 ### Write fence
 

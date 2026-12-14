@@ -148,8 +148,8 @@ export async function bindTurnToolContext(
     userId: string;
     /** The runtime session of the turn. Its policy snapshot is what the gateway enforces. */
     runtimeSession: Pick<RuntimeSessionRef, "runtimeId" | "runtimePolicy" | "mcpServerSources" | "integrationAccounts">;
-    /** The assistant message of the turn. */
-    messageId: string;
+    /** The assistant message of the turn, or null for background recovery runs before a message row exists. */
+    messageId: string | null;
     execution?: Pick<SessionExecution, "executionId">;
     /** Policy Center reads it, so a rule can gate unattended turns more strictly. */
     turnContext?: PolicyTurnContext;

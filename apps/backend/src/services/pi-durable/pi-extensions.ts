@@ -124,6 +124,24 @@ export const CogniplaneVirtualFilesDoc = defineDoc<{
   checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 16
 });
 
+/**
+ * Durable watermark recording the highest root conversation entry ID whose
+ * assistant output has already been published to `public.messages`. Used by
+ * `wakeDurableSession` so recovered replies are never dropped on transient DB
+ * errors or crashes and are never duplicated across retries.
+ */
+export const CogniplaneWakePublishDoc = defineDoc<{
+  lastPublishedEntryId: number;
+}>({
+  kind: "cogniplane.wake-publish",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  initial: () => ({ lastPublishedEntryId: 0 }),
+  checkpointWhen: () => true
+});
+
 export type StepApprovalSignalValue = {
   outcome: "approved" | "rejected";
   reason?: string;

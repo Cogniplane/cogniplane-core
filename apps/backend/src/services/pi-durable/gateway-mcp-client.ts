@@ -12,6 +12,7 @@ import { readSseStream } from "./sse.js";
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_LIST_PAGES = 50;
+const DEFAULT_DISCOVERY_TIMEOUT_MS = 30_000;
 const DEFAULT_TOOL_CALL_TIMEOUT_MS = 120_000;
 
 export type GatewayMcpServer = {
@@ -66,6 +67,8 @@ export class GatewayMcpClient {
       fetchFn?: typeof fetch;
       /** Per-RPC timeout for `tools/call` so a hung upstream never wedges a turn. */
       toolCallTimeoutMs?: number;
+      /** Per-RPC timeout for `initialize` / `tools/list` discovery calls. */
+      discoveryTimeoutMs?: number;
     }
   ) {
     for (const server of options.servers) {
@@ -89,6 +92,11 @@ export class GatewayMcpClient {
     server: GatewayMcpServer
   ): Promise<{ serverId: string; tools: GatewayMcpToolDescriptor[] } | null> {
     if (this.closed) return null;
+    const discoveryTimeoutMs = this.options.discoveryTimeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
+    const discoverySignal = (): AbortSignal =>
+      discoveryTimeoutMs > 0
+        ? combineSignals(this.abortController.signal, AbortSignal.timeout(discoveryTimeoutMs))
+        : this.abortController.signal;
     try {
       await this.rpc(
         server,
@@ -98,10 +106,10 @@ export class GatewayMcpClient {
           capabilities: {},
           clientInfo: { name: "cogniplane-runtime", version: "1.0.0" }
         },
-        this.abortController.signal
+        discoverySignal()
       );
       if (this.closed) return null;
-      await this.notify(server, "notifications/initialized", {}, this.abortController.signal);
+      await this.notify(server, "notifications/initialized", {}, discoverySignal());
 
       const tools: GatewayMcpToolDescriptor[] = [];
       let cursor: string | undefined;
@@ -111,7 +119,7 @@ export class GatewayMcpClient {
           server,
           "tools/list",
           cursor ? { cursor } : {},
-          this.abortController.signal
+          discoverySignal()
         );
         if (res.error) {
           throw new Error(res.error.message ?? `tools/list failed with code ${res.error.code ?? "unknown"}`);

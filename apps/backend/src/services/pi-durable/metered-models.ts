@@ -158,7 +158,7 @@ function buildPiModel(ctx: ActiveTurnModelContext): Model<Api> {
     api,
     provider: ctx.provider,
     baseUrl: ctx.baseUrl ?? defaultBaseUrlForProvider(ctx.provider),
-    reasoning: true,
+    reasoning: ctx.provider === "anthropic" || ctx.provider === "openai" || ctx.provider === "google",
     input: ctx.supportsImageInput ? ["text", "image"] : ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: ctx.contextWindow,
@@ -246,8 +246,8 @@ function classifyProviderError(provider: ModelProvider, errorMessage: string | u
     return new ModelRefusalError("refusal", errorMessage);
   }
   const explicitHttpMatch =
-    /\b(?:http|status(?:\s+code)?)\s*[:=]?\s*(4\d\d)\b/i.exec(errorMessage) ??
-    /\b(401|403|429)\b/.exec(errorMessage);
+    /\b(?:http|status(?:\s+code)?|error(?:\s+code)?)\s*[:=]?\s*(4\d\d)\b/i.exec(errorMessage) ??
+    /^\s*(400|401|403|404|422|429)\b/.exec(errorMessage);
   if (explicitHttpMatch) {
     const status = Number(explicitHttpMatch[1]);
     if (status >= 400 && status < 500) {

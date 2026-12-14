@@ -18,7 +18,7 @@ import { withTenantScope } from "../lib/db.js";
 import { ActiveTurnsRegistry } from "../services/active-turns-registry.js";
 import { AuditEventStore } from "../services/audit-event-store.js";
 import { ApprovalStore } from "../services/auth/approval-store.js";
-import type { ToolExecutionContextStore } from "../services/auth/tool-execution-context-store.js";
+import { ToolExecutionContextStore } from "../services/auth/tool-execution-context-store.js";
 import type { DynamicConfigService } from "../services/dynamic-config-service.js";
 import { MessageStore } from "../services/message-store.js";
 import type { ModelSpendingStore } from "../services/model-spending-store.js";
@@ -65,22 +65,47 @@ function makeAssistant(
   };
 }
 
-function makeScriptedModels(responses: AssistantMessage[]): {
+type ScriptedResponse =
+  | AssistantMessage
+  | ((ctx: Context, callIndex: number, signal?: AbortSignal) => Promise<AssistantMessage> | AssistantMessage);
+
+function makeScriptedModels(responses: ScriptedResponse[]): {
   models: Models;
   capturedContexts: Context[];
 } {
   const capturedContexts: Context[] = [];
   let idx = 0;
 
-  const streamFn = (_model: Model<"anthropic-messages">, context: Context) => {
+  const streamFn = (_model: Model<"anthropic-messages">, context: Context, opts?: { signal?: AbortSignal }) => {
     const stream = createAssistantMessageEventStream();
-    const msg = responses[idx++] ?? makeAssistant([{ type: "text", text: "done" }]);
+    const currentIdx = idx++;
     capturedContexts.push(context);
-    queueMicrotask(() => {
-      stream.push({ type: "start", partial: msg });
-      stream.push({ type: "done", reason: msg.stopReason as "stop" | "length" | "toolUse", message: msg });
-      stream.end();
-    });
+    void (async () => {
+      try {
+        const spec = responses[currentIdx] ?? makeAssistant([{ type: "text", text: "done" }]);
+        const msg = typeof spec === "function" ? await spec(context, currentIdx, opts?.signal) : spec;
+        if (opts?.signal?.aborted) {
+          const aborted = makeAssistant([], { stopReason: "aborted", errorMessage: "Aborted" });
+          stream.push({ type: "error", reason: "aborted", error: aborted });
+          stream.end();
+          return;
+        }
+        stream.push({ type: "start", partial: msg });
+        if (msg.stopReason === "error" || msg.stopReason === "aborted") {
+          stream.push({ type: "error", reason: msg.stopReason, error: msg });
+        } else {
+          stream.push({ type: "done", reason: msg.stopReason as "stop" | "length" | "toolUse", message: msg });
+        }
+        stream.end();
+      } catch (err) {
+        const failed = makeAssistant([], {
+          stopReason: "error",
+          errorMessage: err instanceof Error ? err.message : String(err)
+        });
+        stream.push({ type: "error", reason: "error", error: failed });
+        stream.end();
+      }
+    })();
     return stream;
   };
 
@@ -110,8 +135,8 @@ function makeScriptedModels(responses: AssistantMessage[]): {
       },
       models: [testModel],
       api: {
-        stream: (m, c) => streamFn(m as Model<"anthropic-messages">, c),
-        streamSimple: (m, c) => streamFn(m as Model<"anthropic-messages">, c)
+        stream: (m, c, o) => streamFn(m as Model<"anthropic-messages">, c, o),
+        streamSimple: (m, c, o) => streamFn(m as Model<"anthropic-messages">, c, o)
       }
     })
   );
@@ -139,6 +164,8 @@ function makeAdapter(input: {
   integrationAccounts?: Record<string, string>;
   fetchFn?: typeof fetch;
   toolContextsCreate?: ToolExecutionContextStore["create"];
+  compileRuntimeConfigOverride?: () => Promise<unknown>;
+  messagesCreateOverride?: MessageStore["create"];
 }) {
   const pool = appPool();
   const config = createTestConfig({
@@ -169,16 +196,21 @@ function makeAdapter(input: {
   };
 
   const dynamicConfig = {
-    compileRuntimeConfig: vi.fn().mockImplementation(async () => ({
-      hash: input.configBundleHash ? input.configBundleHash() : "pg-bundle-1",
-      runtimePolicy,
-      skills: [],
-      mcpServers: input.mcpServers ?? [],
-      sources: {
-        mcpServers: input.mcpServers ?? [],
-        integrationAccounts: input.integrationAccounts ?? {}
+    compileRuntimeConfig: vi.fn().mockImplementation(async () => {
+      if (input.compileRuntimeConfigOverride) {
+        return input.compileRuntimeConfigOverride();
       }
-    })),
+      return {
+        hash: input.configBundleHash ? input.configBundleHash() : "pg-bundle-1",
+        runtimePolicy,
+        skills: [],
+        mcpServers: input.mcpServers ?? [],
+        sources: {
+          mcpServers: input.mcpServers ?? [],
+          integrationAccounts: input.integrationAccounts ?? {}
+        }
+      };
+    }),
     getRuntimePolicy: vi.fn().mockResolvedValue(runtimePolicy)
   } as unknown as DynamicConfigService;
 
@@ -186,6 +218,7 @@ function makeAdapter(input: {
   const approvals = new ApprovalStore(pool);
   const auditEvents = new AuditEventStore(pool);
   const messages = new MessageStore(pool);
+  const realToolContexts = new ToolExecutionContextStore(pool);
   const runtimeSessions = new RuntimeSessionStore(pool);
   const sessions = new SessionStore(pool);
   const tenantMembers = new TenantMemberStore(pool);
@@ -198,6 +231,14 @@ function makeAdapter(input: {
     finish: vi.fn().mockResolvedValue(undefined),
     ...input.modelSpendingOverride
   };
+
+  const messagesStoreForAdapter = input.messagesCreateOverride
+    ? {
+        create: input.messagesCreateOverride,
+        addTokenUsage: messages.addTokenUsage.bind(messages),
+        listBySession: messages.listBySession.bind(messages)
+      }
+    : messages;
 
   const adapter = new PiDurableRuntimeAdapter(
     config,
@@ -218,15 +259,15 @@ function makeAdapter(input: {
         : {}),
       sessions,
       auditEvents,
-      messages,
+      messages: messagesStoreForAdapter,
       runtimeSessions,
       policyService: { evaluate: vi.fn().mockResolvedValue({ gating: false, outcome: "allow", matchedRuleId: null }) },
       modelSpending,
       tenantMembers,
       toolContexts: {
-        ...(input.toolContextsCreate ? { create: input.toolContextsCreate } : {}),
-        extend: vi.fn().mockResolvedValue(true),
-        liveness: vi.fn().mockResolvedValue("live")
+        create: input.toolContextsCreate ?? realToolContexts.create.bind(realToolContexts),
+        extend: realToolContexts.extend.bind(realToolContexts),
+        liveness: realToolContexts.liveness.bind(realToolContexts)
       },
       activeTurns,
       resolveWakeModel: input.resolveWakeModel
@@ -236,7 +277,7 @@ function makeAdapter(input: {
     { models: input.models, ...(input.fetchFn ? { fetchFn: input.fetchFn } : {}) }
   );
 
-  return { adapter, executions, approvals, modelSpending, messages };
+  return { adapter, executions, approvals, modelSpending, messages, toolContexts: realToolContexts };
 }
 
 async function collect(iter: AsyncIterable<BaseEvent>, onEvent?: (ev: BaseEvent) => void): Promise<BaseEvent[]> {
@@ -1287,18 +1328,11 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
     await seedExecStore.release(seedExec);
 
     const callOrder: string[] = [];
-    let createdToolContextId = "";
-    const toolContextsCreate = vi.fn().mockImplementation(async () => {
+    const realToolContexts = new ToolExecutionContextStore(appPool());
+    const toolContextsCreate = vi.fn().mockImplementation(async (args: Parameters<ToolExecutionContextStore["create"]>[0]) => {
       callOrder.push("toolContexts.create");
-      createdToolContextId = "tc-wake-bound-1";
-      return {
-        toolContextId: createdToolContextId,
-        tenantId,
-        sessionId,
-        userId,
-        runtimeId: "rt",
-        expiresAt: new Date(Date.now() + 60_000).toISOString()
-      };
+      // Exercise the REAL PostgreSQL ToolExecutionContextStore (including FK on message_id and RLS)!
+      return realToolContexts.create(args);
     });
 
     let seenAuthHeader: string | null = null;
@@ -1373,6 +1407,7 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
           tenantId,
           sessionId,
           userId,
+          messageId: null,
           metadata: expect.objectContaining({
             executionId: wakeLease.executionId,
             turnContext: "scheduled",
@@ -1381,9 +1416,382 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
           })
         })
       );
+      // Confirm the real row was inserted in tool_execution_contexts with message_id IS NULL!
+      const { rows: ctxRows } = await superuserPool().query<{ message_id: string | null }>(
+        "SELECT message_id FROM tool_execution_contexts WHERE tenant_id = $1 AND session_id = $2",
+        [tenantId, sessionId]
+      );
+      expect(ctxRows).toHaveLength(1);
+      expect(ctxRows[0]?.message_id).toBeNull();
     } finally {
       await executions.release(wakeLease);
       await adapter.close();
     }
+  });
+
+  test("wakeDurableSession retries idempotently when messages.create fails and never drops or duplicates recovered output", async () => {
+    const tenantId = await seedTenant();
+    const userId = await seedUser();
+    await seedMembership(tenantId, userId);
+    const sessionId = await seedSession(tenantId, userId);
+    const actor: ExecutionActor = { tenantId, sessionId, userId };
+
+    // Seed parked durable work.
+    const seedExecStore = new SessionExecutionStore(appPool(), "replica-seed-pub-retry");
+    const seedExec = await seedExecStore.acquire(actor, 60_000);
+    await seedExecStore.bindRuntime(seedExec, "rt-seed-pub-retry");
+    const seedStorage = await PostgresDurableStorage.open({
+      pool: appPool(),
+      tenantId,
+      sessionId,
+      fence: {
+        tenantId,
+        sessionId,
+        userId,
+        executionId: seedExec.executionId,
+        ownerId: seedExec.ownerId,
+        runtimeId: "rt-seed-pub-retry"
+      },
+      wakeMeta: { modelId: MODEL_ID }
+    });
+    const parked = await Harness.open(
+      seedStorage,
+      { models: makeScriptedModels([]).models, registry: createRegistry(), identity: { attribution: null } },
+      BACKGROUND_CONTEXT
+    );
+    const root = await parked.root(BACKGROUND_CONTEXT);
+    await root.configure({ model: { provider: "anthropic", modelId: VENDOR_MODEL } }, BACKGROUND_CONTEXT);
+    await parked.commit(
+      async (tx) => {
+        await root.admit(tx, { type: "input", content: "Generate durable report", whenBusy: "reject" });
+      },
+      BACKGROUND_CONTEXT
+    );
+    await parked.close(BACKGROUND_CONTEXT);
+    await seedExecStore.release(seedExec);
+
+    // Attempt 1: Model completes and Pi commits the assistant answer, then messages.create fails!
+    const attempt1Models = makeScriptedModels([
+      makeAssistant([{ type: "text", text: "Durable report recovered after DB hiccup" }])
+    ]);
+    const failingCreate = vi.fn().mockRejectedValue(new Error("transient messages DB failure"));
+    const adapter1 = makeAdapter({
+      ownerId: "replica-pub-fail-1",
+      models: attempt1Models.models,
+      messagesCreateOverride: failingCreate
+    });
+    const lease1 = await adapter1.executions.acquire(actor, 60_000, undefined, "scheduled");
+    try {
+      await expect(
+        adapter1.adapter.wakeDurableSession({ tenantId, sessionId, userId, execution: lease1, model: MODEL_ID })
+      ).rejects.toThrow("transient messages DB failure");
+    } finally {
+      await adapter1.executions.release(lease1);
+      await adapter1.adapter.close();
+    }
+
+    // Wake MUST remain active with failure backoff (not cleared!) so the reply is not lost.
+    const metaAfterFail = await PostgresDurableStorage.readWakeMetadata(appPool(), tenantId, sessionId);
+    expect(metaAfterFail?.wakeActive).toBe(true);
+    expect(metaAfterFail?.wakeFailureCount).toBe(1);
+    expect(metaAfterFail?.wakeRetryAfter).not.toBeNull();
+
+    // Attempt 2: Retry on a fresh replica with ZERO model calls needed — publishes recovered reply + usage from AssistantEntry!
+    await superuserPool().query(
+      "UPDATE pi_durable_sessions SET wake_retry_after = NULL WHERE tenant_id = $1 AND session_id = $2",
+      [tenantId, sessionId]
+    );
+    const attempt2Models = makeScriptedModels([]);
+    const adapter2 = makeAdapter({ ownerId: "replica-pub-ok-2", models: attempt2Models.models });
+    const lease2 = await adapter2.executions.acquire(actor, 60_000, undefined, "scheduled");
+    try {
+      const res2 = await adapter2.adapter.wakeDurableSession({
+        tenantId,
+        sessionId,
+        userId,
+        execution: lease2,
+        model: MODEL_ID
+      });
+      expect(res2.wake.active).toBe(false);
+      // Model was NOT called again — answer was already durable in Pi!
+      expect(attempt2Models.capturedContexts).toHaveLength(0);
+
+      const saved = await adapter2.messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
+      const assistantMsgs = saved.messages.filter((m) => m.role === "assistant");
+      expect(assistantMsgs).toHaveLength(1);
+      expect(assistantMsgs[0]?.content).toBe("Durable report recovered after DB hiccup");
+      expect(assistantMsgs[0]?.detail?.recoveredByWakeWorker).toBe(true);
+      expect(typeof assistantMsgs[0]?.detail?.wakeLastEntryId).toBe("number");
+      expect(assistantMsgs[0]?.tokenUsage?.totalTokens).toBe(95);
+
+      const metaAfterOk = await PostgresDurableStorage.readWakeMetadata(appPool(), tenantId, sessionId);
+      expect(metaAfterOk?.wakeActive).toBe(false);
+      expect(metaAfterOk?.wakeFailureCount).toBe(0);
+    } finally {
+      await adapter2.executions.release(lease2);
+      await adapter2.adapter.close();
+    }
+  });
+
+  test("wakeDurableSession records backoff when compileRuntimeConfig throws during session refresh", async () => {
+    const tenantId = await seedTenant();
+    const userId = await seedUser();
+    await seedMembership(tenantId, userId);
+    const sessionId = await seedSession(tenantId, userId);
+    const actor: ExecutionActor = { tenantId, sessionId, userId };
+
+    // First run a normal wake so `this.sessions.get(sessionId)` caches an existing scheduled session.
+    const seedExecStore = new SessionExecutionStore(appPool(), "replica-seed-refresh-fail");
+    const seedExec = await seedExecStore.acquire(actor, 60_000);
+    await seedExecStore.bindRuntime(seedExec, "rt-seed-refresh-fail");
+    const seedStorage = await PostgresDurableStorage.open({
+      pool: appPool(),
+      tenantId,
+      sessionId,
+      fence: {
+        tenantId,
+        sessionId,
+        userId,
+        executionId: seedExec.executionId,
+        ownerId: seedExec.ownerId,
+        runtimeId: "rt-seed-refresh-fail"
+      },
+      wakeMeta: { modelId: MODEL_ID }
+    });
+    const parked = await Harness.open(
+      seedStorage,
+      { models: makeScriptedModels([]).models, registry: createRegistry(), identity: { attribution: null } },
+      BACKGROUND_CONTEXT
+    );
+    const root = await parked.root(BACKGROUND_CONTEXT);
+    await root.configure({ model: { provider: "anthropic", modelId: VENDOR_MODEL } }, BACKGROUND_CONTEXT);
+    await parked.commit(
+      async (tx) => {
+        await root.admit(tx, { type: "input", content: "First background job", whenBusy: "reject" });
+      },
+      BACKGROUND_CONTEXT
+    );
+    await parked.close(BACKGROUND_CONTEXT);
+    await seedExecStore.release(seedExec);
+
+    let failConfig = false;
+    const runtimePolicy = {
+      id: "pol-pg-1",
+      version: "1",
+      hash: "pol-pg-hash",
+      approvalPolicy: "never" as const,
+      sandboxMode: "workspace-write" as const,
+      sandboxEgressDomains: [],
+      allowCommandExecution: false,
+      autoApproveReadOnlyTools: true,
+      webSearchMode: "disabled" as const,
+      enabledToolIds: [],
+      policyEnforcementMode: "enforce" as const,
+      developerInstructions: "Be concise."
+    };
+    const { adapter, executions } = makeAdapter({
+      ownerId: "replica-refresh-fail",
+      models: makeScriptedModels([makeAssistant([{ type: "text", text: "Job 1 done" }])]).models,
+      compileRuntimeConfigOverride: async () => {
+        if (failConfig) throw new Error("config store unavailable");
+        return {
+          hash: "pg-bundle-1",
+          runtimePolicy,
+          skills: [],
+          mcpServers: [],
+          sources: { mcpServers: [], integrationAccounts: {} }
+        };
+      }
+    });
+
+    const lease1 = await executions.acquire(actor, 60_000, undefined, "scheduled");
+    try {
+      await adapter.wakeDurableSession({ tenantId, sessionId, userId, execution: lease1, model: MODEL_ID });
+    } finally {
+      await executions.release(lease1);
+    }
+
+    // Re-arm wake_active and make compileRuntimeConfig fail on session refresh!
+    await superuserPool().query(
+      "UPDATE pi_durable_sessions SET wake_active = true, wake_retry_after = NULL WHERE tenant_id = $1 AND session_id = $2",
+      [tenantId, sessionId]
+    );
+    failConfig = true;
+    const lease2 = await executions.acquire(actor, 60_000, undefined, "scheduled");
+    try {
+      await expect(
+        adapter.wakeDurableSession({ tenantId, sessionId, userId, execution: lease2, model: MODEL_ID })
+      ).rejects.toThrow("config store unavailable");
+    } finally {
+      await executions.release(lease2);
+      await adapter.close();
+    }
+
+    const meta = await PostgresDurableStorage.readWakeMetadata(appPool(), tenantId, sessionId);
+    expect(meta?.wakeFailureCount).toBe(1);
+    expect(meta?.wakeRetryAfter).not.toBeNull();
+  });
+
+  test("wakeDurableSession pauses cleanly on timeout after making durable progress without counting as a failure", async () => {
+    const tenantId = await seedTenant();
+    const userId = await seedUser();
+    await seedMembership(tenantId, userId);
+    const sessionId = await seedSession(tenantId, userId);
+    const actor: ExecutionActor = { tenantId, sessionId, userId };
+
+    // Seed parked durable work.
+    const seedExecStore = new SessionExecutionStore(appPool(), "replica-seed-progress-timeout");
+    const seedExec = await seedExecStore.acquire(actor, 60_000);
+    await seedExecStore.bindRuntime(seedExec, "rt-seed-progress-timeout");
+    const seedStorage = await PostgresDurableStorage.open({
+      pool: appPool(),
+      tenantId,
+      sessionId,
+      fence: {
+        tenantId,
+        sessionId,
+        userId,
+        executionId: seedExec.executionId,
+        ownerId: seedExec.ownerId,
+        runtimeId: "rt-seed-progress-timeout"
+      },
+      wakeMeta: { modelId: MODEL_ID }
+    });
+    const seedRegistry = createRegistry();
+    const wsPlaceholder = defineExtension({ name: "cogniplane.workspace" });
+    seedRegistry.install(wsPlaceholder);
+    const parked = await Harness.open(
+      seedStorage,
+      { models: makeScriptedModels([]).models, registry: seedRegistry, identity: { attribution: null } },
+      BACKGROUND_CONTEXT
+    );
+    const root = await parked.root(BACKGROUND_CONTEXT);
+    await root.configure(
+      { model: { provider: "anthropic", modelId: VENDOR_MODEL }, extensions: [wsPlaceholder] },
+      BACKGROUND_CONTEXT
+    );
+    await parked.commit(
+      async (tx) => {
+        await root.admit(tx, { type: "input", content: "Long multi-step background job", whenBusy: "reject" });
+      },
+      BACKGROUND_CONTEXT
+    );
+    await parked.close(BACKGROUND_CONTEXT);
+    await seedExecStore.release(seedExec);
+
+    // Step 1 makes durable progress (calls write_file), then step 2 stalls past timeoutMs!
+    const slowModels = makeScriptedModels([
+      makeAssistant([
+        {
+          type: "toolCall",
+          id: "step1-write",
+          name: "write_file",
+          arguments: { file_path: "/progress.txt", content: "step 1 done" }
+        }
+      ]),
+      async (_ctx, _idx, signal) => {
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) return resolve();
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return makeAssistant([], { stopReason: "aborted", errorMessage: "Aborted" });
+      }
+    ]);
+
+    const slice1 = makeAdapter({ ownerId: "replica-slice-1", models: slowModels.models });
+    const lease1 = await slice1.executions.acquire(actor, 60_000, undefined, "scheduled");
+    try {
+      const res1 = await slice1.adapter.wakeDurableSession({
+        tenantId,
+        sessionId,
+        userId,
+        execution: lease1,
+        model: MODEL_ID,
+        timeoutMs: 350
+      });
+      // Must NOT throw or increment failure count — durable progress was made!
+      expect(res1.wake.active).toBe(true);
+    } finally {
+      await slice1.executions.release(lease1);
+      await slice1.adapter.close();
+    }
+
+    const metaAfterSlice1 = await PostgresDurableStorage.readWakeMetadata(appPool(), tenantId, sessionId);
+    expect(metaAfterSlice1?.wakeActive).toBe(true);
+    expect(metaAfterSlice1?.wakeFailureCount).toBe(0);
+    expect(metaAfterSlice1?.wakeRetryAfter).toBeNull();
+  });
+
+  test("wakeDurableSession clears wake and writes a user-visible error message when MAX_WAKE_FAILURES is reached", async () => {
+    const tenantId = await seedTenant();
+    const userId = await seedUser();
+    await seedMembership(tenantId, userId);
+    const sessionId = await seedSession(tenantId, userId);
+    const actor: ExecutionActor = { tenantId, sessionId, userId };
+
+    // Seed parked work and pre-advance wake_failure_count to 7 (one away from MAX_WAKE_FAILURES = 8).
+    const seedExecStore = new SessionExecutionStore(appPool(), "replica-seed-exhaust");
+    const seedExec = await seedExecStore.acquire(actor, 60_000);
+    await seedExecStore.bindRuntime(seedExec, "rt-seed-exhaust");
+    const seedStorage = await PostgresDurableStorage.open({
+      pool: appPool(),
+      tenantId,
+      sessionId,
+      fence: {
+        tenantId,
+        sessionId,
+        userId,
+        executionId: seedExec.executionId,
+        ownerId: seedExec.ownerId,
+        runtimeId: "rt-seed-exhaust"
+      },
+      wakeMeta: { modelId: MODEL_ID }
+    });
+    const parked = await Harness.open(
+      seedStorage,
+      { models: makeScriptedModels([]).models, registry: createRegistry(), identity: { attribution: null } },
+      BACKGROUND_CONTEXT
+    );
+    const root = await parked.root(BACKGROUND_CONTEXT);
+    await root.configure({ model: { provider: "anthropic", modelId: VENDOR_MODEL } }, BACKGROUND_CONTEXT);
+    await parked.commit(
+      async (tx) => {
+        await root.admit(tx, { type: "input", content: "Permanently failing job", whenBusy: "reject" });
+      },
+      BACKGROUND_CONTEXT
+    );
+    await parked.close(BACKGROUND_CONTEXT);
+    await seedExecStore.release(seedExec);
+
+    await superuserPool().query(
+      "UPDATE pi_durable_sessions SET wake_failure_count = 7, wake_retry_after = NULL WHERE tenant_id = $1 AND session_id = $2",
+      [tenantId, sessionId]
+    );
+
+    const { adapter, executions, messages } = makeAdapter({
+      ownerId: "replica-exhaust",
+      models: makeScriptedModels([]).models,
+      resolveWakeModel: vi.fn().mockResolvedValue({ ok: false as const, message: "model permanently removed" })
+    });
+    const lease = await executions.acquire(actor, 60_000, undefined, "scheduled");
+    try {
+      await expect(
+        adapter.wakeDurableSession({ tenantId, sessionId, userId, execution: lease })
+      ).rejects.toThrow("model permanently removed");
+    } finally {
+      await executions.release(lease);
+      await adapter.close();
+    }
+
+    const meta = await PostgresDurableStorage.readWakeMetadata(appPool(), tenantId, sessionId);
+    expect(meta?.wakeActive).toBe(false);
+    expect(meta?.wakeAt).toBeNull();
+    expect(meta?.wakeFailureCount).toBe(8);
+
+    const saved = await messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
+    const notice = saved.messages.find((m) => m.role === "assistant" && m.status === "error");
+    expect(notice?.content).toContain("Background work stopped after repeated failures");
+    expect(notice?.detail?.wakeExhausted).toBe(true);
+    expect(notice?.detail?.failureCount).toBe(8);
   });
 });
