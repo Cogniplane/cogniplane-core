@@ -134,8 +134,10 @@ at the next turn:
     clearing `wake_active`. A turn timeout that made durable progress continues
     on the next tick without counting as a failure; failures without progress
     record exponential retry backoff (`wake_failure_count`, `wake_retry_after`,
-    capped at `MAX_WAKE_FAILURES = 8` with error logging and a user-visible
-    error message in `messages` on exhaustion) under `app_user` + RLS.
+    capped at `MAX_WAKE_FAILURES = 8`) under `app_user` + RLS. On exhaustion,
+    the transaction that clears the wake also writes a `runtime.wake.exhausted`
+    system audit event; the adapter then logs an error and writes a
+    user-visible error message in `messages`.
 
 ### Write fence
 

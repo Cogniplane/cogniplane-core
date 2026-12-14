@@ -1793,5 +1793,13 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
     expect(notice?.content).toContain("Background work stopped after repeated failures");
     expect(notice?.detail?.wakeExhausted).toBe(true);
     expect(notice?.detail?.failureCount).toBe(8);
+
+    const audit = await superuserPool().query<{ user_id: string | null; payload: { failureCount: number } }>(
+      "SELECT user_id, payload FROM audit_events WHERE tenant_id = $1 AND session_id = $2 AND event_type = 'runtime.wake.exhausted'",
+      [tenantId, sessionId]
+    );
+    expect(audit.rows).toHaveLength(1);
+    expect(audit.rows[0]?.user_id).toBeNull();
+    expect(audit.rows[0]?.payload.failureCount).toBe(8);
   });
 });

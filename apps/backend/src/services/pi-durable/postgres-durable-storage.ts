@@ -50,6 +50,7 @@ import {
 import type { Pool, PoolClient } from "pg";
 
 import { withTenantScope } from "../../lib/db.js";
+import { AuditEventStore } from "../audit-event-store.js";
 import {
   lockExecutionForCheckpointWrite,
   SessionExecutionError,
@@ -471,53 +472,18 @@ export class PostgresDurableStorage implements Storage {
     const result = await withTenantScope(this.pool, this.tenantId, async (client) => {
       await lockParentsAndExecution(client, this.fence);
       await ensureAndLockSessionHeader(client, this.tenantId, this.sessionId);
-      if (explicitBackoffMs !== null) {
-        const res = await client.query<{
-          wake_failure_count: number;
-          wake_retry_after: Date | null;
-          wake_active: boolean;
-        }>(
-          `UPDATE pi_durable_sessions
-           SET wake_failure_count = wake_failure_count + 1,
-               wake_active = CASE WHEN wake_failure_count + 1 >= $4 THEN false ELSE wake_active END,
-               wake_at = CASE WHEN wake_failure_count + 1 >= $4 THEN NULL ELSE wake_at END,
-               wake_execution_id = CASE WHEN wake_failure_count + 1 >= $4 THEN NULL ELSE wake_execution_id END,
-               wake_retry_after = CASE
-                 WHEN wake_failure_count + 1 >= $4 THEN NULL
-                 ELSE now() + ($3::bigint * interval '1 millisecond')
-               END,
-               updated_at = now()
-           WHERE tenant_id = $1 AND session_id = $2
-           RETURNING wake_failure_count, wake_retry_after, wake_active`,
-          [this.tenantId, this.sessionId, explicitBackoffMs, maxFailures]
-        );
-        return res.rows[0]!;
+      const row = await this.incrementWakeFailure(client, explicitBackoffMs, maxFailures);
+      if (row.wake_failure_count >= maxFailures) {
+        // Exhaustion clears the wake, so its audit event commits in the same transaction.
+        await AuditEventStore.createInTransaction(client, {
+          tenantId: this.tenantId,
+          sessionId: this.sessionId,
+          userId: null,
+          type: "runtime.wake.exhausted",
+          payload: { failureCount: row.wake_failure_count, executionId: this.fence.executionId }
+        });
       }
-      const res = await client.query<{
-        wake_failure_count: number;
-        wake_retry_after: Date | null;
-        wake_active: boolean;
-      }>(
-        `UPDATE pi_durable_sessions
-         SET wake_failure_count = wake_failure_count + 1,
-             wake_active = CASE WHEN wake_failure_count + 1 >= $5 THEN false ELSE wake_active END,
-             wake_at = CASE WHEN wake_failure_count + 1 >= $5 THEN NULL ELSE wake_at END,
-             wake_execution_id = CASE WHEN wake_failure_count + 1 >= $5 THEN NULL ELSE wake_execution_id END,
-             wake_retry_after = CASE
-               WHEN wake_failure_count + 1 >= $5 THEN NULL
-               ELSE now() + (
-                 LEAST(
-                   $3::bigint,
-                   ($4::bigint * POWER(2, LEAST(wake_failure_count, 10)))::bigint
-                 ) * interval '1 millisecond'
-               )
-             END,
-             updated_at = now()
-         WHERE tenant_id = $1 AND session_id = $2
-         RETURNING wake_failure_count, wake_retry_after, wake_active`,
-        [this.tenantId, this.sessionId, DEFAULT_WAKE_BACKOFF_MAX_MS, DEFAULT_WAKE_BACKOFF_BASE_MS, maxFailures]
-      );
-      return res.rows[0]!;
+      return row;
     });
     this.lastPersistedWake = null;
     return {
@@ -525,6 +491,60 @@ export class PostgresDurableStorage implements Storage {
       retryAfter: result.wake_retry_after,
       exhausted: result.wake_failure_count >= maxFailures
     };
+  }
+
+  private async incrementWakeFailure(
+    client: PoolClient,
+    explicitBackoffMs: number | null,
+    maxFailures: number
+  ): Promise<{ wake_failure_count: number; wake_retry_after: Date | null; wake_active: boolean }> {
+    if (explicitBackoffMs !== null) {
+      const res = await client.query<{
+        wake_failure_count: number;
+        wake_retry_after: Date | null;
+        wake_active: boolean;
+      }>(
+        `UPDATE pi_durable_sessions
+         SET wake_failure_count = wake_failure_count + 1,
+             wake_active = CASE WHEN wake_failure_count + 1 >= $4 THEN false ELSE wake_active END,
+             wake_at = CASE WHEN wake_failure_count + 1 >= $4 THEN NULL ELSE wake_at END,
+             wake_execution_id = CASE WHEN wake_failure_count + 1 >= $4 THEN NULL ELSE wake_execution_id END,
+             wake_retry_after = CASE
+               WHEN wake_failure_count + 1 >= $4 THEN NULL
+               ELSE now() + ($3::bigint * interval '1 millisecond')
+             END,
+             updated_at = now()
+         WHERE tenant_id = $1 AND session_id = $2
+         RETURNING wake_failure_count, wake_retry_after, wake_active`,
+        [this.tenantId, this.sessionId, explicitBackoffMs, maxFailures]
+      );
+      return res.rows[0]!;
+    }
+    const res = await client.query<{
+      wake_failure_count: number;
+      wake_retry_after: Date | null;
+      wake_active: boolean;
+    }>(
+      `UPDATE pi_durable_sessions
+       SET wake_failure_count = wake_failure_count + 1,
+           wake_active = CASE WHEN wake_failure_count + 1 >= $5 THEN false ELSE wake_active END,
+           wake_at = CASE WHEN wake_failure_count + 1 >= $5 THEN NULL ELSE wake_at END,
+           wake_execution_id = CASE WHEN wake_failure_count + 1 >= $5 THEN NULL ELSE wake_execution_id END,
+           wake_retry_after = CASE
+             WHEN wake_failure_count + 1 >= $5 THEN NULL
+             ELSE now() + (
+               LEAST(
+                 $3::bigint,
+                 ($4::bigint * POWER(2, LEAST(wake_failure_count, 10)))::bigint
+               ) * interval '1 millisecond'
+             )
+           END,
+           updated_at = now()
+       WHERE tenant_id = $1 AND session_id = $2
+       RETURNING wake_failure_count, wake_retry_after, wake_active`,
+      [this.tenantId, this.sessionId, DEFAULT_WAKE_BACKOFF_MAX_MS, DEFAULT_WAKE_BACKOFF_BASE_MS, maxFailures]
+    );
+    return res.rows[0]!;
   }
 
   /**

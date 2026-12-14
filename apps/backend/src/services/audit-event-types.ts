@@ -201,6 +201,8 @@ export const AUDIT_EVENT_TYPES = [
   "session.deleted",
 
   "turn.interrupted",
+  // Pi Durable cleared a background wake after MAX_WAKE_FAILURES failed attempts.
+  "runtime.wake.exhausted",
 
   "user.github.connected",
   "user.github.disconnected",
