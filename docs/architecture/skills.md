@@ -34,7 +34,7 @@ Pipeline (files under `services/`):
    `metadata`
 4. `activateSkillRevision` (`skills/skill-lifecycle-service.ts`)
 5. `compileRuntimeConfig` (`dynamic-config-service.ts`)
-6. `buildSkillsLibraryFiles` (`deep-agents/deep-agents-skills-library.ts`),
+6. `buildSkillsLibraryFiles` (`services/pi-durable/workspace/skills-library.ts`),
    called when the runtime session starts
 
 Import validation (`skill-import-service.ts`, `skill-bundle-validator.ts`,
@@ -138,9 +138,9 @@ the active and accepted rules again under the skill row lock.
 ## Runtime loading
 
 - `buildSkillsLibraryFiles`
-  (`services/deep-agents/deep-agents-skills-library.ts`) serves each enabled
+  (`services/pi-durable/workspace/skills-library.ts`) serves each enabled
   skill as read-only `/skills/<slug>/SKILL.md` plus its bundle files, through a
-  `CompositeBackend` route of the agent file tools. `execute` cannot read it; it
+  `CompositeWorkspace` route of the agent file tools. `execute` cannot read it; it
   is not copied into the sandbox.
 - While a bundle stays cached, its companion files are read once per backend
   process and shared across sessions.

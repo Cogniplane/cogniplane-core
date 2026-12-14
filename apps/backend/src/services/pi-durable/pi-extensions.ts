@@ -186,6 +186,7 @@ export type ActiveTurnExtensionContext = {
   /** Security guards. */
   requireExecution?: () => Promise<void>;
   requireLiveToolContext?: () => Promise<void>;
+  onFatalGuardError?: (err: unknown) => void;
   /** Step-atomic approval coordinator hook implemented by PiDurableRuntimeAdapter. */
   registerStepApprovalTask: (
     registration: StepApprovalRegistration
@@ -270,8 +271,8 @@ export function createPromptExtension(
         beforeRequest: async ({ messages }, api) => {
           const ctx = getContext();
           if (!ctx) return undefined;
-          await ctx.requireExecution?.();
-          await ctx.requireLiveToolContext?.();
+          // `createMeteredModels` enforces `requireExecution` and `requireLiveToolContext`
+          // immediately before every model call (root, subagents, and compaction).
 
           const isRoot = api.conversationId === ROOT_CONVERSATION_ID;
           const ephemeralBlocks = isRoot ? buildTransientContextBlocks(ctx) : [];
@@ -351,8 +352,15 @@ export function createApprovalsExtension(
           const ctx = getContext();
           if (!ctx) return undefined;
 
-          await ctx.requireExecution?.();
-          await ctx.requireLiveToolContext?.();
+          try {
+            await ctx.requireExecution?.();
+            if (!ctx.mcpToolNames.has(call.name)) {
+              await ctx.requireLiveToolContext?.();
+            }
+          } catch (err) {
+            ctx.onFatalGuardError?.(err);
+            throw err;
+          }
 
           const rawArgs = (call.arguments ?? {}) as Record<string, unknown>;
           stripPolicyApprovalMetadata(rawArgs);
@@ -508,8 +516,7 @@ export function createWorkspaceExtension(
         if (!ctx) {
           return { output: [{ type: "text", text: "Session runtime is not active." }], isError: true };
         }
-        await ctx.requireExecution?.();
-        await ctx.requireLiveToolContext?.();
+        // `beforeTool` already verified execution lease and tool-context liveness.
 
         const args = withoutPolicyApprovalMetadata((rawArgs ?? {}) as Record<string, unknown>);
         const validationError = validateBuiltinToolArgs(def.name, args);
@@ -658,8 +665,7 @@ export function createMcpExtension(
             details: { cogniplaneKind: "mcp", cogniplaneServer: descriptor.serverId }
           };
         }
-        await ctx.requireExecution?.();
-        await ctx.requireLiveToolContext?.();
+        // `beforeTool` already verified execution lease; the MCP gateway validates `toolContextId`.
 
         const cleanArgs = withoutPolicyApprovalMetadata((rawArgs ?? {}) as Record<string, unknown>);
         const proofKey = `${api.conversationId}:${api.callId}`;

@@ -36,6 +36,7 @@ import { ApprovalStore } from "./services/auth/approval-store.js";
 import { MessageStore } from "./services/message-store.js";
 import { RequestLimitsUnavailableError } from "./services/redis-request-limits.js";
 import { resolveStaleMessageDeadline } from "./services/runtime/stale-message-sweeper.js";
+import { PiDurableWakeWorker } from "./services/pi-durable/pi-durable-wake-worker.js";
 
 /**
  * Map unhandled errors to a safe envelope so internal Error messages and stack
@@ -426,6 +427,18 @@ export async function buildApp() {
 
   const staleMessageDeadlineMs = resolveStaleMessageDeadline(config);
 
+  const piDurableWakeWorker = config.PI_DURABLE_WAKE_WORKER_ENABLED
+    ? new PiDurableWakeWorker({
+        privilegedDb,
+        executions: deps.executions,
+        runtime: deps.deepAgentsAdapter,
+        logger: app.log,
+        leaseMs: config.SESSION_EXECUTION_LEASE_MS,
+        heartbeatMs: config.SESSION_EXECUTION_HEARTBEAT_MS,
+        wakeTimeoutMs: config.RUNTIME_TURN_TIMEOUT_MS
+      })
+    : null;
+
   registerAppLifecycle({
     app,
     config,
@@ -439,6 +452,7 @@ export async function buildApp() {
     privilegedDb,
     turnControlDb,
     schedulerWorker,
+    piDurableWakeWorker,
     passwordResets: authRoutes.passwordResets,
     // Cross-tenant mail queue: the maintenance pool sees every tenant's
     // outbox. Runs in jwt mode even when email is off, to clean up.

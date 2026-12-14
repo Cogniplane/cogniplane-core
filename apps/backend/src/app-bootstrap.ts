@@ -188,6 +188,8 @@ export function registerAppLifecycle(input: {
   /** The turn control pool; closed with the other pools. */
   turnControlDb?: { end: () => Promise<void> } | null;
   schedulerWorker: SchedulerWorker | null;
+  /** Polls pi_durable_sessions for due background/sleeping wakes. */
+  piDurableWakeWorker?: { start: (intervalMs: number) => void; stop: () => Promise<void> } | null;
   /** Sends and cleans email_outbox; null in dev-headers mode. */
   mailWorker?: MailOutboxWorker | null;
   /** Answered forgot-password requests (registerAuthRoutes); null without email. */
@@ -226,6 +228,7 @@ export function registerAppLifecycle(input: {
     privilegedDb,
     turnControlDb,
     schedulerWorker,
+    piDurableWakeWorker,
     mailWorker,
     passwordResets,
     staleApprovalSweeper,
@@ -237,6 +240,7 @@ export function registerAppLifecycle(input: {
   const sseConnections = registerSseConnections(app);
 
   schedulerWorker?.start(config.SCHEDULER_POLL_INTERVAL_MS);
+  piDurableWakeWorker?.start(config.PI_DURABLE_WAKE_POLL_INTERVAL_MS);
   mailWorker?.start();
 
   const sweepInterval = setInterval(() => limits.sweepExpired(), RATE_LIMIT_SWEEP_INTERVAL_MS);
@@ -311,6 +315,9 @@ export function registerAppLifecycle(input: {
   app.addHook("preClose", async () => {
     activeTurns?.beginDrain();
     schedulerWorker?.stop();
+    if (piDurableWakeWorker) {
+      await waitWithinBudget(piDurableWakeWorker.stop(), stageMs.schedulerDrain);
+    }
     mailWorker?.stop();
     passwordResets?.close();
     clearInterval(sweepInterval);

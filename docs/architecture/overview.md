@@ -10,17 +10,17 @@ that apply to all subsystems are in [security](../security.md).
 - The browser uses the Next.js frontend (`apps/frontend`). The frontend calls
   the Fastify backend (`apps/backend`). A chat turn streams AG-UI events over
   SSE.
-- The backend runs the agent loop in its own process: LangChain
-  [deepagentsjs](https://reference.langchain.com/javascript/deepagents) on
-  LangGraph.
+- The backend runs the agent loop in its own process on
+  `@earendil-works/pi-durable` and `@earendil-works/pi-ai`.
 - Shell commands and workspace file tools run in a per-session E2B sandbox,
   created at first use, when the tenant allows command execution. Details:
   [sandbox](sandbox.md).
 - Every MCP tool call goes through the backend's own MCP gateway
   (`/mcp/:serverId`). The gateway injects credentials and applies policy. The
   model never receives a credential.
-- PostgreSQL stores all durable state except stored files, including LangGraph
-  checkpoints (schema `deep_agents`). Row-level security (RLS) isolates tenants.
+- PostgreSQL stores all durable state except stored files, including Pi Durable
+  session state (`pi_durable_*` tables in `public`). Row-level security (RLS)
+  isolates tenants.
 - With `REDIS_URL` (required with `jwt`), Redis holds short-lived shared state:
   sign-in, limits, turn replay ([contents](data.md#redis)).
 - Object storage (local disk, or an S3-compatible bucket) holds artifacts and
@@ -39,7 +39,7 @@ that apply to all subsystems are in [security](../security.md).
 | `apps/backend/src/overlay-sdk.ts`, `apps/frontend/src/overlay-sdk/` | The host code that an overlay can import ([overlays](../overlays.md#host-entry-points)) |
 | `apps/backend/src/domain/` | Model catalog (`domain/models.ts`), runtime manifest |
 | `apps/backend/src/routes/` | HTTP entry points; `routes/admin/` is the admin API; `routes/mcp.ts` is the MCP gateway |
-| `apps/backend/src/services/deep-agents/` | Agent runtime: adapter, graph, E2B backend, checkpointer, AG-UI mapping, middleware |
+| `apps/backend/src/services/pi-durable/` | Agent runtime: adapter, PostgreSQL durable storage, wake worker, E2B/virtual workspaces, MCP gateway client, AG-UI bridge, extensions |
 | `apps/backend/src/services/runtime/` | Runtime lifecycle: model resolver, provider keys, sandbox network policy, approvals, idle teardown, sweepers |
 | `apps/backend/src/services/mcp/`, `managed-tools/`, `policy/` | Gateway helpers, first-party tools, Policy Center |
 | `apps/backend/src/services/auth/`, `lib/auth*.ts`, `lib/jwt.ts` | Authentication, step-up, tool execution contexts |
@@ -67,15 +67,15 @@ that apply to all subsystems are in [security](../security.md).
 2. The route takes the session execution lease, hijacks the socket and calls
    `streamAssistantReplyAGUI` (`services/sse-stream-writer-agui.ts`). The writer
    creates the per-turn `ToolExecutionContext` and calls
-   `DeepAgentsRuntimeAdapter.runMessageAGUI`.
+   `PiDurableRuntimeAdapter.runMessageAGUI`.
 3. The adapter reserves model spending when the tenant has a limit, then runs a
-   LangGraph `streamEvents` v2 stream. `stream-events-to-agui.ts` maps it to
-   AG-UI events, which go to the browser as SSE frames.
-4. Shell and file tools run in their backend (sandbox or graph state). MCP tools
-   call the gateway with the session runtime token and the turn's
-   `toolContextId`.
-5. A gated tool call pauses the graph (interrupt). The browser decides with
-   `POST /approvals/:approvalId/decision`, and the graph resumes.
+   Pi Durable `Harness` turn. `PiLiveToAguiBridge` (`services/pi-durable/pi-live-agui-bridge.ts`)
+   maps live updates to AG-UI events, which go to the browser as SSE frames.
+4. Shell and file tools run in their workspace (`E2bWorkspace` or
+   `StateWorkspace`). MCP tools call the gateway with the session runtime token
+   and the turn's `toolContextId`.
+5. A gated tool call parks its task (`StepApprovalSignal`). The browser decides
+   with `POST /approvals/:approvalId/decision`, and the task resumes.
 6. `TurnTranscript` saves the final assistant message and tool results.
 
 ## Terms

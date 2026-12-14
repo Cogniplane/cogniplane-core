@@ -2,7 +2,6 @@ import type { Pool, PoolClient } from "pg";
 import { test, expect, vi } from "vitest";
 
 import type { AppConfig } from "../config.js";
-import { createDeepAgentsCheckpointer } from "../services/deep-agents/deep-agents-checkpointer.js";
 import {
   createDatabase,
   createMaintenanceDatabase,
@@ -284,17 +283,6 @@ const SERVING_POOLS: ServingPool[] = [
     password: "operator-secret",
     applicationName: "cogniplane-operator",
     open: (url, logger) => plainPool(createPrivilegedDatabase(url, logger))
-  },
-  {
-    name: "Deep Agents checkpointer",
-    url: "postgres://app_user:checkpoint-secret@checkpoints.test:5432/cogniplane",
-    password: "checkpoint-secret",
-    applicationName: "cogniplane-deep-agents-checkpointer",
-    open: (url, logger) => {
-      const saver = createDeepAgentsCheckpointer(url, logger);
-      // PostgresSaver keeps the injected pool in a private field.
-      return { pool: (saver as unknown as { pool: Pool }).pool, close: () => saver.end() };
-    }
   }
 ];
 

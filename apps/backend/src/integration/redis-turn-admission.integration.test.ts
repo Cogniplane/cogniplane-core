@@ -8,11 +8,12 @@
 import { randomUUID } from "node:crypto";
 import net from "node:net";
 
-import { describe, expect, onTestFinished, test, vi } from "vitest";
+import { describe, expect, onTestFinished, test } from "vitest";
 
 import { closeRedis, getRedis, REDIS_COMMAND_TIMEOUT_MS } from "../lib/redis.js";
 import { RedisRequestLimits } from "../services/redis-request-limits.js";
 import { READER_COMMAND_TIMEOUT_MS, TurnCoordinationBus } from "../services/turn-coordination-bus.js";
+import { createScriptedPiModels, makePiAssistantMessage } from "../test-helpers/pi-scripted-models.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
 import { adminDatabaseUrl, superuserPool } from "./support/database.js";
 import { seedMembership, seedTenant, seedUser } from "./support/fixtures.js";
@@ -21,16 +22,6 @@ import { buildMessageApp } from "./support/message-app.js";
 if (process.env.INTEGRATION_REQUIRE_REDIS === "1" && !process.env.INTEGRATION_REDIS_URL) {
   throw new Error("INTEGRATION_REQUIRE_REDIS=1 but INTEGRATION_REDIS_URL is not set.");
 }
-
-vi.mock("langchain", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("langchain")>();
-  const { FakeStreamingChatModel } = await import("@langchain/core/utils/testing");
-  const { AIMessage } = await import("@langchain/core/messages");
-  class ReplyModel extends FakeStreamingChatModel {
-    override bindTools() { return this.withConfig({}); }
-  }
-  return { ...actual, initChatModel: async () => new ReplyModel({ sleep: 0, responses: [new AIMessage("Done.")] }) };
-});
 
 /**
  * Forwards TCP to Redis. `stall()` holds the bytes of both directions, as a
@@ -91,7 +82,13 @@ describe.skipIf(!adminDatabaseUrl() || !process.env.INTEGRATION_REDIS_URL)("turn
       [sessionId, tenantId, userId]
     );
     try {
-    const h = await buildMessageApp({ tenantId, auth: { userId }, consumeRateLimit: (input) => limits.consumeRateLimit(input) });
+    const { models } = createScriptedPiModels(() => makePiAssistantMessage([{ type: "text", text: "Done." }]));
+    const h = await buildMessageApp({
+      tenantId,
+      auth: { userId },
+      models,
+      consumeRateLimit: (input) => limits.consumeRateLimit(input)
+    });
 
     const first = await h.send(sessionId, "Hello");
     expect(first.statusCode).toBe(200);

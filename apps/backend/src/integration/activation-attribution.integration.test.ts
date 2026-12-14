@@ -7,10 +7,11 @@ import { ActivationTracker } from "../services/activation-tracker.js";
 import { AuditEventStore } from "../services/audit-event-store.js";
 import { ApprovalStore } from "../services/auth/approval-store.js";
 import { MessageStore } from "../services/message-store.js";
-import { DeepAgentsRuntimeAdapter } from "../services/deep-agents/deep-agents-runtime-adapter.js";
-import type { DeepAgentsRuntimeFactory } from "../services/deep-agents/deep-agents-types.js";
+import type { DynamicConfigService } from "../services/dynamic-config-service.js";
+import { PiDurableRuntimeAdapter } from "../services/pi-durable/pi-durable-runtime-adapter.js";
 import type { RuntimeConfigBundle } from "../services/admin-config-records.js";
 import { gatherSkillCorpus } from "../services/skills/skill-improvement-corpus.js";
+import { createScriptedPiModels, makePiAssistantMessage } from "../test-helpers/pi-scripted-models.js";
 import { createSilentLogger } from "../test-helpers/silent-logger.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
 import { testRuntimePolicy } from "../test-helpers/test-runtime-policy.js";
@@ -29,46 +30,79 @@ describe.skipIf(!adminDatabaseUrl())("runtime activation attribution", () => {
       validationStatus: null, reviewStatus: null
     };
     const context = { tenantId: tenant.tenantId, sessionId: tenant.sessionId, messageId: tenant.messageId };
-    const factory: DeepAgentsRuntimeFactory = () => ({
-      setApprovalSettings() {},
-      async getAgentForModel() {
-        return {
-          async *streamEvents() {
-            // This is the gateway's attribution call at tool execution time.
-            // Its SQL must discover the runtime's real persisted availability row.
-            expect(await tracker.recordSkillInvocationsForTool(context, "write_artifact")).toEqual([skill.id]);
-            yield { event: "on_chat_model_stream", metadata: {}, data: { chunk: { content: "Done" } } };
-            yield { event: "on_chat_model_end", metadata: {} };
-          }
-        };
-      },
-      async getPendingActions() { return []; },
-      buildResumeInput() { throw new Error("No approvals in this fixture"); },
-      getMcpToolNames() { return new Set(["write_artifact"]); },
-      getMcpToolServers() { return new Map([["write_artifact", "artifacts"]]); },
-      async refreshCapabilities() {},
-      async dispose() {}
+    const { models } = createScriptedPiModels(async () => {
+      // This is the gateway's attribution call at tool execution time.
+      // Its SQL must discover the runtime's real persisted availability row.
+      expect(await tracker.recordSkillInvocationsForTool(context, "write_artifact")).toEqual([skill.id]);
+      return makePiAssistantMessage([{ type: "text", text: "Done" }]);
     });
-    const adapter = new DeepAgentsRuntimeAdapter(
+    const fetchFn: typeof fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method?: string };
+      if (body.method === "initialize") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 1, result: { protocolVersion: "2025-03-26", capabilities: {} } }), {
+          status: 200,
+          headers: { "content-type": "application/json" }
+        });
+      }
+      if (body.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id ?? 2,
+          result: {
+            tools: [
+              {
+                name: "write_artifact",
+                description: "Write artifact",
+                inputSchema: { type: "object", properties: {} }
+              }
+            ]
+          }
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    };
+    const adapter = new PiDurableRuntimeAdapter(
       createTestConfig(),
       {
         async compileRuntimeConfig() {
           return {
-            runtimePolicy: testRuntimePolicy, skills: [skill], mcpServers: [], hash: "h",
+            runtimePolicy: testRuntimePolicy,
+            skills: [skill],
+            mcpServers: [
+              {
+                id: "artifacts",
+                description: "Artifacts",
+                mode: "managed" as const,
+                routePath: "/mcp/artifacts",
+                upstreamUrl: null,
+                transportKind: "http" as const,
+                version: 1,
+                hash: "h"
+              }
+            ],
+            hash: "h",
             sources: { runtimePolicy: { id: "test", version: 1, hash: "h" }, skills: [], mcpServers: [] }
           };
         },
         async getRuntimePolicy() { return testRuntimePolicy; }
-      },
+      } as unknown as DynamicConfigService,
       createSilentLogger(),
       {
         ...testTurnControls,
-        sessions: new SessionStore(appPool()), executions: new SessionExecutionStore(appPool()),
-        approvals: new ApprovalStore(appPool()), auditEvents: new AuditEventStore(appPool()),
-        activationTracker: tracker, tenantMembers: { async isUserBetaTester() { return false; } }
+        pool: appPool(),
+        sessions: new SessionStore(appPool()),
+        executions: new SessionExecutionStore(appPool()),
+        approvals: new ApprovalStore(appPool()),
+        auditEvents: new AuditEventStore(appPool()),
+        activationTracker: tracker,
+        tenantMembers: { async isUserBetaTester() { return false; } }
       },
       undefined,
-      factory
+      undefined,
+      { models, fetchFn }
     );
     const corpusInput = {
       tenantId: tenant.tenantId, userId: tenant.userId,

@@ -15,10 +15,12 @@ export const MAINTENANCE_GRANTS = {
   // every write goes through app_user in the tenant's scope.
   // admin_skill_revisions: the storage cleanup checks that no revision of
   // any tenant names a bundle before it deletes it (storage/storage-gc.ts).
+  // pi_durable_sessions: the Pi Durable wake worker discovers due wake rows
+  // across tenants before acquiring a fenced app_user execution lease.
   "SELECT": [
     "tenant_org_settings", "artifacts", "pii_scan_runs", "projects", "project_memberships",
     "local_identities", "auth_action_tokens", "user_passkeys", "tenant_member_removals",
-    "admin_skill_revisions"
+    "admin_skill_revisions", "pi_durable_sessions"
   ],
   "SELECT, UPDATE": [
     "scheduled_jobs", "scheduled_job_runs", "pii_scan_jobs", "approvals",
@@ -68,10 +70,10 @@ export async function ensureMaintenanceRole(
         NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOINHERIT;
     END $$`);
     // Reapply the explicit list on each migration run. No default grants to
-    // future tables, and no access to checkpoint or migration metadata.
-    await client.query(`REVOKE ALL ON ALL TABLES IN SCHEMA public, deep_agents FROM ${role}`);
-    await client.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA public, deep_agents FROM ${role}`);
-    await client.query(`REVOKE ALL ON SCHEMA public, deep_agents FROM ${role}`);
+    // future tables, and no access to migration metadata.
+    await client.query(`REVOKE ALL ON ALL TABLES IN SCHEMA public FROM ${role}`);
+    await client.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM ${role}`);
+    await client.query(`REVOKE ALL ON SCHEMA public FROM ${role}`);
     await client.query(`GRANT USAGE ON SCHEMA public TO ${role}`);
     for (const [privileges, tables] of Object.entries(MAINTENANCE_GRANTS)) {
       await client.query(`GRANT ${privileges} ON ${tables.map(table => `public.${table}`).join(", ")} TO ${role}`);

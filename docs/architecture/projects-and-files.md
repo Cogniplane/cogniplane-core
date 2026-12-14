@@ -127,7 +127,7 @@ authority either, also not that of the creator.
 Authorship: the rebuilt history labels each user message as from the member
 who sends the current message or from another member (`member 1`, `member 2`,
 in order of first message). The server writes the label from the author id of
-the saved row (`labelProjectHistory`, `deep-agents/project-history.ts`). It
+the saved row (`labelProjectHistory`, `services/pi-durable/project-history.ts`). It
 reads no name and no label from message text. Assistant replies keep their
 saved text.
 
@@ -474,10 +474,10 @@ copy](#the-workspace-copy-of-an-image).
   gets the stored bytes.
 - Transport: the images are `image` entries of the runtime user inputs
   (`RuntimeUserInput`, `runtime-contracts.ts`), as base64 data. No storage URL
-  and no download token goes to the model or the provider. `turnImagesMiddleware`
-  (`deep-agents/turn-images-middleware.ts`) adds them beside the prompt in each
-  model call of the turn. `deep-agents/turn-image-wire-format.test.ts` pins the
-  request format of each provider client.
+  and no download token goes to the model or the provider.
+  `createPromptExtension` (`services/pi-durable/pi-extensions.ts`) adds them
+  beside the prompt in the turn's initial model request without persisting them
+  to durable storage.
 - Not saved: this path writes the images to no checkpoint, message row, turn
   event or log. The saved prompt text names the images that the model got for
   that turn. So a later turn sends an image again only while it is selected. In

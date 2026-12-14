@@ -42,7 +42,8 @@ describe.skipIf(!adminDatabaseUrl())("runtime maintenance authority", () => {
     "SELECT * FROM public.schema_migrations",
     "UPDATE public.tenant_org_settings SET updated_at=NOW()",
     "DELETE FROM public.tenants",
-    "SELECT * FROM deep_agents.checkpoints"
+    "SELECT * FROM public.pi_durable_entries",
+    "UPDATE public.pi_durable_sessions SET wake_active = false"
   ])("denies %s", async sql => {
     const client = await maintenancePool().connect();
     try {

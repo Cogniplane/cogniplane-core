@@ -101,10 +101,11 @@ export const envSchema = z.object({
   UTILITY_LLM_DISABLE_THINKING: booleanFromEnvSchema.default(false),
   UTILITY_LLM_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
   RUNTIME_GATEWAY_BASE_URL: z.string().url().default("http://localhost:3001"),
-  // Agent runtime engine. Defaults to `"deep-agents"` (LangGraph/deepagents).
-  // Set `"pi-durable"` to opt in to the durable Pi Durable runtime adapter
-  // (`services/pi-durable/`) backed by RLS-scoped `pi_durable_*` tables.
-  AGENT_RUNTIME: z.enum(["deep-agents", "pi-durable"]).default("deep-agents"),
+  // Background worker that polls `pi_durable_sessions` for sleeping or
+  // crash-recovered Pi Durable sessions whose `wake_at <= now()` and advances
+  // them under a fenced execution lease.
+  PI_DURABLE_WAKE_WORKER_ENABLED: booleanFromEnvSchema.default(false),
+  PI_DURABLE_WAKE_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(10_000),
   RUNTIME_IDLE_TIMEOUT_MS: z.coerce.number().int().positive().default(5 * 60 * 1000),
   // Watchdog on a single turn's wall-clock duration. A
   // wedged turn (hung model call) otherwise pins the

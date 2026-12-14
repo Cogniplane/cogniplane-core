@@ -51,8 +51,9 @@ Standard A2UI v1.0 catalog `cogniplane/standard@1`, rendered by CopilotKit.
   applies the chat PII policy to it before it saves a prompt or spends quota. A
   block returns 422.
 - The runtime adds the context as a user message just before the current prompt,
-  for this turn only (`generative-ui-context-middleware.ts`). It is not
-  checkpointed. Scheduled turns and subagents get no UI context or UI tool.
+  for this turn only (`services/pi-durable/pi-extensions.ts`). It is not
+  persisted to durable storage. Scheduled turns and subagents get no UI context
+  or UI tool.
 - The backend `render_ui` tool exists only on turns that carry the transport
   flag and context. It accepts target `chat` or `side-panel` and at most
   `MAX_RENDER_UI_OPERATIONS` surface operations in `MAX_RENDER_UI_ARGS_CHARS`
@@ -60,9 +61,10 @@ Standard A2UI v1.0 catalog `cogniplane/standard@1`, rendered by CopilotKit.
   create before update or delete; a deleted id cannot return in the same turn; a
   surface keeps the target it was created with. The browser stays authoritative
   for component and prop validation. MCP tools cannot use the name `render_ui`.
-- `render-ui-stream.ts` emits cumulative `generative-ui-surface` activity
-  snapshots while arguments stream. History rebuilds the same activities from
-  saved tool input (`RenderUiTurn`). Surface ids include the assistant reply id.
+- `services/pi-durable/render-ui-stream.ts` emits cumulative
+  `generative-ui-surface` activity snapshots while arguments stream. History
+  rebuilds the same activities from saved tool input (`RenderUiTurn`). Surface
+  ids include the assistant reply id.
 - Earlier user values go back to the model as read-only records, newest first,
   within `MAX_EARLIER_VALUE_CHARS` per text value and
   `MAX_EARLIER_RECORDS_CHARS` in total

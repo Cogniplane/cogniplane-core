@@ -6,15 +6,15 @@ the variables named here.
 
 ## E2B sandbox
 
-- `deep-agents-e2b-backend.ts` (`E2bDeepAgentsSandbox`) implements deepagents
-  `BaseSandbox` over the E2B SDK: `execute`, `uploadFiles`, `downloadFiles`, and
-  workspace-relative `ls`, `read`, `grep`, `glob`.
+- `services/pi-durable/workspace/e2b-workspace.ts` (`E2bWorkspace`) implements
+  `Workspace` over the E2B SDK: `execute`, `writeFileBytes`, `readFileBytes`,
+  and workspace-relative `ls`, `read`, `grep`, `glob`, `delete`.
 - The workspace root is `/home/user/workspace/<sessionId>/`. `toSandboxPath`
-  (`deep-agents-e2b-backend.ts`) maps `/`-rooted paths into it;
+  (`services/pi-durable/workspace/e2b-workspace.ts`) maps `/`-rooted paths into it;
   `resolveInsideSandbox` (`services/runtime/sandbox-path.ts`) throws for a path
-  that escapes it, and the file-tool overrides return that as a structured
-  error. The check is lexical: it does not resolve symlinks. `delete` also
-  guards against a symlinked path (`deep-agents-e2b-backend.ts`); other file
+  that escapes it, and the file tools return that as a structured error. The
+  check is lexical: it does not resolve symlinks. `delete` also guards against a
+  symlinked path (`services/pi-durable/workspace/e2b-workspace.ts`); other file
   tools rely on the E2B VM boundary.
 - The sandbox is created at the first shell or workspace file call. In a normal
   chat it is kept across turns. In a project chat it ends with the runtime of
@@ -73,7 +73,7 @@ the variables named here.
   - Tenant deletion kills no sandbox. Its receipt counts the saved sandbox ids
     ([resources outside the database](../operations.md#resources-outside-the-database)).
 - Limits: `DEEP_AGENTS_EXECUTE_TIMEOUT_MS` per command, an output cap
-  (`MAX_EXECUTE_OUTPUT_CHARS` in `deep-agents-e2b-backend.ts`), and
+  (`MAX_EXECUTE_OUTPUT_CHARS` in `services/pi-durable/workspace/e2b-workspace.ts`), and
   `E2B_SANDBOX_TIMEOUT_MS`, a lifetime deadline that each turn start extends
   (activity inside a turn does not extend it).
 - Backend memory: one backend serves all tenants, so it limits what it reads
@@ -82,9 +82,9 @@ the variables named here.
   command runs to its end. A file read (file tools, `write_artifact`,
   `project_write_file`) stops at `ARTIFACT_MAX_UPLOAD_BYTES` and fails with
   `SandboxFileTooLargeError`.
-- `execute` reports the exit code through the custom event
-  `cogniplane.execute_result` (`execute-result-event.ts`). The stream mapper
-  marks the tool card `failed` for a non-zero code. It never parses result text.
+- `execute` reports its exit code through tool-result details in
+  `services/pi-durable/pi-extensions.ts`. `PiLiveToAguiBridge` marks the tool
+  card `failed` for a non-zero exit code without parsing result text.
 - Template: defined in `docker/template.ts`, built by `docker/build.ts` under
   the name `deep-agents-runtime-dev` with `make e2b-build`, selected with
   `E2B_TEMPLATE_ID`. It is the E2B base image plus a pinned Python data stack
@@ -109,7 +109,8 @@ details):
   `E2B_NETWORK_CONFIRM_TIMEOUT_MS` in total and `E2B_NETWORK_REQUEST_TIMEOUT_MS`
   per E2B request.
 - At the first use in each turn or job, and at a reconnect, the backend compares
-  an existing sandbox with the current policy (`deep-agents-e2b-backend.ts`):
+  an existing sandbox with the current policy
+  (`services/pi-durable/workspace/e2b-workspace.ts`):
   - match: the sandbox is used for the turn;
   - mismatch or gone: the backend kills it (only while the session lease is
     current) and creates a new one; its files are lost and the user sees a

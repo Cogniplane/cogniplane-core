@@ -13,7 +13,7 @@ import {
 import { serialize } from "../../lib/serialize-response.js";
 import { summarizeRuntimeConfig } from "../../domain/runtime-manifest.js";
 import type { AuditEventStore } from "../../services/audit-event-store.js";
-import type { DeepAgentsRuntimeAdapter } from "../../services/deep-agents/deep-agents-runtime-adapter.js";
+import type { PiDurableRuntimeAdapter } from "../../services/pi-durable/pi-durable-runtime-adapter.js";
 import type { RuntimeSessionStore } from "../../services/runtime/runtime-session-store.js";
 import { rolloutBodySchema } from "./admin-route-schemas.js";
 import { createAdminAuditEvent, withAdmin } from "../../lib/admin-guard.js";
@@ -23,7 +23,7 @@ export type AdminRuntimeRouteStores = {
   auditEvents: Pick<AuditEventStore, "create">;
   runtimeSessions: Pick<RuntimeSessionStore, "listRecent">;
   deepAgentsAdapter: Pick<
-    DeepAgentsRuntimeAdapter,
+    PiDurableRuntimeAdapter,
     "getRuntimeHealthDetail" | "invalidateTenantRuntimes"
   >;
 };

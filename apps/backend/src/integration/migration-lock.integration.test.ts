@@ -5,7 +5,6 @@ import pg from "pg";
 import { describe, expect, test } from "vitest";
 
 import { applyMigrations } from "../scripts/migrate-lib.js";
-import { setupDeepAgentsCheckpointer } from "../services/deep-agents/deep-agents-checkpointer.js";
 import { adminDatabaseUrl, runSuperuserUrl, superuserPool } from "./support/database.js";
 
 describe.skipIf(!adminDatabaseUrl())("migration serialization", () => {
@@ -28,8 +27,8 @@ describe.skipIf(!adminDatabaseUrl())("migration serialization", () => {
     }
   }, 20_000);
 
-  test("checkpointer setup completes while the migration pool's only connection is held", async () => {
-    const dir = await mkdtemp(path.join(tmpdir(), "migration-checkpointer-test-"));
+  test("afterMigrations hook runs on the pinned migration connection under the advisory lock", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "migration-hook-test-"));
     const runner = new pg.Pool({
       connectionString: runSuperuserUrl(),
       max: 1,
@@ -39,11 +38,8 @@ describe.skipIf(!adminDatabaseUrl())("migration serialization", () => {
       await applyMigrations(runner, dir, () => {}, async (client) => {
         expect(runner.totalCount).toBe(1);
         expect(runner.idleCount).toBe(0);
-        await setupDeepAgentsCheckpointer(runSuperuserUrl());
-        expect(runner.totalCount).toBe(1);
-        expect(runner.waitingCount).toBe(0);
-        const result = await client.query("SELECT to_regclass('deep_agents.checkpoints') AS checkpoints");
-        expect(result.rows[0]?.checkpoints).toBe("deep_agents.checkpoints");
+        const result = await client.query("SELECT to_regclass('public.pi_durable_sessions') AS sessions");
+        expect(result.rows[0]?.sessions).toBe("pi_durable_sessions");
       });
       expect(runner.totalCount).toBe(0);
     } finally {

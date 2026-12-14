@@ -86,7 +86,7 @@ Rules:
    tenant's runtime policy for the turn. Admin changes during a turn do not
    change it. It expires `TOOL_CONTEXT_TTL_MS` after it is created ([startup
    rules](../configuration.md#startup-rules)); each approval round sets it to
-   `TOOL_CONTEXT_TTL_MS` from that moment (`deep-agents-runtime-adapter.ts`).
+   `TOOL_CONTEXT_TTL_MS` from that moment (`pi-durable-runtime-adapter.ts`).
 4. A context records the owner's security version
    ([revocation](local-accounts.md#security-version-and-revocation)). Every
    lookup (`get`, `liveness`, `extend`, `findLatestActiveBySession`) also
@@ -136,12 +136,12 @@ at the gateway confirm an action.
 
 The gateway answers a refused or failed call with a JSON-RPC error: a Policy
 Center block or an expired approval (`-32004`), a failed managed tool
-(`-32000`). `gatewayErrorsAsResults`
-(`services/deep-agents/gateway-mcp-client.ts`) gives such an error to the model
-as a failed tool call, and the turn goes on. A transport failure, the abort of
-the turn, an interrupt and the SDK's special protocol errors still throw and end
-the call. In a new tool, return a refusal that the model can act on as a tool
-result; throw only for a real failure.
+(`-32000`). `GatewayMcpClient.callTool`
+(`services/pi-durable/gateway-mcp-client.ts`) and `createMcpExtension`
+(`services/pi-durable/pi-extensions.ts`) give such an error to the model
+as a failed tool call, and the turn goes on. A transport failure or the abort of
+the turn still throws and ends the call. In a new tool, return a refusal that
+the model can act on as a tool result; throw only for a real failure.
 
 For an internal failure the model gets fixed text (`clientSafeToolErrorMessage`
 in `lib/tool-call-error.ts`). Only the log keeps the cause. `toolErrorForLog`

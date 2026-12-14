@@ -25,7 +25,6 @@ import { describe, expect, test, vi } from "vitest";
 import { withTenantScope } from "../lib/db.js";
 import { registerTenantRoutes } from "../routes/tenant.js";
 import { ensureAppUserRole } from "../scripts/migrate-lib.js";
-import { setupDeepAgentsCheckpointer } from "../services/deep-agents/deep-agents-checkpointer.js";
 import { TenantDeletionService } from "../services/tenant-deletion-service.js";
 import { TenantOrgSettingsStore } from "../services/tenant-org-settings-store.js";
 import { devDataRoutes } from "../test-helpers/data-routes.js";
@@ -285,9 +284,6 @@ describe.skipIf(!adminDatabaseUrl())("upgrade of a database whose application ro
       const database = rows[0]!.name;
       // withStagedDatabase drops this role with the database.
       const role = database.replace(/^cogniplane_it_/, "cogniplane_it_role_");
-      const url = new URL(adminDatabaseUrl()!);
-      url.pathname = `/${database}`;
-      await setupDeepAgentsCheckpointer(url.toString());
 
       // The role as the earlier runner left it: its bulk grant included DELETE
       // on tenants.
@@ -302,6 +298,8 @@ describe.skipIf(!adminDatabaseUrl())("upgrade of a database whose application ro
         [tenantId]
       );
 
+      const url = new URL(adminDatabaseUrl()!);
+      url.pathname = `/${database}`;
       url.username = role;
       url.password = APP_USER_PASSWORD;
       const app = new pg.Pool({ connectionString: url.toString(), max: 1 });

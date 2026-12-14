@@ -48,8 +48,3 @@ export const APP_USER_SEQUENCES = [
   "platform_events_id_seq", "resource_activations_id_seq", "runtime_sessions_id_seq",
   "tool_events_id_seq", "tool_execution_contexts_id_seq"
 ] as const;
-
-export const APP_USER_CHECKPOINT_GRANTS = {
-  "SELECT, INSERT, UPDATE, DELETE": ["checkpoints", "checkpoint_writes"],
-  "SELECT, INSERT, DELETE": ["checkpoint_blobs"]
-} as const;

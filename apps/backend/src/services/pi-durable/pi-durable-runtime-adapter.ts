@@ -201,6 +201,8 @@ type PiSessionState = {
   skillsLibraryFiles: SkillsLibraryFiles;
   skillsPromptSection: string | null;
   workspace: CompositeWorkspace;
+  mcpServerConfigs: Array<GatewayMcpServer & { mode: "managed" | "proxy" }>;
+  mcpLoaded: boolean;
   mcpClient: GatewayMcpClient | null;
   mcpTools: GatewayMcpToolDescriptor[];
   mcpToolNames: Set<string>;
@@ -333,7 +335,7 @@ export type PiDurableRuntimeOptions = {
 };
 
 export class PiDurableRuntimeAdapter implements RuntimeAdapter {
-  readonly id = PROVIDER_ID;
+  readonly id: string = PROVIDER_ID;
   private readonly sessions = new Map<string, PiSessionState>();
   private readonly pendingSessionCreations = new Map<
     string,
@@ -674,6 +676,30 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
     return { client, tools, toolNames, toolServers, toolFacts };
   }
 
+  private async ensureMcpCatalogLoaded(state: PiSessionState): Promise<void> {
+    if (state.mcpLoaded) return;
+    if (state.mcpServerConfigs.length === 0) {
+      state.mcpLoaded = true;
+      return;
+    }
+    const managedToolFacts = this.buildManagedToolFacts();
+    const mcp = await this.loadMcpCatalog({
+      sessionId: state.sessionId,
+      servers: state.mcpServerConfigs,
+      managedToolFacts
+    });
+    if (state.abortController.signal.aborted) {
+      await mcp.client?.close();
+      return;
+    }
+    state.mcpClient = mcp.client;
+    state.mcpTools = mcp.tools;
+    state.mcpToolNames = mcp.toolNames;
+    state.mcpToolServers = mcp.toolServers;
+    state.mcpToolFacts = mcp.toolFacts;
+    state.mcpLoaded = true;
+  }
+
   private async refreshSessionCapabilities(
     state: PiSessionState,
     bundle: CompiledConfigBundle
@@ -702,13 +728,14 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       authorization: `Bearer ${token}`
     }));
 
-    const managedToolFacts = this.buildManagedToolFacts();
-    state.mcpClient?.close();
-    const mcp = await this.loadMcpCatalog({
-      sessionId: state.sessionId,
-      servers: mcpServers,
-      managedToolFacts
-    });
+    await state.mcpClient?.close();
+    state.mcpClient = null;
+    state.mcpTools = [];
+    state.mcpToolNames = new Set();
+    state.mcpToolServers = new Map();
+    state.mcpToolFacts = new Map();
+    state.mcpServerConfigs = mcpServers;
+    state.mcpLoaded = false;
 
     if (allowCommandExecution !== state.allowCommandExecution) {
       if (allowCommandExecution) {
@@ -739,11 +766,6 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       ...resolveTurnApprovalSettings(bundle.runtimePolicy),
       readOnlyToolNames: this.managedToolCatalog?.listReadOnlyIds() ?? []
     };
-    state.mcpClient = mcp.client;
-    state.mcpTools = mcp.tools;
-    state.mcpToolNames = mcp.toolNames;
-    state.mcpToolServers = mcp.toolServers;
-    state.mcpToolFacts = mcp.toolFacts;
   }
 
   private async buildSession(input: {
@@ -791,11 +813,6 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       authorization: `Bearer ${token}`
     }));
 
-    const managedToolFacts = this.buildManagedToolFacts();
-    const mcp = await startupTimer.time("mcp_load_ms", () =>
-      this.loadMcpCatalog({ sessionId, servers: mcpServers, managedToolFacts })
-    );
-
     const e2bOptions = allowCommandExecution
       ? this.buildE2bOptions(tenantId, sessionId, runtimeId, input.execution)
       : null;
@@ -835,11 +852,13 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       skillsLibraryFiles,
       skillsPromptSection,
       workspace,
-      mcpClient: mcp.client,
-      mcpTools: mcp.tools,
-      mcpToolNames: mcp.toolNames,
-      mcpToolServers: mcp.toolServers,
-      mcpToolFacts: mcp.toolFacts,
+      mcpServerConfigs: mcpServers,
+      mcpLoaded: false,
+      mcpClient: null,
+      mcpTools: [],
+      mcpToolNames: new Set(),
+      mcpToolServers: new Map(),
+      mcpToolFacts: new Map(),
       systemPrompt,
       approvals: {
         ...resolveTurnApprovalSettings(runtimePolicy),
@@ -1208,6 +1227,10 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         usageCost.usd = usageCost.usd === null || callCost === null ? null : usageCost.usd + callCost;
       };
 
+      if (!turnAbort.signal.aborted) {
+        await this.waitForTurnSetup(this.ensureMcpCatalogLoaded(state), turnAbort.signal);
+      }
+
       const renderUiEnabled = input.generativeUiTransport === "tool";
       const emitter = new AguiTurnEmitter(emitEvent, {
         assistantMessageId: responseId,
@@ -1222,6 +1245,8 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         let harness: Harness | null = null;
         let observation: Observation<ConversationView> | null = null;
         let bridge: PiLiveToAguiBridge | null = null;
+        let wakeChain: Promise<void> = Promise.resolve();
+        let enqueueWake: ((wake: Wake) => void) | undefined;
         try {
           emitEvent({ type: EventType.RUN_STARTED, threadId: state.threadId, runId: responseId } as BaseEvent);
           if (turnAbort.signal.aborted) {
@@ -1315,6 +1340,12 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
             getSkillsPromptSection: () => state.skillsPromptSection,
             requireExecution: state.execution ? requireExecutionGuard : undefined,
             requireLiveToolContext: input.toolContextId ? requireLiveToolContextGuard : undefined,
+            onFatalGuardError: (err) => {
+              if (!activeTurnModelCtx.fatalError) {
+                activeTurnModelCtx.fatalError = err;
+              }
+              void abortActiveHarness?.();
+            },
             onTodosUpdated: (todos) => {
               if (!turnAbort.signal.aborted) {
                 emitter.emitPlanDelta(todos);
@@ -1521,13 +1552,17 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
             baseModels: this.options.models
           });
 
-          const onWake = pgStorage
+          enqueueWake = pgStorage
             ? (wake: Wake) => {
-                void pgStorage!.setWake(wake).catch((err: unknown) => {
-                  this.log.warn({ err, sessionId: state.sessionId }, "Failed to persist Pi Durable wake state");
-                });
+                const targetStorage = pgStorage!;
+                wakeChain = wakeChain
+                  .then(() => targetStorage.setWake(wake))
+                  .catch((err: unknown) => {
+                    this.log.warn({ err, sessionId: state.sessionId }, "Failed to persist Pi Durable wake state");
+                  });
               }
             : undefined;
+          const onWake = enqueueWake;
 
           harness = await Harness.open(
             storage,
@@ -1663,7 +1698,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
             emitter,
             cardIds,
             declinedServerCallIds,
-            isAborted: () => turnAbort.signal.aborted
+            isAborted: () => turnAbort.signal.aborted || Boolean(activeTurnModelCtx.fatalError)
           });
           const obs = await activeHarness.observeConversation(
             ROOT_CONVERSATION_ID,
@@ -1753,6 +1788,9 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
             queue.end();
             return;
           }
+          if (!turnAbort.signal.aborted && state.execution && (await this.stoppedBySecurityChange(state))) {
+            turnAbort.abort("security_change");
+          }
           if (turnAbort.signal.aborted) {
             queue.push({
               type: EventType.RUN_FINISHED,
@@ -1772,6 +1810,14 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         } finally {
           abortActiveHarness = null;
           observation?.detach();
+          if (harness && enqueueWake) {
+            try {
+              enqueueWake(harness.wake());
+            } catch {
+              // Harness may already be unusable on fatal storage error.
+            }
+          }
+          await wakeChain;
           if (harness) {
             await harness.close(BACKGROUND_CONTEXT).catch((closeErr: unknown) => {
               this.log.warn({ err: closeErr, sessionId: state.sessionId }, "Failed to close Pi Durable harness");
@@ -2049,6 +2095,228 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       await this.stores.purgeLegacyThread?.(input.tenantId, input.sessionId);
     } finally {
       this.clearPendingWorkspaceResetNotice(input.sessionId);
+    }
+  }
+
+  /**
+   * Wakes a parked personal Pi Durable session (e.g. a sleeping timer task or
+   * crash-recovered run) under a fenced execution lease, advances ready work
+   * until idle or cancelled, and persists the updated `wake_active` / `wake_at`
+   * schedule back to `pi_durable_sessions`.
+   */
+  async wakeDurableSession(input: {
+    tenantId: string;
+    sessionId: string;
+    userId: string;
+    execution: SessionExecution;
+    signal?: AbortSignal;
+    model?: string;
+    timeoutMs?: number;
+  }): Promise<{ wake: Wake }> {
+    if (!this.stores.pool) {
+      return { wake: { active: false } };
+    }
+    if (this.activeTurns.has(input.sessionId)) {
+      throw new SessionBusyError(input.sessionId);
+    }
+
+    const ref = await this.createSession({
+      tenantId: input.tenantId,
+      sessionId: input.sessionId,
+      userId: input.userId,
+      execution: input.execution
+    });
+    const state = this.requireSessionState(ref.sessionId);
+    if (state.runtimeId !== ref.runtimeId || state.abortController.signal.aborted) {
+      throw new SessionExecutionError("execution_stopped", 403);
+    }
+
+    const fence: CheckpointWriteFence = {
+      tenantId: input.execution.tenantId,
+      sessionId: input.execution.sessionId,
+      userId: input.execution.userId,
+      executionId: input.execution.executionId,
+      ownerId: input.execution.ownerId,
+      runtimeId: state.runtimeId
+    };
+
+    const wakeAbort = new AbortController();
+    const onExternalAbort = () => wakeAbort.abort(input.signal?.reason);
+    const onSessionAbort = () => wakeAbort.abort(state.abortController.signal.reason);
+    if (input.signal?.aborted) wakeAbort.abort(input.signal.reason);
+    else input.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    if (state.abortController.signal.aborted) wakeAbort.abort(state.abortController.signal.reason);
+    else state.abortController.signal.addEventListener("abort", onSessionAbort, { once: true });
+
+    const timeoutMs = input.timeoutMs ?? this.config.RUNTIME_TURN_TIMEOUT_MS;
+    let timeoutTimer: NodeJS.Timeout | null = null;
+    if (timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => wakeAbort.abort(new Error("Durable wake timed out")), timeoutMs);
+      timeoutTimer.unref?.();
+    }
+
+    const modelId = input.model ?? defaultModelId();
+    const modelSpec = resolveModelConstruction(modelId);
+    const apiKey = await this.resolveProviderApiKey(state.tenantId, modelSpec.provider);
+    const requireExecutionGuard = async (): Promise<void> => {
+      await this.requireCurrentExecution(state);
+    };
+
+    this.activeTurns.add(state.sessionId);
+    let harness: Harness | null = null;
+    try {
+      const pgStorage = await PostgresDurableStorage.open({
+        pool: this.stores.pool,
+        tenantId: state.tenantId,
+        sessionId: state.sessionId,
+        fence
+      });
+
+      const activeTurnModelCtx: ActiveTurnModelContext = {
+        cogniplaneModelId: modelId,
+        provider: modelSpec.provider,
+        vendorModel: modelSpec.vendorModel,
+        apiKey: apiKey ?? "",
+        baseUrl: modelSpec.baseUrl,
+        contextWindow: modelSpec.contextWindow,
+        supportsImageInput: true,
+        requireExecution: requireExecutionGuard
+      };
+
+      const activeTurnExtCtx: ActiveTurnExtensionContext = {
+        tenantId: state.tenantId,
+        sessionId: state.sessionId,
+        allowCommandExecution: state.allowCommandExecution,
+        workspace: state.workspace,
+        stateWorkspace: state.stateWorkspace,
+        mcpClient: state.mcpClient,
+        mcpToolNames: state.mcpToolNames,
+        mcpToolServers: state.mcpToolServers,
+        mcpToolFacts: state.mcpToolFacts,
+        approvals: state.approvals,
+        policyService: this.stores.policyService,
+        policyContext: null,
+        toolContextId: null,
+        renderUiEnabled: false,
+        renderUiReplyId: uuidv7(),
+        renderUiCalls: [],
+        policyProofs: new Map(),
+        cardIds: new Map(),
+        getSystemPrompt: () => state.systemPrompt,
+        getWorkspaceNote: () =>
+          state.allowCommandExecution
+            ? "Command execution and a sandboxed workspace are available for this session."
+            : "A virtual in-session workspace is available for reading and writing text files.",
+        getSkillsPromptSection: () => state.skillsPromptSection,
+        requireExecution: requireExecutionGuard,
+        registerStepApprovalTask: async () => ({
+          expiresAtMs: (this.options.now ? this.options.now() : Date.now()) + this.config.APPROVAL_REQUEST_TTL_MS
+        })
+      };
+
+      const registry = createRegistry();
+      const extensions: Extension[] = [
+        createPromptExtension(() => activeTurnExtCtx),
+        createApprovalsExtension(() => activeTurnExtCtx),
+        createWorkspaceExtension(() => activeTurnExtCtx, {
+          allowCommandExecution: state.allowCommandExecution
+        }),
+        createTodosExtension(() => activeTurnExtCtx),
+        createMcpExtension(() => activeTurnExtCtx, state.mcpTools),
+        createSubagentExtension()
+      ];
+      for (const ext of extensions) registry.install(ext);
+
+      const models = createMeteredModels({
+        getTurnContext: () => activeTurnModelCtx,
+        baseModels: this.options.models
+      });
+
+      const activeStorage = pgStorage;
+      let wakeChain: Promise<void> = Promise.resolve();
+      let resolveWakeIdle: (() => void) | null = null;
+      const enqueueWake = (wake: Wake) => {
+        if (!wake.active && resolveWakeIdle) {
+          const resolve = resolveWakeIdle;
+          resolveWakeIdle = null;
+          resolve();
+        }
+        wakeChain = wakeChain
+          .then(() => activeStorage.setWake(wake))
+          .catch((err: unknown) => {
+            this.log.warn({ err, sessionId: state.sessionId }, "Failed to persist wake state during durable wake");
+          });
+      };
+
+      harness = await Harness.open(
+        activeStorage,
+        {
+          models,
+          registry,
+          identity: { attribution: null },
+          settings: {
+            toolExecution: "parallel",
+            retry: { enabled: false },
+            progress: { partialIntervalMs: 100, persistWithinMs: 1000 },
+            afterFailedRun: "withdraw"
+          },
+          ...(this.options.now ? { now: this.options.now } : {}),
+          onWake: enqueueWake,
+          onReport: (err) => {
+            this.log.warn({ err, sessionId: state.sessionId }, "Pi Durable wake harness report");
+          }
+        },
+        BACKGROUND_CONTEXT
+      );
+
+      if (state.stateWorkspace && !state.stateWorkspaceHydrated) {
+        const virtualDoc = await harness.snapshot(
+          CogniplaneVirtualFilesDoc,
+          ROOT_CONVERSATION_ID,
+          BACKGROUND_CONTEXT
+        );
+        const restored = deserializeVirtualFilesDoc(virtualDoc);
+        if (restored.size > 0) state.stateWorkspace.hydrate(restored);
+        state.stateWorkspaceHydrated = true;
+      }
+
+      harness.resume();
+      await harness.waitForIdle(withAbortSignal(wakeAbort.signal, BACKGROUND_CONTEXT)).catch((err: unknown) => {
+        if (!wakeAbort.signal.aborted) throw err;
+      });
+
+      // Wait for any trailing open/reconcile pass or background task so `harness.wake().active`
+      // settles to `false` (unless aborted or timed out).
+      if (harness.wake().active && !wakeAbort.signal.aborted) {
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            wakeAbort.signal.removeEventListener("abort", done);
+            resolveWakeIdle = null;
+            resolve();
+          };
+          resolveWakeIdle = done;
+          wakeAbort.signal.addEventListener("abort", done, { once: true });
+          if (!harness!.wake().active) done();
+        });
+      }
+
+      const finalWake = harness.wake();
+      enqueueWake(finalWake);
+      await wakeChain;
+      return { wake: finalWake };
+    } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      input.signal?.removeEventListener("abort", onExternalAbort);
+      state.abortController.signal.removeEventListener("abort", onSessionAbort);
+      if (harness) {
+        await harness.close(BACKGROUND_CONTEXT).catch((err: unknown) => {
+          this.log.warn({ err, sessionId: state.sessionId }, "Failed to close Pi Durable wake harness");
+        });
+      }
+      this.activeTurns.delete(state.sessionId);
+      if (this.sessions.get(state.sessionId) === state && !state.abortController.signal.aborted) {
+        this.scheduleIdleTeardown(state);
+      }
     }
   }
 

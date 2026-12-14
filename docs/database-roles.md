@@ -6,7 +6,7 @@ the startup checks. Deployment steps are in
 
 | Variable | Role | Authority | Used by |
 |---|---|---|---|
-| `DATABASE_URL` | `app_user` | Explicit runtime DML grants under tenant RLS, plus user/event operations and [checkpoint tables](architecture/runtime.md#checkpointer). Read-only access to applied migration filenames. | Backend (`db`) |
+| `DATABASE_URL` | `app_user` | Explicit runtime DML grants under tenant RLS, plus user/event operations and [Pi Durable storage tables](architecture/runtime.md#durable-storage-and-wake-worker). Read-only access to applied migration filenames. | Backend (`db`) |
 | `MAINTENANCE_DATABASE_URL` | `maintenance_user` | BYPASSRLS with explicit DML grants | Backend (`privilegedDb`) |
 | `MIGRATION_DATABASE_URL` | Superuser | Schema changes, role provisioning | Migration job and operator commands only |
 
@@ -29,24 +29,28 @@ the startup checks. Deployment steps are in
   is the published default (`resolveAppUserPassword` in `migrate-lib.ts`). The
   `maintenance_user` password comes from `MAINTENANCE_DATABASE_URL`.
 - Migration `047` removes PUBLIC's CREATE right on schema `public`.
-- `maintenance_user` has no access to `schema_migrations` or `deep_agents`.
+- `maintenance_user` has no access to `schema_migrations`. It has read-only
+  `SELECT` on `pi_durable_sessions` for cross-tenant due-wake discovery
+  (`PiDurableWakeWorker`), and no access to `pi_durable_entries` or other
+  durable transcript tables.
 - BYPASSRLS allows cross-tenant access within these grants ([tenant data
   invariant](security.md#tenant-data)).
 
 ## Application grants
 
-`APP_USER_GRANTS`, `APP_USER_LOCK_GRANTS`, `APP_USER_SEQUENCES` and
-`APP_USER_CHECKPOINT_GRANTS` in `apps/backend/src/scripts/app-user-grants.ts`
+`APP_USER_GRANTS`, `APP_USER_LOCK_GRANTS` and `APP_USER_SEQUENCES` in
+`apps/backend/src/scripts/app-user-grants.ts`
 list the application privileges. Add only the operations that runtime SQL needs.
 New tables and sequences receive no automatic grant.
 
 - Global `users` and `platform_events` allow SELECT and INSERT, not UPDATE or
   DELETE. WorkOS profile updates use `maintenance_user`. Operator deletion uses
   the migration role.
-- `schema_migrations`, deep_agents.checkpoint_migrations,
+- `schema_migrations`,
   `tenant_deletion_receipts` and `tenant_deletion_cleanup` have no application
   grant. At startup, `app_user` reads filenames through the
-  `applied_migration_versions` view. The checkpointer has access only to its three runtime tables.
+  `applied_migration_versions` view. The Pi Durable storage tables (`pi_durable_*`)
+  live in `public` under `FORCE ROW LEVEL SECURITY` on the shared `app_user` pool.
 - The application can enqueue storage cleanup work. Only the maintenance role
   reads and drains the queues. Retention DELETE operations stay on that role.
 - For permanent deletion from project Trash, `app_user` can delete a trashed

@@ -4,8 +4,7 @@ import path from "node:path";
 
 import type { Pool, PoolClient } from "pg";
 
-import { DEEP_AGENTS_CHECKPOINT_SCHEMA } from "../services/deep-agents/deep-agents-checkpointer.js";
-import { APP_USER_CHECKPOINT_GRANTS, APP_USER_GRANTS, APP_USER_LOCK_GRANTS, APP_USER_SEQUENCES } from "./app-user-grants.js";
+import { APP_USER_GRANTS, APP_USER_LOCK_GRANTS, APP_USER_SEQUENCES } from "./app-user-grants.js";
 
 /**
  * Reject two migrations sharing a numeric prefix (e.g. two `005_` files).
@@ -251,7 +250,7 @@ export async function ensureAppUserRole(
     `);
     // Remove grants left by earlier runners, including metadata, sequence
     // UPDATE for setval, TRUNCATE and schema CREATE. No grants to future tables.
-    await client.query(`REVOKE ALL ON ALL TABLES IN SCHEMA public, ${DEEP_AGENTS_CHECKPOINT_SCHEMA} FROM ${role}`);
+    await client.query(`REVOKE ALL ON ALL TABLES IN SCHEMA public FROM ${role}`);
     // Table-level REVOKE does not remove column-level ACLs. Clear those too,
     // before restoring the one column grant required for a row lock below.
     const columnGrants = await client.query<{ revoke_sql: string }>(`
@@ -259,25 +258,20 @@ export async function ensureAppUserRole(
       FROM pg_attribute a
       JOIN pg_class c ON c.oid = a.attrelid
       JOIN pg_namespace n ON n.oid = c.relnamespace
-      WHERE n.nspname IN ('public', '${DEEP_AGENTS_CHECKPOINT_SCHEMA}')
+      WHERE n.nspname = 'public'
         AND a.attnum > 0 AND NOT a.attisdropped
         AND EXISTS (SELECT 1 FROM aclexplode(a.attacl) acl
           JOIN pg_roles r ON r.oid = acl.grantee WHERE r.rolname = $1)
     `, [role]);
     for (const { revoke_sql } of columnGrants.rows) await client.query(revoke_sql);
-    await client.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA public, ${DEEP_AGENTS_CHECKPOINT_SCHEMA} FROM ${role}`);
-    await client.query(`REVOKE ALL ON SCHEMA public, ${DEEP_AGENTS_CHECKPOINT_SCHEMA} FROM ${role}`);
-    await client.query(`GRANT USAGE ON SCHEMA public, ${DEEP_AGENTS_CHECKPOINT_SCHEMA} TO ${role}`);
+    await client.query(`REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM ${role}`);
+    await client.query(`REVOKE ALL ON SCHEMA public FROM ${role}`);
+    await client.query(`GRANT USAGE ON SCHEMA public TO ${role}`);
     for (const [privileges, tables] of Object.entries(APP_USER_GRANTS)) {
       await client.query(`GRANT ${privileges} ON ${tables.map(table => `public.${table}`).join(", ")} TO ${role}`);
     }
     for (const grant of APP_USER_LOCK_GRANTS) await client.query(`${grant} TO ${role}`);
     await client.query(`GRANT USAGE ON SEQUENCE ${APP_USER_SEQUENCES.map(sequence => `public.${sequence}`).join(", ")} TO ${role}`);
-    // No RLS in this schema: the runtime enforces tenant/thread ownership.
-    // checkpoint_migrations is used only by migration-role saver.setup().
-    for (const [privileges, tables] of Object.entries(APP_USER_CHECKPOINT_GRANTS)) {
-      await client.query(`GRANT ${privileges} ON ${tables.map(table => `${DEEP_AGENTS_CHECKPOINT_SCHEMA}.${table}`).join(", ")} TO ${role}`);
-    }
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");

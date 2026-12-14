@@ -3,7 +3,7 @@ import { Redis } from "ioredis";
 import { loadConfig } from "../config.js";
 import { createPrivilegedDatabase } from "../lib/db.js";
 import { createArtifactStorage } from "../services/artifacts/artifact-storage.js";
-import { createDeepAgentsCheckpointer } from "../services/deep-agents/deep-agents-checkpointer.js";
+import { PostgresDurableStorage } from "../services/pi-durable/postgres-durable-storage.js";
 import { createSkillBundleStorage } from "../services/skills/skill-bundle-storage.js";
 import {
   REDIS_DISPOSITION,
@@ -148,7 +148,6 @@ export async function runDeleteTenant(
   }
 
   const db = createPrivilegedDatabase(databaseUrl);
-  const checkpointer = createDeepAgentsCheckpointer(databaseUrl);
   const redis = args.flushRedis && config.REDIS_URL ? (options.connectRedis ?? connectRedis)(config.REDIS_URL) : null;
   let flushStarted = false;
 
@@ -157,7 +156,7 @@ export async function runDeleteTenant(
       db,
       artifactStorage: createArtifactStorage(config),
       skillBundleStorage: createSkillBundleStorage(config),
-      purgeRuntimeThread: (threadId) => checkpointer.deleteThread(threadId),
+      purgeRuntimeThread: (sessionId) => PostgresDurableStorage.purgeSession(db, args.tenantId, sessionId),
       flushRedis: redis
         ? async () => {
             flushStarted = true;
@@ -189,6 +188,6 @@ export async function runDeleteTenant(
   } finally {
     // disconnect, not quit: quit would connect a client that never sent a command.
     redis?.disconnect();
-    await Promise.allSettled([db.end(), checkpointer.end()]);
+    await Promise.allSettled([db.end()]);
   }
 }

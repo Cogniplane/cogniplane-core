@@ -1,5 +1,5 @@
 import { test, expect } from "vitest";
-import { buildSkillsLibraryFiles } from "../deep-agents/deep-agents-skills-library.js";
+import { buildSkillsLibraryFiles } from "../pi-durable/workspace/skills-library.js";
 import { createSilentLogger } from "../../test-helpers/silent-logger.js";
 
 import type {

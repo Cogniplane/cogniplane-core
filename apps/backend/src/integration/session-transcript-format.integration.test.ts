@@ -4,26 +4,16 @@
 // under RLS, and the routes refuse to continue or reopen an older session
 // before any turn work, while its rows stay readable.
 
-import { describe, expect, test, vi } from "vitest";
+import { describe, expect, test } from "vitest";
 
 import { registerAdminSessionDetailRoute } from "../routes/admin/admin-session-detail.js";
-import { createDeepAgentsCheckpointer } from "../services/deep-agents/deep-agents-checkpointer.js";
 import { ProjectStore } from "../services/project-store.js";
 import { CURRENT_TRANSCRIPT_FORMAT, SessionStore } from "../services/session-store.js";
-import { adminDatabaseUrl, appPool, runAppUserUrl, superuserPool, unfencedCheckpointWriter } from "./support/database.js";
+import { createScriptedPiModels, makePiAssistantMessage } from "../test-helpers/pi-scripted-models.js";
+import { adminDatabaseUrl, appPool, superuserPool } from "./support/database.js";
 import { seedMembership, seedMessage, seedSession, seedTenant, seedUser } from "./support/fixtures.js";
 import { buildMessageApp } from "./support/message-app.js";
 import { withStagedDatabase } from "./support/staged-migrations.js";
-
-vi.mock("langchain", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("langchain")>();
-  const { FakeStreamingChatModel } = await import("@langchain/core/utils/testing");
-  const { AIMessage } = await import("@langchain/core/messages");
-  class ReplyModel extends FakeStreamingChatModel {
-    override bindTools() { return this.withConfig({}); }
-  }
-  return { ...actual, initChatModel: async () => new ReplyModel({ sleep: 0, responses: [new AIMessage("Saved reply.")] }) };
-});
 
 const MIGRATION = "064_session_transcript_format.sql";
 
@@ -140,16 +130,18 @@ describe.skipIf(!adminDatabaseUrl())("session history format", () => {
   test("the routes refuse an older or unknown format before turn work, keep its rows readable, and continue a current session", async () => {
     const tenantId = await seedTenant(), userId = await seedUser(), otherUser = await seedUser();
     await seedMembership(tenantId, userId);
-    const checkpointer = createDeepAgentsCheckpointer(runAppUserUrl());
+    const { models, capturedContexts } = createScriptedPiModels([
+      makePiAssistantMessage([{ type: "text", text: "Saved reply." }])
+    ]);
     const auth = { userId, admin: false };
-    const { app, stores: { sessions }, created, quota, evaluateTextWithPolicy, send: post } =
-      await buildMessageApp({ tenantId, auth, checkpointer });
+    const { app, stores: { sessions }, quota, evaluateTextWithPolicy, send: post } =
+      await buildMessageApp({ tenantId, auth, models });
     await registerAdminSessionDetailRoute(app);
     const send = (sessionId: string) => post(sessionId, "Continue");
     const rowsOf = async (sessionId: string) =>
       (await superuserPool().query("SELECT message_id, role, content_text FROM messages WHERE session_id = $1 ORDER BY id", [sessionId])).rows;
 
-    // An old conversation with its saved rows and its LangGraph checkpoint.
+    // An old conversation with its saved rows and durable entries.
     // The routes take UUID session ids, as the store creates them.
     const legacy = (await sessions.create(tenantId, userId, "Old chat")).sessionId;
     await setFormat(legacy, null);
@@ -157,10 +149,18 @@ describe.skipIf(!adminDatabaseUrl())("session history format", () => {
     await setFormat(unsupported, CURRENT_TRANSCRIPT_FORMAT + 1);
     for (const sessionId of [legacy, unsupported]) {
       await seedMessage(tenantId, userId, sessionId);
-      await unfencedCheckpointWriter().put({ configurable: { thread_id: sessionId, checkpoint_ns: "" } }, {
-        v: 4, id: `cp-${sessionId}`, ts: new Date().toISOString(),
-        channel_values: { messages: ["old context"] }, channel_versions: { messages: 1 }, versions_seen: {}
-      }, { source: "input", step: 1, parents: {} }, { messages: 1 });
+      await superuserPool().query(
+        "INSERT INTO pi_durable_sessions (tenant_id, session_id) VALUES ($1, $2)",
+        [tenantId, sessionId]
+      );
+      await superuserPool().query(
+        "INSERT INTO pi_durable_conversations (tenant_id, session_id, id, record) VALUES ($1, $2, 1, '{\"id\":1}')",
+        [tenantId, sessionId]
+      );
+      await superuserPool().query(
+        "INSERT INTO pi_durable_entries (tenant_id, session_id, id, conversation_id, commit_seq, record) VALUES ($1, $2, 2, 1, 1, $3)",
+        [tenantId, sessionId, JSON.stringify({ id: 2, data: `old-${sessionId}` })]
+      );
     }
     const savedRows = { [legacy]: await rowsOf(legacy), [unsupported]: await rowsOf(unsupported) };
 
@@ -176,11 +176,14 @@ describe.skipIf(!adminDatabaseUrl())("session history format", () => {
       expect(listed.statusCode).toBe(200);
       expect(listed.json().messages.map((row: { messageId: string }) => row.messageId))
         .toEqual(savedRows[sessionId]!.map((row) => row.message_id));
-      const checkpoint = await checkpointer.getTuple({ configurable: { thread_id: sessionId, checkpoint_ns: "" } });
-      expect(checkpoint?.checkpoint.id).toBe(`cp-${sessionId}`);
+      const durable = await superuserPool().query(
+        "SELECT record FROM pi_durable_entries WHERE tenant_id = $1 AND session_id = $2",
+        [tenantId, sessionId]
+      );
+      expect(durable.rows[0]?.record).toContain(`old-${sessionId}`);
     }
-    // Nothing started: no runtime, lease, quota, or PII scan.
-    expect(created).toEqual([]);
+    // Nothing started: no model call, lease, quota, or PII scan.
+    expect(capturedContexts).toEqual([]);
     expect(quota).not.toHaveBeenCalled();
     expect(evaluateTextWithPolicy).not.toHaveBeenCalled();
     const leases = await superuserPool().query("SELECT count(*)::int AS count FROM session_executions WHERE session_id = ANY($1)", [[legacy, unsupported]]);
@@ -209,8 +212,12 @@ describe.skipIf(!adminDatabaseUrl())("session history format", () => {
       ["user", "Continue"],
       ["assistant", "Saved reply."]
     ]);
-    expect(created).toHaveLength(1);
-    expect(await checkpointer.getTuple({ configurable: { thread_id: current.sessionId, checkpoint_ns: "" } })).toBeTruthy();
+    expect(capturedContexts).toHaveLength(1);
+    const currentDurable = await superuserPool().query(
+      "SELECT count(*)::int AS count FROM pi_durable_entries WHERE tenant_id = $1 AND session_id = $2",
+      [tenantId, current.sessionId]
+    );
+    expect(currentDurable.rows[0].count).toBeGreaterThan(0);
     const connected = await app.inject({ method: "GET", url: `/sessions/${current.sessionId}/connect` });
     expect(connected.statusCode).toBe(200);
     expect(connected.body).toContain("Saved reply.");

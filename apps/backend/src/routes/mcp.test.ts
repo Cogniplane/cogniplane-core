@@ -29,9 +29,9 @@ import { MCP_INVOCATION_META_KEY, type McpInvocationMetadata } from "../services
 import { CALLER_CLOSED_MESSAGE, TOOL_CONTEXT_UNAVAILABLE_MESSAGE } from "../services/mcp/tool-context-binder.js";
 import { AdminConfigError } from "../services/admin-config-error.js";
 import { INTERACTIVE_UI_RESOURCE_URI } from "../services/managed-tools/interactive-ui.js";
-import { GatewayMcpClient } from "../services/deep-agents/gateway-mcp-client.js";
-import { EventType } from "@ag-ui/client";
-import { createStreamEventsToAGUIState, streamEventsToAGUI } from "../services/deep-agents/stream-events-to-agui.js";
+import { GatewayMcpClient } from "../services/pi-durable/gateway-mcp-client.js";
+import { EventType, type BaseEvent } from "@ag-ui/client";
+import { AguiTurnEmitter, formatMcpResultForCardAndModel } from "../services/pi-durable/agui-emitter.js";
 import { AguiTurnAccumulator } from "../services/agui-turn-accumulator.js";
 
 test("carries a managed widget through the runtime's real MCP client into a saved AG-UI tool result", async () => {
@@ -45,26 +45,37 @@ test("carries a managed widget through the runtime's real MCP client into a save
   const client = new GatewayMcpClient({
     servers: [{ id: "widgets", url: `${url}/mcp/managed-session-context`,
       authorization: `Bearer ${runtimeToken({ sid: sessionId, uid: "test-user", rid: context.runtimeId })}` }],
-    resolveInvocation: () => ({ toolContextId: context.toolContextId }),
     logger: { warn: () => {} }, sessionId
   });
-  onTestFinished(async () => { await client.close(); await app.close(); });
+  onTestFinished(async () => { client.close(); await app.close(); });
   const tool = (await client.loadTools()).flatMap((toolset) => toolset.tools).find((tool) => tool.name === "render_interactive_ui")!;
   expect(tool).toBeDefined();
   const input = { toolContextId: context.toolContextId, title: "Spending", description: "Travel is the largest category.",
     html: '<button id="filter">Filter</button><script>document.querySelector("#filter").onclick = () => {};</script>' };
-  const output = await tool.invoke({ type: "tool_call", id: "widget-call", name: tool.name, args: input });
-  const state = createStreamEventsToAGUIState();
-  const options = { mcpToolNames: new Set([tool.name]), mcpToolServers: new Map([[tool.name, "managed-session-context"]]) };
-  const start = streamEventsToAGUI(state, { event: "on_tool_start", name: tool.name, run_id: "widget-call",
-    data: { input } }, options);
-  const end = streamEventsToAGUI(state, { event: "on_tool_end", name: tool.name, run_id: "widget-call",
-    data: { output } }, options);
-  expect(end.find((event) => event.type === EventType.CUSTOM && event.name === "tool_mcp_app"))
+  const rawResult = await client.callTool({
+    serverId: "widgets",
+    name: tool.name,
+    args: input,
+    invocation: { toolContextId: context.toolContextId }
+  });
+  const formatted = formatMcpResultForCardAndModel(rawResult);
+  const events: BaseEvent[] = [];
+  const emitter = new AguiTurnEmitter((ev) => events.push(ev), {
+    mcpToolNames: new Set([tool.name]),
+    mcpToolServers: new Map([[tool.name, "managed-session-context"]])
+  });
+  const cardId = emitter.openToolCard({ toolName: tool.name, args: input, modelCallId: "widget-call" });
+  emitter.completeToolCard({
+    serverCallId: cardId,
+    status: formatted.isError ? "failed" : "completed",
+    output: formatted.text,
+    mcpApp: formatted.mcpApp
+  });
+  expect(events.find((event) => event.type === EventType.CUSTOM && (event as unknown as { name: string }).name === "tool_mcp_app"))
     .toMatchObject({ value: { app: { resourceUri: INTERACTIVE_UI_RESOURCE_URI, input,
       result: { structuredContent: { title: input.title, description: input.description, characters: input.html.length } } } } });
   const accumulator = new AguiTurnAccumulator();
-  for (const event of [...start, ...end]) accumulator.apply(event);
+  for (const event of events) accumulator.apply(event);
   expect(accumulator.toolResults()[0]).toMatchObject({
     kind: "mcp", server: "managed-session-context", status: "completed",
     mcpApp: { resourceUri: INTERACTIVE_UI_RESOURCE_URI, sourceHash: "hash-managed-session-context",

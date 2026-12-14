@@ -147,7 +147,6 @@ function makeHarness(overrides: {
 }) {
   const { models, capturedContexts } = makeScriptedModels(overrides.responses);
   const config = createTestConfig({
-    AGENT_RUNTIME: "pi-durable",
     ANTHROPIC_API_KEY: "test-anthropic-key",
     E2B_API_KEY: undefined
   });

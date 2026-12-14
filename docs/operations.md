@@ -150,7 +150,7 @@ This release has no migration. It changes how checkpoints store messages and
 what runs after a declined approval.
 
 - Checkpoints store the `messages` of a personal session as deltas
-  ([checkpointer](architecture/runtime.md#checkpointer)). Existing threads
+  (superseded by [Pi Durable storage](architecture/runtime.md#durable-storage-and-wake-worker)). Existing threads
   continue. Their next turn on a new backend starts to write deltas.
 - A backend of an earlier release reads a thread with deltas only if that
   release has `@langchain/langgraph` 1.5.1 or later (`deepagents` 1.17.0 release
@@ -216,8 +216,7 @@ WHERE application_name = 'cogniplane-migrate';
 ```
 
 If you stop only the job process, PostgreSQL can continue the statement until
-it ends. The Deep Agents checkpoint setup (`setupDeepAgentsCheckpointer`) uses
-a second, short-lived connection with the server's default limits.
+it ends.
 
 ## Scale out
 
@@ -234,13 +233,14 @@ request:
   types](architecture/runtime.md#session-types). Files that existed only in an
   expired or replaced sandbox are lost.
 - Sticky sessions are not required.
-- Database connections: each replica opens up to four pools (`db` and
+- Database connections: each replica opens up to three pools (`db` and
   `privilegedDb`: `POOL_MAX` each in `lib/db.ts`; the turn control pool:
-  `TURN_CONTROL_POOL_MAX` in `lib/db.ts`; checkpointer:
-  `CHECKPOINTER_POOL_MAX` in
-  `services/deep-agents/deep-agents-checkpointer.ts`). Size PostgreSQL
-  `max_connections` for their sum per replica plus the migration job (two
-  connections) and operator tools.
+  `TURN_CONTROL_POOL_MAX` in `lib/db.ts`). Pi Durable storage shares `db` under
+  `app_user` + RLS. Size PostgreSQL `max_connections` for their sum per replica
+  plus the migration job (one connection) and operator tools.
+- Durable wakeups: set `PI_DURABLE_WAKE_WORKER_ENABLED=true` (polled every
+  `PI_DURABLE_WAKE_POLL_INTERVAL_MS`) to resume sleeping or crash-recovered
+  personal Pi Durable sessions across replicas via fenced execution leases.
 
 ## Rotate secrets
 

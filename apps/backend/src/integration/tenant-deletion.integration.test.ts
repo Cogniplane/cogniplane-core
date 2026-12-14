@@ -1,11 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, describe, expect, test, vi } from "vitest";
-import type { Checkpoint, CheckpointMetadata } from "@langchain/langgraph";
+import { describe, expect, test, vi } from "vitest";
 
 import { PasswordHasher } from "../lib/password-hash.js";
 import { bootstrapLocalTenant } from "../scripts/local-auth-commands-lib.js";
 import { LocalAccountService, markLocalIdentityRemoved } from "../services/auth/local-account-service.js";
-import { createDeepAgentsCheckpointer } from "../services/deep-agents/deep-agents-checkpointer.js";
+import { PostgresDurableStorage } from "../services/pi-durable/postgres-durable-storage.js";
 import {
   TenantDeletionService,
   USER_ID_COLUMNS_WITHOUT_FOREIGN_KEY
@@ -14,9 +13,7 @@ import {
   adminDatabaseUrl,
   appPool,
   maintenancePool,
-  runAppUserUrl,
-  superuserPool,
-  unfencedCheckpointWriter
+  superuserPool
 } from "./support/database.js";
 import {
   seedArtifact,
@@ -31,12 +28,6 @@ import { IGNORE_SECURITY_CHANGE } from "../test-helpers/security-change.js";
 import { withSecurityChange } from "../services/auth/security-change.js";
 
 describe.skipIf(!adminDatabaseUrl())("tenant offboarding", () => {
-  const checkpointer = adminDatabaseUrl() ? createDeepAgentsCheckpointer(runAppUserUrl()) : null;
-
-  afterAll(async () => {
-    await checkpointer?.end();
-  });
-
   test("every tenant table cascades from the tenant root", async () => {
     const result = await superuserPool().query<{ table_name: string; has_cascade: boolean }>(`
       SELECT c.table_name,
@@ -168,17 +159,19 @@ describe.skipIf(!adminDatabaseUrl())("tenant offboarding", () => {
       [targetTenant, targetUser, dedicatedBundle, sharedBundle, otherTenant, otherUser]
     );
 
-    const checkpointConfig = { configurable: { thread_id: targetSession, checkpoint_ns: "" } };
-    const checkpoint: Checkpoint = {
-      v: 4,
-      id: `cp-${randomUUID()}`,
-      ts: new Date().toISOString(),
-      channel_values: { messages: ["must be removed"] },
-      channel_versions: { messages: 1 },
-      versions_seen: {}
-    };
-    const metadata: CheckpointMetadata = { source: "input", step: 1, parents: {} };
-    await unfencedCheckpointWriter().put(checkpointConfig, checkpoint, metadata, { messages: 1 });
+    await superuserPool().query(
+      `INSERT INTO pi_durable_sessions (tenant_id, session_id) VALUES ($1, $2)`,
+      [targetTenant, targetSession]
+    );
+    await superuserPool().query(
+      `INSERT INTO pi_durable_conversations (tenant_id, session_id, id, record) VALUES ($1, $2, 1, '{"id":1}')`,
+      [targetTenant, targetSession]
+    );
+    await superuserPool().query(
+      `INSERT INTO pi_durable_entries (tenant_id, session_id, id, conversation_id, commit_seq, record)
+       VALUES ($1, $2, 2, 1, 1, '{"id":2,"kind":"pi.user","data":"must be removed"}')`,
+      [targetTenant, targetSession]
+    );
 
     const deleteArtifact = vi
       .fn<(storageKey: string) => Promise<void>>()
@@ -190,7 +183,7 @@ describe.skipIf(!adminDatabaseUrl())("tenant offboarding", () => {
       db: superuserPool(),
       artifactStorage: { delete: deleteArtifact },
       skillBundleStorage: { deleteBundle },
-      purgeRuntimeThread: (threadId) => checkpointer!.deleteThread(threadId),
+      purgeRuntimeThread: (sessionId) => PostgresDurableStorage.purgeSession(superuserPool(), targetTenant, sessionId),
       flushRedis
     });
     const requestId = `NONPROD-OFFBOARD-${randomUUID()}`;
@@ -229,7 +222,14 @@ describe.skipIf(!adminDatabaseUrl())("tenant offboarding", () => {
     expect(deleteBundle).toHaveBeenCalledTimes(1);
     expect(deleteBundle).toHaveBeenCalledWith(dedicatedBundle);
     expect(flushRedis).toHaveBeenCalledTimes(1);
-    expect(await checkpointer!.getTuple(checkpointConfig)).toBeUndefined();
+    expect(
+      (
+        await superuserPool().query(
+          "SELECT 1 FROM pi_durable_entries WHERE tenant_id = $1 AND session_id = $2",
+          [targetTenant, targetSession]
+        )
+      ).rowCount
+    ).toBe(0);
 
     // A replay of the completed request does no work and returns the same
     // receipt, completion time included.
@@ -284,7 +284,7 @@ describe.skipIf(!adminDatabaseUrl())("tenant offboarding", () => {
       db: superuserPool(),
       artifactStorage: { delete: vi.fn(async () => undefined) },
       skillBundleStorage: { deleteBundle: vi.fn(async () => undefined) },
-      purgeRuntimeThread: (threadId) => checkpointer!.deleteThread(threadId),
+      purgeRuntimeThread: (sessionId) => PostgresDurableStorage.purgeSession(superuserPool(), boot.tenantId, sessionId),
       flushRedis: vi.fn(async () => undefined)
     });
     const receipt = await service.execute({
@@ -313,7 +313,7 @@ describe.skipIf(!adminDatabaseUrl())("tenant offboarding", () => {
         db: superuserPool(),
         artifactStorage: { delete: vi.fn(async () => undefined) },
         skillBundleStorage: { deleteBundle: vi.fn(async () => undefined) },
-        purgeRuntimeThread: (threadId) => checkpointer!.deleteThread(threadId)
+        purgeRuntimeThread: async () => undefined
       });
     }
 
@@ -544,7 +544,7 @@ describe.skipIf(!adminDatabaseUrl())("tenant offboarding", () => {
         db: superuserPool(),
         artifactStorage: { delete: vi.fn(async () => undefined) },
         skillBundleStorage: { deleteBundle: vi.fn(async () => undefined) },
-        purgeRuntimeThread: (threadId) => checkpointer!.deleteThread(threadId),
+        purgeRuntimeThread: async () => undefined,
         flushRedis: vi.fn(async () => undefined)
       });
     }

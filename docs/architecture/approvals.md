@@ -3,8 +3,9 @@
 Scope: native and Policy Center approvals, approval cards and the approval
 proof. The gateway is in [tools](tools.md).
 
-Native approvals and Policy Center approvals use one checkpointed graph
-interrupt, one `approvals` row, one AG-UI event and one decision route.
+Native approvals and Policy Center approvals use one durable task pause
+(`ToolTask` `beforeTool` + `StepApprovalSignal`), one `approvals` row, one AG-UI
+event and one decision route.
 
 - `resolveTurnApprovalSettings` (`runtime-contracts.ts`) decides the gate from
   `tenant_settings.approval_policy` and, in a project chat, the project's
@@ -13,19 +14,22 @@ interrupt, one `approvals` row, one AG-UI event and one decision route.
     gate off. `automatic` cannot weaken the tenant policy.
   - `manual`: the gate is on and read-only auto-approve is off, even when the
     tenant policy is `never`.
-- The gate builds the `interruptOn` map in `deep-agents-graph.ts`. It covers:
-  - all gateway tools, and the deepagents built-ins in `MUTATING_BUILTIN_TOOLS`;
+- `createApprovalsExtension` (`services/pi-durable/pi-extensions.ts`) evaluates
+  `evaluateToolApprovalGate` (`services/pi-durable/approval-gate.ts`) for
+  every call in a step. It covers:
+  - all gateway tools, and the workspace built-ins in `MUTATING_BUILTIN_TOOLS`;
   - the built-ins in `READ_ONLY_BUILTIN_TOOLS`, when
     `auto_approve_read_only_tools` is off.
 - With `auto_approve_read_only_tools` on, a managed server's tool skips native
   approval when the catalog marks it read-only. A proxy tool still requires
   native approval if it has the same name or sets `readOnlyHint`.
-- The interrupt pauses the graph before the tool runs. The adapter saves an
-  `approvals` row, emits the `CUSTOM` event `approval_required`, and resumes the
-  graph with a `Command` after `POST /approvals/:approvalId/decision` (`{
-  decision: "approve" | "reject", rememberForTurn? }`).
-- Resume values are keyed by interrupt id, so parallel subagent approvals stay
-  apart.
+- When a step needs approval, `beforeTool` parks the tool tasks on
+  `StepApprovalSignal`. The adapter saves an `approvals` row per gated call,
+  emits the `CUSTOM` event `approval_required`, and signals the parked tasks
+  after `POST /approvals/:approvalId/decision` (`{ decision: "approve" |
+  "reject", rememberForTurn? }`).
+- Step approval keys include the conversation id, so parallel subagent approvals
+  stay apart.
 - A decision and its audit event (`approval.approved` or `approval.rejected`)
   commit in one transaction (`ApprovalStore.resolve`) before the turn resumes.
   When the write fails, the route returns the error, the turn keeps waiting, and
@@ -39,16 +43,17 @@ interrupt, one `approvals` row, one AG-UI event and one decision route.
   notices; the current backend does not send it. `stale-approval-sweeper.ts`
   expires rows after a process stops: each batch and its audit events commit
   together, and a failed batch stays `pending` for the next sweep.
-- A declined, expired or refused call returns a `declined` tool result. The
-  other calls of that step still run: an approved call runs with its approval,
-  and a call that needs no approval runs as usual (the human-in-the-loop
-  middleware of `langchain` 1.6.1 and later).
+- Approvals are step-atomic: if any call in a step is declined, expired or
+  refused, sibling calls in that same step do not run and return a declined
+  result.
 
 ## Tool calls and approval cards
 
-- `stream-events-to-agui.ts` gives each main-agent tool call a server id at
-  `on_chat_model_end`. Models repeat call ids, so a model call id is never an
-  identity. Cards, results (`tool_result_id`) and approvals use the server id.
+- `PiLiveToAguiBridge` (`services/pi-durable/pi-live-agui-bridge.ts`) and
+  `AguiTurnEmitter` (`services/pi-durable/agui-emitter.ts`) give each
+  main-agent tool call a server id when the step's calls are observed. Models
+  repeat call ids, so a model call id is never an identity. Cards, results
+  (`tool_result_id`) and approvals use the server id.
 - An approval links to a card only through `approvals.tool_call_id` (migration
   `085`), set from the HITL description of a main-agent interrupt. Delegated
   (subagent) interrupts get no link. Never link by `itemId`, tool name,
@@ -81,8 +86,9 @@ interrupt, one `approvals` row, one AG-UI event and one decision route.
 - In the browser (`use-agui-custom-events.ts`), a failed decision shows an error
   notice and enables the controls again. After a 404, 409 or 410, the browser
   reads the pending approvals again and shows that list.
-- Tests: `deep-agents-graph.test.ts` pins the SDK behavior;
-  `deep-agents-approval-cards.test.ts` runs the real graph.
+- Tests: `pi-durable-runtime-adapter.test.ts` and
+  `pi-durable-runtime.integration.test.ts` exercise step-atomic approvals and
+  card linking end to end.
 
 ## Policy Center approval proof
 

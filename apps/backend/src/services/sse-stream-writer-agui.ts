@@ -1,5 +1,5 @@
 import type { ProjectApprovalMode, ProjectInstructionsSnapshot } from "@cogniplane/shared-types";
-import { customEvent, runtimeNoticeEvent } from "./deep-agents/agui-events.js";
+import { customEvent, runtimeNoticeEvent } from "./pi-durable/agui-events.js";
 // AG-UI SSE writer.
 //
 // Drives one turn through the adapter's `runMessageAGUI` method and streams AG-UI
@@ -39,7 +39,7 @@ import { buildArtifactTurnInputs } from "./turn-input-builder.js";
 import { turnImageNotice } from "./turn-images.js";
 import { syncArtifactsToWorkspace } from "./artifacts/artifact-workspace-sync.js";
 import { SseWriter, type RawSseResponse } from "./sse-writer.js";
-import { interruptedResult } from "./deep-agents/agui-events.js";
+import { interruptedResult } from "./pi-durable/agui-events.js";
 import type { TurnEventLog } from "./turn-event-log.js";
 import { bindTurnToolContext } from "./turn-execution.js";
 import { TurnTranscript, classifyTurnFailure, type TurnOutcome } from "./turn-transcript.js";

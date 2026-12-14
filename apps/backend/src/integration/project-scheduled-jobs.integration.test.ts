@@ -13,7 +13,7 @@ import { describe, expect, test } from "vitest";
 
 import type { RuntimeSessionRef } from "../runtime-contracts.js";
 import { AuditEventStore } from "../services/audit-event-store.js";
-import { AGUI_INTERRUPTED_RESULT } from "../services/deep-agents/agui-events.js";
+import { AGUI_INTERRUPTED_RESULT } from "../services/pi-durable/agui-events.js";
 import { MessageStore } from "../services/message-store.js";
 import { ProjectAccessError } from "../services/project-access.js";
 import { ProjectFileStore } from "../services/project-file-store.js";

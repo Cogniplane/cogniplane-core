@@ -2,7 +2,6 @@ import { describe, expect, test, vi } from "vitest";
 
 import { createTestConfig } from "../../test-helpers/test-config.js";
 import type { Stores } from "../build-stores.js";
-import { DeepAgentsRuntimeAdapter } from "../deep-agents/deep-agents-runtime-adapter.js";
 import type { DynamicConfigService } from "../dynamic-config-service.js";
 import type { ManagedToolCatalog } from "../managed-tools/catalog.js";
 import { PiDurableRuntimeAdapter } from "../pi-durable/pi-durable-runtime-adapter.js";
@@ -11,8 +10,8 @@ import type { SkillBundleStorage } from "../skills/skill-bundle-storage.js";
 import { buildRuntimeAdapter } from "./build-runtime-adapters.js";
 import type { ProviderCredentials } from "./provider-credentials.js";
 
-function makeStubInputs(agentRuntime: "deep-agents" | "pi-durable") {
-  const config = createTestConfig({ AGENT_RUNTIME: agentRuntime });
+function makeStubInputs() {
+  const config = createTestConfig();
   const logger = {
     info: vi.fn(),
     warn: vi.fn(),
@@ -48,14 +47,8 @@ function makeStubInputs(agentRuntime: "deep-agents" | "pi-durable") {
 }
 
 describe("buildRuntimeAdapter", () => {
-  test("selects DeepAgentsRuntimeAdapter by default (AGENT_RUNTIME=deep-agents)", async () => {
-    const { deepAgentsAdapter } = buildRuntimeAdapter(makeStubInputs("deep-agents"));
-    expect(deepAgentsAdapter).toBeInstanceOf(DeepAgentsRuntimeAdapter);
-    await deepAgentsAdapter.close();
-  });
-
-  test("selects PiDurableRuntimeAdapter when AGENT_RUNTIME=pi-durable", async () => {
-    const { deepAgentsAdapter } = buildRuntimeAdapter(makeStubInputs("pi-durable"));
+  test("builds PiDurableRuntimeAdapter as the runtime adapter", async () => {
+    const { deepAgentsAdapter } = buildRuntimeAdapter(makeStubInputs());
     expect(deepAgentsAdapter).toBeInstanceOf(PiDurableRuntimeAdapter);
     expect(deepAgentsAdapter.id).toBe("pi-durable");
     await deepAgentsAdapter.close();

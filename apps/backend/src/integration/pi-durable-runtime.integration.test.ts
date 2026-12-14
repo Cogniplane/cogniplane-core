@@ -7,9 +7,11 @@
 // - `purgeSessionData` removing all `pi_durable_*` rows for the purged session only
 
 import { EventType, type BaseEvent } from "@ag-ui/client";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { AssistantMessage, Context, Model, Models } from "@earendil-works/pi-ai";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { describe, expect, test, vi } from "vitest";
 
 import { ActiveTurnsRegistry } from "../services/active-turns-registry.js";
@@ -18,12 +20,15 @@ import { ApprovalStore } from "../services/auth/approval-store.js";
 import type { DynamicConfigService } from "../services/dynamic-config-service.js";
 import type { ModelSpendingStore } from "../services/model-spending-store.js";
 import { PiDurableRuntimeAdapter } from "../services/pi-durable/pi-durable-runtime-adapter.js";
+import { PiDurableWakeWorker } from "../services/pi-durable/pi-durable-wake-worker.js";
+import { PostgresDurableStorage } from "../services/pi-durable/postgres-durable-storage.js";
 import { RuntimeSessionStore } from "../services/runtime/runtime-session-store.js";
 import { SessionExecutionStore, type ExecutionActor } from "../services/session-execution-store.js";
 import { SessionStore } from "../services/session-store.js";
 import { TenantMemberStore } from "../services/tenant-member-store.js";
+import { createSilentLogger } from "../test-helpers/silent-logger.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
-import { adminDatabaseUrl, appPool, superuserPool } from "./support/database.js";
+import { adminDatabaseUrl, appPool, maintenancePool, superuserPool } from "./support/database.js";
 import { seedMembership, seedSession, seedTenant, seedUser } from "./support/fixtures.js";
 
 const MODEL_ID = "anthropic/claude-sonnet-4-6";
@@ -113,7 +118,6 @@ function makeAdapter(input: {
 }) {
   const pool = appPool();
   const config = createTestConfig({
-    AGENT_RUNTIME: "pi-durable",
     ANTHROPIC_API_KEY: "test-anthropic-key",
     E2B_API_KEY: undefined
   });
@@ -391,5 +395,144 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
 
     await adapter.close();
     await executions.release(exec);
+  });
+
+  test("PiDurableWakeWorker discovers due parked sessions via maintenance_user and wakes them under app_user fence", async () => {
+    const tenantId = await seedTenant();
+    const userId = await seedUser();
+    await seedMembership(tenantId, userId);
+    const dueSessionId = await seedSession(tenantId, userId);
+    const futureSessionId = await seedSession(tenantId, userId);
+
+    // Seed a parked durable session with a pending RunTask admitted while paused (never resumed),
+    // simulating a crash-recovered or deferred run waiting for the wake worker.
+    const seedExecStore = new SessionExecutionStore(appPool(), "replica-crashed");
+    const seedExec = await seedExecStore.acquire({ tenantId, sessionId: dueSessionId, userId }, 60_000);
+    await seedExecStore.bindRuntime(seedExec, "rt-seed-due");
+    const seedStorage = await PostgresDurableStorage.open({
+      pool: appPool(),
+      tenantId,
+      sessionId: dueSessionId,
+      fence: {
+        tenantId,
+        sessionId: dueSessionId,
+        userId,
+        executionId: seedExec.executionId,
+        ownerId: seedExec.ownerId,
+        runtimeId: "rt-seed-due"
+      }
+    });
+    const unusedModels = makeScriptedModels([]);
+    const pausedHarness = await Harness.open(
+      seedStorage,
+      { models: unusedModels.models, registry: createRegistry(), identity: { attribution: null } },
+      BACKGROUND_CONTEXT
+    );
+    const root = await pausedHarness.root(BACKGROUND_CONTEXT);
+    await root.configure({ model: { provider: "anthropic", modelId: VENDOR_MODEL } }, BACKGROUND_CONTEXT);
+    // Admit the submission inside a commit without calling `resume()`, so the pending RunTask
+    // stays parked in Postgres for the wake worker to discover and execute.
+    await pausedHarness.commit(
+      async (tx) => {
+        await root.admit(tx, { type: "input", content: "Resume me after restart", whenBusy: "reject" });
+      },
+      BACKGROUND_CONTEXT
+    );
+    await pausedHarness.close(BACKGROUND_CONTEXT);
+    const wakeWriter = await PostgresDurableStorage.open({
+      pool: appPool(),
+      tenantId,
+      sessionId: dueSessionId,
+      fence: {
+        tenantId,
+        sessionId: dueSessionId,
+        userId,
+        executionId: seedExec.executionId,
+        ownerId: seedExec.ownerId,
+        runtimeId: "rt-seed-due"
+      }
+    });
+    await wakeWriter.setWake({ active: true, at: Date.now() - 1_000 });
+    await wakeWriter.close(BACKGROUND_CONTEXT);
+    await seedExecStore.release(seedExec);
+
+    // Also seed a future-scheduled session that must NOT be picked up yet.
+    const futureExec = await seedExecStore.acquire({ tenantId, sessionId: futureSessionId, userId }, 60_000);
+    await seedExecStore.bindRuntime(futureExec, "rt-seed-future");
+    const futureStorage = await PostgresDurableStorage.open({
+      pool: appPool(),
+      tenantId,
+      sessionId: futureSessionId,
+      fence: {
+        tenantId,
+        sessionId: futureSessionId,
+        userId,
+        executionId: futureExec.executionId,
+        ownerId: futureExec.ownerId,
+        runtimeId: "rt-seed-future"
+      }
+    });
+    await futureStorage.setWake({ active: true, at: Date.now() + 3_600_000 });
+    await seedExecStore.release(futureExec);
+
+    // Wake worker runs on a fresh replica using maintenancePool() for discovery and appPool() for execution.
+    const recoveryModels = makeScriptedModels([
+      makeAssistant([{ type: "text", text: "Recovered and finished by wake worker" }])
+    ]);
+    const { adapter, executions } = makeAdapter({
+      ownerId: "replica-wake-worker",
+      models: recoveryModels.models
+    });
+    const workerLogger = createSilentLogger();
+    const workerWarn = vi.spyOn(workerLogger, "warn");
+    const worker = new PiDurableWakeWorker({
+      privilegedDb: maintenancePool(),
+      executions,
+      runtime: {
+        wakeDurableSession: (input) => adapter.wakeDurableSession({ ...input, model: MODEL_ID })
+      },
+      logger: workerLogger,
+      leaseMs: 30_000,
+      heartbeatMs: 5_000,
+      maxConcurrent: 8,
+      wakeTimeoutMs: 30_000
+    });
+
+    try {
+      const dispatched = await worker.tick();
+      await worker.waitForInFlight();
+      expect(workerWarn.mock.calls).toEqual([]);
+      expect(dispatched).toBeGreaterThanOrEqual(1);
+
+      // Due session woke, completed the model turn, and cleared wake_active.
+      const { rows: dueRows } = await superuserPool().query<{ wake_active: boolean; wake_at: Date | null }>(
+        "SELECT wake_active, wake_at FROM pi_durable_sessions WHERE tenant_id = $1 AND session_id = $2",
+        [tenantId, dueSessionId]
+      );
+      expect(dueRows[0]).toEqual({ wake_active: false, wake_at: null });
+
+      const { rows: entryRows } = await superuserPool().query<{ record: unknown }>(
+        "SELECT record FROM pi_durable_entries WHERE tenant_id = $1 AND session_id = $2 ORDER BY id ASC",
+        [tenantId, dueSessionId]
+      );
+      expect(JSON.stringify(entryRows)).toContain("Recovered and finished by wake worker");
+
+      // Future session stayed untouched with wake_active = true.
+      const { rows: futureRows } = await superuserPool().query<{ wake_active: boolean }>(
+        "SELECT wake_active FROM pi_durable_sessions WHERE tenant_id = $1 AND session_id = $2",
+        [tenantId, futureSessionId]
+      );
+      expect(futureRows[0]?.wake_active).toBe(true);
+
+      // Execution lease was released cleanly.
+      const { rows: activeLeases } = await superuserPool().query<{ count: string }>(
+        "SELECT count(*)::text AS count FROM session_executions WHERE tenant_id = $1 AND session_id = $2 AND status = 'active'",
+        [tenantId, dueSessionId]
+      );
+      expect(Number(activeLeases[0]?.count)).toBe(0);
+    } finally {
+      await worker.stop();
+      await adapter.close();
+    }
   });
 });

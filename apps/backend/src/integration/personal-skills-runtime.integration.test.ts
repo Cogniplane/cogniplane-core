@@ -6,7 +6,7 @@ import { createTestConfig } from "../test-helpers/test-config.js";
 import { testRuntimePolicy } from "../test-helpers/test-runtime-policy.js";
 import { createSilentLogger } from "../test-helpers/silent-logger.js";
 import { DynamicConfigService } from "../services/dynamic-config-service.js";
-import { buildSkillsLibraryFiles } from "../services/deep-agents/deep-agents-skills-library.js";
+import { buildSkillsLibraryFiles } from "../services/pi-durable/workspace/skills-library.js";
 import { ManagedToolCatalog } from "../services/managed-tools/catalog.js";
 import { SessionStore } from "../services/session-store.js";
 import { PersonalSkillStore } from "../services/skills/personal-skill-store.js";

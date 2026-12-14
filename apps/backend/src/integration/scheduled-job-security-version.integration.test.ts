@@ -23,7 +23,7 @@ import { bootstrapLocalTenant } from "../scripts/local-auth-commands-lib.js";
 import { AuditEventStore } from "../services/audit-event-store.js";
 import { LocalAccountService, type RequestMeta } from "../services/auth/local-account-service.js";
 import { type AfterSecurityChange, stopActiveWork } from "../services/auth/security-change.js";
-import { interruptedResult } from "../services/deep-agents/agui-events.js";
+import { interruptedResult } from "../services/pi-durable/agui-events.js";
 import type { TurnStopReason } from "@cogniplane/shared-types";
 import { MessageStore } from "../services/message-store.js";
 import {

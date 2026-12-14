@@ -5,12 +5,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import e2bPackage from "e2b/package.json" with { type: "json" };
-import deepAgentsPackage from "deepagents/package.json" with { type: "json" };
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ALL_TRAFFIC, Sandbox } from "e2b";
 
-import { isSandboxGoneError } from "../deep-agents/deep-agents-e2b-backend.js";
+import { isSandboxGoneError } from "../pi-durable/workspace/e2b-workspace.js";
 import { E2bSandboxDisposal } from "./e2b-sandbox-disposal.js";
 import {
   loadE2bSandboxClass,
@@ -119,10 +118,6 @@ describe("E2B SDK surface used by the sandbox network policy", () => {
     expect([lastLiveCheckedVersion, replayOnlyVersion],
       "Check Sandbox.getInfo with the installed SDK against live E2B, then update the live version and remove the replay exception."
     ).toContain(e2bPackage.version);
-  });
-
-  it("uses the Deep Agents version reviewed for inherited sandbox methods", () => {
-    expect(deepAgentsPackage.version).toBe("1.17.1");
   });
 
   it("accepts the recorded network report through the SDK and rejects additional DNS settings", async () => {

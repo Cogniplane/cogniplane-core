@@ -52,18 +52,19 @@ removed. One tenant switch (monitor or enforce) lets admins test a whole rule
 set on real traffic, then enforce it at once. Policy Center approvals use the
 native graph interrupt, not a held HTTP response.
 
-### D9. Deep Agents is the only runtime
+### D9. Pi Durable is the only runtime
 
-The Codex and Claude Code runtimes were retired. One runtime removed duplicate
-event mappers, approval bridges and sandbox images. Model choice moved from the
-runtime to the model layer (`initChatModel`). Rules: `RuntimeAdapter` stays the
+The Codex, Claude Code, and LangChain/Deep Agents runtimes were retired in favor
+of a single in-process `@earendil-works/pi-durable` + `@earendil-works/pi-ai`
+runtime (`PiDurableRuntimeAdapter`). One runtime keeps event mapping, approvals,
+durable storage under RLS, and the E2B sandbox contract in one place, with model
+choice handled by `createMeteredModels`. Rules: `RuntimeAdapter` stays the
 contract; the E2B template holds no agent code.
 
-### D10. AG-UI from the in-process graph
+### D10. AG-UI from the in-process harness
 
-The browser and scheduler consume AG-UI events mapped from the embedded graph.
-The standard LangGraph bridge needs a LangGraph API server, which would move the
-checkpointer and gateway integration; it was rejected. Current contract:
+The browser and scheduler consume AG-UI events mapped synchronously from the
+embedded Pi Durable `Harness` (`PiLiveToAguiBridge`). Current contract:
 [runtime](architecture/runtime.md#streaming-contract) and [MCP
 Apps](architecture/mcp-apps.md#resource-contract).
 

@@ -43,10 +43,13 @@ spending](model-spending.md).
   with a key, then the catalog default (the key check then refuses it). When no
   model is enabled, the turn gets 400 `no_model_enabled`; interactive and
   scheduled turns use the same resolver.
-- `resolveModelConstruction` maps a catalog id to `initChatModel` arguments.
-  OpenRouter and Z.AI use the OpenAI client with a custom base URL.
-  `applyReasoningEffort` sets reasoning effort per provider. Token usage comes
-  from stream `usage_metadata` and is saved on `messages`.
+- `resolveModelConstruction` (`services/pi-durable/model-registry.ts`) maps
+  a catalog id to provider, vendor model, and optional base URL for
+  `@earendil-works/pi-ai` (`createMeteredModels`,
+  `services/pi-durable/metered-models.ts`). OpenRouter and Z.AI use the
+  OpenAI-compatible client with a custom base URL. Reasoning effort maps onto
+  Pi Durable `thinkingLevel`. Token usage comes from provider stream usage
+  reports and is saved on `messages`.
 
 ## Custom models
 
@@ -79,13 +82,11 @@ model gets no image input: its row does not record that capability
   (new migration) with its mapping in `services/tenant-org-settings-store.ts`.
   `resolveModelConstruction` reads `initPrefix` and `baseUrl` from the
   `MODEL_PROVIDER_META` entry. An OpenAI-compatible API needs only `initPrefix:
-  "openai"` and its `baseUrl` (as OpenRouter and Z.AI). Another API needs its
-  LangChain package in `apps/backend/package.json` and its prefix added to the
+  "openai"` and its `baseUrl` (as OpenRouter and Z.AI). Another API needs a
+  corresponding `@earendil-works/pi-ai` provider wiring in
+  `services/pi-durable/metered-models.ts` and its prefix added to the
   `initPrefix` type. A new effort mapping needs its branch in
-  `applyReasoningEffort` (`deep-agents-graph.ts`); the `never` check fails the
-  build without it. A new client needs a case in
-  `deep-agents/turn-image-wire-format.test.ts` before its models set
-  `supportsImageInput`.
+  `services/pi-durable/model-registry.ts`.
   Then update every file that `git grep
   MODEL_PROVIDER_META` lists (admin model and runtime routes, settings schemas,
   frontend provider rows).

@@ -12,8 +12,7 @@ const mocks = vi.hoisted(() => ({
     migrationsDir: string,
     log: (message: string) => void,
     afterMigrations?: (client: PoolClient) => Promise<void>
-  ) => Promise<string[]>>(),
-  setupDeepAgentsCheckpointer: vi.fn<(migrationDatabaseUrl: string) => Promise<void>>(async () => undefined)
+  ) => Promise<string[]>>()
 }));
 
 // loadConfig reads apps/backend/.env into process.env. The test sets the
@@ -24,10 +23,6 @@ vi.mock("../config.js", () => ({
 vi.mock("./migrate-lib.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("./migrate-lib.js")>(),
   applyMigrations: mocks.applyMigrations
-}));
-vi.mock("../services/deep-agents/deep-agents-checkpointer.js", () => ({
-  DEEP_AGENTS_CHECKPOINT_SCHEMA: "deep_agents",
-  setupDeepAgentsCheckpointer: mocks.setupDeepAgentsCheckpointer
 }));
 
 afterEach(() => {
@@ -65,9 +60,7 @@ test("db:migrate runs the migrations on the migration pool, which has no stateme
     max: 1
   });
   expect(db.options.statement_timeout).toBeUndefined();
-  // Checkpoint DDL opens its own connection with the migration URL, under the
-  // migration lock. Role setup runs on the pinned client.
-  expect(mocks.setupDeepAgentsCheckpointer).toHaveBeenCalledWith(mocks.migrationUrl);
+  // Role setup runs on the pinned client under the migration lock.
   expect(pinnedQueries.some((sql) => sql.includes("ALTER ROLE maintenance_user"))).toBe(true);
   expect(pinnedQueries.some((sql) => sql.includes("CREATE ROLE app_user"))).toBe(true);
   // The command closes its pool.
