@@ -70,6 +70,8 @@ import {
 
 const INITIAL_NEXT_ID = 2; // ROOT_CONVERSATION_ID = 1
 
+export type { CheckpointWriteFence };
+
 export type PostgresDurableStorageOptions = {
   pool: Pool;
   tenantId: string;

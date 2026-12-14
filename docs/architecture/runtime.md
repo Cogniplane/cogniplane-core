@@ -84,6 +84,24 @@ at the next turn:
   (`getDeltaChannelHistory`). Read messages through the graph, not from
   `channel_values`. Delete the checkpoints of a thread only all together
   (`deleteThread`): a thread that lost earlier rows loses messages.
+- Pi Durable runtime (`AGENT_RUNTIME=pi-durable`, opt-in; default remains
+  `"deep-agents"`): `PiDurableRuntimeAdapter`
+  (`services/pi-durable/pi-durable-runtime-adapter.ts`) implements the full
+  `RuntimeAdapter` contract over `@earendil-works/pi-durable` and
+  `@earendil-works/pi-ai` with zero LangChain/LangGraph/deepagents
+  dependencies. `createMeteredModels`
+  (`services/pi-durable/metered-models.ts`) enforces `requireExecution`,
+  `requireLiveToolContext`, and `SpendingMeter` across root generations,
+  subagents, and compaction; Cogniplane extensions
+  (`services/pi-durable/pi-extensions.ts`) keep ephemeral turn context
+  (`projectInstructions`, `memoryContext`, `generativeUiContext`, `TurnImage`)
+  out of storage, enforce step-atomic approvals via `ToolTask.beforeTool` +
+  `StepApprovalSignal` with in-memory single-use Policy Center proofs,
+  persist `StateWorkspace` virtual files in `CogniplaneVirtualFilesDoc`, and
+  run `task` subagents with root-only `render_ui` excluded; and
+  `PiLiveToAguiBridge` (`services/pi-durable/pi-live-agui-bridge.ts`)
+  synchronously maps `ConversationView` / `LiveDoc` updates onto AG-UI
+  `BaseEvent` frames.
 - Pi Durable storage (migration `107`): `pi_durable_sessions` and its seven
   child tables (`pi_durable_record_ids`, `pi_durable_conversations`,
   `pi_durable_entries`, `pi_durable_tasks`, `pi_durable_submissions`,
