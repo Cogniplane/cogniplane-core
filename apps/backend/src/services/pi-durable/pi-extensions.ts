@@ -131,11 +131,22 @@ export const CogniplaneVirtualFilesDoc = defineDoc<{
  * errors or crashes and are never duplicated across retries.
  * `lastReportedRunFailureTaskId` is the task of the newest failed run
  * (`pi.live.runFailure`) that the user already saw, live or as a published
- * error notice.
+ * error notice. `usageBaseline` is the session's model usage
+ * (`Harness.usage()`, subagents included) that is already recorded in
+ * `messages`, keyed `provider/modelId`.
  */
+export type WakeUsageCounters = {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  totalTokens: number;
+};
+
 export const CogniplaneWakePublishDoc = defineDoc<{
   lastPublishedEntryId: number;
   lastReportedRunFailureTaskId?: string;
+  usageBaseline?: Record<string, WakeUsageCounters>;
 }>({
   kind: "cogniplane.wake-publish",
   version: 1,

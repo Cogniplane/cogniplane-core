@@ -52,7 +52,8 @@ describe("PiDurableWakeWorker", () => {
     expect(query).toHaveBeenCalledTimes(1);
     expect(query.mock.calls[0]?.[0]).toContain("ps.wake_active = true OR (ps.wake_at IS NOT NULL AND ps.wake_at <= now())");
     expect(query.mock.calls[0]?.[0]).toContain("ROW_NUMBER() OVER");
-    expect(query.mock.calls[0]?.[1]).toEqual([4]);
+    // Discovery reads 4 candidates per free slot.
+    expect(query.mock.calls[0]?.[1]).toEqual([16]);
     expect(executions.acquire).toHaveBeenCalledWith(
       { tenantId: "t-1", sessionId: "s-1", userId: "u-1" },
       30_000,
@@ -142,7 +143,7 @@ describe("PiDurableWakeWorker", () => {
     // Only 1 slot available -> dispatches s-1 only.
     const firstDispatched = await worker.tick();
     expect(firstDispatched).toBe(1);
-    expect(query.mock.calls[0]?.[1]).toEqual([1]);
+    expect(query.mock.calls[0]?.[1]).toEqual([4]);
 
     // While s-1 is in flight, a second tick finds 0 available slots and does not query again.
     const secondDispatched = await worker.tick();
@@ -357,5 +358,54 @@ describe("PiDurableWakeWorker", () => {
 
     expect(observedAbort).toBe(true);
     expect(executions.release).toHaveBeenCalledWith(lease);
+  });
+
+  it("skips a user at a running-turn cap so other users' wakes get the slot", async () => {
+    const query = vi.fn().mockResolvedValue({
+      rows: [
+        { tenant_id: "t-1", session_id: "s-capped", user_id: "u-capped", wake_at: null },
+        { tenant_id: "t-1", session_id: "s-other", user_id: "u-other", wake_at: null }
+      ]
+    });
+    const executions = {
+      acquire: vi.fn(async (actor: { sessionId: string; tenantId: string; userId: string }) => {
+        if (actor.userId === "u-capped") throw new SessionExecutionError("running_turn_limit", 429);
+        return makeExecution(actor.sessionId, actor.tenantId, actor.userId);
+      }),
+      heartbeat: vi.fn().mockResolvedValue(true),
+      release: vi.fn().mockResolvedValue(undefined)
+    };
+    const runtime: PiDurableWakeRunner = {
+      wakeDurableSession: vi.fn().mockResolvedValue({ wake: { active: false } })
+    };
+    const worker = new PiDurableWakeWorker({
+      privilegedDb: { query },
+      executions,
+      runtime,
+      logger: createSilentLogger(),
+      leaseMs: 30_000,
+      heartbeatMs: 5_000,
+      maxConcurrent: 1,
+      caps: { perUser: 2, perTenant: 10 }
+    });
+
+    expect(await worker.tick()).toBe(1);
+    await worker.waitForInFlight();
+    expect(executions.acquire).toHaveBeenLastCalledWith(
+      { tenantId: "t-1", sessionId: "s-capped", userId: "u-capped" },
+      30_000,
+      { perUser: 2, perTenant: 10 },
+      "scheduled"
+    );
+
+    expect(await worker.tick()).toBe(1);
+    await worker.waitForInFlight();
+    expect(executions.acquire).toHaveBeenLastCalledWith(
+      { tenantId: "t-1", sessionId: "s-other", userId: "u-other" },
+      30_000,
+      { perUser: 2, perTenant: 10 },
+      "scheduled"
+    );
+    expect(runtime.wakeDurableSession).toHaveBeenCalledTimes(1);
   });
 });

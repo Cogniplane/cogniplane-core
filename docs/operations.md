@@ -166,7 +166,8 @@ in `public.pi_durable_*` (migrations `107` and `109`) and drops the legacy
 - Migration `110` adds a unique index on `messages` for recovered wake replies.
   On a large install, build `idx_messages_wake_publish_key` first with
   `CREATE UNIQUE INDEX CONCURRENTLY` (see the migration file); the migration
-  then keeps it.
+  then keeps it. If that build fails, drop the invalid index first: the
+  migration stops with an error while an invalid index exists.
 - Durable wakeups: set `PI_DURABLE_WAKE_WORKER_ENABLED=true` only after all
   replicas run this release (including migrations `109` and `110`).
 

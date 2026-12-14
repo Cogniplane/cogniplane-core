@@ -122,7 +122,8 @@ at the next turn:
     cancelled side effects execute) before admitting the new prompt.
   - Each wake acquires a fenced `SessionExecutionStore` lease with
     `turnContext = "scheduled"` and the running-turn caps
-    (`MAX_RUNNING_TURNS_PER_USER`, `MAX_RUNNING_TURNS_PER_TENANT`) under
+    (`MAX_RUNNING_TURNS_PER_USER`, `MAX_RUNNING_TURNS_PER_TENANT`; the worker
+    skips a capped user for 30 seconds and gives the slots to others) under
     `app_user` + RLS, aborts immediately if heartbeating loses the lease or the
     anchored lease deadline expires, verifies owner identity status and
     `security_version`, restores the saved `wake_model_id` through tenant
@@ -134,15 +135,19 @@ at the next turn:
     project.
   - A wake retries a transient provider error durably (`WAKE_MODEL_RETRY`):
     the run sleeps, the wake stores `wake_at`, and a later wake continues it.
-    A wake stops waiting when Pi reports that no task can run now, so a
-    sleeping task does not hold a worker slot.
-  - Publication. `CogniplaneWakePublishDoc` records the last root entry and
-    the last failed run (`pi.live.runFailure`) that the user already saw. The
-    cutover seed commit, the start of each interactive turn, and the end of an
-    interactive turn that completed or failed in front of the user move it.
-    When the run is no longer live, a wake publishes what is past it: the text
-    of completed answers, the usage of every model call (failed calls
-    included), and, when the run failed, a fixed notice with status `error`.
+    Such an error does not count as a wake failure, even when Cogniplane
+    classifies it as fatal (for example a 429). A wake does not wait, or stops
+    waiting, when Pi reports that no task can run now, so a sleeping task does
+    not hold a worker slot.
+  - Publication. `CogniplaneWakePublishDoc` records the last root entry, the
+    last failed run (`pi.live.runFailure`) and the session model usage
+    (`Harness.usage()`) that the user already saw. The cutover seed commit, the
+    start of each interactive turn, and the end of an interactive turn that
+    completed, failed or timed out in front of the user move it. When the run
+    is no longer live, a wake publishes what is past it: the text of completed
+    root answers, the usage added since the baseline (subagent and failed
+    calls included), and, when the run failed for a reason other than
+    `aborted` or `reset`, a fixed notice with status `error`.
     The reply and its usage commit in one transaction that takes the execution
     write fence and is keyed by `detail.wakePublishKey` (unique per session,
     migration 110). A worker that lost its lease cannot publish, and a retry

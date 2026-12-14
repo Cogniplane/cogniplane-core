@@ -127,6 +127,7 @@ import {
 import {
   CogniplaneVirtualFilesDoc,
   CogniplaneWakePublishDoc,
+  type WakeUsageCounters,
   createApprovalsExtension,
   createMcpExtension,
   createPromptExtension,
@@ -1990,6 +1991,14 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
           } finally {
             if (turnAbort.signal.aborted) {
               await withUsageFlushDeadline(triggerRootAbort(), 2_000);
+              // The user saw this turn end (for example at the turn timeout). Stop and
+              // security changes clear the wake and fence the session instead.
+              if (!isProjectSession && pgStorage && !state.abortController.signal.aborted) {
+                await withUsageFlushDeadline(
+                  this.advanceWakePublishWatermark(activeHarness, root, state.sessionId, BACKGROUND_CONTEXT),
+                  2_000
+                );
+              }
             }
           }
 
@@ -2281,6 +2290,8 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       if (lastSeededEntryId > pubDoc.lastPublishedEntryId) {
         pubDoc.lastPublishedEntryId = lastSeededEntryId;
       }
+      // Only a session with no entries is seeded, so it has no model usage yet.
+      if (pubDoc.usageBaseline === undefined) pubDoc.usageBaseline = {};
     }, BACKGROUND_CONTEXT);
   }
 
@@ -2358,15 +2369,18 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       const latestEntryId = await latestRootEntryId(root, ctx);
       const live = await harness.snapshot(LiveDoc, ROOT_CONVERSATION_ID, ctx);
       const failureTaskId = live?.runFailure ? String(live.runFailure.taskId) : undefined;
+      const usage = modelUsageCounters(await harness.usage(ctx));
       const current = await harness.snapshot(CogniplaneWakePublishDoc, ROOT_CONVERSATION_ID, ctx);
       const entryBehind = latestEntryId > (current?.lastPublishedEntryId ?? 0);
       const failureBehind =
         failureTaskId !== undefined && failureTaskId !== current?.lastReportedRunFailureTaskId;
-      if (!entryBehind && !failureBehind) return;
+      const usageBehind = !sameUsageCounters(usage, current?.usageBaseline);
+      if (!entryBehind && !failureBehind && !usageBehind) return;
       await harness.commit(async (tx) => {
         const pubDoc = await tx.doc(CogniplaneWakePublishDoc, ROOT_CONVERSATION_ID);
         if (latestEntryId > pubDoc.lastPublishedEntryId) pubDoc.lastPublishedEntryId = latestEntryId;
         if (failureTaskId !== undefined) pubDoc.lastReportedRunFailureTaskId = failureTaskId;
+        pubDoc.usageBaseline = usage;
       }, ctx);
     } catch (err) {
       this.log.warn({ err, sessionId }, "Failed to advance wake publish watermark");
@@ -2395,15 +2409,6 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
     );
     const lastPublishedEntryId = publishDoc?.lastPublishedEntryId ?? 0;
     const texts: string[] = [];
-    const usage: TokenUsageRecord = {
-      inputTokens: 0,
-      cachedInputTokens: 0,
-      outputTokens: 0,
-      reasoningOutputTokens: 0,
-      totalTokens: 0
-    };
-    let costUsd: number | null = 0;
-    let modelName: string | null = null;
     let maxEntryId = lastPublishedEntryId;
     let cursor: Parameters<RootEntryReader["entries"]>[2] = undefined;
     for (let pageIndex = 0; pageIndex < 20; pageIndex++) {
@@ -2417,20 +2422,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         if (entry.id > maxEntryId) maxEntryId = entry.id;
         if (!AssistantEntry.is(entry)) continue;
         const msg = entry.model?.[0];
-        if (msg?.role !== "assistant") continue;
-        // Every model call counts, failed ones too: the provider charged them.
-        const callUsage = normalizePiUsage(msg.usage);
-        if (callUsage) {
-          usage.inputTokens += callUsage.inputTokens;
-          usage.cachedInputTokens += callUsage.cachedInputTokens;
-          usage.outputTokens += callUsage.outputTokens;
-          usage.reasoningOutputTokens += callUsage.reasoningOutputTokens;
-          usage.totalTokens += callUsage.totalTokens;
-          const callCost = calculateCostUsd(msg.model, callUsage);
-          costUsd = costUsd === null || callCost === null ? null : costUsd + callCost;
-          modelName = msg.model;
-        }
-        if (msg.stopReason === "aborted" || msg.stopReason === "error") continue;
+        if (msg?.role !== "assistant" || msg.stopReason === "aborted" || msg.stopReason === "error") continue;
         const text = msg.content
           .filter((b): b is { type: "text"; text: string } => b.type === "text" && typeof b.text === "string")
           .map((b) => b.text)
@@ -2441,14 +2433,25 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       cursor = page.next;
     }
 
+    // Usage comes from the session ledger, so subagent calls and failed calls
+    // count. A baseline that predates this field is unknown: record nothing for it
+    // rather than the session's whole history, unless nothing was published yet.
+    const currentUsage = modelUsageCounters(await input.harness.usage(BACKGROUND_CONTEXT));
+    const baseline = publishDoc?.usageBaseline ?? (lastPublishedEntryId === 0 ? {} : currentUsage);
+    const { usage, costUsd, modelName } = usageDelta(currentUsage, baseline);
+
     const failureTaskId = input.runFailure ? String(input.runFailure.taskId) : undefined;
-    const newFailure =
+    const unreportedFailure =
       input.runFailure !== undefined && failureTaskId !== publishDoc?.lastReportedRunFailureTaskId;
+    // An aborted or reset run ended on purpose; it gets no failure notice.
+    const newFailure =
+      unreportedFailure && input.runFailure!.reason !== "aborted" && input.runFailure!.reason !== "reset";
     const hasOutput = texts.length > 0 || usage.totalTokens > 0;
-    if (maxEntryId <= lastPublishedEntryId && !newFailure) return;
+    if (maxEntryId <= lastPublishedEntryId && !unreportedFailure && usage.totalTokens === 0) return;
 
     if (hasOutput || newFailure) {
       const content = [...texts, ...(newFailure ? [WAKE_RUN_FAILED_NOTICE] : [])].join("\n\n");
+      const totalTokensSoFar = Object.values(currentUsage).reduce((sum, c) => sum + c.totalTokens, 0);
       await input.storage.runFenced((client) =>
         MessageStore.insertRecoveredWakeReplyInTransaction(client, {
           tenantId: input.state.tenantId,
@@ -2462,7 +2465,9 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
             wakeLastEntryId: maxEntryId,
             ...(newFailure ? { wakeRunFailure: input.runFailure!.reason } : {})
           },
-          wakePublishKey: `${maxEntryId}:${newFailure ? failureTaskId : ""}`,
+          // Same state, same key: a retry finds the row. Each new publication
+          // has a new entry, failure or usage total, so a new key.
+          wakePublishKey: `${maxEntryId}:${newFailure ? failureTaskId : ""}:${totalTokensSoFar}`,
           usage: usage.totalTokens > 0 ? usage : null,
           modelName,
           costUsd
@@ -2474,6 +2479,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       const pubDoc = await tx.doc(CogniplaneWakePublishDoc, ROOT_CONVERSATION_ID);
       if (maxEntryId > pubDoc.lastPublishedEntryId) pubDoc.lastPublishedEntryId = maxEntryId;
       if (failureTaskId !== undefined) pubDoc.lastReportedRunFailureTaskId = failureTaskId;
+      pubDoc.usageBaseline = currentUsage;
     }, BACKGROUND_CONTEXT);
   }
 
@@ -3094,6 +3100,12 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       });
       const idleWaitAbort = new AbortController();
       harness.resume();
+      // Nothing can run now (for example only a sleeping task that is not due):
+      // do not wait. `onWake` fires only on a change, so check the current value.
+      if (!harness.wake().active) {
+        resolveNothingRunnable = null;
+        idleWaitAbort.abort();
+      }
       const idleWait = harness
         .waitForIdle(
           withAbortSignal(AbortSignal.any([wakeAbort.signal, idleWaitAbort.signal]), BACKGROUND_CONTEXT)
@@ -3109,9 +3121,21 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         await idleWait.catch(() => {});
       }
 
-      if (activeTurnModelCtx.fatalError) {
+      // A provider error that Pi retries durably (for example a 429) is not a wake
+      // failure: the run sleeps and a later wake continues it.
+      const throwFatalUnlessRetrying = async () => {
+        if (!activeTurnModelCtx.fatalError) return;
+        if (!wakeAbort.signal.aborted) {
+          const live = await harness!.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+          if (live?.generation?.retry) {
+            activeTurnModelCtx.fatalError = undefined;
+            return;
+          }
+        }
         throw activeTurnModelCtx.fatalError;
-      }
+      };
+
+      await throwFatalUnlessRetrying();
       if (timedOut) {
         return await continueAfterTimeout();
       }
@@ -3131,9 +3155,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         });
       }
 
-      if (activeTurnModelCtx.fatalError) {
-        throw activeTurnModelCtx.fatalError;
-      }
+      await throwFatalUnlessRetrying();
       if (timedOut) {
         return await continueAfterTimeout();
       }
@@ -3141,7 +3163,9 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         // Worker shutdown, the lease deadline, Stop or a security change. Do not
         // publish and do not write the final wake: the stored wake stays due, so a
         // later wake publishes this output. Stop and security changes clear the
-        // wake in their own transaction.
+        // wake in their own transaction. Queued wake writes finish first, so a
+        // sleeping task's `wake_at` is stored before the harness closes.
+        await wakeChain;
         return { wake: harness.wake() };
       }
 
@@ -3759,6 +3783,86 @@ const WAKE_MODEL_RETRY = { enabled: true, maxRetries: 3, baseDelayMs: 5_000, max
 
 /** Fixed text for a wake whose run failed. Provider error text stays out of messages. */
 const WAKE_RUN_FAILED_NOTICE = "Background work stopped before it finished. Send a new message to continue.";
+
+/** Model usage of the whole session (`Harness.usage()`), keyed `provider/modelId`. */
+function modelUsageCounters(state: Awaited<ReturnType<Harness["usage"]>>): Record<string, WakeUsageCounters> {
+  const counters: Record<string, WakeUsageCounters> = {};
+  for (const [key, raw] of Object.entries(state.models)) {
+    const u = raw as Partial<Record<keyof WakeUsageCounters, unknown>>;
+    counters[key] = {
+      input: Number(u.input ?? 0),
+      output: Number(u.output ?? 0),
+      cacheRead: Number(u.cacheRead ?? 0),
+      cacheWrite: Number(u.cacheWrite ?? 0),
+      totalTokens: Number(u.totalTokens ?? 0)
+    };
+  }
+  return counters;
+}
+
+function sameUsageCounters(
+  a: Record<string, WakeUsageCounters>,
+  b: Record<string, WakeUsageCounters> | undefined
+): boolean {
+  if (!b) return false;
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  for (const key of keys) {
+    const x = a[key];
+    const y = b[key];
+    if (!x || !y) return false;
+    if (
+      x.input !== y.input ||
+      x.output !== y.output ||
+      x.cacheRead !== y.cacheRead ||
+      x.cacheWrite !== y.cacheWrite ||
+      x.totalTokens !== y.totalTokens
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Usage and cost added since `baseline`, normalized as live usage is (`normalizePiUsage`). */
+function usageDelta(
+  current: Record<string, WakeUsageCounters>,
+  baseline: Record<string, WakeUsageCounters>
+): { usage: TokenUsageRecord; costUsd: number | null; modelName: string | null } {
+  const usage: TokenUsageRecord = {
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    reasoningOutputTokens: 0,
+    totalTokens: 0
+  };
+  let costUsd: number | null = 0;
+  let modelName: string | null = null;
+  for (const [key, now] of Object.entries(current)) {
+    const before = baseline[key];
+    const diff = {
+      input: Math.max(0, now.input - (before?.input ?? 0)),
+      output: Math.max(0, now.output - (before?.output ?? 0)),
+      cacheRead: Math.max(0, now.cacheRead - (before?.cacheRead ?? 0)),
+      cacheWrite: Math.max(0, now.cacheWrite - (before?.cacheWrite ?? 0)),
+      totalTokens: Math.max(0, now.totalTokens - (before?.totalTokens ?? 0))
+    };
+    const normalized = normalizePiUsage({
+      ...diff,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
+    });
+    if (!normalized) continue;
+    usage.inputTokens += normalized.inputTokens;
+    usage.cachedInputTokens += normalized.cachedInputTokens;
+    usage.outputTokens += normalized.outputTokens;
+    usage.reasoningOutputTokens += normalized.reasoningOutputTokens;
+    usage.totalTokens += normalized.totalTokens;
+    const modelId = key.slice(key.indexOf("/") + 1);
+    const callCost = calculateCostUsd(modelId, normalized);
+    costUsd = costUsd === null || callCost === null ? null : costUsd + callCost;
+    modelName = modelId;
+  }
+  return { usage, costUsd, modelName };
+}
 
 async function latestRootEntryId(root: RootEntryReader, ctx: typeof BACKGROUND_CONTEXT): Promise<number> {
   const page = await root.entries({ order: "descending" }, 1, undefined, ctx);

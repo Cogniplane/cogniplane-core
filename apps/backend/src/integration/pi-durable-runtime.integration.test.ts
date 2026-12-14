@@ -1920,6 +1920,11 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
     ]);
     const { adapter, executions, messages } = makeAdapter({ ownerId: "replica-run-fail", models: models.models });
     for (let attempt = 0; attempt < 2; attempt++) {
+      // Make the second attempt due too, so it reaches the reported-failure check.
+      await superuserPool().query(
+        "UPDATE pi_durable_sessions SET wake_active = true WHERE tenant_id = $1 AND session_id = $2",
+        [tenantId, sessionId]
+      );
       const lease = await executions.acquire(actor, 60_000, undefined, "scheduled");
       try {
         const res = await adapter.wakeDurableSession({ tenantId, sessionId, userId, execution: lease, model: MODEL_ID });
@@ -1943,33 +1948,145 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
     expect(recovered[0]?.tokenUsage?.totalTokens).toBe(95);
   });
 
-  test("wakeDurableSession keeps a transient provider error as a durable retry and publishes nothing yet", async () => {
+  test.each(["503 Service Unavailable", "429 rate limit exceeded"])(
+    "wakeDurableSession keeps a transient provider error (%s) as a durable retry and publishes after the retry",
+    async (providerError) => {
+      const tenantId = await seedTenant();
+      const userId = await seedUser();
+      await seedMembership(tenantId, userId);
+      const sessionId = await seedSession(tenantId, userId);
+      const actor: ExecutionActor = { tenantId, sessionId, userId };
+      await seedParkedWork(actor, `transient-${providerError.slice(0, 3)}`, "Build the weekly digest");
+
+      // Slice 1: the provider fails; Pi sleeps for a retry. No failure is recorded.
+      const first = makeAdapter({
+        ownerId: "replica-transient-1",
+        models: makeScriptedModels([makeAssistant([], { stopReason: "error", errorMessage: providerError })]).models
+      });
+      const lease1 = await first.executions.acquire(actor, 60_000, undefined, "scheduled");
+      let retryAt = 0;
+      try {
+        const res = await first.adapter.wakeDurableSession({ tenantId, sessionId, userId, execution: lease1, model: MODEL_ID });
+        expect(res.wake.active).toBe(false);
+        retryAt = res.wake.at ?? 0;
+        expect(retryAt).toBeGreaterThan(Date.now() - 1_000);
+      } finally {
+        await first.executions.release(lease1);
+        await first.adapter.close();
+      }
+      const meta1 = await PostgresDurableStorage.readWakeMetadata(appPool(), tenantId, sessionId);
+      expect(meta1?.wakeAt).not.toBeNull();
+      expect(meta1?.wakeFailureCount).toBe(0);
+      const saved1 = await first.messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
+      expect(saved1.messages.filter((m) => m.detail?.recoveredByWakeWorker === true)).toHaveLength(0);
+
+      // Slice 2: the stored row says active, but Pi holds only a sleeping task that is
+      // not due. The wake must return at once, not wait for the turn timeout.
+      await superuserPool().query(
+        "UPDATE pi_durable_sessions SET wake_active = true WHERE tenant_id = $1 AND session_id = $2",
+        [tenantId, sessionId]
+      );
+      const early = makeAdapter({ ownerId: "replica-transient-early", models: makeScriptedModels([]).models });
+      const leaseEarly = await early.executions.acquire(actor, 60_000, undefined, "scheduled");
+      const startedAt = Date.now();
+      try {
+        const res = await early.adapter.wakeDurableSession({
+          tenantId,
+          sessionId,
+          userId,
+          execution: leaseEarly,
+          model: MODEL_ID,
+          timeoutMs: 20_000
+        });
+        expect(Date.now() - startedAt).toBeLessThan(4_000);
+        expect(res.wake.active).toBe(false);
+        expect(res.wake.at).toBe(retryAt);
+      } finally {
+        await early.executions.release(leaseEarly);
+        await early.adapter.close();
+      }
+      const metaEarly = await PostgresDurableStorage.readWakeMetadata(appPool(), tenantId, sessionId);
+      expect(metaEarly?.wakeActive).toBe(false);
+      expect(metaEarly?.wakeFailureCount).toBe(0);
+
+      // Slice 3: after the retry time, a wake continues the run and publishes.
+      await new Promise((resolve) => setTimeout(resolve, Math.max(0, retryAt - Date.now()) + 250));
+      const third = makeAdapter({
+        ownerId: "replica-transient-3",
+        models: makeScriptedModels([makeAssistant([{ type: "text", text: "Digest ready" }])]).models
+      });
+      const lease3 = await third.executions.acquire(actor, 60_000, undefined, "scheduled");
+      try {
+        const res = await third.adapter.wakeDurableSession({ tenantId, sessionId, userId, execution: lease3, model: MODEL_ID });
+        expect(res.wake.active).toBe(false);
+      } finally {
+        await third.executions.release(lease3);
+        await third.adapter.close();
+      }
+      const saved3 = await third.messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
+      const recovered = saved3.messages.filter((m) => m.detail?.recoveredByWakeWorker === true);
+      expect(recovered).toHaveLength(1);
+      expect(recovered[0]?.status).toBe("completed");
+      expect(recovered[0]?.content).toBe("Digest ready");
+      // Both model calls count: the failed one and the answer.
+      expect(recovered[0]?.tokenUsage?.totalTokens).toBe(190);
+    },
+    30_000
+  );
+
+  test("a wake retry after the reply committed but the watermark did not finds the reply and adds nothing", async () => {
     const tenantId = await seedTenant();
     const userId = await seedUser();
     await seedMembership(tenantId, userId);
     const sessionId = await seedSession(tenantId, userId);
     const actor: ExecutionActor = { tenantId, sessionId, userId };
-    await seedParkedWork(actor, "transient", "Build the weekly digest");
+    await seedParkedWork(actor, "commit-crash", "Write the release notes");
 
-    const models = makeScriptedModels([
-      makeAssistant([], { stopReason: "error", errorMessage: "503 Service Unavailable" })
-    ]);
-    const { adapter, executions, messages } = makeAdapter({ ownerId: "replica-transient", models: models.models });
-    const lease = await executions.acquire(actor, 60_000, undefined, "scheduled");
+    // Attempt 1: the reply commits in its own transaction, then the process "crashes"
+    // before the watermark commit (the throw rolls back only the fenced transaction).
+    const original = MessageStore.insertRecoveredWakeReplyInTransaction.bind(MessageStore);
+    const insert = vi
+      .spyOn(MessageStore, "insertRecoveredWakeReplyInTransaction")
+      .mockImplementationOnce(async (_client, reply) => {
+        await withTenantScope(appPool(), reply.tenantId, (client) => original(client, reply));
+        throw new Error("crash after reply commit");
+      });
+    const first = makeAdapter({
+      ownerId: "replica-commit-crash-1",
+      models: makeScriptedModels([makeAssistant([{ type: "text", text: "Release notes v2" }])]).models
+    });
+    const lease1 = await first.executions.acquire(actor, 60_000, undefined, "scheduled");
     try {
-      const res = await adapter.wakeDurableSession({ tenantId, sessionId, userId, execution: lease, model: MODEL_ID });
-      expect(res.wake.active).toBe(false);
-      expect(res.wake.at).toBeGreaterThan(Date.now() - 1_000);
+      await expect(
+        first.adapter.wakeDurableSession({ tenantId, sessionId, userId, execution: lease1, model: MODEL_ID })
+      ).rejects.toThrow("crash after reply commit");
     } finally {
-      await executions.release(lease);
-      await adapter.close();
+      insert.mockRestore();
+      await first.executions.release(lease1);
+      await first.adapter.close();
     }
 
+    // Attempt 2: the same publication key finds the committed reply.
+    await superuserPool().query(
+      "UPDATE pi_durable_sessions SET wake_retry_after = NULL WHERE tenant_id = $1 AND session_id = $2",
+      [tenantId, sessionId]
+    );
+    const second = makeAdapter({ ownerId: "replica-commit-crash-2", models: makeScriptedModels([]).models });
+    const lease2 = await second.executions.acquire(actor, 60_000, undefined, "scheduled");
+    try {
+      const res = await second.adapter.wakeDurableSession({ tenantId, sessionId, userId, execution: lease2, model: MODEL_ID });
+      expect(res.wake.active).toBe(false);
+    } finally {
+      await second.executions.release(lease2);
+      await second.adapter.close();
+    }
+    const saved = await second.messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
+    const recovered = saved.messages.filter((m) => m.detail?.recoveredByWakeWorker === true);
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]?.content).toBe("Release notes v2");
+    expect(recovered[0]?.tokenUsage?.totalTokens).toBe(95);
     const meta = await PostgresDurableStorage.readWakeMetadata(appPool(), tenantId, sessionId);
-    expect(meta?.wakeAt).not.toBeNull();
-    expect(meta?.wakeFailureCount).toBe(0);
-    const saved = await messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
-    expect(saved.messages.filter((m) => m.detail?.recoveredByWakeWorker === true)).toHaveLength(0);
+    expect(meta?.wakeActive).toBe(false);
   });
 
   test("a wake after a failed first turn never republishes seeded pre-cutover history", async () => {

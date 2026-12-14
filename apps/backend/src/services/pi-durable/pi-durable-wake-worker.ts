@@ -51,6 +51,10 @@ export type PiDurableWakeWorkerDeps = {
 };
 
 const DEFAULT_MAX_CONCURRENT = 4;
+/** How long a user at a running-turn cap is skipped, so other users' wakes get the slots. */
+const CAPPED_USER_SKIP_MS = 30_000;
+/** Discovery reads this many candidates per free slot, so skipped users do not starve others. */
+const CANDIDATES_PER_SLOT = 4;
 
 function selectFairCandidates(rows: readonly DueDurableWake[], limit: number): DueDurableWake[] {
   if (rows.length <= limit) return [...rows];
@@ -89,6 +93,8 @@ function selectFairCandidates(rows: readonly DueDurableWake[], limit: number): D
 export class PiDurableWakeWorker {
   private readonly maxConcurrent: number;
   private readonly inFlight = new Map<string, Promise<void>>();
+  /** `${tenantId}:${userId}` -> time until which a capped user is skipped. */
+  private readonly cappedUsers = new Map<string, number>();
   private readonly stopAbort = new AbortController();
   private timer: NodeJS.Timeout | null = null;
   private ticking = false;
@@ -130,7 +136,21 @@ export class PiDurableWakeWorker {
 
     this.ticking = true;
     try {
-      const candidates = await this.findDueSessions(availableSlots);
+      const now = Date.now();
+      for (const [key, until] of this.cappedUsers) {
+        if (until <= now) this.cappedUsers.delete(key);
+      }
+      // Read more rows than free slots, drop capped users and running sessions,
+      // then pick round-robin across tenants for the free slots.
+      const rows = await this.findDueSessions(availableSlots * CANDIDATES_PER_SLOT);
+      const candidates = selectFairCandidates(
+        rows.filter(
+          (row) =>
+            !this.cappedUsers.has(`${row.tenantId}:${row.userId}`) &&
+            !this.inFlight.has(`${row.tenantId}:${row.sessionId}`)
+        ),
+        availableSlots
+      );
       let dispatched = 0;
       for (const candidate of candidates) {
         if (this.stopped) break;
@@ -229,7 +249,7 @@ export class PiDurableWakeWorker {
       userId: row.user_id,
       wakeAt: row.wake_at
     }));
-    return selectFairCandidates(candidates, limit);
+    return candidates;
   }
 
   private async wakeOne(candidate: DueDurableWake): Promise<void> {
@@ -247,6 +267,9 @@ export class PiDurableWakeWorker {
         "scheduled"
       );
     } catch (err) {
+      if (err instanceof SessionExecutionError && err.code === "running_turn_limit") {
+        this.cappedUsers.set(`${candidate.tenantId}:${candidate.userId}`, Date.now() + CAPPED_USER_SKIP_MS);
+      }
       if (err instanceof SessionExecutionError) {
         this.deps.logger.debug(
           { code: err.code, tenantId: candidate.tenantId, sessionId: candidate.sessionId },
