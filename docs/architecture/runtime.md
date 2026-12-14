@@ -84,6 +84,17 @@ at the next turn:
   (`getDeltaChannelHistory`). Read messages through the graph, not from
   `channel_values`. Delete the checkpoints of a thread only all together
   (`deleteThread`): a thread that lost earlier rows loses messages.
+- Pi Durable storage (migration `107`): `pi_durable_sessions` and its seven
+  child tables (`pi_durable_record_ids`, `pi_durable_conversations`,
+  `pi_durable_entries`, `pi_durable_tasks`, `pi_durable_submissions`,
+  `pi_durable_documents`, `pi_durable_document_revisions`) in `public` implement
+  `@earendil-works/pi-durable` `Storage` per `(tenant_id, session_id)` under
+  `FORCE ROW LEVEL SECURITY` on the shared `app_user` pool
+  (`services/pi-durable/postgres-durable-storage.ts`). Every commit and wake
+  update takes the execution write fence (`lockExecutionForCheckpointWrite`) in
+  global lock order (`tenants` -> `sessions` -> `session_executions` ->
+  `pi_durable_sessions`), and composite foreign keys cascade on session and
+  tenant deletion.
 
 ### Write fence
 

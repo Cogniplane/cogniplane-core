@@ -6,7 +6,8 @@ export const APP_USER_GRANTS = {
   "SELECT, UPDATE": ["tenants"],
   "SELECT, INSERT": [
     "users", "platform_events", "audit_events", "resource_activations", "tool_events",
-    "policy_decision", "project_file_versions"
+    "policy_decision", "project_file_versions",
+    "pi_durable_record_ids", "pi_durable_conversations", "pi_durable_entries"
   ],
   "SELECT, INSERT, UPDATE": [
     "admin_mcp_servers", "admin_mcp_connection_tests", "admin_mcp_app_csp_requests", "admin_skills",
@@ -14,18 +15,20 @@ export const APP_USER_GRANTS = {
     "email_outbox", "local_identities", "member_mcp_credentials", "messages", "message_tool_results",
     "model_spending_calls", "model_spending_reservations", "organization_skill_author_updates",
     "organization_skill_submission_attempts", "organization_skill_submissions",
-    "personal_capability_defaults", "pii_scan_jobs", "pii_scan_runs",
+    "personal_capability_defaults", "pi_durable_documents", "pi_durable_submissions", "pi_durable_tasks",
+    "pii_scan_jobs", "pii_scan_runs",
     "project_folders", "projects", "runtime_sessions", "scheduled_job_runs",
     "session_executions", "sessions", "tenant_integrations", "tenant_member_removals",
     "tenant_model_spending_policy", "tenant_org_settings", "tenant_settings",
     "tool_execution_contexts", "user_settings_sections"
   ],
   "SELECT, INSERT, DELETE": [
-    "personal_skill_revisions", "project_skill_revisions", "tenant_custom_models"
+    "personal_skill_revisions", "pi_durable_document_revisions", "project_skill_revisions", "tenant_custom_models"
   ],
   "SELECT, INSERT, UPDATE, DELETE": [
     "admin_mcp_app_csp_approvals", "admin_skill_revisions", "agent_memories", "auth_action_tokens",
-    "local_passwords", "personal_skills", "policy_rule", "project_files", "project_memberships", "project_skills", "scheduled_jobs",
+    "local_passwords", "personal_skills", "pi_durable_sessions", "policy_rule", "project_files",
+    "project_memberships", "project_skills", "scheduled_jobs",
     "tenant_memberships", "user_github_connections", "user_jira_cleanups", "user_jira_connections", "user_microsoft_connections",
     "user_notion_connections", "user_passkeys", "user_recovery_codes", "user_totp_factors"
   ],

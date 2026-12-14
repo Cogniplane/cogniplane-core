@@ -9,6 +9,7 @@ const EXPECTED_SESSION_CHILDREN = [
   "audit_events",
   "message_tool_results",
   "messages",
+  "pi_durable_sessions",
   "resource_activations",
   "runtime_sessions",
   "scheduled_job_runs",
