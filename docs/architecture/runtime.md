@@ -146,20 +146,25 @@ at the next turn:
   - Publication (`services/pi-durable/publication.ts`). For personal
     sessions, `pi_durable_sessions.publication` records what `messages`
     already shows: the last root entry, the last failed run
-    (`pi.live.runFailure`), the session model usage (`Harness.usage()`,
-    subagent and failed calls included, with a per-call cost that
-    `metered-models.ts` writes into Pi's ledger), and the open interactive
-    row. Every write locks that row and commits with the message rows it
-    describes (`PostgresDurableStorage.publish`), so a crash cannot show
-    output twice or lose it.
+    (`pi.live.runFailure`), the session model usage (`Harness.usage()`), and
+    the open interactive row. The usage includes subagents and failed calls
+    that Pi recorded; a call that Stop cuts has no record. `metered-models.ts`
+    writes a per-call cost into Pi's ledger and marks a call with no price, so
+    its cost stays unknown. Every write locks that row and commits with the
+    message rows it describes (`PostgresDurableStorage.publish`), so a crash
+    cannot show output twice or lose it. One transaction reads at most 2,000
+    root entries; more output goes out in more transactions.
     - Turn start (fenced): output that no one published yet is shown first,
       then the new turn's row becomes the open row. Usage with no new text
-      waits for the turn's row.
+      waits for the turn's row. If this fails, the turn fails before it runs.
     - Turn end (completed, failed, timed out or stopped; no fence, so it also
-      runs after Stop): the state moves past the turn's output and failure,
-      which the user saw live, and the usage since the last record goes on the
-      turn's row. Interactive usage of personal sessions comes from this
-      record, not from `onUsage`.
+      runs after Stop): only when the open row is still the turn's row. It
+      locks the lease row. While the lease is still the turn's lease, the
+      state moves past the turn's output and failure, which the user saw live,
+      and the usage since the last record goes on the turn's row. If a newer
+      execution replaced the lease, the state moves only over the records the
+      turn committed, and the next publication records the usage. Interactive
+      usage of personal sessions comes from this record, not from `onUsage`.
     - Wake, when the run is no longer live (fenced): the text of completed
       root answers, the new usage, and, when the run failed for a reason other
       than `aborted` or `reset`, a fixed notice with status `error`. If a turn
@@ -169,7 +174,9 @@ at the next turn:
       text goes on the newest assistant row. Only after this commit does the
       wake clear `wake_active`.
     - A session with no state starts after the seeded history
-      (`CogniplaneSeedDoc`), so old replies are never published again.
+      (`CogniplaneSeedDoc`), so old replies are never published again. A
+      session that migration `110` marked, or a state that is not valid,
+      starts at what Pi holds then.
   - On worker shutdown, a lease deadline, Stop or a security change, a wake
     neither publishes nor writes its final wake state; the stored wake stays
     due, and Stop and security changes clear it in their own transaction.

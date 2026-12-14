@@ -140,7 +140,15 @@ import {
   type StepApprovalSignalValue
 } from "./pi-extensions.js";
 import { PiLiveToAguiBridge } from "./pi-live-agui-bridge.js";
-import { maxUsage, usageCountersOf, usageDelta, type PublicationState, type UsageCounters } from "./publication.js";
+import {
+  maxUsage,
+  turnEndPublication,
+  usageCountersOf,
+  usageDelta,
+  type PublicationState,
+  type StoredPublication,
+  type UsageCounters
+} from "./publication.js";
 import {
   PostgresDurableStorage,
   type CheckpointWriteFence
@@ -365,6 +373,8 @@ export type PiDurableRuntimeOptions = {
   fetchFn?: typeof fetch;
   /** Optional custom clock for Pi Durable Harness (defaults to Date.now). */
   now?: () => number;
+  /** Root entries that one publication transaction reads (default 2000). For tests. */
+  publicationScanEntries?: number;
 };
 
 export class PiDurableRuntimeAdapter implements RuntimeAdapter {
@@ -1936,21 +1946,27 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
 
           // Personal sessions record usage and shown output in the publication
           // state (`publication.ts`): background output that no one published yet
-          // is shown first, and this turn's row becomes the open row.
+          // is shown first, and this turn's row becomes the open row. The turn
+          // does not run when this fails: without the open row, its end cannot
+          // tell its own output from output that no one published.
           const publicationStorage = !isProjectSession ? pgStorage : null;
+          const turnExecutionId = checkpointFence?.executionId;
           try {
             if (publicationStorage) {
               ledgerUsage.active = true;
-              await this.reconcilePublication({
-                harness: activeHarness,
-                root,
-                storage: publicationStorage,
-                state,
-                openMessageId: responseId,
-                ctx: BACKGROUND_CONTEXT
-              }).catch((err: unknown) => {
+              try {
+                await this.reconcilePublication({
+                  harness: activeHarness,
+                  root,
+                  storage: publicationStorage,
+                  state,
+                  openMessageId: responseId,
+                  ctx: BACKGROUND_CONTEXT
+                });
+              } catch (err) {
                 this.log.warn({ err, sessionId: state.sessionId }, "Failed to publish Pi Durable output at turn start");
-              });
+                throw err;
+              }
             }
             const submission = await root.submit(
               {
@@ -1995,13 +2011,14 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
             }
             // The user saw this turn's answer, failure or stop live, so a later
             // publication must not show them again. Its usage goes on its row.
-            if (publicationStorage) {
+            if (publicationStorage && turnExecutionId) {
               const finished = this.finishInteractivePublication({
                 harness: activeHarness,
                 root,
                 storage: publicationStorage,
                 state,
-                responseId
+                responseId,
+                executionId: turnExecutionId
               });
               await (turnAbort.signal.aborted ? withUsageFlushDeadline(finished, 2_000) : finished);
             }
@@ -2252,7 +2269,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
     // Persist all seeded history entries in ONE atomic commit so a partial failure
     // never truncates pre-cutover history permanently. The same commit records
     // the last seeded entry, so the first publication starts after it and never
-    // publishes old replies (`initialPublicationState`).
+    // publishes old replies (`seededPublicationState`).
     await activeHarness.commit(async (tx) => {
       let lastSeededEntryId = 0;
       for (const msg of bounded) {
@@ -2355,11 +2372,8 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
     }
   }
 
-  /**
-   * The state of a session that has no publication state yet: nothing is shown
-   * after the seeded history, and no usage is recorded.
-   */
-  private async initialPublicationState(harness: Harness, ctx: typeof BACKGROUND_CONTEXT): Promise<PublicationState> {
+  /** The start state of a new session: after the seeded history (`CogniplaneSeedDoc`), with no usage. */
+  private async seededPublicationState(harness: Harness, ctx: typeof BACKGROUND_CONTEXT): Promise<PublicationState> {
     const seed = await harness.snapshot(CogniplaneSeedDoc, ROOT_CONVERSATION_ID, ctx);
     return { lastEntryId: seed?.lastSeededEntryId ?? 0, usage: {} };
   }
@@ -2379,22 +2393,28 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
     return { latestEntryId, failure, usage };
   }
 
-  /** The text of completed root answers after `afterEntryId`, and the newest entry it read. */
+  /**
+   * The text of completed root answers after `afterEntryId`, read up to
+   * `maxEntries` entries. `complete` is false when more entries follow.
+   */
   private async scanRootAnswers(
     root: RootEntryReader,
     afterEntryId: number,
+    maxEntries: number,
     ctx: typeof BACKGROUND_CONTEXT
-  ): Promise<{ texts: Array<{ entryId: number; text: string }>; maxEntryId: number }> {
+  ): Promise<{ texts: Array<{ entryId: number; text: string }>; maxEntryId: number; complete: boolean }> {
     const texts: Array<{ entryId: number; text: string }> = [];
     let maxEntryId = afterEntryId;
     let cursor: Parameters<RootEntryReader["entries"]>[2] = undefined;
-    for (let pageIndex = 0; pageIndex < 20; pageIndex++) {
+    let read = 0;
+    while (read < maxEntries) {
       const page = await root.entries(
         { order: "ascending", minEntryId: (afterEntryId + 1) as EntryId },
-        100,
+        Math.min(100, maxEntries - read),
         cursor,
         ctx
       );
+      read += page.items.length;
       for (const entry of page.items) {
         if (entry.id > maxEntryId) maxEntryId = entry.id;
         if (!AssistantEntry.is(entry)) continue;
@@ -2406,24 +2426,24 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
           .join("");
         if (text.trim()) texts.push({ entryId: entry.id, text });
       }
-      if (!page.next) break;
+      if (!page.next) return { texts, maxEntryId, complete: true };
       cursor = page.next;
     }
-    return { texts, maxEntryId };
+    return { texts, maxEntryId, complete: false };
   }
 
   /**
    * Shows in `messages` what Pi did since the publication state: the text of
-   * completed root answers, the usage of every model call (subagents and failed
-   * calls included), and a fixed notice when a run failed. Rows and the new state
-   * commit in one fenced transaction (`PostgresDurableStorage.publish`), so a
-   * worker that lost its lease cannot write, and a retry or a crash cannot show
-   * the same output twice.
+   * completed root answers, the usage of every model call that Pi recorded
+   * (subagents and failed calls included), and a fixed notice when a run
+   * failed. Rows and the new state commit in one fenced transaction
+   * (`PostgresDurableStorage.publish`), so a worker that lost its lease cannot
+   * write, and a retry or a crash cannot show the same output twice.
    *
-   * The output goes into the open interactive row when a turn stopped before it
-   * recorded its end, else into a new recovered row. Usage with no row to carry
-   * it stays unrecorded until the next row: at turn start, the new turn's row.
-   * At turn start (`openMessageId`), the new turn's row becomes the open row.
+   * One transaction reads at most `publicationScanEntries` root entries. More
+   * output goes out in more transactions, each with its own row, before this
+   * returns. Only the last one reports a failure and, at turn start
+   * (`openMessageId`), makes the new turn's row the open row.
    */
   private async reconcilePublication(input: {
     harness: Harness;
@@ -2433,19 +2453,54 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
     openMessageId?: string;
     ctx: typeof BACKGROUND_CONTEXT;
   }): Promise<void> {
+    for (let round = 0; round < MAX_PUBLICATION_ROUNDS; round++) {
+      if (await this.reconcilePublicationOnce(input)) return;
+    }
+    throw new Error("Pi Durable publication did not reach the newest entry");
+  }
+
+  /**
+   * One publication transaction (`reconcilePublication`). Returns true when it
+   * read up to Pi's newest entry.
+   *
+   * The output goes into the open interactive row when a turn stopped before it
+   * recorded its end, else into a new recovered row. Usage with no row to carry
+   * it stays unrecorded until the next row: at turn start, the new turn's row.
+   */
+  private async reconcilePublicationOnce(input: {
+    harness: Harness;
+    root: RootEntryReader;
+    storage: PostgresDurableStorage;
+    state: PiSessionState;
+    openMessageId?: string;
+    ctx: typeof BACKGROUND_CONTEXT;
+  }): Promise<boolean> {
     const { state } = input;
     const turnStart = input.openMessageId !== undefined;
-    const initial = await this.initialPublicationState(input.harness, input.ctx);
-    const hint = (await input.storage.readPublication()) ?? initial;
-    const scan = await this.scanRootAnswers(input.root, hint.lastEntryId, input.ctx);
+    const seeded = await this.seededPublicationState(input.harness, input.ctx);
+    const stored = await input.storage.readPublication();
+    const hint =
+      stored.kind === "state"
+        ? stored.state
+        : stored.kind === "none"
+          ? seeded
+          : { lastEntryId: await latestRootEntryId(input.root, input.ctx), usage: {} };
+    const scan = await this.scanRootAnswers(
+      input.root,
+      hint.lastEntryId,
+      Math.max(1, this.options.publicationScanEntries ?? PUBLICATION_SCAN_ENTRIES),
+      input.ctx
+    );
     const snap = await this.readPiPublicationSnapshot(input.harness, input.root, input.ctx);
-    await input.storage.publish({ fenced: true }, async (client, stored) => {
+    const final = scan.complete;
+    await input.storage.publish({ fenced: true }, async (client, locked) => {
       // The state only moves forward, so it is at or past the hint here.
-      const current = stored ?? initial;
-      const open = turnStart ? { openMessageId: input.openMessageId } : {};
+      const current = publicationStartState(locked, seeded, snap);
+      const open = turnStart && final ? { openMessageId: input.openMessageId } : {};
       const texts = scan.texts.filter((t) => t.entryId > current.lastEntryId).map((t) => t.text);
       const lastEntryId = Math.max(current.lastEntryId, scan.maxEntryId);
-      const failure = snap.failure;
+      // Only the last round reports a failure: earlier rounds stop before Pi's newest entry.
+      const failure = final ? snap.failure : undefined;
       const unreported = failure !== undefined && failure.taskId !== current.lastFailureTaskId;
       // An aborted or reset run ended on purpose; it gets no failure notice.
       const notice = unreported && failure.reason !== "aborted" && failure.reason !== "reset";
@@ -2454,7 +2509,6 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       const hasUsage = delta.usage.totalTokens > 0;
       const status = notice ? "error" : "completed";
       let usageRecorded = false;
-
       if (current.openMessageId) {
         // The interactive turn of this row stopped before it recorded its end. A
         // row that is still active gets the text. A terminal row was saved by
@@ -2519,16 +2573,17 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       };
       return { next, result: undefined };
     });
+    return final;
   }
 
   /**
-   * Records the end of an interactive turn: the user saw its output and its
-   * failure live, so the state moves past them, and the usage since the last
+   * Records the end of an interactive turn (`turnEndPublication`): the state
+   * moves past the output that the user saw live, and the usage since the last
    * record goes on the turn's row. It takes no execution fence, so it also runs
-   * after Stop: it only adds this turn's usage and moves the state forward,
-   * and the state lock keeps a concurrent wake from recording the same usage.
-   * Best effort: after a failure, the next publication records the usage on
-   * this row.
+   * after Stop. It locks the lease row instead, so it knows when a newer
+   * execution replaced the turn's lease; it then moves only over what this
+   * turn committed. Best effort: after a failure, the next publication
+   * records the usage on this row.
    */
   private async finishInteractivePublication(input: {
     harness: Harness;
@@ -2536,35 +2591,43 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
     storage: PostgresDurableStorage;
     state: PiSessionState;
     responseId: string;
+    executionId: string;
   }): Promise<void> {
     const { state } = input;
     try {
-      const initial = await this.initialPublicationState(input.harness, BACKGROUND_CONTEXT);
+      // Read before the lock. When the lease is still this turn's lease in the
+      // transaction, no other execution wrote to Pi before this read.
       const snap = await this.readPiPublicationSnapshot(input.harness, input.root, BACKGROUND_CONTEXT);
-      await input.storage.publish({ fenced: false }, async (client, stored) => {
-        const base: PublicationState = stored ?? initial;
-        const delta = usageDelta(snap.usage, base.usage);
+      const ownBound = input.storage.committedIdBound(input.executionId);
+      await input.storage.publish({ fenced: false, executionId: input.executionId }, async (client, stored, lease) => {
+        const plan = turnEndPublication({
+          stored: stored.kind === "state" ? stored.state : null,
+          responseId: input.responseId,
+          superseded: lease.superseded,
+          ownBound,
+          snapshot: { latestEntryId: snap.latestEntryId, failureTaskId: snap.failure?.taskId, usage: snap.usage }
+        });
+        if (plan.kind === "skip") {
+          this.log.info(
+            { sessionId: state.sessionId, superseded: lease.superseded },
+            "Pi Durable turn end leaves the publication state to the next publication"
+          );
+          return { next: null, result: undefined };
+        }
+        const usage = plan.usage;
         const usageRecorded =
-          delta.usage.totalTokens > 0 &&
+          usage !== null &&
+          usage.delta.usage.totalTokens > 0 &&
           (await MessageStore.addTokenUsageInTransaction(
             client,
             state.tenantId,
             input.responseId,
             state.userId,
-            delta.usage,
-            delta.modelName,
-            delta.costUsd
+            usage.delta.usage,
+            usage.delta.modelName,
+            usage.delta.costUsd
           )) !== null;
-        const lastFailureTaskId = snap.failure?.taskId ?? base.lastFailureTaskId;
-        const next: PublicationState = {
-          lastEntryId: Math.max(base.lastEntryId, snap.latestEntryId),
-          ...(lastFailureTaskId !== undefined ? { lastFailureTaskId } : {}),
-          usage: usageRecorded ? maxUsage(base.usage, snap.usage) : base.usage,
-          ...(base.openMessageId && base.openMessageId !== input.responseId
-            ? { openMessageId: base.openMessageId }
-            : {})
-        };
-        return { next, result: undefined };
+        return { next: usageRecorded ? { ...plan.next, usage: usage.after } : plan.next, result: undefined };
       });
     } catch (err) {
       this.log.warn({ err, sessionId: state.sessionId }, "Failed to record the end of a Pi Durable turn");
@@ -3862,6 +3925,32 @@ const WAKE_MODEL_RETRY = { enabled: true, maxRetries: 3, baseDelayMs: 5_000, max
 
 /** Fixed text for a wake whose run failed. Provider error text stays out of messages. */
 const WAKE_RUN_FAILED_NOTICE = "Background work stopped before it finished. Send a new message to continue.";
+
+/**
+ * The state that a publication starts from:
+ * - a stored state;
+ * - "none" (a new session): `seeded`, after the seeded history;
+ * - "reset" (a session from before migration 110, or a state that is not
+ *   valid): everything Pi holds now (`snap`) counts as shown and recorded.
+ */
+function publicationStartState(
+  stored: StoredPublication,
+  seeded: PublicationState,
+  snap: PiPublicationSnapshot
+): PublicationState {
+  if (stored.kind === "state") return stored.state;
+  if (stored.kind === "none") return seeded;
+  return {
+    lastEntryId: snap.latestEntryId,
+    ...(snap.failure ? { lastFailureTaskId: snap.failure.taskId } : {}),
+    usage: snap.usage
+  };
+}
+
+/** Root entries that one publication transaction reads (`reconcilePublication`). */
+const PUBLICATION_SCAN_ENTRIES = 2_000;
+/** Publication transactions before `reconcilePublication` gives up: 100,000 entries by default. */
+const MAX_PUBLICATION_ROUNDS = 50;
 
 /** Fixed text for a session whose wake failed `MAX_WAKE_FAILURES` times. */
 const WAKE_EXHAUSTED_NOTICE = "Background work stopped after repeated failures. Send a new message to continue.";

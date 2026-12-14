@@ -230,6 +230,7 @@ describe("metered-models", () => {
     const expected = calculateCostUsd("claude-sonnet-4-6", normalizePiUsage(ok.usage)!);
     expect(expected).toBeGreaterThan(0);
     expect(ok.usage.cost.total).toBeCloseTo(expected!, 12);
+    expect(ok.usage.cost.input).toBe(0);
 
     fail = true;
     const failed = await metered.streamSimple(model, { messages: [] }).result();
@@ -237,6 +238,25 @@ describe("metered-models", () => {
     expect(failed.usage.cost.total).toBeCloseTo(expected!, 12);
     expect(onUsage).toHaveBeenCalledTimes(2);
     expect(onUsage).toHaveBeenLastCalledWith(expect.objectContaining({ inputTokens: 150, outputTokens: 25 }));
+  });
+
+  test("marks a call with no Cogniplane price in the ledger cost", async () => {
+    const ctx: ActiveTurnModelContext = {
+      cogniplaneModelId: "custom/no-such-model",
+      provider: "anthropic",
+      vendorModel: "no-such-model",
+      apiKey: "test-key",
+      baseUrl: null,
+      contextWindow: 200_000,
+      supportsImageInput: true
+    };
+    const metered = createMeteredModels({
+      getTurnContext: () => ctx,
+      baseModels: makeFakeModels(() => ({ message: makeAssistantMessage() }))
+    });
+    const model = metered.getModel("anthropic", "claude-sonnet-4-6")!;
+    const result = await metered.streamSimple(model, { messages: [] }).result();
+    expect(result.usage.cost).toEqual({ input: 1, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
   });
 
   test("aborts before calling provider when requireExecution throws and records fatalError", async () => {

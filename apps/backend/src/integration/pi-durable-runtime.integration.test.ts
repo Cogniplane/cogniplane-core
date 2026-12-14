@@ -166,6 +166,7 @@ function makeAdapter(input: {
   toolContextsCreate?: ToolExecutionContextStore["create"];
   compileRuntimeConfigOverride?: () => Promise<unknown>;
   messagesCreateOverride?: MessageStore["create"];
+  publicationScanEntries?: number;
 }) {
   const pool = appPool();
   const config = createTestConfig({
@@ -274,7 +275,11 @@ function makeAdapter(input: {
     },
     undefined,
     undefined,
-    { models: input.models, ...(input.fetchFn ? { fetchFn: input.fetchFn } : {}) }
+    {
+      models: input.models,
+      ...(input.fetchFn ? { fetchFn: input.fetchFn } : {}),
+      ...(input.publicationScanEntries ? { publicationScanEntries: input.publicationScanEntries } : {})
+    }
   );
 
   return { adapter, executions, approvals, modelSpending, messages, toolContexts: realToolContexts };
@@ -1846,10 +1851,6 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
     await seedMembership(tenantId, userId);
     const sessionId = await seedSession(tenantId, userId);
     const actor: ExecutionActor = { tenantId, sessionId, userId };
-    await superuserPool().query("INSERT INTO pi_durable_sessions (tenant_id, session_id) VALUES ($1, $2)", [
-      tenantId,
-      sessionId
-    ]);
 
     const execStore = new SessionExecutionStore(appPool(), "replica-publication");
     const exec = await execStore.acquire(actor, 60_000);
@@ -1882,13 +1883,18 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
       (await superuserPool().query("SELECT 1 FROM messages WHERE tenant_id = $1 AND session_id = $2", [tenantId, sessionId]))
         .rows.length;
     try {
-      expect(await storage.readPublication()).toBeNull();
-      await storage.publish({ fenced: true }, async (client, current) => {
-        expect(current).toBeNull();
+      // The session has no Pi Durable row yet: an unfenced write does nothing,
+      // and a fenced write creates the row (a first turn records its open row).
+      const missing = vi.fn();
+      expect(await storage.publish({ fenced: false, executionId: exec.executionId }, missing)).toBeUndefined();
+      expect(missing).not.toHaveBeenCalled();
+      expect(await storage.readPublication()).toEqual({ kind: "none" });
+      await storage.publish({ fenced: true }, async (client, stored) => {
+        expect(stored).toEqual({ kind: "none" });
         await MessageStore.insertRecoveredAssistantInTransaction(client, reply);
         return { next: { lastEntryId: 7, usage: {} }, result: undefined };
       });
-      expect(await storage.readPublication()).toEqual({ lastEntryId: 7, usage: {} });
+      expect(await storage.readPublication()).toEqual({ kind: "state", state: { lastEntryId: 7, usage: {} } });
       expect(await countRows()).toBe(1);
 
       // A failure after the insert rolls back the row and the state together.
@@ -1899,25 +1905,50 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
         })
       ).rejects.toThrow("crash before commit");
       expect(await countRows()).toBe(1);
-      expect((await storage.readPublication())?.lastEntryId).toBe(7);
+      expect(await storage.readPublication()).toEqual({ kind: "state", state: { lastEntryId: 7, usage: {} } });
+
+      // An unfenced write of the current execution is not superseded; a null state keeps the stored one.
+      await storage.publish({ fenced: false, executionId: exec.executionId }, async (_client, _stored, lease) => {
+        expect(lease.superseded).toBe(false);
+        return { next: null, result: undefined };
+      });
+      expect(await storage.readPublication()).toEqual({ kind: "state", state: { lastEntryId: 7, usage: {} } });
     } finally {
       await execStore.release(exec);
     }
 
     // A worker that lost its lease cannot write recovered text.
     await expect(
-      storage.publish({ fenced: true }, async (client, current) => {
+      storage.publish({ fenced: true }, async (client) => {
         await MessageStore.insertRecoveredAssistantInTransaction(client, reply);
-        return { next: current!, result: undefined };
+        return { next: { lastEntryId: 8, usage: {} }, result: undefined };
       })
     ).rejects.toThrow();
     expect(await countRows()).toBe(1);
-    // The unfenced turn-end record still moves the state.
-    await storage.publish({ fenced: false }, async (_client, current) => ({
-      next: { ...current!, lastEntryId: 9 },
-      result: undefined
-    }));
-    expect((await storage.readPublication())?.lastEntryId).toBe(9);
+    // The unfenced turn-end record still moves the state after its lease ended.
+    await storage.publish({ fenced: false, executionId: exec.executionId }, async (_client, _stored, lease) => {
+      expect(lease.superseded).toBe(false);
+      return { next: { lastEntryId: 9, usage: {} }, result: undefined };
+    });
+    expect(await storage.readPublication()).toEqual({ kind: "state", state: { lastEntryId: 9, usage: {} } });
+
+    // A newer execution of the session supersedes the old one.
+    const newer = await execStore.acquire(actor, 60_000);
+    try {
+      await storage.publish({ fenced: false, executionId: exec.executionId }, async (_client, _stored, lease) => {
+        expect(lease.superseded).toBe(true);
+        return { next: null, result: undefined };
+      });
+    } finally {
+      await execStore.release(newer);
+    }
+
+    // The migration marker of an older session reads as a reset.
+    await superuserPool().query(
+      `UPDATE pi_durable_sessions SET publication = '{"baseline": "existing"}'::jsonb WHERE tenant_id = $1 AND session_id = $2`,
+      [tenantId, sessionId]
+    );
+    expect(await storage.readPublication()).toEqual({ kind: "reset" });
     await storage.close(BACKGROUND_CONTEXT).catch(() => {});
   });
 
@@ -2179,8 +2210,8 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
 });
 
 type PublicationMethods = {
-  reconcilePublication: () => Promise<void>;
-  finishInteractivePublication: () => Promise<void>;
+  reconcilePublication: (...args: unknown[]) => Promise<void>;
+  finishInteractivePublication: (...args: unknown[]) => Promise<void>;
 };
 const publicationMethods = PiDurableRuntimeAdapter.prototype as unknown as PublicationMethods;
 
@@ -2221,6 +2252,30 @@ async function readPublicationColumn(tenantId: string, sessionId: string): Promi
     [tenantId, sessionId]
   );
   return rows[0]?.publication ?? null;
+}
+
+async function latestRootEntry(tenantId: string, sessionId: string): Promise<number> {
+  const { rows } = await superuserPool().query<{ id: string | null }>(
+    "SELECT max(id) AS id FROM pi_durable_entries WHERE tenant_id = $1 AND session_id = $2 AND conversation_id = 1",
+    [tenantId, sessionId]
+  );
+  return Number(rows[0]?.id ?? 0);
+}
+
+async function runWake(
+  actor: ExecutionActor,
+  ownerId: string,
+  models: Models,
+  options: { publicationScanEntries?: number } = {}
+): Promise<void> {
+  const wake = makeAdapter({ ownerId, models, ...options });
+  const lease = await wake.executions.acquire(actor, 60_000, undefined, "scheduled");
+  try {
+    await wake.adapter.wakeDurableSession({ ...actor, execution: lease, model: MODEL_ID });
+  } finally {
+    await wake.executions.release(lease);
+    await wake.adapter.close();
+  }
 }
 
 async function makeWakeDue(tenantId: string, sessionId: string): Promise<void> {
@@ -2456,4 +2511,214 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter publication state"
     },
     30_000
   );
+
+  test("a turn does not run when its turn-start publication fails", async () => {
+    const actor = await seedActor();
+    const { tenantId, sessionId, userId } = actor;
+    vi.spyOn(publicationMethods, "reconcilePublication").mockRejectedValueOnce(new Error("pool timeout at turn start"));
+    const scripted = makeScriptedModels([makeAssistant([{ type: "text", text: "Must not run" }])]);
+    const failing = makeAdapter({ ownerId: "replica-start-fail", models: scripted.models });
+    try {
+      const { events } = await runTurnWithRow(failing, actor, "Question");
+      const runError = events.find((e) => e.type === EventType.RUN_ERROR) as { message?: string } | undefined;
+      expect(runError).toBeDefined();
+      expect(runError?.message).not.toContain("pool timeout");
+      expect(textOf(events)).toBe("");
+    } finally {
+      await failing.adapter.close();
+    }
+    // No model call and no submission: the end record has nothing to move past.
+    expect(scripted.capturedContexts).toHaveLength(0);
+    const submissions = await superuserPool().query(
+      "SELECT 1 FROM pi_durable_submissions WHERE tenant_id = $1 AND session_id = $2",
+      [tenantId, sessionId]
+    );
+    expect(submissions.rows).toHaveLength(0);
+
+    // The next turn runs normally.
+    const next = makeAdapter({
+      ownerId: "replica-start-fail-next",
+      models: makeScriptedModels([makeAssistant([{ type: "text", text: "Answer" }])]).models
+    });
+    try {
+      const { messageId, events } = await runTurnWithRow(next, actor, "Question again");
+      expect(textOf(events)).toBe("Answer");
+      const saved = await next.messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
+      expect(saved.messages.find((m) => m.messageId === messageId)?.tokenUsage?.totalTokens).toBe(95);
+      expect(saved.messages.filter((m) => m.detail?.recoveredByWakeWorker === true)).toHaveLength(0);
+    } finally {
+      await next.adapter.close();
+    }
+  });
+
+  test("a turn whose lease a newer execution replaced moves the state only over its own records", async () => {
+    const actor = await seedActor();
+    const { tenantId, sessionId, userId } = actor;
+    // Before the turn end, a newer execution takes the session lease.
+    const original = publicationMethods.finishInteractivePublication;
+    vi.spyOn(publicationMethods, "finishInteractivePublication").mockImplementationOnce(async function (
+      this: unknown,
+      ...args: unknown[]
+    ) {
+      await superuserPool().query(
+        "UPDATE session_executions SET execution_id = $3, status = 'finished' WHERE tenant_id = $1 AND session_id = $2",
+        [tenantId, sessionId, `replaced-${sessionId}`]
+      );
+      return original.apply(this, args);
+    });
+    const turn = makeAdapter({
+      ownerId: "replica-superseded",
+      models: makeScriptedModels([makeAssistant([{ type: "text", text: "Answer A" }])]).models
+    });
+    let rowId: string;
+    try {
+      rowId = (await runTurnWithRow(turn, actor, "Question A")).messageId;
+      await turn.messages.updateContent(tenantId, rowId, userId, "completed", "Answer A");
+    } finally {
+      await turn.adapter.close();
+    }
+    const state = await readPublicationColumn(tenantId, sessionId);
+    expect(state?.openMessageId).toBeUndefined();
+    expect(Number(state?.lastEntryId)).toBeGreaterThanOrEqual(await latestRootEntry(tenantId, sessionId));
+    // The usage waits for the next publication.
+    expect(state?.usage).toEqual({});
+    let saved = await turn.messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
+    expect(saved.messages.find((m) => m.messageId === rowId)?.tokenUsage).toBeFalsy();
+
+    // The next wake records the usage once and shows no text again.
+    await makeWakeDue(tenantId, sessionId);
+    await runWake(actor, "replica-superseded-wake", makeScriptedModels([]).models);
+    saved = await turn.messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
+    const assistants = saved.messages.filter((m) => m.role === "assistant");
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0]?.content).toBe("Answer A");
+    expect(assistants[0]?.tokenUsage?.totalTokens).toBe(95);
+  });
+
+  test("a publication larger than one transaction goes out in several and ends at the newest entry", async () => {
+    const actor = await seedActor();
+    const { tenantId, sessionId, userId } = actor;
+    await seedParkedWork(actor, "scan-rounds", "Write the report");
+    await runWake(
+      actor,
+      "replica-scan-rounds-wake",
+      makeScriptedModels([makeAssistant([{ type: "text", text: "Report ready" }])]).models,
+      { publicationScanEntries: 1 }
+    );
+    let saved = await new MessageStore(appPool()).listBySession(tenantId, sessionId, userId, { limit: 10 });
+    let recovered = saved.messages.filter((m) => m.detail?.recoveredByWakeWorker === true);
+    expect(recovered.map((m) => m.content)).toEqual(["Report ready"]);
+    expect(recovered[0]?.tokenUsage?.totalTokens).toBe(95);
+    expect((await readPublicationColumn(tenantId, sessionId))?.lastEntryId).toBe(await latestRootEntry(tenantId, sessionId));
+
+    // A turn that reads one entry per transaction still opens and closes its own row.
+    const turn = makeAdapter({
+      ownerId: "replica-scan-rounds-turn",
+      models: makeScriptedModels([makeAssistant([{ type: "text", text: "Next answer" }])]).models,
+      publicationScanEntries: 1
+    });
+    try {
+      const { messageId } = await runTurnWithRow(turn, actor, "And then?");
+      saved = await turn.messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
+      recovered = saved.messages.filter((m) => m.detail?.recoveredByWakeWorker === true);
+      expect(recovered).toHaveLength(1);
+      expect(saved.messages.find((m) => m.messageId === messageId)?.tokenUsage?.totalTokens).toBe(95);
+      const state = await readPublicationColumn(tenantId, sessionId);
+      expect(state?.openMessageId).toBeUndefined();
+      expect(state?.lastEntryId).toBe(await latestRootEntry(tenantId, sessionId));
+    } finally {
+      await turn.adapter.close();
+    }
+  });
+
+  test("a session that migration 110 marked does not show its history again or count its usage twice", async () => {
+    const actor = await seedActor();
+    const { tenantId, sessionId, userId } = actor;
+    const first = makeAdapter({
+      ownerId: "replica-marked-1",
+      models: makeScriptedModels([makeAssistant([{ type: "text", text: "Old answer" }])]).models
+    });
+    try {
+      const { messageId } = await runTurnWithRow(first, actor, "Old question");
+      await first.messages.updateContent(tenantId, messageId, userId, "completed", "Old answer");
+    } finally {
+      await first.adapter.close();
+    }
+    await superuserPool().query(
+      `UPDATE pi_durable_sessions SET publication = '{"baseline": "existing"}'::jsonb WHERE tenant_id = $1 AND session_id = $2`,
+      [tenantId, sessionId]
+    );
+
+    const second = makeAdapter({
+      ownerId: "replica-marked-2",
+      models: makeScriptedModels([makeAssistant([{ type: "text", text: "New answer" }])]).models
+    });
+    try {
+      const { messageId } = await runTurnWithRow(second, actor, "New question");
+      const saved = await second.messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
+      expect(saved.messages.filter((m) => m.detail?.recoveredByWakeWorker === true)).toHaveLength(0);
+      expect(saved.messages.filter((m) => m.role === "assistant")).toHaveLength(2);
+      expect(saved.messages.find((m) => m.messageId === messageId)?.tokenUsage?.totalTokens).toBe(95);
+      expect((await readPublicationColumn(tenantId, sessionId))?.lastEntryId).toBe(await latestRootEntry(tenantId, sessionId));
+    } finally {
+      await second.adapter.close();
+    }
+  });
+});
+
+describe.skipIf(!adminDatabaseUrl())("PiDurableWakeWorker discovery query", () => {
+  afterEach(async () => {
+    await superuserPool().query("UPDATE pi_durable_sessions SET wake_active = false, wake_at = NULL");
+  });
+
+  test("leaves out capped users and running sessions before its row limit", async () => {
+    const tenantId = await seedTenant();
+    const capped = await seedUser();
+    const other = await seedUser();
+    await seedMembership(tenantId, capped);
+    await seedMembership(tenantId, other);
+    // The capped user's sessions are due first and fill the row limit (4 for one slot).
+    const cappedSessions: string[] = [];
+    for (let i = 0; i < 4; i++) cappedSessions.push(await seedSession(tenantId, capped));
+    const otherSessions = [await seedSession(tenantId, other), await seedSession(tenantId, other)];
+    const due = [...cappedSessions, ...otherSessions];
+    for (const [i, sessionId] of due.entries()) {
+      await superuserPool().query(
+        "INSERT INTO pi_durable_sessions (tenant_id, session_id, wake_active, wake_at) VALUES ($1, $2, true, now() - make_interval(secs => $3))",
+        [tenantId, sessionId, 600 - i]
+      );
+    }
+
+    const woken: string[] = [];
+    const worker = new PiDurableWakeWorker({
+      privilegedDb: maintenancePool(),
+      executions: new SessionExecutionStore(appPool(), "replica-discovery"),
+      runtime: {
+        wakeDurableSession: async (input) => {
+          woken.push(input.sessionId);
+          return { wake: { active: false } };
+        }
+      },
+      logger: createSilentLogger(),
+      leaseMs: 30_000,
+      heartbeatMs: 5_000,
+      maxConcurrent: 1
+    });
+    const internals = worker as unknown as {
+      cappedUsers: Map<string, number>;
+      findDueSessions: (limit: number, users: string[], sessions: string[]) => Promise<Array<{ sessionId: string }>>;
+    };
+    try {
+      internals.cappedUsers.set(`${tenantId}:${capped}`, Date.now() + 60_000);
+      expect(await worker.tick()).toBe(1);
+      await worker.waitForInFlight();
+      expect(woken).toEqual([otherSessions[0]]);
+
+      // A session that runs on this worker is left out before the limit too.
+      const rows = await internals.findDueSessions(1, [`${tenantId}:${capped}`], [`${tenantId}:${otherSessions[0]}`]);
+      expect(rows.map((r) => r.sessionId)).toEqual([otherSessions[1]]);
+    } finally {
+      await worker.stop();
+    }
+  });
 });

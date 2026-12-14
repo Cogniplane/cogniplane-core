@@ -69,7 +69,7 @@ import {
   toSafeInt,
   type DocumentAction
 } from "./postgres-storage-commit.js";
-import { parsePublicationState, type PublicationState } from "./publication.js";
+import { readStoredPublication, type PublicationState, type StoredPublication } from "./publication.js";
 
 const INITIAL_NEXT_ID = 2; // ROOT_CONVERSATION_ID = 1
 const INITIAL_NEXT_SEQ = 1;
@@ -285,6 +285,8 @@ export class PostgresDurableStorage implements Storage {
   private closed = false;
   private closing: Promise<void> | undefined;
   private admittedReads = 0;
+  /** Per execution: the newest record id it committed (`committedIdBound`). */
+  private readonly committedIdBounds = new Map<string, number>();
   private readsDrained: (() => void) | undefined;
 
   private constructor(
@@ -551,39 +553,79 @@ export class PostgresDurableStorage implements Storage {
     return result;
   }
 
+  private recordCommittedIdBound(executionId: string, id: number): void {
+    this.committedIdBounds.delete(executionId);
+    this.committedIdBounds.set(executionId, id);
+    // A warm instance serves many turns; keep only the newest executions.
+    while (this.committedIdBounds.size > 16) {
+      this.committedIdBounds.delete(this.committedIdBounds.keys().next().value!);
+    }
+  }
+
   /** The stored publication state, read without a lock. */
-  async readPublication(): Promise<PublicationState | null> {
+  async readPublication(): Promise<StoredPublication> {
     this.assertOpen();
     return withTenantScope(this.pool, this.tenantId, async (client) => {
       const row = await client.query<{ publication: unknown }>(
         `SELECT publication FROM pi_durable_sessions WHERE tenant_id = $1 AND session_id = $2`,
         [this.tenantId, this.sessionId]
       );
-      return parsePublicationState(row.rows[0]?.publication);
+      return readStoredPublication(row.rows[0]?.publication);
     });
+  }
+
+  /**
+   * The newest record id that execution `executionId` committed through this
+   * storage instance. Ids grow across executions (`next_id`), so every record
+   * of a later execution has a larger id. Undefined when it committed nothing.
+   */
+  committedIdBound(executionId: string): number | undefined {
+    return this.committedIdBounds.get(executionId);
   }
 
   /**
    * Runs `fn` with the publication state locked (`pi_durable_sessions` FOR
    * UPDATE) and saves the state it returns, in one tenant-scoped transaction.
-   * Message rows that `fn` writes with `client` commit with that state.
+   * Message rows that `fn` writes with `client` commit with that state. A null
+   * `next` keeps the stored state.
    *
-   * `fenced: true` also takes the execution write fence, so a worker that lost
-   * its lease cannot write. Use it for any write of recovered text. Without the
-   * fence, the state still serializes concurrent writers, and the caller must
-   * only add its own turn's usage and move the state forward.
-   * Returns undefined, with no call to `fn`, when the session has no Pi Durable row.
+   * - `fenced: true` takes the execution write fence, so a worker that lost its
+   *   lease cannot write. Use it for any write of recovered text. It creates the
+   *   session row when it is missing, so a first turn can record its open row.
+   * - `fenced: false` with `executionId` locks the lease row in lock order and
+   *   tells `fn` whether a newer execution replaced that one (`superseded`).
+   *   The caller must only add its own turn's usage and move the state over
+   *   its own output. It returns undefined, with no call to `fn`, when the
+   *   session has no Pi Durable row.
    */
   async publish<T>(
-    options: { fenced: boolean },
-    fn: (client: PoolClient, current: PublicationState | null) => Promise<{ next: PublicationState; result: T }>
+    options: { fenced: true } | { fenced: false; executionId: string },
+    fn: (
+      client: PoolClient,
+      stored: StoredPublication,
+      lease: { superseded: boolean }
+    ) => Promise<{ next: PublicationState | null; result: T }>
   ): Promise<T | undefined> {
     this.assertOpen();
     return withTenantScope(this.pool, this.tenantId, async (client) => {
+      let superseded = false;
       if (options.fenced) {
         await lockParentsAndExecution(client, this.fence);
+        await client.query(
+          `INSERT INTO pi_durable_sessions (tenant_id, session_id)
+           VALUES ($1, $2)
+           ON CONFLICT (tenant_id, session_id) DO NOTHING`,
+          [this.tenantId, this.sessionId]
+        );
       } else {
         await lockParents(client, this.tenantId, this.sessionId);
+        const lease = await client.query<{ execution_id: string }>(
+          `SELECT execution_id FROM session_executions
+           WHERE tenant_id = $1 AND session_id = $2
+           FOR SHARE`,
+          [this.tenantId, this.sessionId]
+        );
+        superseded = lease.rows[0]?.execution_id !== options.executionId;
       }
       const row = await client.query<{ publication: unknown }>(
         `SELECT publication FROM pi_durable_sessions
@@ -592,12 +634,14 @@ export class PostgresDurableStorage implements Storage {
         [this.tenantId, this.sessionId]
       );
       if (!row.rows[0]) return undefined;
-      const { next, result } = await fn(client, parsePublicationState(row.rows[0].publication));
-      await client.query(
-        `UPDATE pi_durable_sessions SET publication = $3::jsonb
-         WHERE tenant_id = $1 AND session_id = $2`,
-        [this.tenantId, this.sessionId, JSON.stringify(next)]
-      );
+      const { next, result } = await fn(client, readStoredPublication(row.rows[0].publication), { superseded });
+      if (next !== null) {
+        await client.query(
+          `UPDATE pi_durable_sessions SET publication = $3::jsonb
+           WHERE tenant_id = $1 AND session_id = $2`,
+          [this.tenantId, this.sessionId, JSON.stringify(next)]
+        );
+      }
       return result;
     });
   }
@@ -685,6 +729,8 @@ export class PostgresDurableStorage implements Storage {
     let candidateNextId = this.nextId;
     let committedNextSeq = this.lastCommittedSeq;
     let committedWakeState: CachedWakeState | null = this.lastPersistedWake;
+    let committedNextId: number | undefined;
+    const executionId = this.fence.executionId;
 
     await withTenantScope(this.pool, this.tenantId, async (client) => {
       await lockParentsAndExecution(client, this.fence);
@@ -736,6 +782,7 @@ export class PostgresDurableStorage implements Storage {
 
       if (seqs.length > 0) {
         const persistedNextId = Math.max(header.nextId, candidateNextId);
+        committedNextId = persistedNextId;
         if (touchedRunnableWake || minSleepUntilMs !== null) {
           const nextWakeActive = touchedRunnableWake ? true : header.wakeActive;
           const nextWakeAtMs =
@@ -791,6 +838,7 @@ export class PostgresDurableStorage implements Storage {
     });
 
     this.nextId = Math.max(this.nextId, candidateNextId);
+    if (committedNextId !== undefined) this.recordCommittedIdBound(executionId, committedNextId - 1);
     this.lastCommittedSeq = committedNextSeq;
     this.lastPersistedWake = committedWakeState;
     for (const [index, seq] of seqs.entries()) {

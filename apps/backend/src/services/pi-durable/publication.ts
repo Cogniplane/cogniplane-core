@@ -4,13 +4,14 @@
 // crash between the two cannot show output twice or lose it.
 
 import type { TokenUsageRecord } from "../message-store.js";
-import { hasModelPrice } from "../token-cost-calculator.js";
 import { normalizePiUsage } from "./metered-models.js";
 
 /**
  * One `provider/modelId` bucket of Pi's usage ledger (`Harness.usage()`).
- * `cost` is the sum of the per-call Cogniplane prices that `metered-models.ts`
- * writes on each model result, so a price tier applies per call.
+ * `metered-models.ts` writes the cost of each model result (`ledgerCostOf`), and
+ * Pi adds it to the bucket in the commit that records the result:
+ * - `cost` is the sum of the per-call Cogniplane prices, so a price tier applies per call;
+ * - `unpricedCalls` counts the calls that had no Cogniplane price when they ran.
  */
 export type UsageCounters = {
   input: number;
@@ -19,7 +20,9 @@ export type UsageCounters = {
   cacheWrite: number;
   totalTokens: number;
   cost: number;
+  unpricedCalls: number;
 };
+
 
 export type PublicationState = {
   /** The newest root conversation entry that is shown or deliberately skipped. */
@@ -35,7 +38,34 @@ export type PublicationState = {
   openMessageId?: string;
 };
 
-const COUNTER_KEYS = ["input", "output", "cacheRead", "cacheWrite", "totalTokens", "cost"] as const;
+const COUNTER_KEYS = ["input", "output", "cacheRead", "cacheWrite", "totalTokens", "cost", "unpricedCalls"] as const;
+
+/**
+ * The `baseline` value that migration 110 writes for sessions that existed
+ * before the publication state. Their Pi history and usage were shown before, so the
+ * first publication starts at what Pi holds then (`StoredPublication` "reset").
+ */
+export const EXISTING_SESSION_BASELINE = "existing";
+
+/**
+ * A stored publication state:
+ * - "none": nothing is stored (a new session);
+ * - "state": a valid state;
+ * - "reset": the migration marker of an older session, or a value that is not
+ *   valid. The next publication starts at what Pi holds then, so it cannot
+ *   show old output again or count old usage twice.
+ */
+export type StoredPublication =
+  | { kind: "none" }
+  | { kind: "state"; state: PublicationState }
+  | { kind: "reset" };
+
+export function readStoredPublication(raw: unknown): StoredPublication {
+  if (raw === null || raw === undefined) return { kind: "none" };
+  if ((raw as { baseline?: unknown }).baseline === EXISTING_SESSION_BASELINE) return { kind: "reset" };
+  const state = parsePublicationState(raw);
+  return state ? { kind: "state", state } : { kind: "reset" };
+}
 
 function finiteNonNegative(value: unknown): number {
   const n = typeof value === "number" ? value : Number(value);
@@ -58,7 +88,8 @@ export function parsePublicationState(raw: unknown): PublicationState | null {
         cacheRead: finiteNonNegative(c.cacheRead),
         cacheWrite: finiteNonNegative(c.cacheWrite),
         totalTokens: finiteNonNegative(c.totalTokens),
-        cost: finiteNonNegative(c.cost)
+        cost: finiteNonNegative(c.cost),
+        unpricedCalls: finiteNonNegative(c.unpricedCalls)
       };
     }
   }
@@ -82,7 +113,8 @@ export function usageCountersOf(ledger: { models: Record<string, unknown> }): Re
       cacheRead: finiteNonNegative(u.cacheRead),
       cacheWrite: finiteNonNegative(u.cacheWrite),
       totalTokens: finiteNonNegative(u.totalTokens),
-      cost: finiteNonNegative(cost.total)
+      cost: finiteNonNegative(cost.total),
+      unpricedCalls: finiteNonNegative(cost.input)
     };
   }
   return counters;
@@ -111,7 +143,8 @@ export function maxUsage(
 /**
  * Usage and cost added since `baseline`, normalized as live usage is
  * (`normalizePiUsage`). The cost is the sum of per-call prices from the ledger.
- * It is null when a model with new usage has no price.
+ * It is null when a call in the delta had no price when it ran. The model name
+ * is the model with the most new tokens.
  */
 export function usageDelta(
   current: Record<string, UsageCounters>,
@@ -124,9 +157,12 @@ export function usageDelta(
     reasoningOutputTokens: 0,
     totalTokens: 0
   };
-  let costUsd: number | null = 0;
+  let costUsd = 0;
+  let unpriced = false;
   let modelName: string | null = null;
-  for (const [key, now] of Object.entries(current)) {
+  let modelTokens = 0;
+  for (const key of Object.keys(current).sort()) {
+    const now = current[key]!;
     const before = Object.hasOwn(baseline, key) ? baseline[key] : undefined;
     const diff = {
       input: Math.max(0, now.input - (before?.input ?? 0)),
@@ -145,10 +181,60 @@ export function usageDelta(
     usage.outputTokens += normalized.outputTokens;
     usage.reasoningOutputTokens += normalized.reasoningOutputTokens;
     usage.totalTokens += normalized.totalTokens;
-    const modelId = key.slice(key.indexOf("/") + 1);
-    const callCost = hasModelPrice(modelId) ? Math.max(0, now.cost - (before?.cost ?? 0)) : null;
-    costUsd = costUsd === null || callCost === null ? null : costUsd + callCost;
-    modelName = modelId;
+    costUsd += Math.max(0, now.cost - (before?.cost ?? 0));
+    if (now.unpricedCalls > (before?.unpricedCalls ?? 0)) unpriced = true;
+    if (normalized.totalTokens > modelTokens) {
+      modelTokens = normalized.totalTokens;
+      modelName = key.slice(key.indexOf("/") + 1);
+    }
   }
-  return { usage, costUsd, modelName };
+  return { usage, costUsd: unpriced ? null : costUsd, modelName };
+}
+
+/**
+ * What the end of interactive turn `responseId` records. The user saw the
+ * turn's answer, failure or stop live, so the state moves past them.
+ *
+ * - "skip", write nothing: the open row is not this turn's row (the turn start
+ *   did not record it, or a later publication already took the row), or a newer
+ *   execution replaced the lease and this turn committed nothing. The next
+ *   publication shows what follows the state.
+ * - Superseded (a newer execution replaced the lease): Pi can hold output of
+ *   that execution, which no one has shown. The state moves only over the
+ *   records this turn committed (`ownBound`), and the open row closes. Usage and
+ *   failure stay for the next publication.
+ * - Else Pi holds only this turn's output past the state: the state moves to
+ *   Pi's newest entry and failure, and the usage since the state goes on the
+ *   turn's row. `usage.after` is the baseline when that usage is recorded.
+ */
+export function turnEndPublication(input: {
+  stored: PublicationState | null;
+  responseId: string;
+  superseded: boolean;
+  ownBound: number | undefined;
+  snapshot: { latestEntryId: number; failureTaskId: string | undefined; usage: Record<string, UsageCounters> };
+}):
+  | { kind: "skip" }
+  | {
+      kind: "advance";
+      next: PublicationState;
+      usage: { delta: ReturnType<typeof usageDelta>; after: Record<string, UsageCounters> } | null;
+    } {
+  const { stored, snapshot } = input;
+  if (!stored || stored.openMessageId !== input.responseId) return { kind: "skip" };
+  const { openMessageId: _closed, ...rest } = stored;
+  if (input.superseded) {
+    if (input.ownBound === undefined) return { kind: "skip" };
+    return { kind: "advance", next: { ...rest, lastEntryId: Math.max(stored.lastEntryId, input.ownBound) }, usage: null };
+  }
+  const lastFailureTaskId = snapshot.failureTaskId ?? stored.lastFailureTaskId;
+  return {
+    kind: "advance",
+    next: {
+      lastEntryId: Math.max(stored.lastEntryId, snapshot.latestEntryId),
+      ...(lastFailureTaskId !== undefined ? { lastFailureTaskId } : {}),
+      usage: stored.usage
+    },
+    usage: { delta: usageDelta(snapshot.usage, stored.usage), after: maxUsage(stored.usage, snapshot.usage) }
+  };
 }

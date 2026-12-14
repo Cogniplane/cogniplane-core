@@ -85,6 +85,23 @@ export function mapEffortToThinkingLevel(
   }
 }
 
+/**
+ * The `usage.cost` written on each model result. Pi only adds these fields
+ * into its usage ledger (`publication.ts` reads them). `total` is the Cogniplane price (0 when
+ * unknown). `input` is 1 for a call with no Cogniplane price, so the ledger
+ * keeps that the cost is unknown also after the model gets a price. The other
+ * fields are 0: nothing reads them.
+ */
+export function ledgerCostOf(priceUsd: number | null): {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  total: number;
+} {
+  return { input: priceUsd === null ? 1 : 0, output: 0, cacheRead: 0, cacheWrite: 0, total: priceUsd ?? 0 };
+}
+
 /** Converts pi-ai Usage into Cogniplane's NormalizedUsage contract. */
 export function normalizePiUsage(usage: Usage | undefined): NormalizedUsage | null {
   if (!usage) return null;
@@ -395,17 +412,12 @@ export function createMeteredModels(options: {
         const normalizedUsage = normalizePiUsage(settled.usage);
         // Price each call on its own, so a long-context tier applies per call.
         // Pi adds this cost to its usage ledger (`Harness.usage()`), which a
-        // wake and the turn-end publication read (`publication.ts`).
-        if (normalizedUsage && settled.usage) {
-          const callCost = calculateCostUsd(ctx?.vendorModel ?? settled.model, normalizedUsage);
-          const reported = settled.usage.cost as Partial<typeof settled.usage.cost> | undefined;
-          settled.usage.cost = {
-            input: reported?.input ?? 0,
-            output: reported?.output ?? 0,
-            cacheRead: reported?.cacheRead ?? 0,
-            cacheWrite: reported?.cacheWrite ?? 0,
-            total: callCost ?? 0
-          };
+        // wake and the turn-end publication read (`publication.ts`). A call
+        // with no Cogniplane price is marked, so its cost stays unknown.
+        if (settled.usage) {
+          settled.usage.cost = ledgerCostOf(
+            normalizedUsage ? calculateCostUsd(ctx?.vendorModel ?? settled.model, normalizedUsage) : 0
+          );
         }
 
         if (settled.stopReason === "error" || settled.stopReason === "aborted") {

@@ -164,7 +164,9 @@ in `public.pi_durable_*` (migrations `107`, `109` and `110`) and drops the legac
 - Rollback: rolling back to a Deep Agents release after migration `108`
   requires restoring PostgreSQL from a backup taken before `108` ran.
 - Migration `110` adds the nullable `pi_durable_sessions.publication` column,
-  which records what `messages` already shows for each Pi Durable session.
+  which records what `messages` already shows for each Pi Durable session. It
+  marks the Pi Durable sessions that exist when it runs (only a pre-release
+  build makes them), so their history is not shown again.
 - Durable wakeups: set `PI_DURABLE_WAKE_WORKER_ENABLED=true` only after all
   replicas run this release (including migrations `109` and `110`).
 
