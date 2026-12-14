@@ -1508,7 +1508,7 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
       makeAssistant([{ type: "text", text: "Durable report recovered after DB hiccup" }])
     ]);
     const failingInsert = vi
-      .spyOn(MessageStore, "insertRecoveredWakeReplyInTransaction")
+      .spyOn(MessageStore, "insertRecoveredAssistantInTransaction")
       .mockRejectedValueOnce(new Error("transient messages DB failure"));
     const adapter1 = makeAdapter({
       ownerId: "replica-pub-fail-1",
@@ -1840,16 +1840,20 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
     expect(audit.rows[0]?.payload.failureCount).toBe(8);
   });
 
-  test("recovered wake reply insert is idempotent per publish key and requires the execution fence", async () => {
+  test("publication state commits with its message rows, needs the lease when fenced, and rolls back with them", async () => {
     const tenantId = await seedTenant();
     const userId = await seedUser();
     await seedMembership(tenantId, userId);
     const sessionId = await seedSession(tenantId, userId);
     const actor: ExecutionActor = { tenantId, sessionId, userId };
+    await superuserPool().query("INSERT INTO pi_durable_sessions (tenant_id, session_id) VALUES ($1, $2)", [
+      tenantId,
+      sessionId
+    ]);
 
-    const execStore = new SessionExecutionStore(appPool(), "replica-fenced-insert");
+    const execStore = new SessionExecutionStore(appPool(), "replica-publication");
     const exec = await execStore.acquire(actor, 60_000);
-    await execStore.bindRuntime(exec, "rt-fenced-insert");
+    await execStore.bindRuntime(exec, "rt-publication");
     const storage = await PostgresDurableStorage.open({
       pool: appPool(),
       tenantId,
@@ -1860,50 +1864,61 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
         userId,
         executionId: exec.executionId,
         ownerId: exec.ownerId,
-        runtimeId: "rt-fenced-insert"
+        runtimeId: "rt-publication"
       }
     });
     const reply = {
       tenantId,
       sessionId,
       userId,
-      role: "assistant" as const,
       status: "completed" as const,
       content: "Recovered once",
-      detail: { recoveredByWakeWorker: true, wakeLastEntryId: 7 },
-      wakePublishKey: "7:",
+      detail: { recoveredByWakeWorker: true },
       usage: { inputTokens: 80, cachedInputTokens: 0, outputTokens: 15, reasoningOutputTokens: 0, totalTokens: 95 },
       modelName: VENDOR_MODEL,
       costUsd: 0.001
     };
+    const countRows = async () =>
+      (await superuserPool().query("SELECT 1 FROM messages WHERE tenant_id = $1 AND session_id = $2", [tenantId, sessionId]))
+        .rows.length;
     try {
-      const first = await storage.runFenced((client) => MessageStore.insertRecoveredWakeReplyInTransaction(client, reply));
-      const second = await storage.runFenced((client) => MessageStore.insertRecoveredWakeReplyInTransaction(client, reply));
-      expect(first.created).toBe(true);
-      expect(second).toEqual({ messageId: first.messageId, created: false });
+      expect(await storage.readPublication()).toBeNull();
+      await storage.publish({ fenced: true }, async (client, current) => {
+        expect(current).toBeNull();
+        await MessageStore.insertRecoveredAssistantInTransaction(client, reply);
+        return { next: { lastEntryId: 7, usage: {} }, result: undefined };
+      });
+      expect(await storage.readPublication()).toEqual({ lastEntryId: 7, usage: {} });
+      expect(await countRows()).toBe(1);
 
-      const rows = await superuserPool().query<{ total_tokens: number }>(
-        "SELECT total_tokens FROM messages WHERE tenant_id = $1 AND session_id = $2",
-        [tenantId, sessionId]
-      );
-      expect(rows.rows).toHaveLength(1);
-      expect(rows.rows[0]?.total_tokens).toBe(95);
+      // A failure after the insert rolls back the row and the state together.
+      await expect(
+        storage.publish({ fenced: true }, async (client) => {
+          await MessageStore.insertRecoveredAssistantInTransaction(client, reply);
+          throw new Error("crash before commit");
+        })
+      ).rejects.toThrow("crash before commit");
+      expect(await countRows()).toBe(1);
+      expect((await storage.readPublication())?.lastEntryId).toBe(7);
     } finally {
       await execStore.release(exec);
     }
 
-    // A worker that lost its lease cannot publish.
+    // A worker that lost its lease cannot write recovered text.
     await expect(
-      storage.runFenced((client) =>
-        MessageStore.insertRecoveredWakeReplyInTransaction(client, { ...reply, wakePublishKey: "8:" })
-      )
+      storage.publish({ fenced: true }, async (client, current) => {
+        await MessageStore.insertRecoveredAssistantInTransaction(client, reply);
+        return { next: current!, result: undefined };
+      })
     ).rejects.toThrow();
+    expect(await countRows()).toBe(1);
+    // The unfenced turn-end record still moves the state.
+    await storage.publish({ fenced: false }, async (_client, current) => ({
+      next: { ...current!, lastEntryId: 9 },
+      result: undefined
+    }));
+    expect((await storage.readPublication())?.lastEntryId).toBe(9);
     await storage.close(BACKGROUND_CONTEXT).catch(() => {});
-    const after = await superuserPool().query("SELECT 1 FROM messages WHERE tenant_id = $1 AND session_id = $2", [
-      tenantId,
-      sessionId
-    ]);
-    expect(after.rows).toHaveLength(1);
   });
 
   test("wakeDurableSession publishes a fixed notice once when the recovered run fails", async () => {
@@ -2034,7 +2049,7 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
     30_000
   );
 
-  test("a wake retry after the reply committed but the watermark did not finds the reply and adds nothing", async () => {
+  test("a wake retry after the publication committed but the wake did not finish adds nothing", async () => {
     const tenantId = await seedTenant();
     const userId = await seedUser();
     await seedMembership(tenantId, userId);
@@ -2042,15 +2057,16 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
     const actor: ExecutionActor = { tenantId, sessionId, userId };
     await seedParkedWork(actor, "commit-crash", "Write the release notes");
 
-    // Attempt 1: the reply commits in its own transaction, then the process "crashes"
-    // before the watermark commit (the throw rolls back only the fenced transaction).
-    const original = MessageStore.insertRecoveredWakeReplyInTransaction.bind(MessageStore);
-    const insert = vi
-      .spyOn(MessageStore, "insertRecoveredWakeReplyInTransaction")
-      .mockImplementationOnce(async (_client, reply) => {
-        await withTenantScope(appPool(), reply.tenantId, (client) => original(client, reply));
-        throw new Error("crash after reply commit");
-      });
+    // Attempt 1: the publication commits, then the process "crashes" before the
+    // wake clears its row.
+    const original = PostgresDurableStorage.prototype.publish;
+    const publish = vi.spyOn(PostgresDurableStorage.prototype, "publish").mockImplementationOnce(async function (
+      this: PostgresDurableStorage,
+      ...args: Parameters<PostgresDurableStorage["publish"]>
+    ) {
+      await original.apply(this, args);
+      throw new Error("crash after publication commit");
+    });
     const first = makeAdapter({
       ownerId: "replica-commit-crash-1",
       models: makeScriptedModels([makeAssistant([{ type: "text", text: "Release notes v2" }])]).models
@@ -2059,14 +2075,14 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
     try {
       await expect(
         first.adapter.wakeDurableSession({ tenantId, sessionId, userId, execution: lease1, model: MODEL_ID })
-      ).rejects.toThrow("crash after reply commit");
+      ).rejects.toThrow("crash after publication commit");
     } finally {
-      insert.mockRestore();
+      publish.mockRestore();
       await first.executions.release(lease1);
       await first.adapter.close();
     }
 
-    // Attempt 2: the same publication key finds the committed reply.
+    // Attempt 2: the stored state shows the reply as published.
     await superuserPool().query(
       "UPDATE pi_durable_sessions SET wake_retry_after = NULL WHERE tenant_id = $1 AND session_id = $2",
       [tenantId, sessionId]
@@ -2096,11 +2112,15 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
     const sessionId = await seedSession(tenantId, userId);
     const actor: ExecutionActor = { tenantId, sessionId, userId };
 
-    // Only the seed commit may move the watermark in this test, as when the replica
-    // dies between the seed commit and any later watermark commit.
-    const advance = vi
-      .spyOn(PiDurableRuntimeAdapter.prototype as unknown as { advanceWakePublishWatermark: () => Promise<void> }, "advanceWakePublishWatermark")
-      .mockResolvedValue(undefined);
+    // The first turn records no publication state, as when the replica dies
+    // between the seed commit and any later publication.
+    type PublicationMethods = {
+      reconcilePublication: () => Promise<void>;
+      finishInteractivePublication: () => Promise<void>;
+    };
+    const proto = PiDurableRuntimeAdapter.prototype as unknown as PublicationMethods;
+    const reconcile = vi.spyOn(proto, "reconcilePublication").mockResolvedValue(undefined);
+    const finish = vi.spyOn(proto, "finishInteractivePublication").mockResolvedValue(undefined);
     try {
       const turnModels = makeScriptedModels([
         makeAssistant([], { stopReason: "error", errorMessage: "model produced invalid output" })
@@ -2130,6 +2150,9 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
         await first.adapter.close();
       }
 
+      reconcile.mockRestore();
+      finish.mockRestore();
+      expect(await PostgresDurableStorage.readWakeMetadata(appPool(), tenantId, sessionId)).not.toBeNull();
       // A replica that dies during the turn leaves the wake active.
       await superuserPool().query(
         "UPDATE pi_durable_sessions SET wake_active = true WHERE tenant_id = $1 AND session_id = $2",
@@ -2145,11 +2168,292 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
       }
       const saved = await second.messages.listBySession(tenantId, sessionId, userId, { limit: 20 });
       const recovered = saved.messages.filter((msg) => msg.detail?.recoveredByWakeWorker === true);
-      // The wake reports the failed turn (the spy kept it unreported), but not the seeded reply.
+      // The wake reports the failed turn (no state recorded it), but not the seeded reply.
       expect(recovered).toHaveLength(1);
       expect(recovered[0]?.content).not.toContain("OLD REPLY PEGASUS-7");
     } finally {
-      advance.mockRestore();
+      reconcile.mockRestore();
+      finish.mockRestore();
     }
   });
+});
+
+type PublicationMethods = {
+  reconcilePublication: () => Promise<void>;
+  finishInteractivePublication: () => Promise<void>;
+};
+const publicationMethods = PiDurableRuntimeAdapter.prototype as unknown as PublicationMethods;
+
+/** Runs one interactive turn with an assistant row, as the stream writer creates it. */
+async function runTurnWithRow(
+  harness: ReturnType<typeof makeAdapter>,
+  actor: ExecutionActor,
+  prompt: string
+): Promise<{ messageId: string; events: BaseEvent[] }> {
+  const row = await harness.messages.create({
+    tenantId: actor.tenantId,
+    sessionId: actor.sessionId,
+    userId: actor.userId,
+    role: "assistant",
+    status: "pending",
+    content: ""
+  });
+  const exec = await harness.executions.acquire(actor, 60_000);
+  try {
+    const ref = await harness.adapter.createSession({ ...actor, execution: exec });
+    const events = await collect(
+      harness.adapter.runMessageAGUI(ref, {
+        prompt,
+        assistantMessageId: row.messageId,
+        toolContextId: null,
+        model: MODEL_ID
+      })
+    );
+    return { messageId: row.messageId, events };
+  } finally {
+    await harness.executions.release(exec);
+  }
+}
+
+async function readPublicationColumn(tenantId: string, sessionId: string): Promise<Record<string, unknown> | null> {
+  const { rows } = await superuserPool().query<{ publication: Record<string, unknown> | null }>(
+    "SELECT publication FROM pi_durable_sessions WHERE tenant_id = $1 AND session_id = $2",
+    [tenantId, sessionId]
+  );
+  return rows[0]?.publication ?? null;
+}
+
+async function makeWakeDue(tenantId: string, sessionId: string): Promise<void> {
+  await superuserPool().query(
+    "UPDATE pi_durable_sessions SET wake_active = true, wake_retry_after = NULL WHERE tenant_id = $1 AND session_id = $2",
+    [tenantId, sessionId]
+  );
+}
+
+describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter publication state", () => {
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await superuserPool().query("UPDATE pi_durable_sessions SET wake_active = false, wake_at = NULL");
+  });
+
+  async function seedActor(): Promise<ExecutionActor> {
+    const tenantId = await seedTenant();
+    const userId = await seedUser();
+    await seedMembership(tenantId, userId);
+    const sessionId = await seedSession(tenantId, userId);
+    return { tenantId, sessionId, userId };
+  }
+
+  test("an interactive turn shows background output that a crashed wake did not publish", async () => {
+    const actor = await seedActor();
+    const { tenantId, sessionId, userId } = actor;
+    await seedParkedWork(actor, "turn-start", "Draft the plan");
+
+    // The wake runs the work, then dies before it publishes.
+    const reconcile = vi
+      .spyOn(publicationMethods, "reconcilePublication")
+      .mockRejectedValueOnce(new Error("worker died before publication"));
+    const wake = makeAdapter({
+      ownerId: "replica-turn-start-wake",
+      models: makeScriptedModels([makeAssistant([{ type: "text", text: "Plan drafted" }])]).models
+    });
+    const lease = await wake.executions.acquire(actor, 60_000, undefined, "scheduled");
+    try {
+      await expect(
+        wake.adapter.wakeDurableSession({ tenantId, sessionId, userId, execution: lease, model: MODEL_ID })
+      ).rejects.toThrow("worker died before publication");
+    } finally {
+      reconcile.mockRestore();
+      await wake.executions.release(lease);
+      await wake.adapter.close();
+    }
+
+    // The user sends a message before the wake retries.
+    const turn = makeAdapter({
+      ownerId: "replica-turn-start",
+      models: makeScriptedModels([makeAssistant([{ type: "text", text: "Here is the next step" }])]).models
+    });
+    try {
+      const { messageId, events } = await runTurnWithRow(turn, actor, "What next?");
+      expect(textOf(events)).toBe("Here is the next step");
+      const saved = await turn.messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
+      const recovered = saved.messages.filter((m) => m.detail?.recoveredByWakeWorker === true);
+      expect(recovered).toHaveLength(1);
+      expect(recovered[0]?.content).toBe("Plan drafted");
+      expect(recovered[0]?.tokenUsage?.totalTokens).toBe(95);
+      expect(saved.messages.find((m) => m.messageId === messageId)?.tokenUsage?.totalTokens).toBe(95);
+      expect((await readPublicationColumn(tenantId, sessionId))?.openMessageId).toBeUndefined();
+    } finally {
+      await turn.adapter.close();
+    }
+
+    // A later wake shows nothing again.
+    await makeWakeDue(tenantId, sessionId);
+    const later = makeAdapter({ ownerId: "replica-turn-start-later", models: makeScriptedModels([]).models });
+    const laterLease = await later.executions.acquire(actor, 60_000, undefined, "scheduled");
+    try {
+      await later.adapter.wakeDurableSession({ tenantId, sessionId, userId, execution: laterLease, model: MODEL_ID });
+    } finally {
+      await later.executions.release(laterLease);
+      await later.adapter.close();
+    }
+    const after = await later.messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
+    expect(after.messages.filter((m) => m.detail?.recoveredByWakeWorker === true)).toHaveLength(1);
+    expect(after.messages.filter((m) => m.role === "assistant")).toHaveLength(2);
+  });
+
+  test("a turn that did not record its end gets its usage once and its saved text is not shown again", async () => {
+    const actor = await seedActor();
+    const { tenantId, sessionId, userId } = actor;
+
+    // Turn 1 answers and the stream writer saves the reply, but the end record is lost.
+    const finish = vi.spyOn(publicationMethods, "finishInteractivePublication").mockResolvedValueOnce(undefined);
+    const first = makeAdapter({
+      ownerId: "replica-open-1",
+      models: makeScriptedModels([makeAssistant([{ type: "text", text: "Answer A" }])]).models
+    });
+    let firstRow: string;
+    try {
+      firstRow = (await runTurnWithRow(first, actor, "Question A")).messageId;
+      await first.messages.updateContent(tenantId, firstRow, userId, "completed", "Answer A");
+    } finally {
+      finish.mockRestore();
+      await first.adapter.close();
+    }
+    expect((await readPublicationColumn(tenantId, sessionId))?.openMessageId).toBe(firstRow);
+
+    // Turn 2 records turn 1's usage on turn 1's row and shows no text again.
+    const second = makeAdapter({
+      ownerId: "replica-open-2",
+      models: makeScriptedModels([makeAssistant([{ type: "text", text: "Answer B" }])]).models
+    });
+    try {
+      const { messageId: secondRow } = await runTurnWithRow(second, actor, "Question B");
+      const saved = await second.messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
+      const assistants = saved.messages.filter((m) => m.role === "assistant");
+      expect(assistants.map((m) => m.messageId)).toEqual([firstRow, secondRow]);
+      expect(assistants[0]?.content).toBe("Answer A");
+      expect(assistants[0]?.tokenUsage?.totalTokens).toBe(95);
+      expect(assistants[1]?.tokenUsage?.totalTokens).toBe(95);
+    } finally {
+      await second.adapter.close();
+    }
+  });
+
+  test("a wake fills the row of a turn that stopped before it saved its answer", async () => {
+    const actor = await seedActor();
+    const { tenantId, sessionId, userId } = actor;
+
+    // The replica dies after Pi commits the answer: no end record, and the row stays pending.
+    const finish = vi.spyOn(publicationMethods, "finishInteractivePublication").mockResolvedValueOnce(undefined);
+    const first = makeAdapter({
+      ownerId: "replica-pending-1",
+      models: makeScriptedModels([makeAssistant([{ type: "text", text: "Answer saved by the wake" }])]).models
+    });
+    let rowId: string;
+    try {
+      rowId = (await runTurnWithRow(first, actor, "Question")).messageId;
+    } finally {
+      finish.mockRestore();
+      await first.adapter.close();
+    }
+
+    await makeWakeDue(tenantId, sessionId);
+    const wake = makeAdapter({ ownerId: "replica-pending-wake", models: makeScriptedModels([]).models });
+    const lease = await wake.executions.acquire(actor, 60_000, undefined, "scheduled");
+    try {
+      await wake.adapter.wakeDurableSession({ tenantId, sessionId, userId, execution: lease, model: MODEL_ID });
+    } finally {
+      await wake.executions.release(lease);
+      await wake.adapter.close();
+    }
+    const saved = await wake.messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
+    const assistants = saved.messages.filter((m) => m.role === "assistant");
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0]?.messageId).toBe(rowId);
+    expect(assistants[0]?.status).toBe("completed");
+    expect(assistants[0]?.content).toBe("Answer saved by the wake");
+    expect(assistants[0]?.tokenUsage?.totalTokens).toBe(95);
+    expect((await readPublicationColumn(tenantId, sessionId))?.openMessageId).toBeUndefined();
+  });
+
+  test("an interactive turn records the usage of a failed model call on its row", async () => {
+    const actor = await seedActor();
+    const turn = makeAdapter({
+      ownerId: "replica-failed-usage",
+      models: makeScriptedModels([
+        makeAssistant([], { stopReason: "error", errorMessage: "model produced invalid output" })
+      ]).models
+    });
+    try {
+      const { messageId, events } = await runTurnWithRow(turn, actor, "Try this");
+      expect(events.some((e) => e.type === EventType.RUN_ERROR)).toBe(true);
+      const saved = await turn.messages.listBySession(actor.tenantId, actor.sessionId, actor.userId, { limit: 10 });
+      expect(saved.messages.find((m) => m.messageId === messageId)?.tokenUsage?.totalTokens).toBe(95);
+    } finally {
+      await turn.adapter.close();
+    }
+  });
+
+  test(
+    "wakeDurableSession does not count a subagent's rate limit as a wake failure",
+    async () => {
+      const actor = await seedActor();
+      const { tenantId, sessionId, userId } = actor;
+      await seedParkedWork(actor, "subagent-429", "Research the topic");
+
+      // Slice 1: the subagent gets a 429; Pi keeps the retry in the subagent's conversation.
+      const first = makeAdapter({
+        ownerId: "replica-subagent-429-1",
+        models: makeScriptedModels([
+          makeAssistant([
+            {
+              type: "toolCall",
+              id: "tc-sub-research",
+              name: "task",
+              arguments: { description: "Research the topic", subagent_type: "general-purpose" }
+            }
+          ]),
+          makeAssistant([], { stopReason: "error", errorMessage: "429 rate limit exceeded" })
+        ]).models
+      });
+      const lease1 = await first.executions.acquire(actor, 60_000, undefined, "scheduled");
+      let retryAt = 0;
+      try {
+        const res = await first.adapter.wakeDurableSession({ tenantId, sessionId, userId, execution: lease1, model: MODEL_ID });
+        retryAt = res.wake.at ?? 0;
+        expect(retryAt).toBeGreaterThan(Date.now() - 1_000);
+      } finally {
+        await first.executions.release(lease1);
+        await first.adapter.close();
+      }
+      const meta1 = await PostgresDurableStorage.readWakeMetadata(appPool(), tenantId, sessionId);
+      expect(meta1?.wakeFailureCount).toBe(0);
+      expect(meta1?.wakeRetryAfter).toBeNull();
+
+      // Slice 2: after the retry time, the subagent and the root finish.
+      await new Promise((resolve) => setTimeout(resolve, Math.max(0, retryAt - Date.now()) + 250));
+      const second = makeAdapter({
+        ownerId: "replica-subagent-429-2",
+        models: makeScriptedModels([
+          makeAssistant([{ type: "text", text: "Findings" }]),
+          makeAssistant([{ type: "text", text: "Summary ready" }])
+        ]).models
+      });
+      const lease2 = await second.executions.acquire(actor, 60_000, undefined, "scheduled");
+      try {
+        await second.adapter.wakeDurableSession({ tenantId, sessionId, userId, execution: lease2, model: MODEL_ID });
+      } finally {
+        await second.executions.release(lease2);
+        await second.adapter.close();
+      }
+      const saved = await second.messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
+      const recovered = saved.messages.filter((m) => m.detail?.recoveredByWakeWorker === true);
+      expect(recovered).toHaveLength(1);
+      expect(recovered[0]?.content).toBe("Summary ready");
+      // Root and subagent calls count, the failed call included.
+      expect(recovered[0]?.tokenUsage?.totalTokens).toBe(380);
+    },
+    30_000
+  );
 });

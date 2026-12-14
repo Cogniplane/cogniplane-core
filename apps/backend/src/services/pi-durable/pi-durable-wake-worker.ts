@@ -140,9 +140,15 @@ export class PiDurableWakeWorker {
       for (const [key, until] of this.cappedUsers) {
         if (until <= now) this.cappedUsers.delete(key);
       }
-      // Read more rows than free slots, drop capped users and running sessions,
-      // then pick round-robin across tenants for the free slots.
-      const rows = await this.findDueSessions(availableSlots * CANDIDATES_PER_SLOT);
+      // The query leaves out capped users and running sessions before its row
+      // limit, so they cannot fill it. It reads more rows than free slots; the
+      // filter below drops rows that changed during the query, then the worker
+      // picks round-robin across tenants for the free slots.
+      const rows = await this.findDueSessions(
+        availableSlots * CANDIDATES_PER_SLOT,
+        [...this.cappedUsers.keys()],
+        [...this.inFlight.keys()]
+      );
       const candidates = selectFairCandidates(
         rows.filter(
           (row) =>
@@ -178,7 +184,15 @@ export class PiDurableWakeWorker {
     await Promise.allSettled([...this.inFlight.values()]);
   }
 
-  private async findDueSessions(limit: number): Promise<DueDurableWake[]> {
+  /**
+   * `excludedUsers` and `excludedSessions` hold `tenantId:userId` and
+   * `tenantId:sessionId` keys.
+   */
+  private async findDueSessions(
+    limit: number,
+    excludedUsers: string[],
+    excludedSessions: string[]
+  ): Promise<DueDurableWake[]> {
     const result = await this.deps.privilegedDb.query<{
       tenant_id: string;
       session_id: string;
@@ -204,6 +218,8 @@ export class PiDurableWakeWorker {
            AND (ps.wake_retry_after IS NULL OR ps.wake_retry_after <= now())
            AND s.status = 'active'
            AND s.project_id IS NULL
+           AND NOT ((ps.tenant_id::text || ':' || s.user_id::text) = ANY($2::text[]))
+           AND NOT ((ps.tenant_id::text || ':' || ps.session_id::text) = ANY($3::text[]))
            AND NOT EXISTS (
              SELECT 1
              FROM session_executions e
@@ -241,7 +257,7 @@ export class PiDurableWakeWorker {
        FROM eligible
        ORDER BY tenant_rank ASC, wake_retry_after ASC NULLS FIRST, wake_at ASC NULLS FIRST, updated_at ASC
        LIMIT $1`,
-      [limit]
+      [limit, excludedUsers, excludedSessions]
     );
     const candidates = result.rows.map((row) => ({
       tenantId: row.tenant_id,

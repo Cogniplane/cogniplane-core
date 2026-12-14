@@ -5,6 +5,7 @@ import { describe, expect, test, vi } from "vitest";
 
 import { ModelSpendingError, type ModelSpendingStore } from "../model-spending-store.js";
 import { SessionExecutionError } from "../session-execution-store.js";
+import { calculateCostUsd } from "../token-cost-calculator.js";
 import {
   createMeteredModels,
   mapEffortToThinkingLevel,
@@ -200,6 +201,42 @@ describe("metered-models", () => {
     expect(onUsage).toHaveBeenCalledWith(
       expect.objectContaining({ inputTokens: 150, cachedInputTokens: 40, outputTokens: 25 })
     );
+  });
+
+  test("prices each call on its result usage and reports the usage of a failed call", async () => {
+    const onUsage = vi.fn();
+    const ctx: ActiveTurnModelContext = {
+      cogniplaneModelId: "anthropic/claude-sonnet-4-6",
+      provider: "anthropic",
+      vendorModel: "claude-sonnet-4-6",
+      apiKey: "test-key",
+      baseUrl: null,
+      contextWindow: 200_000,
+      supportsImageInput: true,
+      onUsage
+    };
+    let fail = false;
+    const metered = createMeteredModels({
+      getTurnContext: () => ctx,
+      baseModels: makeFakeModels(() => ({
+        message: fail
+          ? makeAssistantMessage({ content: [], stopReason: "error", errorMessage: "503 Service Unavailable" })
+          : makeAssistantMessage()
+      }))
+    });
+    const model = metered.getModel("anthropic", "claude-sonnet-4-6")!;
+
+    const ok = await metered.streamSimple(model, { messages: [] }).result();
+    const expected = calculateCostUsd("claude-sonnet-4-6", normalizePiUsage(ok.usage)!);
+    expect(expected).toBeGreaterThan(0);
+    expect(ok.usage.cost.total).toBeCloseTo(expected!, 12);
+
+    fail = true;
+    const failed = await metered.streamSimple(model, { messages: [] }).result();
+    expect(failed.stopReason).toBe("error");
+    expect(failed.usage.cost.total).toBeCloseTo(expected!, 12);
+    expect(onUsage).toHaveBeenCalledTimes(2);
+    expect(onUsage).toHaveBeenLastCalledWith(expect.objectContaining({ inputTokens: 150, outputTokens: 25 }));
   });
 
   test("aborts before calling provider when requireExecution throws and records fatalError", async () => {

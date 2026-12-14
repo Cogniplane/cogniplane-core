@@ -125,35 +125,17 @@ export const CogniplaneVirtualFilesDoc = defineDoc<{
 });
 
 /**
- * Durable watermark recording the highest root conversation entry ID whose
- * assistant output has already been published to `public.messages`. Used by
- * `wakeDurableSession` so recovered replies are never dropped on transient DB
- * errors or crashes and are never duplicated across retries.
- * `lastReportedRunFailureTaskId` is the task of the newest failed run
- * (`pi.live.runFailure`) that the user already saw, live or as a published
- * error notice. `usageBaseline` is the session's model usage
- * (`Harness.usage()`, subagents included) that is already recorded in
- * `messages`, keyed `provider/modelId`.
+ * The newest root entry that `seedConversationEntries` copied from
+ * `public.messages`. A session with no publication state starts to publish
+ * after it (`publication.ts`), so a wake never publishes old replies again.
  */
-export type WakeUsageCounters = {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  totalTokens: number;
-};
-
-export const CogniplaneWakePublishDoc = defineDoc<{
-  lastPublishedEntryId: number;
-  lastReportedRunFailureTaskId?: string;
-  usageBaseline?: Record<string, WakeUsageCounters>;
-}>({
-  kind: "cogniplane.wake-publish",
+export const CogniplaneSeedDoc = defineDoc<{ lastSeededEntryId: number }>({
+  kind: "cogniplane.seed",
   version: 1,
   scope: "conversation",
   history: "latest",
   fork: "initial",
-  initial: () => ({ lastPublishedEntryId: 0 }),
+  initial: () => ({ lastSeededEntryId: 0 }),
   checkpointWhen: () => true
 });
 

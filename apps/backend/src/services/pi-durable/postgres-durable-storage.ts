@@ -51,6 +51,7 @@ import type { Pool, PoolClient } from "pg";
 
 import { withTenantScope } from "../../lib/db.js";
 import { AuditEventStore } from "../audit-event-store.js";
+import { MessageStore } from "../message-store.js";
 import {
   lockExecutionForCheckpointWrite,
   SessionExecutionError,
@@ -68,6 +69,7 @@ import {
   toSafeInt,
   type DocumentAction
 } from "./postgres-storage-commit.js";
+import { parsePublicationState, type PublicationState } from "./publication.js";
 
 const INITIAL_NEXT_ID = 2; // ROOT_CONVERSATION_ID = 1
 const INITIAL_NEXT_SEQ = 1;
@@ -203,21 +205,26 @@ function isAliveAt(record: DocumentRecord, at: DocumentPoint): boolean {
  *   tenants (FOR KEY SHARE) -> sessions (FOR KEY SHARE) -> session_executions (FOR SHARE)
  */
 async function lockParentsAndExecution(client: PoolClient, fence: CheckpointWriteFence): Promise<void> {
+  await lockParents(client, fence.tenantId, fence.sessionId);
+  await lockExecutionForCheckpointWrite(client, fence);
+}
+
+/** tenants (FOR KEY SHARE) -> sessions (FOR KEY SHARE), the first steps of the global lock order. */
+async function lockParents(client: PoolClient, tenantId: string, sessionId: string): Promise<void> {
   const tenant = await client.query<{ ok: number }>(
     "SELECT 1 AS ok FROM tenants WHERE tenant_id = $1 FOR KEY SHARE",
-    [fence.tenantId]
+    [tenantId]
   );
   if (!tenant.rows[0]) {
     throw new SessionExecutionError("execution_stopped", 403);
   }
   const session = await client.query<{ ok: number }>(
     "SELECT 1 AS ok FROM sessions WHERE tenant_id = $1 AND session_id = $2 FOR KEY SHARE",
-    [fence.tenantId, fence.sessionId]
+    [tenantId, sessionId]
   );
   if (!session.rows[0]) {
     throw new SessionExecutionError("execution_stopped", 403);
   }
-  await lockExecutionForCheckpointWrite(client, fence);
 }
 
 async function ensureAndLockSessionHeader(
@@ -464,6 +471,8 @@ export class PostgresDurableStorage implements Storage {
   async recordWakeFailure(options?: {
     backoffMs?: number;
     maxFailures?: number;
+    /** Saved as an error row of `userId` in the transaction that clears the wake. */
+    exhaustionNotice?: { userId: string; content: string };
   }): Promise<{ failureCount: number; retryAfter: Date | null; exhausted: boolean }> {
     this.assertOpen();
     const explicitBackoffMs =
@@ -500,6 +509,19 @@ export class PostgresDurableStorage implements Storage {
           type: "runtime.wake.exhausted",
           payload: { failureCount, executionId: this.fence.executionId }
         });
+        if (options?.exhaustionNotice) {
+          await MessageStore.insertRecoveredAssistantInTransaction(client, {
+            tenantId: this.tenantId,
+            sessionId: this.sessionId,
+            userId: options.exhaustionNotice.userId,
+            status: "error",
+            content: options.exhaustionNotice.content,
+            detail: { recoveredByWakeWorker: true, wakeExhausted: true, failureCount },
+            usage: null,
+            modelName: null,
+            costUsd: null
+          });
+        }
         return { failureCount, retryAfter: null, exhausted: true };
       }
       const updated = await client.query<{ wake_retry_after: Date | null }>(
@@ -529,16 +551,54 @@ export class PostgresDurableStorage implements Storage {
     return result;
   }
 
-  /**
-   * Runs `fn` in one tenant-scoped transaction that first takes the execution
-   * write fence, so its writes commit only while this execution still holds the
-   * session lease.
-   */
-  async runFenced<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+  /** The stored publication state, read without a lock. */
+  async readPublication(): Promise<PublicationState | null> {
     this.assertOpen();
     return withTenantScope(this.pool, this.tenantId, async (client) => {
-      await lockParentsAndExecution(client, this.fence);
-      return fn(client);
+      const row = await client.query<{ publication: unknown }>(
+        `SELECT publication FROM pi_durable_sessions WHERE tenant_id = $1 AND session_id = $2`,
+        [this.tenantId, this.sessionId]
+      );
+      return parsePublicationState(row.rows[0]?.publication);
+    });
+  }
+
+  /**
+   * Runs `fn` with the publication state locked (`pi_durable_sessions` FOR
+   * UPDATE) and saves the state it returns, in one tenant-scoped transaction.
+   * Message rows that `fn` writes with `client` commit with that state.
+   *
+   * `fenced: true` also takes the execution write fence, so a worker that lost
+   * its lease cannot write. Use it for any write of recovered text. Without the
+   * fence, the state still serializes concurrent writers, and the caller must
+   * only add its own turn's usage and move the state forward.
+   * Returns undefined, with no call to `fn`, when the session has no Pi Durable row.
+   */
+  async publish<T>(
+    options: { fenced: boolean },
+    fn: (client: PoolClient, current: PublicationState | null) => Promise<{ next: PublicationState; result: T }>
+  ): Promise<T | undefined> {
+    this.assertOpen();
+    return withTenantScope(this.pool, this.tenantId, async (client) => {
+      if (options.fenced) {
+        await lockParentsAndExecution(client, this.fence);
+      } else {
+        await lockParents(client, this.tenantId, this.sessionId);
+      }
+      const row = await client.query<{ publication: unknown }>(
+        `SELECT publication FROM pi_durable_sessions
+         WHERE tenant_id = $1 AND session_id = $2
+         FOR UPDATE`,
+        [this.tenantId, this.sessionId]
+      );
+      if (!row.rows[0]) return undefined;
+      const { next, result } = await fn(client, parsePublicationState(row.rows[0].publication));
+      await client.query(
+        `UPDATE pi_durable_sessions SET publication = $3::jsonb
+         WHERE tenant_id = $1 AND session_id = $2`,
+        [this.tenantId, this.sessionId, JSON.stringify(next)]
+      );
+      return result;
     });
   }
 
@@ -549,7 +609,7 @@ export class PostgresDurableStorage implements Storage {
   static async recordWakeFailureFenced(
     pool: Pool,
     fence: CheckpointWriteFence,
-    options?: { backoffMs?: number; maxFailures?: number }
+    options?: Parameters<PostgresDurableStorage["recordWakeFailure"]>[0]
   ): Promise<{ failureCount: number; retryAfter: Date | null; exhausted: boolean }> {
     const temp = await PostgresDurableStorage.open({
       pool,

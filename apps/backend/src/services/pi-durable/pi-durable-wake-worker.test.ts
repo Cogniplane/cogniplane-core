@@ -53,7 +53,7 @@ describe("PiDurableWakeWorker", () => {
     expect(query.mock.calls[0]?.[0]).toContain("ps.wake_active = true OR (ps.wake_at IS NOT NULL AND ps.wake_at <= now())");
     expect(query.mock.calls[0]?.[0]).toContain("ROW_NUMBER() OVER");
     // Discovery reads 4 candidates per free slot.
-    expect(query.mock.calls[0]?.[1]).toEqual([16]);
+    expect(query.mock.calls[0]?.[1]).toEqual([16, [], []]);
     expect(executions.acquire).toHaveBeenCalledWith(
       { tenantId: "t-1", sessionId: "s-1", userId: "u-1" },
       30_000,
@@ -143,7 +143,7 @@ describe("PiDurableWakeWorker", () => {
     // Only 1 slot available -> dispatches s-1 only.
     const firstDispatched = await worker.tick();
     expect(firstDispatched).toBe(1);
-    expect(query.mock.calls[0]?.[1]).toEqual([4]);
+    expect(query.mock.calls[0]?.[1]).toEqual([4, [], []]);
 
     // While s-1 is in flight, a second tick finds 0 available slots and does not query again.
     const secondDispatched = await worker.tick();
@@ -400,6 +400,8 @@ describe("PiDurableWakeWorker", () => {
 
     expect(await worker.tick()).toBe(1);
     await worker.waitForInFlight();
+    // The query leaves out the capped user before its row limit.
+    expect(query.mock.calls[1]?.[1]).toEqual([4, ["t-1:u-capped"], []]);
     expect(executions.acquire).toHaveBeenLastCalledWith(
       { tenantId: "t-1", sessionId: "s-other", userId: "u-other" },
       30_000,

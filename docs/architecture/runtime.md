@@ -79,7 +79,8 @@ at the next turn:
 ## Durable storage and wake worker
 
 - Pi Durable storage (migration `107`, legacy `deep_agents` schema dropped in
-  migration `108`, wake hardening in migration `109`): `pi_durable_sessions`
+  migration `108`, wake hardening in migration `109`, publication state in
+  migration `110`): `pi_durable_sessions`
   and its seven child tables (`pi_durable_record_ids`,
   `pi_durable_conversations`, `pi_durable_entries`, `pi_durable_tasks`,
   `pi_durable_submissions`, `pi_durable_documents`,
@@ -110,8 +111,9 @@ at the next turn:
     `wake_retry_after IS NULL OR wake_retry_after <= now()` via read-only
     `SELECT` on `pi_durable_sessions` using `privilegedDb` (`maintenance_user`),
     excluding active/`stopping` executions, cancelled or security-stopped wake
-    executions, and disabled or rotated `local_identities` accounts, with
-    round-robin per-tenant candidate selection.
+    executions, disabled or rotated `local_identities` accounts, users at a
+    running-turn cap and sessions already running on this worker (both before
+    the row limit), with round-robin per-tenant candidate selection.
   - Account security changes (`releaseAccountSandboxes`) and explicit stops
     (`stopAndGetOwner`) atomically clear `wake_active` and `wake_at` inside
     the same transaction in `session-execution-store.ts`. Product rule for
@@ -136,23 +138,38 @@ at the next turn:
   - A wake retries a transient provider error durably (`WAKE_MODEL_RETRY`):
     the run sleeps, the wake stores `wake_at`, and a later wake continues it.
     Such an error does not count as a wake failure, even when Cogniplane
-    classifies it as fatal (for example a 429). A wake does not wait, or stops
+    classifies it as fatal (for example a 429). Pi keeps the retry in the
+    conversation that made the call, so a 429 of a subagent shows as a
+    sleeping task with a later wake time. A wake does not wait, or stops
     waiting, when Pi reports that no task can run now, so a sleeping task does
     not hold a worker slot.
-  - Publication. `CogniplaneWakePublishDoc` records the last root entry, the
-    last failed run (`pi.live.runFailure`) and the session model usage
-    (`Harness.usage()`) that the user already saw. The cutover seed commit, the
-    start of each interactive turn, and the end of an interactive turn that
-    completed, failed or timed out in front of the user move it. When the run
-    is no longer live, a wake publishes what is past it: the text of completed
-    root answers, the usage added since the baseline (subagent and failed
-    calls included), and, when the run failed for a reason other than
-    `aborted` or `reset`, a fixed notice with status `error`.
-    The reply and its usage commit in one transaction that takes the execution
-    write fence and is keyed by `detail.wakePublishKey` (unique per session,
-    migration 110). A worker that lost its lease cannot publish, and a retry
-    cannot publish twice. The watermark moves after that commit, and only then
-    does the wake clear `wake_active`.
+  - Publication (`services/pi-durable/publication.ts`). For personal
+    sessions, `pi_durable_sessions.publication` records what `messages`
+    already shows: the last root entry, the last failed run
+    (`pi.live.runFailure`), the session model usage (`Harness.usage()`,
+    subagent and failed calls included, with a per-call cost that
+    `metered-models.ts` writes into Pi's ledger), and the open interactive
+    row. Every write locks that row and commits with the message rows it
+    describes (`PostgresDurableStorage.publish`), so a crash cannot show
+    output twice or lose it.
+    - Turn start (fenced): output that no one published yet is shown first,
+      then the new turn's row becomes the open row. Usage with no new text
+      waits for the turn's row.
+    - Turn end (completed, failed, timed out or stopped; no fence, so it also
+      runs after Stop): the state moves past the turn's output and failure,
+      which the user saw live, and the usage since the last record goes on the
+      turn's row. Interactive usage of personal sessions comes from this
+      record, not from `onUsage`.
+    - Wake, when the run is no longer live (fenced): the text of completed
+      root answers, the new usage, and, when the run failed for a reason other
+      than `aborted` or `reset`, a fixed notice with status `error`. If a turn
+      stopped before it recorded its end, this output goes into that turn's
+      row when the row is still active; a terminal row keeps its text and gets
+      only the usage. Else it goes into a new recovered row. Usage with no
+      text goes on the newest assistant row. Only after this commit does the
+      wake clear `wake_active`.
+    - A session with no state starts after the seeded history
+      (`CogniplaneSeedDoc`), so old replies are never published again.
   - On worker shutdown, a lease deadline, Stop or a security change, a wake
     neither publishes nor writes its final wake state; the stored wake stays
     due, and Stop and security changes clear it in their own transaction.
@@ -161,9 +178,9 @@ at the next turn:
     result). Other failures record exponential retry backoff
     (`wake_failure_count`, `wake_retry_after`, capped at
     `MAX_WAKE_FAILURES = 8`) under `app_user` + RLS. On exhaustion, one
-    transaction clears the wake, resets the counter, and writes a
-    `runtime.wake.exhausted` system audit event; the adapter then logs an error
-    and writes a user-visible error message in `messages`.
+    transaction clears the wake, resets the counter, writes a
+    `runtime.wake.exhausted` system audit event, and writes a user-visible
+    error message in `messages`; the adapter then logs an error.
 
 ### Write fence
 

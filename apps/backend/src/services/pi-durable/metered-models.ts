@@ -34,6 +34,7 @@ import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/e
 
 import type { RuntimeReasoningEffort } from "../../runtime-contracts.js";
 import { ModelSpendingError } from "../model-spending-store.js";
+import { calculateCostUsd } from "../token-cost-calculator.js";
 import { SessionExecutionError } from "../session-execution-store.js";
 import {
   ModelRefusalError,
@@ -392,6 +393,20 @@ export function createMeteredModels(options: {
 
         const settled = finalMessage ?? deduplicateToolCallIds(await inner.result());
         const normalizedUsage = normalizePiUsage(settled.usage);
+        // Price each call on its own, so a long-context tier applies per call.
+        // Pi adds this cost to its usage ledger (`Harness.usage()`), which a
+        // wake and the turn-end publication read (`publication.ts`).
+        if (normalizedUsage && settled.usage) {
+          const callCost = calculateCostUsd(ctx?.vendorModel ?? settled.model, normalizedUsage);
+          const reported = settled.usage.cost as Partial<typeof settled.usage.cost> | undefined;
+          settled.usage.cost = {
+            input: reported?.input ?? 0,
+            output: reported?.output ?? 0,
+            cacheRead: reported?.cacheRead ?? 0,
+            cacheWrite: reported?.cacheWrite ?? 0,
+            total: callCost ?? 0
+          };
+        }
 
         if (settled.stopReason === "error" || settled.stopReason === "aborted") {
           if (meterLease && !completedMeter) {
@@ -402,13 +417,13 @@ export function createMeteredModels(options: {
             const classified = classifyProviderError(ctx.provider, settled.errorMessage);
             if (classified) recordFatal(classified);
           }
-        } else {
-          if (meterLease && !completedMeter) {
-            completedMeter = true;
-            await meterLease.complete(normalizedUsage);
-          }
-          ctx?.onUsage?.(normalizedUsage);
+        } else if (meterLease && !completedMeter) {
+          completedMeter = true;
+          await meterLease.complete(normalizedUsage);
         }
+        // A failed or stopped call can still report usage. Record it, as Pi's
+        // usage ledger does.
+        ctx?.onUsage?.(normalizedUsage);
 
         if (terminalEvent) {
           out.push(terminalEvent);

@@ -615,43 +615,38 @@ export class MessageStore {
   }
 
   /**
-   * Inserts the reply that a Pi Durable wake recovered, with its token usage, in
-   * the caller's transaction. The caller takes the execution write fence first.
-   * `detail.wakePublishKey` is unique per session (migration 110), so a second
-   * insert of the same publication returns the first row (`created: false`).
+   * Inserts an assistant row that the Pi Durable runtime recovered, with its
+   * token usage, in the caller's transaction. The caller takes the session's
+   * publication lock (`PostgresDurableStorage.publish`) and records the row in
+   * the same transaction, so a retry cannot insert it twice.
    */
-  static async insertRecoveredWakeReplyInTransaction(
+  static async insertRecoveredAssistantInTransaction(
     client: PoolClient,
-    input: CreateMessageInput & {
-      wakePublishKey: string;
+    input: Omit<CreateMessageInput, "role"> & {
       usage: TokenUsageRecord | null;
       modelName: string | null;
       costUsd: number | null;
     }
-  ): Promise<{ messageId: string; created: boolean }> {
+  ): Promise<string> {
     const usage = input.usage && input.usage.totalTokens > 0 ? input.usage : null;
-    const inserted = await client.query<{ message_id: string }>(
+    const messageId = uuidv7();
+    await client.query(
       `
         INSERT INTO messages (
           message_id, tenant_id, session_id, user_id, role, status, content_text, detail_json,
           input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens, total_tokens,
           model_name, cost_usd
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12, $13, $14, $15)
-        ON CONFLICT (tenant_id, session_id, (detail_json->>'wakePublishKey'))
-          WHERE detail_json ? 'wakePublishKey'
-          DO NOTHING
-        RETURNING message_id
+        VALUES ($1, $2, $3, $4, 'assistant', $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13, $14)
       `,
       [
-        uuidv7(),
+        messageId,
         input.tenantId,
         input.sessionId,
         input.userId,
-        input.role,
         input.status,
-        truncateForStorage(input.content, MAX_MESSAGE_CONTENT_LENGTH),
-        JSON.stringify({ ...(input.detail ?? {}), wakePublishKey: input.wakePublishKey }),
+        truncateForStorage(redactSecrets(input.content), MAX_MESSAGE_CONTENT_LENGTH),
+        JSON.stringify(input.detail ?? {}),
         usage?.inputTokens ?? null,
         usage?.cachedInputTokens ?? null,
         usage?.outputTokens ?? null,
@@ -661,16 +656,83 @@ export class MessageStore {
         usage ? input.costUsd : null
       ]
     );
-    const created = inserted.rows[0];
-    if (created) return { messageId: created.message_id, created: true };
-    const existing = await client.query<{ message_id: string }>(
-      `SELECT message_id FROM messages
-       WHERE tenant_id = $1 AND session_id = $2 AND detail_json->>'wakePublishKey' = $3`,
-      [input.tenantId, input.sessionId, input.wakePublishKey]
+    return messageId;
+  }
+
+  /**
+   * Saves recovered text and a terminal status on an assistant row that is still
+   * active (`pending` or `streaming`): the turn that owned it stopped before it
+   * saved its end. Returns false when the row is missing or already terminal.
+   * As `updateContent` does, a terminal status fails tool calls still in progress.
+   */
+  static async completeActiveAssistantInTransaction(
+    client: PoolClient,
+    input: {
+      tenantId: string;
+      messageId: string;
+      userId: string;
+      status: "completed" | "error";
+      content: string;
+      detail: Record<string, unknown>;
+    }
+  ): Promise<boolean> {
+    const updated = await client.query(
+      `
+        UPDATE messages
+        SET status = $4, content_text = $5, updated_at = NOW(),
+            detail_json = COALESCE(detail_json, '{}'::jsonb) || $6::jsonb
+        WHERE tenant_id = $1 AND message_id = $2 AND user_id = $3
+          AND role = 'assistant' AND status IN ('pending', 'streaming')
+      `,
+      [
+        input.tenantId,
+        input.messageId,
+        input.userId,
+        input.status,
+        truncateForStorage(redactSecrets(input.content), MAX_MESSAGE_CONTENT_LENGTH),
+        JSON.stringify(input.detail)
+      ]
     );
-    const row = existing.rows[0];
-    if (!row) throw new Error("Recovered wake reply conflicted but was not found");
-    return { messageId: row.message_id, created: false };
+    if (!updated.rowCount) return false;
+    await client.query(
+      `UPDATE message_tool_results SET status = 'failed', updated_at = NOW()
+       WHERE tenant_id = $1 AND message_id = $2 AND user_id = $3 AND status = 'in_progress'`,
+      [input.tenantId, input.messageId, input.userId]
+    );
+    return true;
+  }
+
+  /**
+   * Adds usage to the newest assistant row of a session, in the caller's
+   * transaction. Returns false when the session has no assistant row.
+   */
+  static async addTokenUsageToLatestAssistantInTransaction(
+    client: PoolClient,
+    tenantId: string,
+    sessionId: string,
+    delta: TokenUsageRecord,
+    modelName: string | null,
+    costUsd: number | null
+  ): Promise<boolean> {
+    const latest = await client.query<{ message_id: string; user_id: string }>(
+      `SELECT message_id, user_id FROM messages
+       WHERE tenant_id = $1 AND session_id = $2 AND role = 'assistant'
+       ORDER BY id DESC
+       LIMIT 1`,
+      [tenantId, sessionId]
+    );
+    const row = latest.rows[0];
+    if (!row) return false;
+    const updated = await MessageStore.addTokenUsageInTransaction(
+      client,
+      tenantId,
+      row.message_id,
+      row.user_id,
+      delta,
+      modelName,
+      costUsd
+    );
+    return updated !== null;
   }
 
   /**
@@ -868,57 +930,70 @@ export class MessageStore {
     // the cost stays null: a known part alone would understate it.
     costUsd?: number | null
   ): Promise<TokenUsageRecord | null> {
-    return withTenantScope(this.db, tenantId, async (client) => {
-      const result = await client.query<{
-        input_tokens: string | number;
-        cached_input_tokens: string | number;
-        output_tokens: string | number;
-        reasoning_output_tokens: string | number;
-        total_tokens: string | number;
-      }>(
-        `
-          UPDATE messages
-          SET input_tokens            = COALESCE(input_tokens, 0)            + $4,
-              cached_input_tokens     = COALESCE(cached_input_tokens, 0)     + $5,
-              output_tokens           = COALESCE(output_tokens, 0)           + $6,
-              reasoning_output_tokens = COALESCE(reasoning_output_tokens, 0) + $7,
-              total_tokens            = COALESCE(total_tokens, 0)            + $8,
-              model_name              = COALESCE($9, model_name),
-              cost_usd                = CASE
-                WHEN NOT $10::boolean THEN cost_usd
-                WHEN $11::numeric IS NULL THEN NULL
-                WHEN COALESCE(total_tokens, 0) > 0 AND cost_usd IS NULL THEN NULL
-                ELSE COALESCE(cost_usd, 0) + $11::numeric
-              END,
-              updated_at              = NOW()
-          WHERE tenant_id = $1 AND message_id = $2 AND user_id = $3
-          RETURNING input_tokens, cached_input_tokens, output_tokens,
-                    reasoning_output_tokens, total_tokens
-        `,
-        [
-          tenantId,
-          messageId,
-          userId,
-          delta.inputTokens,
-          delta.cachedInputTokens,
-          delta.outputTokens,
-          delta.reasoningOutputTokens,
-          delta.totalTokens,
-          modelName,
-          costUsd !== undefined,
-          costUsd ?? null
-        ]
-      );
-      const row = result.rows[0];
-      if (!row) return null;
-      return {
-        inputTokens: Number(row.input_tokens),
-        cachedInputTokens: Number(row.cached_input_tokens),
-        outputTokens: Number(row.output_tokens),
-        reasoningOutputTokens: Number(row.reasoning_output_tokens),
-        totalTokens: Number(row.total_tokens)
-      };
-    });
+    return withTenantScope(this.db, tenantId, (client) =>
+      MessageStore.addTokenUsageInTransaction(client, tenantId, messageId, userId, delta, modelName, costUsd)
+    );
+  }
+
+  /** `addTokenUsage` in the caller's transaction. */
+  static async addTokenUsageInTransaction(
+    client: PoolClient,
+    tenantId: string,
+    messageId: string,
+    userId: string,
+    delta: TokenUsageRecord,
+    modelName: string | null,
+    costUsd?: number | null
+  ): Promise<TokenUsageRecord | null> {
+    const result = await client.query<{
+      input_tokens: string | number;
+      cached_input_tokens: string | number;
+      output_tokens: string | number;
+      reasoning_output_tokens: string | number;
+      total_tokens: string | number;
+    }>(
+      `
+        UPDATE messages
+        SET input_tokens            = COALESCE(input_tokens, 0)            + $4,
+            cached_input_tokens     = COALESCE(cached_input_tokens, 0)     + $5,
+            output_tokens           = COALESCE(output_tokens, 0)           + $6,
+            reasoning_output_tokens = COALESCE(reasoning_output_tokens, 0) + $7,
+            total_tokens            = COALESCE(total_tokens, 0)            + $8,
+            model_name              = COALESCE($9, model_name),
+            cost_usd                = CASE
+              WHEN NOT $10::boolean THEN cost_usd
+              WHEN $11::numeric IS NULL THEN NULL
+              WHEN COALESCE(total_tokens, 0) > 0 AND cost_usd IS NULL THEN NULL
+              ELSE COALESCE(cost_usd, 0) + $11::numeric
+            END,
+            updated_at              = NOW()
+        WHERE tenant_id = $1 AND message_id = $2 AND user_id = $3
+        RETURNING input_tokens, cached_input_tokens, output_tokens,
+                  reasoning_output_tokens, total_tokens
+      `,
+      [
+        tenantId,
+        messageId,
+        userId,
+        delta.inputTokens,
+        delta.cachedInputTokens,
+        delta.outputTokens,
+        delta.reasoningOutputTokens,
+        delta.totalTokens,
+        modelName,
+        costUsd !== undefined,
+        costUsd ?? null
+      ]
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    return {
+      inputTokens: Number(row.input_tokens),
+      cachedInputTokens: Number(row.cached_input_tokens),
+      outputTokens: Number(row.output_tokens),
+      reasoningOutputTokens: Number(row.reasoning_output_tokens),
+      totalTokens: Number(row.total_tokens)
+    };
   }
 
   async setCostUsd(

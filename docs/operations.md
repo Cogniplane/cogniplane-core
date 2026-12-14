@@ -147,7 +147,7 @@ reaches an earlier backend makes a personal job.
 ### Upgrade to Pi Durable storage (migrations 107–110)
 
 This release replaces LangChain/LangGraph/Deep Agents with Pi Durable storage
-in `public.pi_durable_*` (migrations `107` and `109`) and drops the legacy
+in `public.pi_durable_*` (migrations `107`, `109` and `110`) and drops the legacy
 `deep_agents` schema (migration `108`).
 
 - Backup first: take a verified PostgreSQL backup (`pg_dump` or snapshot)
@@ -163,11 +163,8 @@ in `public.pi_durable_*` (migrations `107` and `109`) and drops the legacy
   and in-flight `deep_agents` checkpoints are not migrated.
 - Rollback: rolling back to a Deep Agents release after migration `108`
   requires restoring PostgreSQL from a backup taken before `108` ran.
-- Migration `110` adds a unique index on `messages` for recovered wake replies.
-  On a large install, build `idx_messages_wake_publish_key` first with
-  `CREATE UNIQUE INDEX CONCURRENTLY` (see the migration file); the migration
-  then keeps it. If that build fails, drop the invalid index first: the
-  migration stops with an error while an invalid index exists.
+- Migration `110` adds the nullable `pi_durable_sessions.publication` column,
+  which records what `messages` already shows for each Pi Durable session.
 - Durable wakeups: set `PI_DURABLE_WAKE_WORKER_ENABLED=true` only after all
   replicas run this release (including migrations `109` and `110`).
 
