@@ -144,7 +144,7 @@ jobs. The job form of the new frontend reads its project list with
 selector shows no project while a request reaches such a backend. A save that
 reaches an earlier backend makes a personal job.
 
-### Upgrade to Pi Durable storage (migrations 107–109)
+### Upgrade to Pi Durable storage (migrations 107–110)
 
 This release replaces LangChain/LangGraph/Deep Agents with Pi Durable storage
 in `public.pi_durable_*` (migrations `107` and `109`) and drops the legacy
@@ -163,8 +163,12 @@ in `public.pi_durable_*` (migrations `107` and `109`) and drops the legacy
   and in-flight `deep_agents` checkpoints are not migrated.
 - Rollback: rolling back to a Deep Agents release after migration `108`
   requires restoring PostgreSQL from a backup taken before `108` ran.
+- Migration `110` adds a unique index on `messages` for recovered wake replies.
+  On a large install, build `idx_messages_wake_publish_key` first with
+  `CREATE UNIQUE INDEX CONCURRENTLY` (see the migration file); the migration
+  then keeps it.
 - Durable wakeups: set `PI_DURABLE_WAKE_WORKER_ENABLED=true` only after all
-  replicas run this release (including migration `109`).
+  replicas run this release (including migrations `109` and `110`).
 
 ### Upgrade to `deepagents` 1.17
 

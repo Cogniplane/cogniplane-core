@@ -2,6 +2,7 @@ import { sessionContentReadAccessSql } from "./session-access.js";
 import { McpAppCallSchema, ProjectInstructionsSnapshotSchema, TurnStopReasonSchema, type McpAppCall, type ProjectInstructionsSnapshot, type TurnStopReason, type UiResource } from "@cogniplane/shared-types";
 
 import { type Pool, withTenantScope } from "../lib/db.js";
+import type { PoolClient } from "pg";
 import { uuidv7 } from "../lib/uuid.js";
 import { isoTimestamp } from "../lib/db-mappers.js";
 import { redactAppData, redactSecrets } from "../lib/redact-secrets.js";
@@ -611,6 +612,65 @@ export class MessageStore {
         toolResults: []
       };
     });
+  }
+
+  /**
+   * Inserts the reply that a Pi Durable wake recovered, with its token usage, in
+   * the caller's transaction. The caller takes the execution write fence first.
+   * `detail.wakePublishKey` is unique per session (migration 110), so a second
+   * insert of the same publication returns the first row (`created: false`).
+   */
+  static async insertRecoveredWakeReplyInTransaction(
+    client: PoolClient,
+    input: CreateMessageInput & {
+      wakePublishKey: string;
+      usage: TokenUsageRecord | null;
+      modelName: string | null;
+      costUsd: number | null;
+    }
+  ): Promise<{ messageId: string; created: boolean }> {
+    const usage = input.usage && input.usage.totalTokens > 0 ? input.usage : null;
+    const inserted = await client.query<{ message_id: string }>(
+      `
+        INSERT INTO messages (
+          message_id, tenant_id, session_id, user_id, role, status, content_text, detail_json,
+          input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens, total_tokens,
+          model_name, cost_usd
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12, $13, $14, $15)
+        ON CONFLICT (tenant_id, session_id, (detail_json->>'wakePublishKey'))
+          WHERE detail_json ? 'wakePublishKey'
+          DO NOTHING
+        RETURNING message_id
+      `,
+      [
+        uuidv7(),
+        input.tenantId,
+        input.sessionId,
+        input.userId,
+        input.role,
+        input.status,
+        truncateForStorage(input.content, MAX_MESSAGE_CONTENT_LENGTH),
+        JSON.stringify({ ...(input.detail ?? {}), wakePublishKey: input.wakePublishKey }),
+        usage?.inputTokens ?? null,
+        usage?.cachedInputTokens ?? null,
+        usage?.outputTokens ?? null,
+        usage?.reasoningOutputTokens ?? null,
+        usage?.totalTokens ?? null,
+        usage ? input.modelName : null,
+        usage ? input.costUsd : null
+      ]
+    );
+    const created = inserted.rows[0];
+    if (created) return { messageId: created.message_id, created: true };
+    const existing = await client.query<{ message_id: string }>(
+      `SELECT message_id FROM messages
+       WHERE tenant_id = $1 AND session_id = $2 AND detail_json->>'wakePublishKey' = $3`,
+      [input.tenantId, input.sessionId, input.wakePublishKey]
+    );
+    const row = existing.rows[0];
+    if (!row) throw new Error("Recovered wake reply conflicted but was not found");
+    return { messageId: row.message_id, created: false };
   }
 
   /**

@@ -46,6 +46,8 @@ export type PiDurableWakeWorkerDeps = {
   heartbeatMs: number;
   maxConcurrent?: number;
   wakeTimeoutMs?: number;
+  /** MAX_RUNNING_TURNS_PER_USER and MAX_RUNNING_TURNS_PER_TENANT: a wake counts as a running turn. */
+  caps?: { perUser: number; perTenant: number };
 };
 
 const DEFAULT_MAX_CONCURRENT = 4;
@@ -241,7 +243,7 @@ export class PiDurableWakeWorker {
           userId: candidate.userId
         },
         this.deps.leaseMs,
-        undefined,
+        this.deps.caps,
         "scheduled"
       );
     } catch (err) {

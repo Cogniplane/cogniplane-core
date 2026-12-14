@@ -121,23 +121,44 @@ at the next turn:
     true })` (bounded by a 5s deadline, with model/tool contexts unbound so no
     cancelled side effects execute) before admitting the new prompt.
   - Each wake acquires a fenced `SessionExecutionStore` lease with
-    `turnContext = "scheduled"` under `app_user` + RLS, aborts immediately if
-    heartbeating loses the lease or the anchored lease deadline expires,
-    verifies owner identity status and `security_version`, restores the saved
-    `wake_model_id` through tenant model/key policy and `ModelSpendingStore`
-    metering, binds a full `ToolExecutionContext` (`messageId: null`,
-    `executionId`, `mcpServerSources`, `integrationAccounts`) before MCP catalog
-    discovery, prepares E2B/MCP capabilities, rejects approval-gated calls
-    non-interactively, and durably and idempotently publishes completed
-    assistant output and token usage past `CogniplaneWakePublishDoc` to
-    `messages` (`detail.recoveredByWakeWorker = true`, `wakeLastEntryId`) before
-    clearing `wake_active`. A turn timeout that made durable progress continues
-    on the next tick without counting as a failure; failures without progress
-    record exponential retry backoff (`wake_failure_count`, `wake_retry_after`,
-    capped at `MAX_WAKE_FAILURES = 8`) under `app_user` + RLS. On exhaustion,
-    the transaction that clears the wake also writes a `runtime.wake.exhausted`
-    system audit event; the adapter then logs an error and writes a
-    user-visible error message in `messages`.
+    `turnContext = "scheduled"` and the running-turn caps
+    (`MAX_RUNNING_TURNS_PER_USER`, `MAX_RUNNING_TURNS_PER_TENANT`) under
+    `app_user` + RLS, aborts immediately if heartbeating loses the lease or the
+    anchored lease deadline expires, verifies owner identity status and
+    `security_version`, restores the saved `wake_model_id` through tenant
+    model/key policy and `ModelSpendingStore` metering, binds a full
+    `ToolExecutionContext` (`messageId: null`, `executionId`,
+    `mcpServerSources`, `integrationAccounts`) before MCP catalog discovery,
+    prepares E2B/MCP capabilities, and rejects approval-gated calls
+    non-interactively. A wake does nothing for a session that is now in a
+    project.
+  - A wake retries a transient provider error durably (`WAKE_MODEL_RETRY`):
+    the run sleeps, the wake stores `wake_at`, and a later wake continues it.
+    A wake stops waiting when Pi reports that no task can run now, so a
+    sleeping task does not hold a worker slot.
+  - Publication. `CogniplaneWakePublishDoc` records the last root entry and
+    the last failed run (`pi.live.runFailure`) that the user already saw. The
+    cutover seed commit, the start of each interactive turn, and the end of an
+    interactive turn that completed or failed in front of the user move it.
+    When the run is no longer live, a wake publishes what is past it: the text
+    of completed answers, the usage of every model call (failed calls
+    included), and, when the run failed, a fixed notice with status `error`.
+    The reply and its usage commit in one transaction that takes the execution
+    write fence and is keyed by `detail.wakePublishKey` (unique per session,
+    migration 110). A worker that lost its lease cannot publish, and a retry
+    cannot publish twice. The watermark moves after that commit, and only then
+    does the wake clear `wake_active`.
+  - On worker shutdown, a lease deadline, Stop or a security change, a wake
+    neither publishes nor writes its final wake state; the stored wake stays
+    due, and Stop and security changes clear it in their own transaction.
+  - Failures. A turn timeout continues on the next tick without counting as a
+    failure only when the slice added a root entry (a model answer or a tool
+    result). Other failures record exponential retry backoff
+    (`wake_failure_count`, `wake_retry_after`, capped at
+    `MAX_WAKE_FAILURES = 8`) under `app_user` + RLS. On exhaustion, one
+    transaction clears the wake, resets the counter, and writes a
+    `runtime.wake.exhausted` system audit event; the adapter then logs an error
+    and writes a user-visible error message in `messages`.
 
 ### Write fence
 

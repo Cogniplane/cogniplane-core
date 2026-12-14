@@ -472,79 +472,74 @@ export class PostgresDurableStorage implements Storage {
     const result = await withTenantScope(this.pool, this.tenantId, async (client) => {
       await lockParentsAndExecution(client, this.fence);
       await ensureAndLockSessionHeader(client, this.tenantId, this.sessionId);
-      const row = await this.incrementWakeFailure(client, explicitBackoffMs, maxFailures);
-      if (row.wake_failure_count >= maxFailures) {
-        // Exhaustion clears the wake, so its audit event commits in the same transaction.
+      // The session header row is locked above, so this read and the update below are atomic.
+      const current = await client.query<{ wake_failure_count: number }>(
+        `SELECT wake_failure_count FROM pi_durable_sessions WHERE tenant_id = $1 AND session_id = $2`,
+        [this.tenantId, this.sessionId]
+      );
+      const failureCount = (current.rows[0]?.wake_failure_count ?? 0) + 1;
+      if (failureCount >= maxFailures) {
+        // Exhaustion clears the wake and resets the counter, so later work on this
+        // session starts with a full retry budget.
+        await client.query(
+          `UPDATE pi_durable_sessions
+           SET wake_failure_count = 0,
+               wake_active = false,
+               wake_at = NULL,
+               wake_execution_id = NULL,
+               wake_retry_after = NULL,
+               updated_at = now()
+           WHERE tenant_id = $1 AND session_id = $2`,
+          [this.tenantId, this.sessionId]
+        );
+        // The audit event commits in the transaction that clears the wake.
         await AuditEventStore.createInTransaction(client, {
           tenantId: this.tenantId,
           sessionId: this.sessionId,
           userId: null,
           type: "runtime.wake.exhausted",
-          payload: { failureCount: row.wake_failure_count, executionId: this.fence.executionId }
+          payload: { failureCount, executionId: this.fence.executionId }
         });
+        return { failureCount, retryAfter: null, exhausted: true };
       }
-      return row;
-    });
-    this.lastPersistedWake = null;
-    return {
-      failureCount: result.wake_failure_count,
-      retryAfter: result.wake_retry_after,
-      exhausted: result.wake_failure_count >= maxFailures
-    };
-  }
-
-  private async incrementWakeFailure(
-    client: PoolClient,
-    explicitBackoffMs: number | null,
-    maxFailures: number
-  ): Promise<{ wake_failure_count: number; wake_retry_after: Date | null; wake_active: boolean }> {
-    if (explicitBackoffMs !== null) {
-      const res = await client.query<{
-        wake_failure_count: number;
-        wake_retry_after: Date | null;
-        wake_active: boolean;
-      }>(
+      const updated = await client.query<{ wake_retry_after: Date | null }>(
         `UPDATE pi_durable_sessions
-         SET wake_failure_count = wake_failure_count + 1,
-             wake_active = CASE WHEN wake_failure_count + 1 >= $4 THEN false ELSE wake_active END,
-             wake_at = CASE WHEN wake_failure_count + 1 >= $4 THEN NULL ELSE wake_at END,
-             wake_execution_id = CASE WHEN wake_failure_count + 1 >= $4 THEN NULL ELSE wake_execution_id END,
-             wake_retry_after = CASE
-               WHEN wake_failure_count + 1 >= $4 THEN NULL
-               ELSE now() + ($3::bigint * interval '1 millisecond')
-             END,
+         SET wake_failure_count = $3,
+             wake_retry_after = now() + (
+               (CASE
+                 WHEN $4::bigint IS NOT NULL THEN $4::bigint
+                 ELSE LEAST($5::bigint, ($6::bigint * POWER(2, LEAST($3::int - 1, 10)))::bigint)
+               END) * interval '1 millisecond'
+             ),
              updated_at = now()
          WHERE tenant_id = $1 AND session_id = $2
-         RETURNING wake_failure_count, wake_retry_after, wake_active`,
-        [this.tenantId, this.sessionId, explicitBackoffMs, maxFailures]
+         RETURNING wake_retry_after`,
+        [
+          this.tenantId,
+          this.sessionId,
+          failureCount,
+          explicitBackoffMs,
+          DEFAULT_WAKE_BACKOFF_MAX_MS,
+          DEFAULT_WAKE_BACKOFF_BASE_MS
+        ]
       );
-      return res.rows[0]!;
-    }
-    const res = await client.query<{
-      wake_failure_count: number;
-      wake_retry_after: Date | null;
-      wake_active: boolean;
-    }>(
-      `UPDATE pi_durable_sessions
-       SET wake_failure_count = wake_failure_count + 1,
-           wake_active = CASE WHEN wake_failure_count + 1 >= $5 THEN false ELSE wake_active END,
-           wake_at = CASE WHEN wake_failure_count + 1 >= $5 THEN NULL ELSE wake_at END,
-           wake_execution_id = CASE WHEN wake_failure_count + 1 >= $5 THEN NULL ELSE wake_execution_id END,
-           wake_retry_after = CASE
-             WHEN wake_failure_count + 1 >= $5 THEN NULL
-             ELSE now() + (
-               LEAST(
-                 $3::bigint,
-                 ($4::bigint * POWER(2, LEAST(wake_failure_count, 10)))::bigint
-               ) * interval '1 millisecond'
-             )
-           END,
-           updated_at = now()
-       WHERE tenant_id = $1 AND session_id = $2
-       RETURNING wake_failure_count, wake_retry_after, wake_active`,
-      [this.tenantId, this.sessionId, DEFAULT_WAKE_BACKOFF_MAX_MS, DEFAULT_WAKE_BACKOFF_BASE_MS, maxFailures]
-    );
-    return res.rows[0]!;
+      return { failureCount, retryAfter: updated.rows[0]?.wake_retry_after ?? null, exhausted: false };
+    });
+    this.lastPersistedWake = null;
+    return result;
+  }
+
+  /**
+   * Runs `fn` in one tenant-scoped transaction that first takes the execution
+   * write fence, so its writes commit only while this execution still holds the
+   * session lease.
+   */
+  async runFenced<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+    this.assertOpen();
+    return withTenantScope(this.pool, this.tenantId, async (client) => {
+      await lockParentsAndExecution(client, this.fence);
+      return fn(client);
+    });
   }
 
   /**

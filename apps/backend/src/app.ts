@@ -435,7 +435,8 @@ export async function buildApp() {
         logger: app.log,
         leaseMs: config.SESSION_EXECUTION_LEASE_MS,
         heartbeatMs: config.SESSION_EXECUTION_HEARTBEAT_MS,
-        wakeTimeoutMs: config.RUNTIME_TURN_TIMEOUT_MS
+        wakeTimeoutMs: config.RUNTIME_TURN_TIMEOUT_MS,
+        caps: { perUser: config.MAX_RUNNING_TURNS_PER_USER, perTenant: config.MAX_RUNNING_TURNS_PER_TENANT }
       })
     : null;
 

@@ -129,9 +129,13 @@ export const CogniplaneVirtualFilesDoc = defineDoc<{
  * assistant output has already been published to `public.messages`. Used by
  * `wakeDurableSession` so recovered replies are never dropped on transient DB
  * errors or crashes and are never duplicated across retries.
+ * `lastReportedRunFailureTaskId` is the task of the newest failed run
+ * (`pi.live.runFailure`) that the user already saw, live or as a published
+ * error notice.
  */
 export const CogniplaneWakePublishDoc = defineDoc<{
   lastPublishedEntryId: number;
+  lastReportedRunFailureTaskId?: string;
 }>({
   kind: "cogniplane.wake-publish",
   version: 1,
