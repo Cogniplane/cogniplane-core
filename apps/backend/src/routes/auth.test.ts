@@ -1679,7 +1679,7 @@ describe("POST /auth/refresh", () => {
     }));
     for (const sql of ["SELECT s.session_id FROM sessions s", "UPDATE scheduled_jobs", "DELETE FROM project_memberships",
       "DELETE FROM tenant_memberships", "INSERT INTO tenant_member_removals", "INSERT INTO audit_events",
-      "UPDATE session_executions", "WITH taken AS"]) {
+      "UPDATE session_executions", "UPDATE pi_durable_sessions", "WITH taken AS"]) {
       harness.pool.onQuery(sql, () => ({ rows: [], rowCount: 0 }));
     }
 
@@ -1709,7 +1709,7 @@ describe("POST /auth/refresh", () => {
     }));
     for (const sql of ["SELECT s.session_id FROM sessions s", "UPDATE scheduled_jobs", "DELETE FROM project_memberships",
       "DELETE FROM tenant_memberships", "INSERT INTO tenant_member_removals", "INSERT INTO audit_events",
-      "UPDATE session_executions", "WITH taken AS"]) {
+      "UPDATE session_executions", "UPDATE pi_durable_sessions", "WITH taken AS"]) {
       removal.pool.onQuery(sql, () => ({ rows: [], rowCount: 0 }));
     }
 

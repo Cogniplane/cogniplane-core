@@ -20,7 +20,7 @@ import {
 import { registerStorageConformance } from "@earendil-works/pi-durable/testing";
 import { createModels } from "@earendil-works/pi-ai/models";
 import type pg from "pg";
-import { describe, expect, it, test } from "vitest";
+import { afterAll, describe, expect, it, test } from "vitest";
 
 import { PostgresDurableStorage } from "../services/pi-durable/postgres-durable-storage.js";
 import {
@@ -139,12 +139,16 @@ if (adminDatabaseUrl()) {
       } finally {
         await storage.close(BACKGROUND_CONTEXT).catch(() => undefined);
         await execStore.release(execution).catch(() => undefined);
+        await PostgresDurableStorage.purgeSession(appPool(), h.tenantId, h.sessionId).catch(() => undefined);
       }
     }
   );
 }
 
 describe.skipIf(!adminDatabaseUrl())("PostgresDurableStorage Cogniplane invariants", () => {
+  afterAll(async () => {
+    await superuserPool().query("UPDATE pi_durable_sessions SET wake_active = false, wake_at = NULL");
+  });
   test("preserves monotonic mintId(), entries, and custom documents across reopen and Harness lifecycle", async () => {
     const h = await createPersonalSession();
     const replicaA = new SessionExecutionStore(appPool(), "replica-a");

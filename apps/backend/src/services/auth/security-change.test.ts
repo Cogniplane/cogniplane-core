@@ -25,13 +25,14 @@ function recordingPool(options: { failOn?: string; taken?: Array<Record<string, 
 }
 
 function releaseStep(text: string): string | undefined {
+  if (text.includes("UPDATE pi_durable_sessions")) return "clear durable wakes";
   if (!text.includes("FROM sessions") && !text.includes("UPDATE sessions") && !text.includes("UPDATE session_executions")) return undefined;
   if (text.includes("UPDATE session_executions")) return "stop leases";
   if (text.includes("UPDATE sessions")) return "take sandboxes";
   return text.includes("FOR UPDATE") ? "lock chats" : undefined;
 }
 
-const RELEASE_STEPS = ["lock chats", "stop leases", "take sandboxes"];
+const RELEASE_STEPS = ["lock chats", "stop leases", "clear durable wakes", "take sandboxes"];
 
 describe("withSecurityChange", () => {
   test("calls the after-commit handler once, after COMMIT, with each changed account once", async () => {
@@ -63,7 +64,7 @@ describe("withSecurityChange", () => {
       change.endActiveWork("user-1");
     });
 
-    expect(log.slice(-5)).toEqual([...RELEASE_STEPS, "COMMIT", "after"]);
+    expect(log.slice(-(RELEASE_STEPS.length + 2))).toEqual([...RELEASE_STEPS, "COMMIT", "after"]);
     expect(after).toHaveBeenCalledWith({
       tenantId: "tenant-1",
       userIds: ["user-1"],

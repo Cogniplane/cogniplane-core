@@ -51,11 +51,11 @@ export class PiLiveToAguiBridge implements Observer<ConversationView> {
 
   // Tool calls from the most recently committed AssistantEntry on the root conversation.
   private activeAssistantEntryId: EntryId | null = null;
-  private readonly stepToolCalls = new Map<string, ToolCall>();
+  private readonly stepToolCalls = new Map<string, ToolCall[]>();
 
-  // Maps modelCallId -> serverCallId for open cards in the current step, keyed by `${assistantEntryId}:${callId}`
-  // plus fallback by callId when a result arrives.
-  private readonly cardByModelCallId = new Map<string, string>();
+  // Maps modelCallId -> ordered serverCallId queue for open cards in the current step,
+  // preventing duplicate provider-issued call IDs from collapsing into one card.
+  private readonly cardQueueByModelCallId = new Map<string, string[]>();
   private readonly settledServerCallIds = new Set<string>();
 
   constructor(private readonly options: PiLiveToAguiBridgeOptions) {}
@@ -168,18 +168,28 @@ export class PiLiveToAguiBridge implements Observer<ConversationView> {
         // Index this step's tool calls and ensure every call has a stable server-minted card ID.
         this.activeAssistantEntryId = entry.id;
         this.stepToolCalls.clear();
-        for (const block of msg.content) {
-          if (block.type === "toolCall") {
-            this.stepToolCalls.set(block.id, block);
-            if (block.name !== "write_todos") {
-              const cardKey = `${entry.id}:${block.id}`;
-              let serverCallId = this.options.cardIds.get(cardKey);
-              if (!serverCallId) {
-                serverCallId = uuidv7();
-                this.options.cardIds.set(cardKey, serverCallId);
-              }
-              this.cardByModelCallId.set(block.id, serverCallId);
+        this.cardQueueByModelCallId.clear();
+        const callBlocks = msg.content.filter((b): b is ToolCall => b.type === "toolCall");
+        const idCounts = new Map<string, number>();
+        for (const block of callBlocks) {
+          idCounts.set(block.id, (idCounts.get(block.id) ?? 0) + 1);
+        }
+        for (let idx = 0; idx < callBlocks.length; idx++) {
+          const block = callBlocks[idx]!;
+          const list = this.stepToolCalls.get(block.id) ?? [];
+          list.push(block);
+          this.stepToolCalls.set(block.id, list);
+          if (block.name !== "write_todos") {
+            const isUnique = (idCounts.get(block.id) ?? 0) === 1;
+            const cardKey = isUnique ? `${entry.id}:${block.id}` : `${entry.id}:${idx}:${block.id}`;
+            let serverCallId = this.options.cardIds.get(cardKey);
+            if (!serverCallId) {
+              serverCallId = uuidv7();
+              this.options.cardIds.set(cardKey, serverCallId);
             }
+            const queue = this.cardQueueByModelCallId.get(block.id) ?? [];
+            queue.push(serverCallId);
+            this.cardQueueByModelCallId.set(block.id, queue);
           }
         }
       }
@@ -192,16 +202,15 @@ export class PiLiveToAguiBridge implements Observer<ConversationView> {
       if (!msg || msg.role !== "toolResult") return;
       if (msg.toolName === "write_todos") return;
 
-      const serverCallId = this.resolveServerCallId(msg.toolCallId);
-      if (this.settledServerCallIds.has(serverCallId)) return;
+      const resolved = this.resolveNextUnsettledCard(msg.toolCallId);
+      if (this.settledServerCallIds.has(resolved.serverCallId)) return;
 
       // Ensure the tool card is open even if the tool completed or was blocked
       // faster than a LiveDoc tick.
-      const toolCall = this.stepToolCalls.get(msg.toolCallId);
       this.options.emitter.openToolCard({
-        serverCallId,
+        serverCallId: resolved.serverCallId,
         toolName: msg.toolName,
-        args: (toolCall?.arguments ?? {}) as Record<string, unknown>,
+        args: (resolved.toolCall?.arguments ?? {}) as Record<string, unknown>,
         modelCallId: msg.toolCallId
       });
 
@@ -211,7 +220,7 @@ export class PiLiveToAguiBridge implements Observer<ConversationView> {
       const commandFailed = msg.toolName === "execute" && exitCode !== undefined && exitCode !== 0;
 
       let status: "completed" | "failed" | "declined";
-      if (this.options.declinedServerCallIds.has(serverCallId)) {
+      if (this.options.declinedServerCallIds.has(resolved.serverCallId)) {
         status = "declined";
       } else if (msg.isError || commandFailed) {
         status = "failed";
@@ -224,9 +233,9 @@ export class PiLiveToAguiBridge implements Observer<ConversationView> {
           ? (details.cogniplaneMcpApp as unknown as McpAppCall)
           : undefined;
 
-      this.settledServerCallIds.add(serverCallId);
+      this.settledServerCallIds.add(resolved.serverCallId);
       this.options.emitter.completeToolCard({
-        serverCallId,
+        serverCallId: resolved.serverCallId,
         status,
         output,
         ...(mcpApp ? { mcpApp } : {})
@@ -235,43 +244,66 @@ export class PiLiveToAguiBridge implements Observer<ConversationView> {
   }
 
   private handleLiveToolSlots(slots: NonNullable<LiveState["tools"]>): void {
+    const seenByCallId = new Map<string, number>();
     for (const slot of slots) {
+      const occurrence = seenByCallId.get(slot.callId) ?? 0;
+      seenByCallId.set(slot.callId, occurrence + 1);
       if (slot.name === "write_todos") continue;
       if (slot.status !== "running" && slot.status !== "done") continue;
 
-      const serverCallId = this.resolveServerCallId(slot.callId);
-      if (this.settledServerCallIds.has(serverCallId)) continue;
+      const resolved = this.resolveCardByOccurrence(slot.callId, occurrence);
+      if (this.settledServerCallIds.has(resolved.serverCallId)) continue;
 
-      const toolCall = this.stepToolCalls.get(slot.callId);
       this.options.emitter.openToolCard({
-        serverCallId,
+        serverCallId: resolved.serverCallId,
         toolName: slot.name,
-        args: (toolCall?.arguments ?? {}) as Record<string, unknown>,
+        args: (resolved.toolCall?.arguments ?? {}) as Record<string, unknown>,
         modelCallId: slot.callId
       });
     }
   }
 
-  private resolveServerCallId(modelCallId: string): string {
+  private resolveCardByOccurrence(
+    modelCallId: string,
+    occurrence: number
+  ): { serverCallId: string; toolCall?: ToolCall } {
+    const queue = this.cardQueueByModelCallId.get(modelCallId);
+    const calls = this.stepToolCalls.get(modelCallId) ?? [];
+    if (queue && occurrence < queue.length) {
+      return { serverCallId: queue[occurrence]!, toolCall: calls[occurrence] ?? calls[0] };
+    }
+    return this.resolveNextUnsettledCard(modelCallId);
+  }
+
+  private resolveNextUnsettledCard(modelCallId: string): { serverCallId: string; toolCall?: ToolCall } {
+    const queue = this.cardQueueByModelCallId.get(modelCallId);
+    const calls = this.stepToolCalls.get(modelCallId) ?? [];
+    if (queue && queue.length > 0) {
+      for (let i = 0; i < queue.length; i++) {
+        const candidate = queue[i]!;
+        if (!this.settledServerCallIds.has(candidate)) {
+          return { serverCallId: candidate, toolCall: calls[i] ?? calls[0] };
+        }
+      }
+      return { serverCallId: queue[queue.length - 1]!, toolCall: calls[calls.length - 1] ?? calls[0] };
+    }
+
     if (this.activeAssistantEntryId !== null) {
       const cardKey = `${this.activeAssistantEntryId}:${modelCallId}`;
       const existing = this.options.cardIds.get(cardKey);
       if (existing) {
-        this.cardByModelCallId.set(modelCallId, existing);
-        return existing;
+        this.cardQueueByModelCallId.set(modelCallId, [existing]);
+        return { serverCallId: existing, toolCall: calls[0] };
       }
       const minted = uuidv7();
       this.options.cardIds.set(cardKey, minted);
-      this.cardByModelCallId.set(modelCallId, minted);
-      return minted;
+      this.cardQueueByModelCallId.set(modelCallId, [minted]);
+      return { serverCallId: minted, toolCall: calls[0] };
     }
 
-    const mapped = this.cardByModelCallId.get(modelCallId);
-    if (mapped) return mapped;
-
     const minted = uuidv7();
-    this.cardByModelCallId.set(modelCallId, minted);
-    return minted;
+    this.cardQueueByModelCallId.set(modelCallId, [minted]);
+    return { serverCallId: minted, toolCall: calls[0] };
   }
 
   private resetGenerationCursors(): void {

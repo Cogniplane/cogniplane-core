@@ -14,7 +14,8 @@
 
 import type { ProjectInstructionsSnapshot } from "@cogniplane/shared-types";
 import type { JsonValue } from "@earendil-works/chord/json";
-import type { ImageContent, Message, TextContent, ToolCall } from "@earendil-works/pi-ai";
+import type { ImageContent, Message, TextContent, Tool, ToolCall } from "@earendil-works/pi-ai";
+import { validateToolArguments } from "@earendil-works/pi-ai/utils/validation";
 import {
   AssistantEntry,
   configure,
@@ -28,7 +29,9 @@ import {
   section,
   SubmissionSettled,
   ToolTask,
+  UserEntry,
   type ConversationId,
+  type Cursor,
   type EntryId,
   type Extension,
   type JsonObject,
@@ -40,7 +43,11 @@ import {
 import { redactSecrets } from "../../lib/redact-secrets.js";
 import { uuidv7 } from "../../lib/uuid.js";
 import type { PolicyService } from "../policy/policy-service.js";
-import { stripPolicyApprovalMetadata, withoutPolicyApprovalMetadata } from "../policy/policy-approval-proof.js";
+import {
+  policyArgsHash,
+  stripPolicyApprovalMetadata,
+  withoutPolicyApprovalMetadata
+} from "../policy/policy-approval-proof.js";
 import {
   SandboxNetworkPolicyError,
   SandboxNetworkPolicyUnconfirmedError
@@ -138,6 +145,8 @@ export type StepApprovalPendingEntry = {
   action: PendingApprovalAction;
   modelCallId: string;
   serverCallId: string;
+  callIndex: number;
+  argsHash: string;
 };
 
 export type StepApprovalRegistration = {
@@ -146,6 +155,7 @@ export type StepApprovalRegistration = {
   stepKey: string;
   taskId: TaskId;
   callId: string;
+  argsHash: string;
   isRoot: boolean;
   pendingEntries: StepApprovalPendingEntry[];
 };
@@ -160,6 +170,8 @@ export type ActiveTurnExtensionContext = {
   mcpToolNames: ReadonlySet<string>;
   mcpToolServers: ReadonlyMap<string, string>;
   mcpToolFacts: ReadonlyMap<string, McpToolFacts>;
+  /** Registered tool JSON schemas keyed by tool name for canonical sibling arg coercion. */
+  toolSchemas?: ReadonlyMap<string, Record<string, unknown>>;
   approvals?: ApprovalSettings;
   policyService?: Pick<PolicyService, "evaluate">;
   policyContext: TurnPolicyContext | null;
@@ -175,17 +187,18 @@ export type ActiveTurnExtensionContext = {
   renderUiEnabled: boolean;
   renderUiReplyId: string;
   renderUiCalls: RenderUiCall[];
-  /** Ephemeral in-memory single-use Policy Center proofs keyed by `${conversationId}:${callId}`. */
-  policyProofs: Map<string, PolicyApprovalProof>;
-  /** Server-minted card IDs keyed by `${assistantEntryId}:${callId}` for root tool calls. */
+  /** Ephemeral in-memory single-use Policy Center proofs keyed by unique Pi Durable TaskId. */
+  policyProofs: Map<TaskId, PolicyApprovalProof>;
+  /** Server-minted card IDs keyed by `${assistantEntryId}:${callId}` (or `${assistantEntryId}:${idx}:${callId}` on duplicates). */
   cardIds: Map<string, string>;
   /** Session-scoped prompt builders. */
   getSystemPrompt: () => string | null;
   getWorkspaceNote: () => string | null;
   getSkillsPromptSection: () => string | null;
-  /** Security guards. */
+  /** Security & billing guards. */
   requireExecution?: () => Promise<void>;
   requireLiveToolContext?: () => Promise<void>;
+  requireSpendingAllowance?: () => Promise<void>;
   onFatalGuardError?: (err: unknown) => void;
   /** Step-atomic approval coordinator hook implemented by PiDurableRuntimeAdapter. */
   registerStepApprovalTask: (
@@ -352,34 +365,51 @@ export function createApprovalsExtension(
           const ctx = getContext();
           if (!ctx) return undefined;
 
-          try {
-            await ctx.requireExecution?.();
-            if (!ctx.mcpToolNames.has(call.name)) {
-              await ctx.requireLiveToolContext?.();
+          const runGuards = async (): Promise<void> => {
+            try {
+              await ctx.requireExecution?.();
+              await ctx.requireSpendingAllowance?.();
+              if (!ctx.mcpToolNames.has(call.name)) {
+                await ctx.requireLiveToolContext?.();
+              }
+            } catch (err) {
+              ctx.onFatalGuardError?.(err);
+              throw err;
             }
-          } catch (err) {
-            ctx.onFatalGuardError?.(err);
-            throw err;
-          }
+          };
+
+          await runGuards();
 
           const rawArgs = (call.arguments ?? {}) as Record<string, unknown>;
           stripPolicyApprovalMetadata(rawArgs);
           const cleanArgs = withoutPolicyApprovalMetadata(rawArgs) as JsonObject;
+          const currentArgsHash = policyArgsHash(cleanArgs);
 
-          // Locate the AssistantEntry that proposed this call (for step-atomic grouping).
-          const recent = await api.entries({ order: "descending" }, 12, undefined, context);
+          // Paginate backward up to the turn's UserEntry boundary to locate the proposing
+          // AssistantEntry (for step-atomic grouping), never silently truncating at 12 entries.
           let assistantEntryId: EntryId | null = null;
           let stepCalls: ToolCall[] = [];
-          for (const entry of recent.items) {
-            if (!AssistantEntry.is(entry)) continue;
-            const msg = entry.model?.[0];
-            if (msg?.role !== "assistant") continue;
-            const calls = msg.content.filter((block): block is ToolCall => block.type === "toolCall");
-            if (calls.some((c) => c.id === call.id)) {
-              assistantEntryId = entry.id;
-              stepCalls = calls;
-              break;
+          let cursor: Cursor | undefined;
+          let hitTurnBoundary = false;
+          for (let pageIndex = 0; pageIndex < 20 && assistantEntryId === null && !hitTurnBoundary; pageIndex++) {
+            const page = await api.entries({ order: "descending" }, 24, cursor, context);
+            for (const entry of page.items) {
+              if (UserEntry.is(entry)) {
+                hitTurnBoundary = true;
+                break;
+              }
+              if (!AssistantEntry.is(entry)) continue;
+              const msg = entry.model?.[0];
+              if (msg?.role !== "assistant") continue;
+              const calls = msg.content.filter((block): block is ToolCall => block.type === "toolCall");
+              if (calls.some((c) => c.id === call.id)) {
+                assistantEntryId = entry.id;
+                stepCalls = calls;
+                break;
+              }
             }
+            if (!page.next) break;
+            cursor = page.next;
           }
 
           const isRoot = api.conversationId === ROOT_CONVERSATION_ID;
@@ -387,19 +417,72 @@ export function createApprovalsExtension(
             ctx.onStepToolCallsObserved?.(assistantEntryId, stepCalls);
           }
 
-          // Evaluate parallel mutation conflicts and approval gate across the entire step.
-          const stepKey = assistantEntryId !== null ? `step:${assistantEntryId}` : `call:${api.taskId}`;
+          // Canonicalize sibling call arguments with the same Pi AI schema coercion that
+          // Pi runs before `beforeTool`, so display, `policyArgsHash`, and dispatch match.
+          const canonicalizeStepCallArgs = (stepCall: ToolCall): Record<string, unknown> => {
+            if (stepCall.id === call.id && stepCall.name === call.name) {
+              const rawCandidate = withoutPolicyApprovalMetadata((stepCall.arguments ?? {}) as Record<string, unknown>);
+              if (policyArgsHash(rawCandidate) === currentArgsHash) {
+                return cleanArgs;
+              }
+            }
+            const schema = ctx.toolSchemas?.get(stepCall.name);
+            let coerced: Record<string, unknown> = (stepCall.arguments ?? {}) as Record<string, unknown>;
+            if (schema) {
+              try {
+                const validated = validateToolArguments(
+                  { name: stepCall.name, description: "", parameters: schema } as Tool,
+                  stepCall
+                );
+                if (validated && typeof validated === "object" && !Array.isArray(validated)) {
+                  coerced = validated as Record<string, unknown>;
+                }
+              } catch {
+                // Keep raw args if sibling schema validation fails (its own ToolTask will fail validation).
+              }
+            }
+            return withoutPolicyApprovalMetadata(coerced);
+          };
+
           const callsToEvaluate = stepCalls.length > 0 ? stepCalls : [call];
+          const canonicalArgsByIndex = callsToEvaluate.map((c) => {
+            // If this is the unique call matching `call.id`, prefer the already-validated `cleanArgs`.
+            if (
+              c.id === call.id &&
+              c.name === call.name &&
+              callsToEvaluate.filter((other) => other.id === call.id).length === 1
+            ) {
+              return cleanArgs;
+            }
+            // Otherwise coerce via the exact tool schema (handles duplicate IDs with distinct args too).
+            return canonicalizeStepCallArgs(c);
+          });
+
+          // Fail closed if we could not locate the proposing AssistantEntry whenever
+          // approval policy or Policy Center gating is active, so no sibling call
+          // can bypass a step-atomic approval barrier.
+          if (
+            assistantEntryId === null &&
+            (Boolean(ctx.approvals?.gate) || Boolean(ctx.policyContext))
+          ) {
+            return { block: "Could not reconstruct the proposing tool step for step-atomic approval." };
+          }
+          const stepKey = assistantEntryId !== null ? `step:${assistantEntryId}` : `call:${api.taskId}`;
 
           const conflicts = detectParallelMutationConflicts(
-            callsToEvaluate.map((c) => ({
-              id: c.id,
+            callsToEvaluate.map((c, idx) => ({
+              id: `${idx}:${c.id}`,
               name: c.name,
-              args: (c.arguments ?? {}) as Record<string, unknown>
+              args: canonicalArgsByIndex[idx]!
             })),
             ctx.workspace
           );
-          const conflictReason = conflicts.get(call.id);
+          const matchingIndices = callsToEvaluate
+            .map((c, idx) => ({ c, idx }))
+            .filter(({ c, idx }) => c.id === call.id && policyArgsHash(canonicalArgsByIndex[idx]!) === currentArgsHash);
+          const selfIndex = matchingIndices[0]?.idx ?? callsToEvaluate.findIndex((c) => c.id === call.id);
+          const selfConflictKey = selfIndex >= 0 ? `${selfIndex}:${call.id}` : `0:${call.id}`;
+          const conflictReason = conflicts.get(selfConflictKey);
           if (conflictReason) {
             return { block: conflictReason };
           }
@@ -411,11 +494,14 @@ export function createApprovalsExtension(
 
           const pendingEntries: StepApprovalPendingEntry[] = [];
 
-          for (const stepCall of callsToEvaluate) {
-            if (conflicts.has(stepCall.id)) continue;
-            const stepRawArgs = (stepCall.arguments ?? {}) as Record<string, unknown>;
-            const stepCleanArgs = withoutPolicyApprovalMetadata(stepRawArgs);
-            const cardKey = `${assistantEntryId ?? api.taskId}:${stepCall.id}`;
+          for (let idx = 0; idx < callsToEvaluate.length; idx++) {
+            const stepCall = callsToEvaluate[idx]!;
+            if (conflicts.has(`${idx}:${stepCall.id}`)) continue;
+            const stepCleanArgs = canonicalArgsByIndex[idx]!;
+            const isUniqueId = (idCounts.get(stepCall.id) ?? 0) === 1;
+            const cardKey = isUniqueId
+              ? `${assistantEntryId ?? api.taskId}:${stepCall.id}`
+              : `${assistantEntryId ?? api.taskId}:${idx}:${stepCall.id}`;
             let serverCallId = ctx.cardIds.get(cardKey);
             if (!serverCallId) {
               serverCallId = uuidv7();
@@ -434,10 +520,15 @@ export function createApprovalsExtension(
               policyContext: ctx.policyContext
             });
             if (gate.needsApproval) {
-              const uniqueRootCall = isRoot && (idCounts.get(stepCall.id) ?? 0) === 1;
+              if (assistantEntryId === null) {
+                return { block: "Could not reconstruct the proposing tool step for approval." };
+              }
+              const uniqueRootCall = isRoot && isUniqueId;
               pendingEntries.push({
                 modelCallId: stepCall.id,
                 serverCallId,
+                callIndex: idx,
+                argsHash: policyArgsHash(gate.cleanArgs),
                 action: {
                   name: stepCall.name,
                   args: gate.cleanArgs,
@@ -456,6 +547,7 @@ export function createApprovalsExtension(
           const signalState = await api.readSignal(StepApprovalSignal, stepKey, context);
           if (signalState?.kind === "value") {
             if (signalState.value.outcome === "approved") {
+              await runGuards();
               return { arguments: cleanArgs };
             }
             const reason = signalState.value.reason ?? APPROVAL_DECLINED_SIBLING_REASON;
@@ -472,6 +564,7 @@ export function createApprovalsExtension(
             stepKey,
             taskId: api.taskId,
             callId: call.id,
+            argsHash: currentArgsHash,
             isRoot,
             pendingEntries
           });
@@ -531,12 +624,14 @@ export function createWorkspaceExtension(
               ? await maybeOffloadLargeToolResult(ctx.workspace, api.callId, def.name, executed.content)
               : executed.content;
 
-          // Persist StateWorkspace virtual file mutations inside rewindable ConversationDoc.
+          // Persist StateWorkspace virtual file mutations into the root conversation's
+          // durable document so subagent writes survive restart, clearing pending entries
+          // only after the commit succeeds.
           if (ctx.stateWorkspace) {
-            const mutations = ctx.stateWorkspace.drainMutations();
+            const mutations = ctx.stateWorkspace.peekMutations();
             if (mutations.length > 0) {
               await api.commit(async (tx) => {
-                const doc = await tx.doc(CogniplaneVirtualFilesDoc, api.conversationId);
+                const doc = await tx.doc(CogniplaneVirtualFilesDoc, ROOT_CONVERSATION_ID);
                 for (const m of mutations) {
                   if (m.op === "delete") {
                     delete doc.files[m.path];
@@ -549,6 +644,7 @@ export function createWorkspaceExtension(
                   }
                 }
               }, context);
+              ctx.stateWorkspace.acknowledgeMutations(mutations);
             }
           }
 
@@ -668,9 +764,8 @@ export function createMcpExtension(
         // `beforeTool` already verified execution lease; the MCP gateway validates `toolContextId`.
 
         const cleanArgs = withoutPolicyApprovalMetadata((rawArgs ?? {}) as Record<string, unknown>);
-        const proofKey = `${api.conversationId}:${api.callId}`;
-        const proof = ctx.policyProofs.get(proofKey);
-        if (proof) ctx.policyProofs.delete(proofKey);
+        const proof = ctx.policyProofs.get(api.taskId);
+        if (proof) ctx.policyProofs.delete(api.taskId);
 
         try {
           const effectiveToolContextId = proof?.toolContextId ?? ctx.toolContextId;

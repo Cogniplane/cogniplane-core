@@ -130,8 +130,10 @@ export class AguiTurnEmitter {
 
     const cleanArgs = withoutPolicyApprovalMetadata(input.args);
     const isMcp = this.options.mcpToolNames.has(input.toolName);
-    const inputJson = JSON.stringify(isMcp ? redactAppData(cleanArgs) : cleanArgs);
-    const command = extractShellCommand(input.toolName, cleanArgs);
+    const redactedArgs = redactAppData(cleanArgs) as Record<string, unknown>;
+    const inputJson = JSON.stringify(redactedArgs);
+    const rawCommand = extractShellCommand(input.toolName, cleanArgs);
+    const command = rawCommand ? redactSecrets(rawCommand) : null;
     const server = isMcp ? (this.options.mcpToolServers.get(input.toolName) ?? null) : null;
     const card: ActiveToolCard = {
       itemId: id,
@@ -192,9 +194,10 @@ export class AguiTurnEmitter {
     if (!card || card.settled) return;
     card.settled = true;
     const durationMs = Math.max(0, Date.now() - card.startedAt);
-    const safeOutput = input.output.includes("\u0000")
+    const sanitized = input.output.includes("\u0000")
       ? input.output.replaceAll("\u0000", "\uFFFD")
       : input.output;
+    const safeOutput = redactSecrets(sanitized);
 
     if (card.toolName === GENERATIVE_UI_RENDER_TOOL && this.renderUi) {
       for (const ev of this.renderUi.end(card.itemId, input.status !== "completed", safeOutput)) {

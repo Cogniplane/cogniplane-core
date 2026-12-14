@@ -144,6 +144,25 @@ jobs. The job form of the new frontend reads its project list with
 selector shows no project while a request reaches such a backend. A save that
 reaches an earlier backend makes a personal job.
 
+### Upgrade to Pi Durable storage (migrations 107–109)
+
+This release replaces LangChain/LangGraph/Deep Agents with Pi Durable storage
+in `public.pi_durable_*` (migrations `107` and `109`) and drops the legacy
+`deep_agents` schema (migration `108`).
+
+- Clean cutover: drain and stop all older Deep Agents backend replicas before
+  running the migration job. Migration `108` drops the `deep_agents` schema and
+  its tables; older replicas cannot serve turns once `108` commits.
+- Existing personal chats: when a pre-cutover personal session receives its
+  first turn after the upgrade and has no `pi_durable_entries` yet, the adapter
+  seeds the Pi Durable conversation once from the saved user/assistant
+  transcript in `public.messages`. Prior LangGraph internal tool-call history
+  and in-flight `deep_agents` checkpoints are not migrated.
+- Rollback: rolling back to a Deep Agents release after migration `108`
+  requires restoring PostgreSQL from a backup taken before `108` ran.
+- Durable wakeups: set `PI_DURABLE_WAKE_WORKER_ENABLED=true` only after all
+  replicas run this release (including migration `109`).
+
 ### Upgrade to `deepagents` 1.17
 
 This release has no migration. It changes how checkpoints store messages and
@@ -276,7 +295,7 @@ versions, or they stay.
 
 What to back up:
 
-- PostgreSQL, all schemas (`public` and `deep_agents`).
+- PostgreSQL, all schemas (`public`).
 - The artifact and skill bundle bucket, or the local storage roots.
 - The environment, at least `DATA_ENCRYPTION_SECRET`, `JWT_SECRET`, and
   `PII_RETENTION_KEK` when a tenant keeps encrypted PII findings. Without the

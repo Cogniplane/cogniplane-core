@@ -50,6 +50,8 @@ describe("PiDurableWakeWorker", () => {
 
     expect(dispatched).toBe(1);
     expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0]?.[0]).toContain("ps.wake_active = true OR (ps.wake_at IS NOT NULL AND ps.wake_at <= now())");
+    expect(query.mock.calls[0]?.[0]).toContain("ROW_NUMBER() OVER");
     expect(query.mock.calls[0]?.[1]).toEqual([4]);
     expect(executions.acquire).toHaveBeenCalledWith(
       { tenantId: "t-1", sessionId: "s-1", userId: "u-1" },
@@ -209,5 +211,151 @@ describe("PiDurableWakeWorker", () => {
     expect(executions.release).toHaveBeenCalledWith(lease);
     // Subsequent ticks after stop are no-ops.
     expect(await worker.tick()).toBe(0);
+  });
+
+  it("aborts an in-flight wake immediately when execution heartbeat returns false", async () => {
+    let observedAbort = false;
+    let wakeStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      wakeStarted = resolve;
+    });
+
+    const query = vi.fn().mockResolvedValue({
+      rows: [{ tenant_id: "t-1", session_id: "s-lease-loss", user_id: "u-1", wake_at: null }]
+    });
+    const lease = makeExecution("s-lease-loss", "t-1", "u-1");
+    const executions = {
+      acquire: vi.fn().mockResolvedValue(lease),
+      heartbeat: vi.fn().mockResolvedValue(false),
+      release: vi.fn().mockResolvedValue(undefined)
+    };
+    const runtime: PiDurableWakeRunner = {
+      wakeDurableSession: vi.fn(async (input) => {
+        wakeStarted();
+        await new Promise<void>((resolve) => {
+          if (input.signal?.aborted) {
+            observedAbort = true;
+            resolve();
+            return;
+          }
+          input.signal?.addEventListener(
+            "abort",
+            () => {
+              observedAbort = true;
+              resolve();
+            },
+            { once: true }
+          );
+        });
+        return { wake: { active: true } };
+      })
+    };
+
+    const worker = new PiDurableWakeWorker({
+      privilegedDb: { query },
+      executions,
+      runtime,
+      logger: createSilentLogger(),
+      leaseMs: 30_000,
+      heartbeatMs: 500
+    });
+
+    await worker.tick();
+    await startedPromise;
+    await worker.waitForInFlight();
+
+    expect(executions.heartbeat).toHaveBeenCalled();
+    expect(observedAbort).toBe(true);
+    expect(executions.release).toHaveBeenCalledWith(lease);
+  });
+
+  it("schedules due sessions round-robin across tenants so one tenant cannot starve another", async () => {
+    const query = vi.fn().mockResolvedValue({
+      rows: [
+        { tenant_id: "tenant-noisy", session_id: "s-a1", user_id: "u-a", wake_at: null },
+        { tenant_id: "tenant-noisy", session_id: "s-a2", user_id: "u-a", wake_at: null },
+        { tenant_id: "tenant-noisy", session_id: "s-a3", user_id: "u-a", wake_at: null },
+        { tenant_id: "tenant-quiet", session_id: "s-b1", user_id: "u-b", wake_at: null }
+      ]
+    });
+    const wokeSessions: string[] = [];
+    const executions = {
+      acquire: vi.fn(async (actor: { tenantId: string; sessionId: string; userId: string }) =>
+        makeExecution(actor.sessionId, actor.tenantId, actor.userId)
+      ),
+      heartbeat: vi.fn().mockResolvedValue(true),
+      release: vi.fn().mockResolvedValue(undefined)
+    };
+    const runtime: PiDurableWakeRunner = {
+      wakeDurableSession: vi.fn(async (input) => {
+        wokeSessions.push(input.sessionId);
+        return { wake: { active: false } };
+      })
+    };
+
+    const worker = new PiDurableWakeWorker({
+      privilegedDb: { query },
+      executions,
+      runtime,
+      logger: createSilentLogger(),
+      leaseMs: 30_000,
+      heartbeatMs: 5_000,
+      maxConcurrent: 2
+    });
+
+    const dispatched = await worker.tick();
+    await worker.waitForInFlight();
+
+    expect(dispatched).toBe(2);
+    expect(wokeSessions).toEqual(["s-a1", "s-b1"]);
+  });
+
+  it("aborts an in-flight wake when a heartbeat hangs past leaseMs", async () => {
+    let observedAbort = false;
+    const query = vi.fn().mockResolvedValue({
+      rows: [{ tenant_id: "t-1", session_id: "s-hung-hb", user_id: "u-1", wake_at: null }]
+    });
+    const lease = makeExecution("s-hung-hb", "t-1", "u-1");
+    const executions = {
+      acquire: vi.fn().mockResolvedValue(lease),
+      // Never resolves (simulates hung database connection during heartbeat).
+      heartbeat: vi.fn(() => new Promise<boolean>(() => {})),
+      release: vi.fn().mockResolvedValue(undefined)
+    };
+    const runtime: PiDurableWakeRunner = {
+      wakeDurableSession: vi.fn(async (input) => {
+        await new Promise<void>((resolve) => {
+          if (input.signal?.aborted) {
+            observedAbort = true;
+            resolve();
+            return;
+          }
+          input.signal?.addEventListener(
+            "abort",
+            () => {
+              observedAbort = true;
+              resolve();
+            },
+            { once: true }
+          );
+        });
+        return { wake: { active: true } };
+      })
+    };
+
+    const worker = new PiDurableWakeWorker({
+      privilegedDb: { query },
+      executions,
+      runtime,
+      logger: createSilentLogger(),
+      leaseMs: 120,
+      heartbeatMs: 50
+    });
+
+    await worker.tick();
+    await worker.waitForInFlight();
+
+    expect(observedAbort).toBe(true);
+    expect(executions.release).toHaveBeenCalledWith(lease);
   });
 });

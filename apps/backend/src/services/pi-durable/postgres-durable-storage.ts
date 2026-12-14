@@ -69,19 +69,42 @@ import {
 } from "./postgres-storage-commit.js";
 
 const INITIAL_NEXT_ID = 2; // ROOT_CONVERSATION_ID = 1
+const INITIAL_NEXT_SEQ = 1;
+const DEFAULT_WAKE_BACKOFF_BASE_MS = 5_000;
+const DEFAULT_WAKE_BACKOFF_MAX_MS = 15 * 60_000;
 
 export type { CheckpointWriteFence };
+
+export type PostgresDurableStorageWakeMeta = {
+  ownerSecurityVersion?: number | null;
+  modelId?: string | null;
+};
 
 export type PostgresDurableStorageOptions = {
   pool: Pool;
   tenantId: string;
   sessionId: string;
   fence: CheckpointWriteFence;
+  wakeMeta?: PostgresDurableStorageWakeMeta;
 };
 
 export type PersistedWakeState = {
   wakeActive: boolean;
   wakeAt: Date | null;
+};
+
+export type PersistedWakeMetadata = PersistedWakeState & {
+  wakeExecutionId: string | null;
+  wakeOwnerSecurityVersion: number | null;
+  wakeModelId: string | null;
+  wakeFailureCount: number;
+  wakeRetryAfter: Date | null;
+};
+
+type CachedWakeState = {
+  active: boolean;
+  atMs: number | null;
+  executionId: string | null;
 };
 
 function assertValidFence(fence: CheckpointWriteFence, tenantId: string, sessionId: string): void {
@@ -199,15 +222,27 @@ async function ensureAndLockSessionHeader(
   client: PoolClient,
   tenantId: string,
   sessionId: string
-): Promise<{ nextId: number; nextSeq: number }> {
+): Promise<{
+  nextId: number;
+  nextSeq: number;
+  wakeActive: boolean;
+  wakeAtMs: number | null;
+  wakeExecutionId: string | null;
+}> {
   await client.query(
     `INSERT INTO pi_durable_sessions (tenant_id, session_id)
      VALUES ($1, $2)
      ON CONFLICT (tenant_id, session_id) DO NOTHING`,
     [tenantId, sessionId]
   );
-  const row = await client.query<{ next_id: string; next_seq: string }>(
-    `SELECT next_id, next_seq
+  const row = await client.query<{
+    next_id: string;
+    next_seq: string;
+    wake_active: boolean;
+    wake_at: Date | null;
+    wake_execution_id: string | null;
+  }>(
+    `SELECT next_id, next_seq, wake_active, wake_at, wake_execution_id
      FROM pi_durable_sessions
      WHERE tenant_id = $1 AND session_id = $2
      FOR UPDATE`,
@@ -218,7 +253,10 @@ async function ensureAndLockSessionHeader(
   }
   return {
     nextId: toSafeInt(row.rows[0].next_id, "next_id"),
-    nextSeq: toSafeInt(row.rows[0].next_seq, "next_seq")
+    nextSeq: toSafeInt(row.rows[0].next_seq, "next_seq"),
+    wakeActive: row.rows[0].wake_active,
+    wakeAtMs: row.rows[0].wake_at ? row.rows[0].wake_at.getTime() : null,
+    wakeExecutionId: row.rows[0].wake_execution_id
   };
 }
 
@@ -230,38 +268,110 @@ export class PostgresDurableStorage implements Storage {
   private readonly pool: Pool;
   readonly tenantId: string;
   readonly sessionId: string;
-  private readonly fence: CheckpointWriteFence;
+  private fence: CheckpointWriteFence;
+  private wakeMeta: PostgresDurableStorageWakeMeta;
   private nextId: number;
+  private lastCommittedSeq: number;
+  private lastPersistedWake: CachedWakeState | null;
   private closed = false;
   private closing: Promise<void> | undefined;
   private admittedReads = 0;
   private readsDrained: (() => void) | undefined;
 
-  private constructor(options: PostgresDurableStorageOptions, nextId: number) {
+  private constructor(
+    options: PostgresDurableStorageOptions,
+    initial: {
+      nextId: number;
+      nextSeq: number;
+      persistedWake: CachedWakeState | null;
+    }
+  ) {
     this.pool = options.pool;
     this.tenantId = options.tenantId;
     this.sessionId = options.sessionId;
     this.fence = { ...options.fence };
-    this.nextId = nextId;
+    this.wakeMeta = { ...(options.wakeMeta ?? {}) };
+    this.nextId = initial.nextId;
+    this.lastCommittedSeq = initial.nextSeq;
+    this.lastPersistedWake = initial.persistedWake;
   }
 
   /**
    * Opens a Pi Durable storage scoped to one Cogniplane session. Reads the
-   * persisted monotonic `next_id` without mutating the database, so a clean open
-   * works whether or not the session has written any Pi Durable commits yet.
+   * persisted monotonic `next_id` and `next_seq` without mutating the database,
+   * so a clean open works whether or not the session has written any Pi Durable
+   * commits yet.
    */
   static async open(options: PostgresDurableStorageOptions): Promise<PostgresDurableStorage> {
     assertValidFence(options.fence, options.tenantId, options.sessionId);
-    const nextId = await withTenantScope(options.pool, options.tenantId, async (client) => {
-      const result = await client.query<{ next_id: string }>(
-        `SELECT next_id
+    const initial = await withTenantScope(options.pool, options.tenantId, async (client) => {
+      const result = await client.query<{
+        next_id: string;
+        next_seq: string;
+        wake_active: boolean;
+        wake_at: Date | null;
+        wake_execution_id: string | null;
+        wake_failure_count: number;
+        wake_retry_after: Date | null;
+      }>(
+        `SELECT next_id, next_seq, wake_active, wake_at, wake_execution_id, wake_failure_count, wake_retry_after
          FROM pi_durable_sessions
          WHERE tenant_id = $1 AND session_id = $2`,
         [options.tenantId, options.sessionId]
       );
-      return result.rows[0] ? toSafeInt(result.rows[0].next_id, "next_id") : INITIAL_NEXT_ID;
+      const row = result.rows[0];
+      if (!row) {
+        return {
+          nextId: INITIAL_NEXT_ID,
+          nextSeq: INITIAL_NEXT_SEQ,
+          persistedWake: null
+        };
+      }
+      const hasRetryState = row.wake_failure_count > 0 || row.wake_retry_after !== null;
+      return {
+        nextId: toSafeInt(row.next_id, "next_id"),
+        nextSeq: toSafeInt(row.next_seq, "next_seq"),
+        persistedWake: hasRetryState
+          ? null
+          : {
+              active: row.wake_active,
+              atMs: row.wake_at ? row.wake_at.getTime() : null,
+              executionId: row.wake_execution_id
+            }
+      };
     });
-    return new PostgresDurableStorage(options, nextId);
+    return new PostgresDurableStorage(options, initial);
+  }
+
+  /** Updates the write fence when reusing a warm storage instance for a new turn lease. */
+  updateFence(fence: CheckpointWriteFence): void {
+    this.assertOpen();
+    assertValidFence(fence, this.tenantId, this.sessionId);
+    this.fence = { ...fence };
+  }
+
+  /** Updates durable wake metadata stamped alongside task/submission commits and wake updates. */
+  setWakeMeta(meta: PostgresDurableStorageWakeMeta): void {
+    this.wakeMeta = { ...this.wakeMeta, ...meta };
+  }
+
+  /** Returns the monotonic `next_seq` last observed/committed by this storage instance. */
+  getLastCommittedSeq(): number {
+    return this.lastCommittedSeq;
+  }
+
+  /** Reads the authoritative `next_seq` from Postgres to verify a warm Harness is still current. */
+  async readCurrentNextSeq(): Promise<number> {
+    this.assertOpen();
+    return withTenantScope(this.pool, this.tenantId, async (client) => {
+      const result = await client.query<{ next_seq: string }>(
+        `SELECT next_seq
+         FROM pi_durable_sessions
+         WHERE tenant_id = $1 AND session_id = $2`,
+        [this.tenantId, this.sessionId]
+      );
+      return result.rows[0] ? toSafeInt(result.rows[0].next_seq, "next_seq") : INITIAL_NEXT_SEQ;
+    });
   }
 
   /**
@@ -280,34 +390,150 @@ export class PostgresDurableStorage implements Storage {
   /**
    * Persists HarnessOptions.onWake(wake) state under the execution write fence so
    * multi-replica schedulers can claim and resume parked/background sessions.
+   * Deduplicates unchanged wake writes to avoid redundant per-step commits.
    */
-  async setWake(wake: Wake): Promise<void> {
+  async setWake(wake: Wake, options?: { force?: boolean; clearExecution?: boolean }): Promise<void> {
     this.assertOpen();
-    const wakeAt = wake.at === undefined ? null : new Date(wake.at);
+    const wakeAtMs = wake.at === undefined ? null : wake.at;
+    const hasWakeWork = wake.active || wakeAtMs !== null;
+    const targetExecutionId = options?.clearExecution || !hasWakeWork ? null : this.fence.executionId;
+    if (
+      !options?.force &&
+      this.lastPersistedWake &&
+      this.lastPersistedWake.active === wake.active &&
+      this.lastPersistedWake.atMs === wakeAtMs &&
+      this.lastPersistedWake.executionId === targetExecutionId
+    ) {
+      return;
+    }
+
+    const wakeAt = wakeAtMs === null ? null : new Date(wakeAtMs);
+    const ownerSecurityVersion = hasWakeWork ? (this.wakeMeta.ownerSecurityVersion ?? null) : null;
+    const modelId = hasWakeWork ? (this.wakeMeta.modelId ?? null) : null;
     await withTenantScope(this.pool, this.tenantId, async (client) => {
       await lockParentsAndExecution(client, this.fence);
       await ensureAndLockSessionHeader(client, this.tenantId, this.sessionId);
       await client.query(
         `UPDATE pi_durable_sessions
-         SET wake_active = $3, wake_at = $4, updated_at = now()
+         SET wake_active = $3,
+             wake_at = $4,
+             wake_execution_id = $5,
+             wake_owner_security_version = COALESCE($6, wake_owner_security_version),
+             wake_model_id = COALESCE($7, wake_model_id),
+             wake_failure_count = 0,
+             wake_retry_after = NULL,
+             updated_at = now()
          WHERE tenant_id = $1 AND session_id = $2`,
-        [this.tenantId, this.sessionId, wake.active, wakeAt]
+        [
+          this.tenantId,
+          this.sessionId,
+          wake.active,
+          wakeAt,
+          targetExecutionId,
+          ownerSecurityVersion,
+          modelId
+        ]
       );
     });
+    this.lastPersistedWake = {
+      active: wake.active,
+      atMs: wakeAtMs,
+      executionId: targetExecutionId
+    };
+  }
+
+  /**
+   * Records a failed background wake attempt under the active execution write
+   * fence so `PiDurableWakeWorker` backs off exponentially instead of hot-looping
+   * and starving other tenants.
+   */
+  async recordWakeFailure(options?: { backoffMs?: number }): Promise<{ failureCount: number; retryAfter: Date }> {
+    this.assertOpen();
+    const explicitBackoffMs =
+      options?.backoffMs !== undefined ? Math.max(0, Math.floor(options.backoffMs)) : null;
+    const result = await withTenantScope(this.pool, this.tenantId, async (client) => {
+      await lockParentsAndExecution(client, this.fence);
+      await ensureAndLockSessionHeader(client, this.tenantId, this.sessionId);
+      if (explicitBackoffMs !== null) {
+        const res = await client.query<{ wake_failure_count: number; wake_retry_after: Date }>(
+          `UPDATE pi_durable_sessions
+           SET wake_failure_count = wake_failure_count + 1,
+               wake_retry_after = now() + ($3::bigint * interval '1 millisecond'),
+               updated_at = now()
+           WHERE tenant_id = $1 AND session_id = $2
+           RETURNING wake_failure_count, wake_retry_after`,
+          [this.tenantId, this.sessionId, explicitBackoffMs]
+        );
+        return res.rows[0]!;
+      }
+      const res = await client.query<{ wake_failure_count: number; wake_retry_after: Date }>(
+        `UPDATE pi_durable_sessions
+         SET wake_failure_count = wake_failure_count + 1,
+             wake_retry_after = now() + (
+               LEAST(
+                 $3::bigint,
+                 ($4::bigint * POWER(2, LEAST(wake_failure_count, 10)))::bigint
+               ) * interval '1 millisecond'
+             ),
+             updated_at = now()
+         WHERE tenant_id = $1 AND session_id = $2
+         RETURNING wake_failure_count, wake_retry_after`,
+        [this.tenantId, this.sessionId, DEFAULT_WAKE_BACKOFF_MAX_MS, DEFAULT_WAKE_BACKOFF_BASE_MS]
+      );
+      return res.rows[0]!;
+    });
+    this.lastPersistedWake = null;
+    return {
+      failureCount: result.wake_failure_count,
+      retryAfter: result.wake_retry_after
+    };
   }
 
   /** Reads the persisted wakeup state of this session (for tests and scheduler inspection). */
   static async readWake(pool: Pool, tenantId: string, sessionId: string): Promise<PersistedWakeState | null> {
+    const meta = await PostgresDurableStorage.readWakeMetadata(pool, tenantId, sessionId);
+    if (!meta) return null;
+    return { wakeActive: meta.wakeActive, wakeAt: meta.wakeAt };
+  }
+
+  /** Reads full wake scheduling + security/model/backoff metadata under tenant RLS. */
+  static async readWakeMetadata(
+    pool: Pool,
+    tenantId: string,
+    sessionId: string
+  ): Promise<PersistedWakeMetadata | null> {
     return withTenantScope(pool, tenantId, async (client) => {
-      const result = await client.query<{ wake_active: boolean; wake_at: Date | null }>(
-        `SELECT wake_active, wake_at
+      const result = await client.query<{
+        wake_active: boolean;
+        wake_at: Date | null;
+        wake_execution_id: string | null;
+        wake_owner_security_version: number | null;
+        wake_model_id: string | null;
+        wake_failure_count: number;
+        wake_retry_after: Date | null;
+      }>(
+        `SELECT wake_active,
+                wake_at,
+                wake_execution_id,
+                wake_owner_security_version,
+                wake_model_id,
+                wake_failure_count,
+                wake_retry_after
          FROM pi_durable_sessions
          WHERE tenant_id = $1 AND session_id = $2`,
         [tenantId, sessionId]
       );
       const row = result.rows[0];
       if (!row) return null;
-      return { wakeActive: row.wake_active, wakeAt: row.wake_at };
+      return {
+        wakeActive: row.wake_active,
+        wakeAt: row.wake_at,
+        wakeExecutionId: row.wake_execution_id,
+        wakeOwnerSecurityVersion: row.wake_owner_security_version,
+        wakeModelId: row.wake_model_id,
+        wakeFailureCount: row.wake_failure_count,
+        wakeRetryAfter: row.wake_retry_after
+      };
     });
   }
 
@@ -322,6 +548,8 @@ export class PostgresDurableStorage implements Storage {
     const seqs: Seq[] = [];
     let refused: { error: unknown } | undefined;
     let candidateNextId = this.nextId;
+    let committedNextSeq = this.lastCommittedSeq;
+    let committedWakeState: CachedWakeState | null = this.lastPersistedWake;
 
     await withTenantScope(this.pool, this.tenantId, async (client) => {
       await lockParentsAndExecution(client, this.fence);
@@ -330,6 +558,9 @@ export class PostgresDurableStorage implements Storage {
 
       const state = await PostgresCommitState.read(client, this.tenantId, this.sessionId, batches);
       const pending = new PostgresPendingWrites();
+
+      let touchedRunnableWake = false;
+      let minSleepUntilMs: number | null = null;
 
       for (const writes of batches) {
         const checked = await this.checkBatch(client, state, pending, writes);
@@ -342,22 +573,93 @@ export class PostgresDurableStorage implements Storage {
         pending.add(writes, checked.actions, seq, state);
         seqs.push(seq);
         candidateNextId = Math.max(candidateNextId, this.candidateNextId(writes));
+        for (const write of writes) {
+          if (write.type === "task") {
+            const taskStatus = write.value.state.status;
+            if (
+              taskStatus === "pending" ||
+              taskStatus === "running" ||
+              taskStatus === "completing" ||
+              (taskStatus === "waiting" && write.value.abortRequested)
+            ) {
+              touchedRunnableWake = true;
+            } else if (taskStatus === "sleeping" && typeof write.value.state.until === "number") {
+              minSleepUntilMs =
+                minSleepUntilMs === null
+                  ? write.value.state.until
+                  : Math.min(minSleepUntilMs, write.value.state.until);
+            }
+          } else if (write.type === "submission") {
+            if (write.value.status === "queued" || write.value.status === "placed") {
+              touchedRunnableWake = true;
+            }
+          }
+        }
       }
 
       await pending.flush(client, this.tenantId, this.sessionId);
 
       if (seqs.length > 0) {
         const persistedNextId = Math.max(header.nextId, candidateNextId);
-        await client.query(
-          `UPDATE pi_durable_sessions
-           SET next_id = $3, next_seq = $4, updated_at = now()
-           WHERE tenant_id = $1 AND session_id = $2`,
-          [this.tenantId, this.sessionId, persistedNextId, nextSeq]
-        );
+        if (touchedRunnableWake || minSleepUntilMs !== null) {
+          const nextWakeActive = touchedRunnableWake ? true : header.wakeActive;
+          const nextWakeAtMs =
+            minSleepUntilMs !== null
+              ? header.wakeAtMs !== null
+                ? Math.min(header.wakeAtMs, minSleepUntilMs)
+                : minSleepUntilMs
+              : header.wakeAtMs;
+          const nextWakeAt = nextWakeAtMs === null ? null : new Date(nextWakeAtMs);
+          await client.query(
+            `UPDATE pi_durable_sessions
+             SET next_id = $3,
+                 next_seq = $4,
+                 wake_active = $5,
+                 wake_at = $6,
+                 wake_execution_id = $7,
+                 wake_owner_security_version = COALESCE($8, wake_owner_security_version),
+                 wake_model_id = COALESCE($9, wake_model_id),
+                 wake_failure_count = 0,
+                 wake_retry_after = NULL,
+                 updated_at = now()
+             WHERE tenant_id = $1 AND session_id = $2`,
+            [
+              this.tenantId,
+              this.sessionId,
+              persistedNextId,
+              nextSeq,
+              nextWakeActive,
+              nextWakeAt,
+              this.fence.executionId,
+              this.wakeMeta.ownerSecurityVersion ?? null,
+              this.wakeMeta.modelId ?? null
+            ]
+          );
+          committedWakeState = {
+            active: nextWakeActive,
+            atMs: nextWakeAtMs,
+            executionId: this.fence.executionId
+          };
+        } else {
+          await client.query(
+            `UPDATE pi_durable_sessions
+             SET next_id = $3, next_seq = $4, updated_at = now()
+             WHERE tenant_id = $1 AND session_id = $2`,
+            [this.tenantId, this.sessionId, persistedNextId, nextSeq]
+          );
+          committedWakeState = {
+            active: header.wakeActive,
+            atMs: header.wakeAtMs,
+            executionId: header.wakeExecutionId
+          };
+        }
+        committedNextSeq = nextSeq;
       }
     });
 
     this.nextId = Math.max(this.nextId, candidateNextId);
+    this.lastCommittedSeq = committedNextSeq;
+    this.lastPersistedWake = committedWakeState;
     for (const [index, seq] of seqs.entries()) {
       receive(index, seq);
     }

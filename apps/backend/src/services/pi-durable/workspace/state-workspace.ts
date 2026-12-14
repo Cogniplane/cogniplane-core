@@ -86,15 +86,27 @@ export class StateWorkspace implements Workspace {
     }
   }
 
-  /** Loads persisted virtual files into memory without marking them as dirty mutations. */
+  /**
+   * Synchronizes the workspace baseline from durable storage without marking
+   * files as dirty mutations. Removes baseline entries deleted on another
+   * replica while preserving any unsynced local `pendingMutations`.
+   */
   hydrate(initial: ReadonlyMap<string, StoredVirtualFile>): void {
+    const incomingPaths = new Set<string>();
     for (const [p, entry] of initial) {
       const norm = normalizeVirtualPath(p);
-      if (!norm || this.pendingMutations.has(norm)) continue;
+      if (!norm) continue;
+      incomingPaths.add(norm);
+      if (this.pendingMutations.has(norm)) continue;
       this.files.set(norm, {
         content: isTextMime(entry.mimeType) ? asText(entry.content) : entry.content,
         mimeType: entry.mimeType
       });
+    }
+    for (const existingPath of [...this.files.keys()]) {
+      if (!incomingPaths.has(existingPath) && !this.pendingMutations.has(existingPath)) {
+        this.files.delete(existingPath);
+      }
     }
   }
 
@@ -113,6 +125,23 @@ export class StateWorkspace implements Workspace {
       total += this.entryByteLength(entry);
     }
     return total;
+  }
+
+  /** Returns a snapshot of pending mutations without clearing them. */
+  peekMutations(): VirtualFileMutation[] {
+    return [...this.pendingMutations.values()];
+  }
+
+  /**
+   * Clears only mutations whose exact object reference was committed, so
+   * concurrent writes to the same path remain pending for the next commit.
+   */
+  acknowledgeMutations(committed: readonly VirtualFileMutation[]): void {
+    for (const mutation of committed) {
+      if (this.pendingMutations.get(mutation.path) === mutation) {
+        this.pendingMutations.delete(mutation.path);
+      }
+    }
   }
 
   drainMutations(): VirtualFileMutation[] {

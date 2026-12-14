@@ -188,6 +188,51 @@ function makeErrorMessage(model: Model<Api>, error: unknown, aborted: boolean): 
   };
 }
 
+/**
+ * Normalizes duplicate provider-issued `toolCall.id` values within a single
+ * `AssistantMessage` before Pi Durable persists it or spawns `ToolTask`s.
+ * Pi Durable looks up each tool call by `callId`, so duplicate IDs would
+ * otherwise execute the first call's arguments twice and collide on cards/proofs.
+ */
+function deduplicateToolCallIds(msg: AssistantMessage): AssistantMessage {
+  const seen = new Set<string>();
+  let mutated = false;
+  const content = msg.content.map((block, idx) => {
+    if (block.type !== "toolCall") return block;
+    if (block.id && !seen.has(block.id)) {
+      seen.add(block.id);
+      return block;
+    }
+    let suffix = idx;
+    const base = block.id || "call";
+    let candidate = `${base}__dup_${suffix}`;
+    while (seen.has(candidate)) {
+      suffix++;
+      candidate = `${base}__dup_${suffix}`;
+    }
+    seen.add(candidate);
+    mutated = true;
+    return { ...block, id: candidate };
+  });
+  return mutated ? { ...msg, content } : msg;
+}
+
+function normalizeEventToolCallIds(event: AssistantMessageEvent): AssistantMessageEvent {
+  if (event.type === "done") {
+    const message = deduplicateToolCallIds(event.message);
+    return message === event.message ? event : { ...event, message };
+  }
+  if (event.type === "error") {
+    const error = deduplicateToolCallIds(event.error);
+    return error === event.error ? event : { ...event, error };
+  }
+  if ("partial" in event && event.partial) {
+    const partial = deduplicateToolCallIds(event.partial);
+    return partial === event.partial ? event : ({ ...event, partial } as AssistantMessageEvent);
+  }
+  return event;
+}
+
 function classifyProviderError(provider: ModelProvider, errorMessage: string | undefined): Error | undefined {
   if (!errorMessage) return undefined;
   const lower = errorMessage.toLowerCase();
@@ -298,7 +343,8 @@ export function createMeteredModels(options: {
         let finalMessage: AssistantMessage | null = null;
         let terminalEvent: AssistantMessageEvent | null = null;
 
-        for await (const event of inner) {
+        for await (const rawEvent of inner) {
+          const event = normalizeEventToolCallIds(rawEvent as AssistantMessageEvent);
           if (isRootStream && ctx?.onRootToolCallDelta) {
             if (event.type === "toolcall_start" || event.type === "toolcall_delta") {
               const block = event.partial.content[event.contentIndex];
@@ -315,18 +361,18 @@ export function createMeteredModels(options: {
 
           if (event.type === "done") {
             finalMessage = event.message;
-            terminalEvent = event as AssistantMessageEvent;
+            terminalEvent = event;
             continue;
           }
           if (event.type === "error") {
             finalMessage = event.error;
-            terminalEvent = event as AssistantMessageEvent;
+            terminalEvent = event;
             continue;
           }
-          out.push(event as AssistantMessageEvent);
+          out.push(event);
         }
 
-        const settled = finalMessage ?? (await inner.result());
+        const settled = finalMessage ?? deduplicateToolCallIds(await inner.result());
         const normalizedUsage = normalizePiUsage(settled.usage);
 
         if (settled.stopReason === "error" || settled.stopReason === "aborted") {

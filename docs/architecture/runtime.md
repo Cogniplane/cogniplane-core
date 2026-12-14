@@ -78,26 +78,51 @@ at the next turn:
 
 ## Durable storage and wake worker
 
-- Pi Durable storage (migration `107`, with legacy `deep_agents` schema dropped
-  in migration `108`): `pi_durable_sessions` and its seven child tables
-  (`pi_durable_record_ids`, `pi_durable_conversations`, `pi_durable_entries`,
-  `pi_durable_tasks`, `pi_durable_submissions`, `pi_durable_documents`,
+- Pi Durable storage (migration `107`, legacy `deep_agents` schema dropped in
+  migration `108`, wake hardening in migration `109`): `pi_durable_sessions`
+  and its seven child tables (`pi_durable_record_ids`,
+  `pi_durable_conversations`, `pi_durable_entries`, `pi_durable_tasks`,
+  `pi_durable_submissions`, `pi_durable_documents`,
   `pi_durable_document_revisions`) in `public` implement
   `@earendil-works/pi-durable` `Storage` per `(tenant_id, session_id)` under
   `FORCE ROW LEVEL SECURITY` on the shared `app_user` pool
   (`services/pi-durable/postgres-durable-storage.ts`).
+- Warm per-session `Harness` reuse: for consecutive turns on the same replica,
+  `PiDurableRuntimeAdapter` keeps the session's `Harness` and
+  `PostgresDurableStorage` warm and validates `pi_durable_sessions.next_seq`
+  before reusing it. If another replica or the wake worker committed in between,
+  the stale `Harness` is closed and reopened cleanly, and virtual workspace
+  files (`CogniplaneVirtualFilesDoc`) are re-hydrated including deletions.
 - Idle teardown keeps the session's durable history. Permanent session deletion
   purges it via `PostgresDurableStorage.purgeSession`, and composite foreign
   keys cascade on session and tenant deletion.
 - Durable wakeups (`PiDurableWakeWorker`,
   `services/pi-durable/pi-durable-wake-worker.ts`): opt-in background worker
   controlled by `PI_DURABLE_WAKE_WORKER_ENABLED` and polled every
-  `PI_DURABLE_WAKE_POLL_INTERVAL_MS`. It discovers due parked personal sessions
-  (`wake_active = true AND (wake_at IS NULL OR wake_at <= now())`) via read-only
-  `SELECT` on `pi_durable_sessions` using `privilegedDb` (`maintenance_user`),
-  acquires a fenced `SessionExecutionStore` lease with `turnContext = "scheduled"`
-  under `app_user` + RLS, and calls `PiDurableRuntimeAdapter.wakeDurableSession`
-  to resume ready durable work and persist the updated wake schedule.
+  `PI_DURABLE_WAKE_POLL_INTERVAL_MS`.
+  - Every `PostgresDurableStorage.commit` that persists a live task or
+    submission atomically updates `wake_active` / `wake_at`,
+    `wake_execution_id`, `wake_owner_security_version`, and `wake_model_id` in
+    the same transaction so crash recovery does not depend on a trailing
+    `setWake` write.
+  - Discovery selects due personal sessions with
+    `wake_active = true OR (wake_at IS NOT NULL AND wake_at <= now())` and
+    `wake_retry_after IS NULL OR wake_retry_after <= now()` via read-only
+    `SELECT` on `pi_durable_sessions` using `privilegedDb` (`maintenance_user`),
+    excluding active/`stopping` executions, cancelled or security-stopped wake
+    executions, and disabled or rotated `local_identities` accounts, with
+    round-robin per-tenant candidate selection.
+  - Account security changes (`releaseAccountSandboxes`) and explicit stops
+    (`stopAndGetOwner`) atomically clear `wake_active` and `wake_at` inside
+    the same transaction in `session-execution-store.ts`.
+  - Each wake acquires a fenced `SessionExecutionStore` lease with
+    `turnContext = "scheduled"` under `app_user` + RLS, aborts immediately if
+    heartbeating loses the lease, verifies owner identity status and
+    `security_version`, restores the saved `wake_model_id` through tenant
+    model/key policy and `ModelSpendingStore` metering, prepares E2B/MCP
+    capabilities, rejects approval-gated calls non-interactively, and records
+    exponential retry backoff (`wake_failure_count`, `wake_retry_after`) under
+    `app_user` + RLS on failure.
 
 ### Write fence
 

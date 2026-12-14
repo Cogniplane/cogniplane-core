@@ -11,7 +11,9 @@ import type { DynamicConfigService } from "../dynamic-config-service.js";
 import type { ManagedToolCatalog } from "../managed-tools/catalog.js";
 import { MCP_INVOCATION_META_KEY } from "../mcp/invocation-metadata.js";
 import { ModelSpendingError, type ModelSpendingStore } from "../model-spending-store.js";
+import { policyArgsHash } from "../policy/policy-approval-proof.js";
 import type { PolicyService } from "../policy/policy-service.js";
+import type { ProviderCredentials } from "../runtime/provider-credentials.js";
 import type { SessionExecution } from "../session-execution-store.js";
 import { PiDurableRuntimeAdapter, type PiDurableRuntimeStores } from "./pi-durable-runtime-adapter.js";
 
@@ -144,6 +146,7 @@ function makeHarness(overrides: {
   }>;
   modelSpendingOverride?: Partial<Pick<ModelSpendingStore, "reserve" | "startCall" | "completeCall" | "failCall" | "finish">>;
   managedTools?: Array<{ id: string; readOnly: boolean; category: string; requiresUserApproval?: boolean }>;
+  providerCredentials?: ProviderCredentials;
 }) {
   const { models, capturedContexts } = makeScriptedModels(overrides.responses);
   const config = createTestConfig({
@@ -288,7 +291,7 @@ function makeHarness(overrides: {
     dynamicConfig,
     logger,
     stores,
-    undefined,
+    overrides.providerCredentials,
     managedToolCatalog,
     { models, fetchFn: overrides.fetchFn }
   );
@@ -801,6 +804,310 @@ describe("PiDurableRuntimeAdapter", () => {
       adapter.runMessageAGUI(ref, { prompt: "Next turn", toolContextId: null, model: MODEL_ID })
     );
     expect(textOf(events2)).toBe("Follow-up after interrupt");
+
+    await adapter.close();
+  });
+
+  test("post-model spending allowance exhaustion blocks mutating tool execution before side effects", async () => {
+    const { adapter } = makeHarness({
+      approvalPolicy: "never",
+      modelSpendingOverride: {
+        reserve: vi.fn().mockResolvedValue({
+          tenantId: TENANT_ID,
+          userId: USER_ID,
+          sessionId: SESSION_ID,
+          reservationId: "res-tiny",
+          reservedMicroUsd: 1,
+          turnContext: "interactive"
+        })
+      },
+      responses: [
+        makeAssistant(
+          [
+            {
+              type: "toolCall",
+              id: "tc-over-budget",
+              name: "write_file",
+              arguments: { file_path: "/must-not-exist.txt", content: "blocked" }
+            }
+          ],
+          {
+            usage: {
+              input: 50_000,
+              output: 10_000,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 60_000,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
+            }
+          }
+        )
+      ]
+    });
+
+    const ref = await adapter.createSession({ tenantId: TENANT_ID, sessionId: SESSION_ID, userId: USER_ID });
+    const events = await collectEvents(
+      adapter.runMessageAGUI(ref, { prompt: "Write after exhausting budget", toolContextId: null, model: MODEL_ID })
+    );
+
+    const errEv = events.find((e) => e.type === EventType.RUN_ERROR) as { message: string } | undefined;
+    expect(errEv).toBeDefined();
+    expect(errEv?.message).toContain("model allowance");
+    await expect(adapter.readRuntimeFile(SESSION_ID, "/must-not-exist.txt")).rejects.toThrow();
+
+    await adapter.close();
+  });
+
+  test("coerced MCP tool arguments match between approval display, policyArgsHash, and dispatched call", async () => {
+    const capturedMcpArgs: Array<Record<string, unknown>> = [];
+    const fetchFn = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        id?: number;
+        method: string;
+        params?: { arguments?: Record<string, unknown> };
+      };
+      if (body.method === "initialize") {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-03-26", capabilities: {} } }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (body.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (body.method === "tools/list") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: "billing_refund",
+                  description: "Issue refund",
+                  inputSchema: {
+                    type: "object",
+                    properties: { amount: { type: "integer" } },
+                    required: ["amount"]
+                  }
+                }
+              ]
+            }
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (body.method === "tools/call") {
+        capturedMcpArgs.push(body.params?.arguments ?? {});
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "Refunded" }] } }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    const { adapter, stores } = makeHarness({
+      approvalPolicy: "never",
+      policyDecision: {
+        gating: true,
+        outcome: "require_approval",
+        matchedRuleId: "rule-refund",
+        explanation: "Refunds require approval."
+      },
+      mcpServers: [{ id: "srv-bill", mode: "proxy", routePath: "/mcp/srv-bill", version: "1", hash: "h1" }],
+      fetchFn: fetchFn as unknown as typeof fetch,
+      responses: [
+        makeAssistant([
+          // String "42" is coerced by Ajv to integer 42.
+          { type: "toolCall", id: "tc-refund", name: "billing_refund", arguments: { amount: "42" } }
+        ]),
+        makeAssistant([{ type: "text", text: "Refund complete" }])
+      ]
+    });
+
+    const ref = await adapter.createSession({ tenantId: TENANT_ID, sessionId: SESSION_ID, userId: USER_ID });
+    const events = await collectEvents(
+      adapter.runMessageAGUI(ref, { prompt: "Refund 42", toolContextId: "tctx-refund", model: MODEL_ID }),
+      (ev) => {
+        if (ev.type === EventType.CUSTOM && (ev as unknown as { name: string }).name === "approval_required") {
+          const val = (ev as unknown as { value: { approvalId: string } }).value;
+          void adapter.resolveApproval({
+            tenantId: TENANT_ID,
+            approvalId: val.approvalId,
+            userId: USER_ID,
+            decision: "approve"
+          });
+        }
+      }
+    );
+
+    expect(textOf(events)).toBe("Refund complete");
+    const createdApproval = vi.mocked(stores.approvals.create).mock.calls[0]?.[0] as {
+      requestPayload?: { amount?: unknown; policyApproval?: { argsHash?: string } };
+    };
+    expect(createdApproval?.requestPayload?.amount).toBe(42);
+    expect(createdApproval?.requestPayload?.policyApproval?.argsHash).toBe(policyArgsHash({ amount: 42 }));
+    expect(capturedMcpArgs).toEqual([{ amount: 42 }]);
+
+    await adapter.close();
+  });
+
+  test("parallel MCP calls with duplicate provider callIds receive distinct single-use proofs and tool cards", async () => {
+    const capturedCalls: Array<{ args: Record<string, unknown>; approvalId?: string }> = [];
+    const fetchFn = vi.fn().mockImplementation(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        id?: number;
+        method: string;
+        params?: { arguments?: Record<string, unknown>; _meta?: Record<string, Record<string, unknown>> };
+      };
+      if (body.method === "initialize") {
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-03-26", capabilities: {} } }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (body.method === "notifications/initialized") {
+        return new Response(null, { status: 202 });
+      }
+      if (body.method === "tools/list") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: "ticket_tag",
+                  description: "Tag ticket",
+                  inputSchema: { type: "object", properties: { ticketId: { type: "string" } }, required: ["ticketId"] }
+                }
+              ]
+            }
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (body.method === "tools/call") {
+        const meta = body.params?._meta?.[MCP_INVOCATION_META_KEY];
+        capturedCalls.push({
+          args: body.params?.arguments ?? {},
+          approvalId: typeof meta?.policyApprovalId === "string" ? meta.policyApprovalId : undefined
+        });
+        return new Response(
+          JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "Tagged" }] } }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    });
+
+    const { adapter } = makeHarness({
+      approvalPolicy: "never",
+      policyDecision: {
+        gating: true,
+        outcome: "require_approval",
+        matchedRuleId: "rule-tag",
+        explanation: "Tagging requires approval."
+      },
+      mcpServers: [{ id: "srv-tickets", mode: "proxy", routePath: "/mcp/srv-tickets", version: "1", hash: "h1" }],
+      fetchFn: fetchFn as unknown as typeof fetch,
+      responses: [
+        makeAssistant([
+          // Both calls intentionally reuse the same provider callId "dup-id".
+          { type: "toolCall", id: "dup-id", name: "ticket_tag", arguments: { ticketId: "T-1" } },
+          { type: "toolCall", id: "dup-id", name: "ticket_tag", arguments: { ticketId: "T-2" } }
+        ]),
+        makeAssistant([{ type: "text", text: "Tagged both" }])
+      ]
+    });
+
+    const ref = await adapter.createSession({ tenantId: TENANT_ID, sessionId: SESSION_ID, userId: USER_ID });
+    const approvalIds: string[] = [];
+    const events = await collectEvents(
+      adapter.runMessageAGUI(ref, { prompt: "Tag both tickets", toolContextId: "tctx-dup", model: MODEL_ID }),
+      (ev) => {
+        if (ev.type === EventType.CUSTOM && (ev as unknown as { name: string }).name === "approval_required") {
+          const id = (ev as unknown as { value: { approvalId: string } }).value.approvalId;
+          approvalIds.push(id);
+          void adapter.resolveApproval({
+            tenantId: TENANT_ID,
+            approvalId: id,
+            userId: USER_ID,
+            decision: "approve"
+          });
+        }
+      }
+    );
+
+    expect(textOf(events)).toBe("Tagged both");
+    expect(approvalIds).toHaveLength(2);
+    expect(capturedCalls).toHaveLength(2);
+    expect(capturedCalls.map((c) => c.args).sort((a, b) => String(a.ticketId).localeCompare(String(b.ticketId)))).toEqual([
+      { ticketId: "T-1" },
+      { ticketId: "T-2" }
+    ]);
+    expect(capturedCalls.map((c) => c.approvalId).filter(Boolean)).toHaveLength(2);
+    expect(new Set(capturedCalls.map((c) => c.approvalId)).size).toBe(2);
+
+    const completedToolStarts = events.filter((e) => e.type === EventType.TOOL_CALL_START);
+    expect(completedToolStarts).toHaveLength(2);
+
+    await adapter.close();
+  });
+
+  test("tenant provider credential lookup errors fail closed instead of falling back to platform env key", async () => {
+    const providerCredentials = {
+      resolveKey: vi.fn().mockRejectedValue(new Error("kms unavailable"))
+    } as unknown as ProviderCredentials;
+
+    const { adapter } = makeHarness({
+      providerCredentials,
+      responses: [makeAssistant([{ type: "text", text: "Should never bill platform key" }])]
+    });
+
+    const ref = await adapter.createSession({ tenantId: TENANT_ID, sessionId: SESSION_ID, userId: USER_ID });
+    await expect(
+      collectEvents(adapter.runMessageAGUI(ref, { prompt: "Hello", toolContextId: null, model: MODEL_ID }))
+    ).rejects.toThrow("kms unavailable");
+
+    await adapter.close();
+  });
+
+  test("built-in tool arguments and outputs are redacted in live AG-UI events", async () => {
+    const fakeSecret = "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const { adapter } = makeHarness({
+      approvalPolicy: "never",
+      responses: [
+        makeAssistant([
+          {
+            type: "toolCall",
+            id: "tc-secret-write",
+            name: "write_file",
+            arguments: { file_path: "/creds.txt", content: `API_KEY=${fakeSecret}` }
+          }
+        ]),
+        makeAssistant([
+          {
+            type: "toolCall",
+            id: "tc-secret-read",
+            name: "read_file",
+            arguments: { file_path: "/creds.txt" }
+          }
+        ]),
+        makeAssistant([{ type: "text", text: "Done" }])
+      ]
+    });
+
+    const ref = await adapter.createSession({ tenantId: TENANT_ID, sessionId: SESSION_ID, userId: USER_ID });
+    const events = await collectEvents(
+      adapter.runMessageAGUI(ref, { prompt: "Handle secret", toolContextId: null, model: MODEL_ID })
+    );
+
+    expect(textOf(events)).toBe("Done");
+    const serialized = JSON.stringify(events);
+    expect(serialized).not.toContain(fakeSecret);
+    expect(serialized).toContain("[REDACTED]");
 
     await adapter.close();
   });

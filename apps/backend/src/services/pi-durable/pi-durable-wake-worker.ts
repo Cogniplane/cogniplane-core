@@ -2,9 +2,11 @@
 //
 // Polls `pi_durable_sessions` (via `privilegedDb` for cross-tenant discovery,
 // identical to `staleApprovalSweeper` and `SchedulerWorker`) for personal
-// sessions whose durable `wake_active = true` and `wake_at <= now()`, acquires
-// a fenced `SessionExecutionStore` lease under `app_user` + RLS, and advances
-// due sleeping/pending Pi Durable tasks on any healthy replica.
+// sessions with runnable (`wake_active = true`) or due sleeping
+// (`wake_at <= now()`) Pi Durable work, acquires a fenced
+// `SessionExecutionStore` lease under `app_user` + RLS, and advances due
+// tasks on any healthy replica while actively heartbeating and aborting on
+// lease loss.
 
 import type { FastifyBaseLogger } from "fastify";
 import type { Pool } from "pg";
@@ -32,9 +34,9 @@ export type PiDurableWakeRunner = {
 export type PiDurableWakeWorkerDeps = {
   /**
    * Privileged pool used ONLY for cross-tenant discovery of due wake rows
-   * (`pi_durable_sessions` joined with `sessions` and `session_executions`).
-   * All actual session reads/writes execute through `app_user` + RLS inside
-   * `SessionExecutionStore` and `PiDurableRuntimeAdapter`.
+   * (`pi_durable_sessions` joined with `sessions`, `session_executions`, and
+   * `local_identities`). All actual session reads/writes execute through
+   * `app_user` + RLS inside `SessionExecutionStore` and `PiDurableRuntimeAdapter`.
    */
   privilegedDb: Pick<Pool, "query">;
   executions: Pick<SessionExecutionStore, "acquire" | "heartbeat" | "release">;
@@ -47,6 +49,40 @@ export type PiDurableWakeWorkerDeps = {
 };
 
 const DEFAULT_MAX_CONCURRENT = 4;
+
+function selectFairCandidates(rows: readonly DueDurableWake[], limit: number): DueDurableWake[] {
+  if (rows.length <= limit) return [...rows];
+  const byTenant = new Map<string, DueDurableWake[]>();
+  const tenantOrder: string[] = [];
+  for (const row of rows) {
+    let queue = byTenant.get(row.tenantId);
+    if (!queue) {
+      queue = [];
+      byTenant.set(row.tenantId, queue);
+      tenantOrder.push(row.tenantId);
+    }
+    queue.push(row);
+  }
+
+  const selected: DueDurableWake[] = [];
+  let cursor = 0;
+  while (selected.length < limit && tenantOrder.length > 0) {
+    const idx = cursor % tenantOrder.length;
+    const tenantId = tenantOrder[idx]!;
+    const queue = byTenant.get(tenantId)!;
+    const next = queue.shift();
+    if (next) {
+      selected.push(next);
+    }
+    if (queue.length === 0) {
+      tenantOrder.splice(idx, 1);
+      byTenant.delete(tenantId);
+    } else {
+      cursor = idx + 1;
+    }
+  }
+  return selected;
+}
 
 export class PiDurableWakeWorker {
   private readonly maxConcurrent: number;
@@ -126,33 +162,71 @@ export class PiDurableWakeWorker {
       user_id: string;
       wake_at: Date | null;
     }>(
-      `SELECT ps.tenant_id, ps.session_id, s.user_id, ps.wake_at
-       FROM pi_durable_sessions ps
-       JOIN sessions s
-         ON s.tenant_id = ps.tenant_id
-        AND s.session_id = ps.session_id
-       WHERE ps.wake_active = true
-         AND (ps.wake_at IS NULL OR ps.wake_at <= now())
-         AND s.status = 'active'
-         AND s.project_id IS NULL
-         AND NOT EXISTS (
-           SELECT 1
-           FROM session_executions e
-           WHERE e.tenant_id = ps.tenant_id
-             AND e.session_id = ps.session_id
-             AND e.status = 'active'
-             AND e.expires_at > clock_timestamp()
-         )
-       ORDER BY ps.wake_at ASC NULLS FIRST, ps.updated_at ASC
+      `WITH eligible AS (
+         SELECT ps.tenant_id,
+                ps.session_id,
+                s.user_id,
+                ps.wake_at,
+                ps.wake_retry_after,
+                ps.updated_at,
+                ROW_NUMBER() OVER (
+                  PARTITION BY ps.tenant_id
+                  ORDER BY ps.wake_retry_after ASC NULLS FIRST, ps.wake_at ASC NULLS FIRST, ps.updated_at ASC
+                ) AS tenant_rank
+         FROM pi_durable_sessions ps
+         JOIN sessions s
+           ON s.tenant_id = ps.tenant_id
+          AND s.session_id = ps.session_id
+         WHERE (ps.wake_active = true OR (ps.wake_at IS NOT NULL AND ps.wake_at <= now()))
+           AND (ps.wake_retry_after IS NULL OR ps.wake_retry_after <= now())
+           AND s.status = 'active'
+           AND s.project_id IS NULL
+           AND NOT EXISTS (
+             SELECT 1
+             FROM session_executions e
+             WHERE e.tenant_id = ps.tenant_id
+               AND e.session_id = ps.session_id
+               AND e.status IN ('active', 'stopping')
+               AND e.expires_at > clock_timestamp()
+           )
+           AND (
+             ps.wake_execution_id IS NULL
+             OR NOT EXISTS (
+               SELECT 1
+               FROM session_executions se
+               WHERE se.tenant_id = ps.tenant_id
+                 AND se.session_id = ps.session_id
+                 AND se.execution_id = ps.wake_execution_id
+                 AND se.stop_reason IN ('security_change', 'cancelled')
+             )
+           )
+           AND NOT EXISTS (
+             SELECT 1
+             FROM local_identities li
+             WHERE li.tenant_id = ps.tenant_id
+               AND li.user_id = s.user_id
+               AND (
+                 li.status <> 'active'
+                 OR (
+                   ps.wake_owner_security_version IS NOT NULL
+                   AND li.security_version <> ps.wake_owner_security_version
+                 )
+               )
+           )
+       )
+       SELECT tenant_id, session_id, user_id, wake_at
+       FROM eligible
+       ORDER BY tenant_rank ASC, wake_retry_after ASC NULLS FIRST, wake_at ASC NULLS FIRST, updated_at ASC
        LIMIT $1`,
       [limit]
     );
-    return result.rows.map((row) => ({
+    const candidates = result.rows.map((row) => ({
       tenantId: row.tenant_id,
       sessionId: row.session_id,
       userId: row.user_id,
       wakeAt: row.wake_at
     }));
+    return selectFairCandidates(candidates, limit);
   }
 
   private async wakeOne(candidate: DueDurableWake): Promise<void> {
@@ -180,13 +254,56 @@ export class PiDurableWakeWorker {
       return;
     }
 
+    const wakeAbort = new AbortController();
+    const onStopAbort = () => wakeAbort.abort(this.stopAbort.signal.reason);
+    if (this.stopAbort.signal.aborted) {
+      wakeAbort.abort(this.stopAbort.signal.reason);
+    } else {
+      this.stopAbort.signal.addEventListener("abort", onStopAbort, { once: true });
+    }
+
+    let heartbeatInFlight = false;
+    let leaseDeadlineTimer: NodeJS.Timeout | null = null;
+    const armLeaseDeadline = () => {
+      if (leaseDeadlineTimer) clearTimeout(leaseDeadlineTimer);
+      leaseDeadlineTimer = setTimeout(() => {
+        if (!wakeAbort.signal.aborted) {
+          this.deps.logger.warn(
+            { tenantId: candidate.tenantId, sessionId: candidate.sessionId, executionId: lease.executionId },
+            "Pi Durable wake execution lease deadline exceeded; aborting in-flight wake"
+          );
+          wakeAbort.abort(new Error("Pi Durable wake execution lease deadline exceeded"));
+        }
+      }, Math.max(1, this.deps.leaseMs));
+      leaseDeadlineTimer.unref?.();
+    };
+    armLeaseDeadline();
+
     const heartbeatTimer = setInterval(() => {
-      void this.deps.executions.heartbeat(lease, this.deps.leaseMs).catch((err: unknown) => {
-        this.deps.logger.warn(
-          { err, sessionId: candidate.sessionId, executionId: lease.executionId },
-          "Pi Durable wake execution heartbeat failed"
-        );
-      });
+      if (wakeAbort.signal.aborted || heartbeatInFlight) return;
+      heartbeatInFlight = true;
+      void this.deps.executions
+        .heartbeat(lease, this.deps.leaseMs)
+        .then((alive) => {
+          if (alive) {
+            if (!wakeAbort.signal.aborted) armLeaseDeadline();
+            return;
+          }
+          this.deps.logger.warn(
+            { tenantId: candidate.tenantId, sessionId: candidate.sessionId, executionId: lease.executionId },
+            "Pi Durable wake execution lease lost; aborting in-flight wake"
+          );
+          wakeAbort.abort(new Error("Pi Durable wake execution lease lost"));
+        })
+        .catch((err: unknown) => {
+          this.deps.logger.warn(
+            { err, sessionId: candidate.sessionId, executionId: lease.executionId },
+            "Pi Durable wake execution heartbeat failed"
+          );
+        })
+        .finally(() => {
+          heartbeatInFlight = false;
+        });
     }, Math.max(500, this.deps.heartbeatMs));
     heartbeatTimer.unref?.();
 
@@ -196,11 +313,11 @@ export class PiDurableWakeWorker {
         sessionId: candidate.sessionId,
         userId: candidate.userId,
         execution: lease,
-        signal: this.stopAbort.signal,
+        signal: wakeAbort.signal,
         timeoutMs: this.deps.wakeTimeoutMs
       });
     } catch (err) {
-      if (!this.stopAbort.signal.aborted) {
+      if (!wakeAbort.signal.aborted) {
         this.deps.logger.warn(
           { err, tenantId: candidate.tenantId, sessionId: candidate.sessionId },
           "Pi Durable wake execution failed"
@@ -208,6 +325,8 @@ export class PiDurableWakeWorker {
       }
     } finally {
       clearInterval(heartbeatTimer);
+      if (leaseDeadlineTimer) clearTimeout(leaseDeadlineTimer);
+      this.stopAbort.signal.removeEventListener("abort", onStopAbort);
       await this.deps.executions.release(lease).catch((err: unknown) => {
         this.deps.logger.warn(
           { err, sessionId: candidate.sessionId, executionId: lease.executionId },

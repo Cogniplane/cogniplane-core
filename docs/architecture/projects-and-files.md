@@ -57,7 +57,7 @@ selections. Routes: `routes/projects.ts`, `project-files.ts`,
   `read-write`), which limits the agent's project file tools
   (`services/managed-tools/project-tools.ts`).
 - The library keeps file versions and folders (`project_files`,
-  `project_file_versions`). `project-instructions-middleware.ts` adds project
+  `project_file_versions`). `createPromptExtension` (`services/pi-durable/pi-extensions.ts`) adds project
   instructions to the model input.
 - The project list (`GET /projects`) and the version history of a file
   (`GET /projects/:projectId/library/files/:fileId/versions`) return pages
@@ -515,12 +515,9 @@ finds the type from the file extension). So:
   without image input not to read image files, and tells a model that got an
   image not to read its file again. This is guidance, not a control.
 - A tool result is part of the conversation. An image that the model read with
-  `read_file` is saved in the checkpoint as other tool results are (the
-  backend does not turn on the deepagents option that keeps binary tool
-  results out of the conversation), and it goes to the model again in later
-  calls.
-- deepagents decides from the LangChain model profile if it removes such a
-  tool result for a model without image input, not from `supportsImageInput`.
+  `read_file` is stored in the durable conversation entry (`pi_durable_entries`)
+  just like other tool results, and it goes to the model again in later calls
+  through `@earendil-works/pi-ai`.
 
 ### Admin file index
 
