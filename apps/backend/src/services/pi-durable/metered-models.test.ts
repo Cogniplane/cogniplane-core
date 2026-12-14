@@ -402,4 +402,170 @@ describe("metered-models", () => {
     expect(authCtx.fatalError).toBeInstanceOf(ProviderHttpError);
     expect((authCtx.fatalError as ProviderHttpError).status).toBe(401);
   });
+
+  test("builds a provider model for each provider from the turn context", () => {
+    const cases = [
+      ["anthropic", "anthropic-messages", "https://api.anthropic.com", true],
+      ["openai", "openai-responses", "https://api.openai.com/v1", true],
+      ["google", "google-generative-ai", "https://generativelanguage.googleapis.com/v1beta", true],
+      ["openrouter", "openai-completions", "https://openrouter.ai/api/v1", false],
+      ["zai", "openai-completions", "https://api.z.ai/api/coding/paas/v4", false]
+    ] as const;
+    for (const [provider, api, baseUrl, reasoning] of cases) {
+      const ctx: ActiveTurnModelContext = {
+        cogniplaneModelId: `${provider}/m`,
+        provider,
+        vendorModel: "m",
+        apiKey: "k",
+        baseUrl: null,
+        contextWindow: 16_000,
+        supportsImageInput: provider === "anthropic"
+      };
+      const metered = createMeteredModels({ getTurnContext: () => ctx });
+
+      expect(metered.getModel(provider, "m")).toMatchObject({
+        id: "m",
+        api,
+        provider,
+        baseUrl,
+        reasoning,
+        input: provider === "anthropic" ? ["text", "image"] : ["text"],
+        contextWindow: 16_000,
+        maxTokens: 4_096
+      });
+    }
+
+    const custom: ActiveTurnModelContext = {
+      cogniplaneModelId: "openrouter/v/m",
+      provider: "openrouter",
+      vendorModel: "v/m",
+      apiKey: "k",
+      baseUrl: "https://proxy.example/v1",
+      contextWindow: 1_000_000,
+      supportsImageInput: false
+    };
+    const metered = createMeteredModels({ getTurnContext: () => custom });
+    expect(metered.getModel("openrouter", "v/m")).toMatchObject({ baseUrl: "https://proxy.example/v1", maxTokens: 32_768 });
+    // The same context registers the provider once, and a changed context registers it again.
+    expect(metered.getModel("openrouter", "v/m")).toBeDefined();
+    custom.vendorModel = "v/other";
+    expect(metered.getModel("openrouter", "v/other")).toMatchObject({ id: "v/other" });
+  });
+
+  test("has no provider model when no turn is active", () => {
+    const metered = createMeteredModels({ getTurnContext: () => null });
+    expect(metered.getModel("anthropic", "m")).toBeUndefined();
+  });
+
+  test("ends a stream with an aborted error when no turn is active, and calls no provider", async () => {
+    const providerSpy = vi.fn(() => ({ message: makeAssistantMessage() }));
+    const baseModels = makeFakeModels(providerSpy);
+    const model = baseModels.getModel("anthropic", "claude-sonnet-4-6")!;
+    const metered = createMeteredModels({ getTurnContext: () => null, baseModels });
+
+    const result = await metered.stream(model, { messages: [] }).result();
+
+    expect(result).toMatchObject({ stopReason: "aborted", errorMessage: "No active turn context" });
+    expect(providerSpy).not.toHaveBeenCalled();
+  });
+
+  test("gives duplicate tool call ids a unique suffix in the stream and in the result", async () => {
+    const ctx: ActiveTurnModelContext = {
+      cogniplaneModelId: "anthropic/claude-sonnet-4-6",
+      provider: "anthropic",
+      vendorModel: "claude-sonnet-4-6",
+      apiKey: "k",
+      baseUrl: null,
+      contextWindow: 200_000,
+      supportsImageInput: true
+    };
+    const toolCall = (id: string) => ({ type: "toolCall" as const, id, name: "ls", arguments: {} });
+    const message = makeAssistantMessage({
+      content: [toolCall("a"), toolCall("a"), toolCall("a__dup_2"), toolCall("")],
+      stopReason: "toolUse"
+    });
+    const metered = createMeteredModels({
+      getTurnContext: () => ctx,
+      baseModels: makeFakeModels(() => ({
+        chunks: [{ type: "toolcall_delta", contentIndex: 1, delta: "{}", partial: message }],
+        message
+      }))
+    });
+    const model = metered.getModel("anthropic", "claude-sonnet-4-6")!;
+
+    const stream = metered.stream(model, { messages: [] });
+    const partialIds: string[][] = [];
+    for await (const event of stream) {
+      if (event.type === "toolcall_delta") {
+        partialIds.push(event.partial.content.map((block) => (block.type === "toolCall" ? block.id : "")));
+      }
+    }
+    const result = await stream.result();
+
+    const expected = ["a", "a__dup_1", "a__dup_2", "call__dup_3"];
+    expect(partialIds).toEqual([expected]);
+    expect(result.content.map((block) => (block.type === "toolCall" ? block.id : ""))).toEqual(expected);
+  });
+
+  test("returns the result of complete and completeSimple", async () => {
+    const ctx: ActiveTurnModelContext = {
+      cogniplaneModelId: "anthropic/claude-sonnet-4-6",
+      provider: "anthropic",
+      vendorModel: "claude-sonnet-4-6",
+      apiKey: "k",
+      baseUrl: null,
+      contextWindow: 200_000,
+      supportsImageInput: true
+    };
+    const metered = createMeteredModels({
+      getTurnContext: () => ctx,
+      baseModels: makeFakeModels(() => ({ message: makeAssistantMessage() }))
+    });
+    const model = metered.getModel("anthropic", "claude-sonnet-4-6")!;
+
+    expect(await metered.complete(model, { messages: [] })).toMatchObject({ stopReason: "stop" });
+    expect(await metered.completeSimple(model, { messages: [] })).toMatchObject({ stopReason: "stop" });
+  });
+
+  test("sends every other model call to the base models unchanged", () => {
+    const calls: Array<[string, unknown[]]> = [];
+    const baseModels = new Proxy({} as Models, {
+      get: (_target, name) => (...args: unknown[]) => {
+        calls.push([String(name), args]);
+        return `${String(name)}-result`;
+      }
+    });
+    const metered = createMeteredModels({ getTurnContext: () => null, baseModels });
+    const names = [
+      "getProviders",
+      "getProvider",
+      "getModels",
+      "getModel",
+      "getModelsOfType",
+      "getModelOfType",
+      "getAllModels",
+      "refresh",
+      "checkAuth",
+      "getAvailable",
+      "getAvailableOfType",
+      "getAllAvailable",
+      "getAuth",
+      "login",
+      "logout",
+      "streamDeferred",
+      "fetchDeferred",
+      "cancelDeferred",
+      "generateImages",
+      "classify"
+    ] as const;
+
+    for (const name of names) {
+      const method = metered[name] as unknown as (...args: unknown[]) => unknown;
+      expect(method("x", "y", "z", "w")).toBe(`${name}-result`);
+    }
+
+    expect(calls.map(([name]) => name)).toEqual(names);
+    expect(calls.find(([name]) => name === "getAuth")?.[1]).toEqual(["x", "y"]);
+  });
 });
+

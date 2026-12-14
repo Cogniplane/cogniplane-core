@@ -1111,4 +1111,76 @@ describe("PiDurableRuntimeAdapter", () => {
 
     await adapter.close();
   });
+
+  test("records the runtime manifest, reports health, and ends sessions on each invalidation", async () => {
+    const { adapter, stores } = makeHarness({ responses: [] });
+    const upsert = vi.fn().mockResolvedValue(undefined);
+    const setStatus = vi.fn().mockRejectedValue(new Error("db down"));
+    stores.runtimeSessions = { upsert, setStatus } as unknown as NonNullable<PiDurableRuntimeStores["runtimeSessions"]>;
+    const owner = { tenantId: TENANT_ID, sessionId: SESSION_ID, userId: USER_ID };
+
+    await adapter.createSession(owner);
+    expect(upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: SESSION_ID,
+        runtimeProvider: "pi-durable",
+        status: "active",
+        manifestMetadata: expect.objectContaining({
+          manifestVersion: "1",
+          configBundleHash: "bundle-hash-1",
+          runtimePolicy: expect.objectContaining({ id: "pol-1", approvalPolicy: "never", networkMode: "deny-all" }),
+          skills: [],
+          mcpServers: [],
+          config: { skillsPath: "n/a", customSkillsEnabled: false, customMcpServersEnabled: false }
+        })
+      })
+    );
+    expect(adapter.getHealthSnapshot()).toEqual({ activeRuntimeCount: 1, activeTurnCount: 0 });
+    expect(adapter.getRuntimeHealthDetail(TENANT_ID)).toEqual([
+      expect.objectContaining({ sessionId: SESSION_ID, healthStatus: "healthy", hasActiveTurn: false })
+    ]);
+    expect(adapter.getRuntimeHealthDetail("other-tenant")).toEqual([]);
+    expect(await adapter.interruptTurn(owner)).toBe("no_active_turn");
+
+    // A tenant invalidation ends the session. A failed status write is only logged.
+    expect(await adapter.invalidateTenantRuntimes(TENANT_ID, { idleOnly: true, workspaceResetReason: "Settings changed" })).toEqual([
+      SESSION_ID
+    ]);
+    expect(adapter.hasSession(SESSION_ID)).toBe(false);
+    expect(setStatus).toHaveBeenCalledWith(TENANT_ID, SESSION_ID, USER_ID, "terminated", expect.any(String));
+
+    await adapter.createSession(owner);
+    expect(await adapter.invalidateRuntimesForUser(TENANT_ID, "other-user")).toEqual([]);
+    expect(await adapter.invalidateRuntimesForUser(TENANT_ID, USER_ID, { reason: "security_change" })).toEqual([SESSION_ID]);
+    expect(adapter.hasSession(SESSION_ID)).toBe(false);
+
+    // An integration change waits for an admitted turn, and the end of its admission ends the session.
+    await adapter.createSession(owner);
+    vi.mocked(stores.activeTurns.snapshot).mockReturnValueOnce(new Set([SESSION_ID]));
+    expect(await adapter.invalidateRuntimesForIntegration(TENANT_ID, USER_ID, "int-1")).toEqual([]);
+    expect(adapter.hasSession(SESSION_ID)).toBe(true);
+    await expect(adapter.finishTurnAdmission({ ...owner, userId: "other-user" })).rejects.toThrow();
+    await adapter.finishTurnAdmission(owner);
+    expect(adapter.hasSession(SESSION_ID)).toBe(false);
+    await adapter.finishTurnAdmission(owner);
+
+    await adapter.createSession(owner);
+    expect(await adapter.invalidateRuntimesForIntegration(TENANT_ID, USER_ID, "int-1")).toEqual([SESSION_ID]);
+    expect(adapter.hasSession(SESSION_ID)).toBe(false);
+
+    await adapter.close();
+  });
+
+  test("reads, stats and writes runtime files in the session workspace", async () => {
+    const { adapter } = makeHarness({ responses: [] });
+    await adapter.createSession({ tenantId: TENANT_ID, sessionId: SESSION_ID, userId: USER_ID });
+
+    expect(await adapter.writeRuntimeFile(SESSION_ID, "/out/report.txt", "hello")).toBe("/out/report.txt");
+    expect(await adapter.statRuntimeFile(SESSION_ID, "/out/report.txt")).toEqual({ sizeBytes: 5 });
+    expect(new TextDecoder().decode(await adapter.readRuntimeFile(SESSION_ID, "/out/report.txt"))).toBe("hello");
+    await expect(adapter.readRuntimeFile("no-such-session", "/x")).rejects.toThrow();
+
+    await adapter.close();
+  });
 });
+

@@ -410,4 +410,112 @@ describe("PiDurableWakeWorker", () => {
     );
     expect(runtime.wakeDurableSession).toHaveBeenCalledTimes(1);
   });
+
+  it("polls at once and on its interval after start, and stops polling after stop", async () => {
+    vi.useFakeTimers();
+    try {
+      const query = vi.fn().mockResolvedValue({ rows: [] });
+      const worker = new PiDurableWakeWorker({
+        privilegedDb: { query },
+        executions: { acquire: vi.fn(), heartbeat: vi.fn(), release: vi.fn() },
+        runtime: { wakeDurableSession: vi.fn() },
+        logger: createSilentLogger(),
+        leaseMs: 30_000,
+        heartbeatMs: 5_000
+      });
+
+      worker.start(10);
+      worker.start(10);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(query).toHaveBeenCalledTimes(1);
+      // The interval is at least 250 ms.
+      await vi.advanceTimersByTimeAsync(249);
+      expect(query).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(query).toHaveBeenCalledTimes(2);
+
+      await worker.stop();
+      await worker.stop();
+      worker.start(10);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(query).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("aborts a wake whose lease heartbeat is lost, logs a failed heartbeat, and logs a failed release", async () => {
+    vi.useFakeTimers();
+    try {
+      const warn = vi.fn();
+      const logger = { ...createSilentLogger(), warn } as unknown as ReturnType<typeof createSilentLogger>;
+      const query = vi.fn().mockResolvedValue({ rows: [{ tenant_id: "t-1", session_id: "s-1", user_id: "u-1", wake_at: null }] });
+      const lease = makeExecution("s-1", "t-1", "u-1");
+      const executions = {
+        acquire: vi.fn().mockResolvedValue(lease),
+        heartbeat: vi.fn().mockRejectedValueOnce(new Error("db blip")).mockResolvedValueOnce(true).mockResolvedValueOnce(false),
+        release: vi.fn().mockRejectedValue(new Error("release failed"))
+      };
+      let wakeSignal: AbortSignal | undefined;
+      const runtime: PiDurableWakeRunner = {
+        wakeDurableSession: vi.fn(
+          (input: { signal: AbortSignal }) =>
+            new Promise((_resolve, reject) => {
+              wakeSignal = input.signal;
+              input.signal.addEventListener("abort", () => reject(input.signal.reason), { once: true });
+            })
+        ) as unknown as PiDurableWakeRunner["wakeDurableSession"]
+      };
+      const worker = new PiDurableWakeWorker({
+        privilegedDb: { query },
+        executions,
+        runtime,
+        logger,
+        leaseMs: 30_000,
+        heartbeatMs: 100,
+        maxConcurrent: 1
+      });
+
+      expect(await worker.tick()).toBe(1);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(warn).toHaveBeenCalledWith(expect.objectContaining({ err: new Error("db blip") }), "Pi Durable wake execution heartbeat failed");
+      expect(wakeSignal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(wakeSignal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(wakeSignal?.aborted).toBe(true);
+      await worker.waitForInFlight();
+
+      const messages = warn.mock.calls.map((call) => call[1]);
+      expect(messages).toContain("Pi Durable wake execution lease lost; aborting in-flight wake");
+      expect(messages).toContain("Failed to release execution lease after Pi Durable wake");
+      // A wake that its own abort stopped is not logged as a failure.
+      expect(messages).not.toContain("Pi Durable wake execution failed");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("logs a wake that fails on its own", async () => {
+    const warn = vi.fn();
+    const logger = { ...createSilentLogger(), warn } as unknown as ReturnType<typeof createSilentLogger>;
+    const worker = new PiDurableWakeWorker({
+      privilegedDb: { query: vi.fn().mockResolvedValue({ rows: [{ tenant_id: "t-1", session_id: "s-1", user_id: "u-1", wake_at: null }] }) },
+      executions: {
+        acquire: vi.fn().mockResolvedValue(makeExecution("s-1", "t-1", "u-1")),
+        heartbeat: vi.fn().mockResolvedValue(true),
+        release: vi.fn().mockResolvedValue(undefined)
+      },
+      runtime: { wakeDurableSession: vi.fn().mockRejectedValue(new Error("harness crashed")) },
+      logger,
+      leaseMs: 30_000,
+      heartbeatMs: 5_000
+    });
+
+    await worker.tick();
+    await worker.waitForInFlight();
+
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ err: new Error("harness crashed") }), "Pi Durable wake execution failed");
+  });
 });
+
