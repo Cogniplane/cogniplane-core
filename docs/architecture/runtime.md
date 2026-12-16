@@ -1,54 +1,61 @@
 # Agent runtime
 
-Scope: the in-process Deep Agents runtime, session types and turn lifecycle, the
-streaming contract, and the scheduler. The sandbox is in [sandbox](sandbox.md).
-[Configuration](../configuration.md) owns the defaults of the environment
-variables named here.
+Scope: the in-process Pi Durable runtime, session types and turn lifecycle,
+durable wakeups, the streaming contract, and the scheduler. The sandbox is in
+[sandbox](sandbox.md). [Configuration](../configuration.md) owns the defaults of
+the environment variables named here.
 
-## Runtime adapter and graph
+## Runtime adapter and harness
 
-- `DeepAgentsRuntimeAdapter`
-  (`services/deep-agents/deep-agents-runtime-adapter.ts`) implements
-  `RuntimeAdapter`. It is the only runtime. It builds a `createDeepAgent` graph
-  per session on demand and runs each turn as a LangGraph `streamEvents` v2
-  stream. `getAgentForModel` (`deep-agents-graph.ts`) caches the compiled graph
-  by model, effort and spending metering; a capability refresh drops it.
-- `deep-agents-graph.ts` builds the graph:
-  - Model: see [models](models.md).
+- `PiDurableRuntimeAdapter`
+  (`services/pi-durable/pi-durable-runtime-adapter.ts`) implements
+  `RuntimeAdapter`. It is the only runtime. It runs each turn on an in-process
+  `@earendil-works/pi-durable` `Harness` + `@earendil-works/pi-ai` provider
+  facade (`createMeteredModels`, `services/pi-durable/metered-models.ts`) and
+  synchronously maps `ConversationView` updates onto AG-UI `BaseEvent` frames
+  through `PiLiveToAguiBridge` (`services/pi-durable/pi-live-agui-bridge.ts`).
+- Cogniplane extensions (`services/pi-durable/pi-extensions.ts`) compose each
+  turn:
+  - Model: see [models](models.md). `createMeteredModels` enforces
+    `requireExecution`, `requireLiveToolContext`, and `SpendingMeter` across
+    root generations, subagents, and compaction.
   - State: see [Session types](#session-types).
-  - Sandbox: the E2B backend when the tenant allows command execution. Otherwise
-    there is no sandbox and no `execute` tool, and file tools use the deepagents
-    `StateBackend` (graph state).
-  - MCP tools: `GatewayMcpClient` (one `@langchain/mcp-adapters` adapter per
-    server) calls the backend gateway over streamable HTTP. Servers load in
-    parallel; a broken server drops only its own tools. A tool name that
-    collides with a deepagents built-in (`RESERVED_BUILTIN_TOOL_NAMES`) or with
-    another server is dropped with a warning.
-  - Approvals: an `interruptOn` map. See [approvals](approvals.md).
-  - Skills: a read-only `/skills/` library. See [skills](skills.md).
-- Subagents: deepagents does not add custom middleware to its default
-  `general-purpose` subagent, so `deep-agents-graph.ts` redefines it. When you
-  add a guard or middleware to the root agent, add it to that override too
-  (`generativeUiContextMiddleware` and `turnImagesMiddleware` stay root-only on
-  purpose).
+  - Sandbox: `E2bWorkspace` (`services/pi-durable/workspace/e2b-workspace.ts`) when the
+    tenant allows command execution. Otherwise there is no sandbox and no
+    `execute` tool, and file tools use `StateWorkspace`
+    (`services/pi-durable/workspace/state-workspace.ts`), persisted in
+    `CogniplaneVirtualFilesDoc`.
+  - MCP tools: `GatewayMcpClient` (`services/pi-durable/gateway-mcp-client.ts`)
+    calls the backend gateway over streamable HTTP and loads server catalogs
+    lazily on the first turn of a session (reused across turns until a
+    capability refresh). Servers load in parallel; a broken server drops only
+    its own tools. A tool name that collides with a reserved built-in
+    (`RESERVED_BUILTIN_TOOL_NAMES`) or with another server is dropped with a
+    warning.
+  - Approvals: `createApprovalsExtension` (`ToolTask` `beforeTool` hook +
+    `StepApprovalSignal`) with in-memory single-use Policy Center proofs. See
+    [approvals](approvals.md).
+  - Skills: a read-only `/skills/` library mounted through `CompositeWorkspace`.
+    See [skills](skills.md).
+- Subagents: `createSubagentExtension` runs isolated child conversations via the
+  `task` tool; every guard and approval hook applies to subagents too, while
+  root-only `render_ui` and transient root prompt/image injection stay on the
+  root conversation.
 - The system prompt is built at session start: tenant developer instructions,
   the memory tool rule, and skill names and descriptions. Project instructions,
   saved memories, generative-UI context and the images of the turn
   ([image input](projects-and-files.md#image-input)) enter the model input
-  through middleware, not through the system prompt. They are not saved in the
-  checkpoint.
-- `deep-agents-graph.test.ts` pins the deepagents built-in tool names. A library
-  update that changes them fails this test. Update the test and the reserved
-  list together.
+  through `createPromptExtension` (`beforeRequest`), not through the system
+  prompt, so they are never persisted to durable storage.
 
 ## Session types
 
 | | Normal chat | Project chat |
 |---|---|---|
-| Graph state | Postgres checkpointer, `thread_id` = session id | In-memory checkpoints for the life of the runtime; each turn rebuilds history from saved user and assistant messages |
+| Durable state | `PostgresDurableStorage` (`pi_durable_*` tables in `public` under RLS, keyed by `(tenant_id, session_id)`) | Ephemeral in-memory `MemoryStorage` per turn; each turn rebuilds history from saved user and assistant messages |
 | Runtime | Kept between turns until idle teardown or invalidation | New runtime for each turn, under the identity of the member who sends it |
 | Sandbox binding | Sandbox id saved; any replica reconnects while it exists; archive, delete, purge and a security change of the owner's account kill it ([sandbox](sandbox.md#e2b-sandbox)) | Not saved; disposing the runtime kills its sandbox |
-| Workspace files | Kept across turns while the sandbox exists | Kept for one turn only |
+| Workspace files | Kept across turns while the sandbox exists (or in `CogniplaneVirtualFilesDoc` when sandbox is off) | Kept for one turn only |
 | Personal skills and defaults | Yes | No |
 | Saved memories, own chats, personal connections and credentials | Yes | No ([project chats and personal data](projects-and-files.md#project-chats-and-personal-data)) |
 | History authorship | Not labelled | Each rebuilt user message has a server-written author label |
@@ -58,64 +65,154 @@ when the same member sends two turns in a row. So the files of a turn are gone
 at the next turn:
 
 - When command execution is on, the workspace note in the system prompt tells
-  the model (`workspaceLifetime: "turn"`, `deep-agents-graph.ts`).
+  the model (`workspaceLifetime: "turn"`).
 - When the saved tool results show that the previous turn ran `write_file`,
   `edit_file` or `execute`, the first turn of the new runtime shows a
   `Workspace reset` notice (`previousTurnWithWorkspaceWrites`,
-  `deep-agents-runtime-adapter.ts`). The check reads the saved transcript, so
+  `pi-durable-runtime-adapter.ts`). The check reads the saved transcript, so
   it works on every replica and after an idle teardown. A reset notice that an
   administrator action queued replaces it.
 - Limits: there is no notice when the previous turn has no saved tool results,
   wrote files only through a subagent (subagent tool calls are not saved), or
   failed before its run started.
 
-## Checkpointer
+## Durable storage and wake worker
 
-- `deep-agents-checkpointer.ts` runs LangGraph `PostgresSaver` in schema
-  `deep_agents` on its own named `app_user` pool. `migrate.ts` creates the
-  tables.
-- The checkpoint tables have no tenant column and no RLS. Before any code reads
-  or writes a checkpoint, it must resolve the session through the RLS-scoped
-  `sessions` table and check access.
-- Idle teardown keeps the thread. Permanent session deletion purges it.
-- `deepagents` stores `messages` as deltas: a checkpoint holds a full copy only
-  every 50 updates, and LangGraph rebuilds the list from the rows of
-  `checkpoint_writes` of the earlier checkpoints
-  (`getDeltaChannelHistory`). Read messages through the graph, not from
-  `channel_values`. Delete the checkpoints of a thread only all together
-  (`deleteThread`): a thread that lost earlier rows loses messages.
+- Pi Durable storage (migration `107`, legacy `deep_agents` schema dropped in
+  migration `108`, wake hardening in migration `109`, publication state in
+  migration `110`): `pi_durable_sessions`
+  and its seven child tables (`pi_durable_record_ids`,
+  `pi_durable_conversations`, `pi_durable_entries`, `pi_durable_tasks`,
+  `pi_durable_submissions`, `pi_durable_documents`,
+  `pi_durable_document_revisions`) in `public` implement
+  `@earendil-works/pi-durable` `Storage` per `(tenant_id, session_id)` under
+  `FORCE ROW LEVEL SECURITY` on the shared `app_user` pool
+  (`services/pi-durable/postgres-durable-storage.ts`).
+- Warm per-session `Harness` reuse: for consecutive turns on the same replica,
+  `PiDurableRuntimeAdapter` keeps the session's `Harness` and
+  `PostgresDurableStorage` warm and validates `pi_durable_sessions.next_seq`
+  before reusing it. If another replica or the wake worker committed in between,
+  the stale `Harness` is closed and reopened cleanly, and virtual workspace
+  files (`CogniplaneVirtualFilesDoc`) are re-hydrated including deletions.
+- Idle teardown keeps the session's durable history. Permanent session deletion
+  purges it via `PostgresDurableStorage.purgeSession`, and composite foreign
+  keys cascade on session and tenant deletion.
+- Durable wakeups (`PiDurableWakeWorker`,
+  `services/pi-durable/pi-durable-wake-worker.ts`): opt-in background worker
+  controlled by `PI_DURABLE_WAKE_WORKER_ENABLED` and polled every
+  `PI_DURABLE_WAKE_POLL_INTERVAL_MS`.
+  - Every `PostgresDurableStorage.commit` that persists a live task or
+    submission atomically updates `wake_active` / `wake_at`,
+    `wake_execution_id`, `wake_owner_security_version`, and `wake_model_id` in
+    the same transaction so crash recovery does not depend on a trailing
+    `setWake` write.
+  - Discovery selects due personal sessions with
+    `wake_active = true OR (wake_at IS NOT NULL AND wake_at <= now())` and
+    `wake_retry_after IS NULL OR wake_retry_after <= now()` via read-only
+    `SELECT` on `pi_durable_sessions` using `privilegedDb` (`maintenance_user`),
+    excluding active/`stopping` executions, cancelled or security-stopped wake
+    executions, disabled or rotated `local_identities` accounts, users at a
+    running-turn cap and sessions already running on this worker (both before
+    the row limit), with round-robin per-tenant candidate selection.
+  - Account security changes (`releaseAccountSandboxes`) and explicit stops
+    (`stopAndGetOwner`) atomically clear `wake_active` and `wake_at` inside
+    the same transaction in `session-execution-store.ts`. Product rule for
+    interactive turns: sending a new interactive message supersedes any
+    unfinished or parked prior run on that session; on cold open,
+    `PiDurableRuntimeAdapter` settles it via `root.abort(..., { background:
+    true })` (bounded by a 5s deadline, with model/tool contexts unbound so no
+    cancelled side effects execute) before admitting the new prompt.
+  - Each wake acquires a fenced `SessionExecutionStore` lease with
+    `turnContext = "scheduled"` and the running-turn caps
+    (`MAX_RUNNING_TURNS_PER_USER`, `MAX_RUNNING_TURNS_PER_TENANT`; the worker
+    skips a capped user for 30 seconds and gives the slots to others) under
+    `app_user` + RLS, aborts immediately if heartbeating loses the lease or the
+    anchored lease deadline expires, verifies owner identity status and
+    `security_version`, restores the saved `wake_model_id` through tenant
+    model/key policy and `ModelSpendingStore` metering, binds a full
+    `ToolExecutionContext` (`messageId: null`, `executionId`,
+    `mcpServerSources`, `integrationAccounts`) before MCP catalog discovery,
+    prepares E2B/MCP capabilities, and rejects approval-gated calls
+    non-interactively. A wake does nothing for a session that is now in a
+    project.
+  - A wake retries a transient provider error durably (`WAKE_MODEL_RETRY`):
+    the run sleeps, the wake stores `wake_at`, and a later wake continues it.
+    Such an error does not count as a wake failure, even when Cogniplane
+    classifies it as fatal (for example a 429). Pi keeps the retry in the
+    conversation that made the call, so a 429 of a subagent shows as a
+    sleeping task with a later wake time. A wake does not wait, or stops
+    waiting, when Pi reports that no task can run now, so a sleeping task does
+    not hold a worker slot.
+  - Publication (`services/pi-durable/publication.ts`). For personal
+    sessions, `pi_durable_sessions.publication` records what `messages`
+    already shows: the last root entry, the last failed run
+    (`pi.live.runFailure`), the session model usage (`Harness.usage()`), and
+    the open interactive row. The usage includes subagents and failed calls
+    that Pi recorded; a call that Stop cuts has no record. `metered-models.ts`
+    writes a per-call cost into Pi's ledger and marks a call with no price, so
+    its cost stays unknown. Every write locks that row and commits with the
+    message rows it describes (`PostgresDurableStorage.publish`), so a crash
+    cannot show output twice or lose it. One transaction reads at most 2,000
+    root entries; more output goes out in more transactions.
+    - Turn start (fenced): output that no one published yet is shown first,
+      then the new turn's row becomes the open row. Usage with no new text
+      waits for the turn's row. If this fails, the turn fails before it runs.
+    - Turn end (completed, failed, timed out or stopped; no fence, so it also
+      runs after Stop): only when the open row is still the turn's row. It
+      locks the lease row. While the lease is still the turn's lease, the
+      state moves past the turn's output and failure, which the user saw live,
+      and the usage since the last record goes on the turn's row. If a newer
+      execution replaced the lease, the state moves only over the records the
+      turn committed, and the next publication records the usage. Interactive
+      usage of personal sessions comes from this record, not from `onUsage`.
+    - Wake, when the run is no longer live (fenced): the text of completed
+      root answers, the new usage, and, when the run failed for a reason other
+      than `aborted` or `reset`, a fixed notice with status `error`. If a turn
+      stopped before it recorded its end, this output goes into that turn's
+      row when the row is still active; a terminal row keeps its text and gets
+      only the usage. Else it goes into a new recovered row. Usage with no
+      text goes on the newest assistant row. Only after this commit does the
+      wake clear `wake_active`.
+    - A session with no state starts after the seeded history
+      (`CogniplaneSeedDoc`), so old replies are never published again. A
+      session that migration `110` marked, or a state that is not valid,
+      starts at what Pi holds then.
+  - On worker shutdown, a lease deadline, Stop or a security change, a wake
+    neither publishes nor writes its final wake state; the stored wake stays
+    due, and Stop and security changes clear it in their own transaction.
+  - Failures. A turn timeout continues on the next tick without counting as a
+    failure only when the slice added a root entry (a model answer or a tool
+    result). Other failures record exponential retry backoff
+    (`wake_failure_count`, `wake_retry_after`, capped at
+    `MAX_WAKE_FAILURES = 8`) under `app_user` + RLS. On exhaustion, one
+    transaction clears the wake, resets the counter, writes a
+    `runtime.wake.exhausted` system audit event, and writes a user-visible
+    error message in `messages`; the adapter then logs an error.
 
 ### Write fence
 
-A turn writes checkpoints only while its execution holds the session lease.
+A turn writes durable storage only while its execution holds the session lease.
 
 - When a turn starts, the adapter copies its execution: tenant, session, user,
-  execution id, owner and runtime id (`CheckpointWriteFence`). It passes the
-  copy in the LangGraph `configurable` of every stream pass of the turn,
-  including the resume after an approval (`CHECKPOINT_FENCE_KEY`,
-  `deep-agents-agui-backend.ts`). LangGraph copies it into the config of every
-  `put` and `putWrites`, also in subgraphs and subagents. A later turn on the
-  same warm runtime has its own copy, so late work of an earlier turn keeps
-  the earlier execution.
-- `ExecutionFencedCheckpointSaver` runs each `put` and `putWrites` in one
-  transaction. `PostgresSaver` sends most writes as one statement with no
-  transaction of its own, and the others as its own transaction; the saver
-  fences both (`fencedPool`). The first statement after `BEGIN` is
-  `lockExecutionForCheckpointWrite` (`session-execution-store.ts`). It locks
-  the lease row `FOR SHARE` and continues only if that execution is `active`,
-  not expired, with the same owner, user and runtime. Otherwise the write rolls
-  back with `execution_stopped`. A write with no fence, or for another thread
-  than the session of its fence, fails before it connects.
+  execution id, owner and runtime id (`CheckpointWriteFence`), and passes it to
+  `PostgresDurableStorage.open`. Every `commit` and `setWake` runs inside one
+  RLS-scoped transaction on the shared `app_user` pool.
+- The first lock inside the transaction is `lockExecutionForCheckpointWrite`
+  (`session-execution-store.ts`), taken in global lock order (`tenants` ->
+  `sessions` -> `session_executions` -> `pi_durable_sessions`). It locks the
+  lease row `FOR SHARE` and continues only if that execution is `active`, not
+  expired, with the same owner, user and runtime. Otherwise the write rolls back
+  with `execution_stopped`.
 - Guarantee: every change of the lease updates that row. A stop, a release, an
   expiry, the replacement in `acquire`, a security change and the revocation
   triggers all wait for a write in progress. A write that comes after the change
   waits for it, then fails. A write that passed the check before a change
   commits before it. After the change, no write of the earlier execution
   commits. A `stopping` lease writes nothing.
-- Reads and `deleteThread` take no fence. Deletion runs after the session row is
+- Reads and `purgeSession` take no fence. Deletion runs after the session row is
   gone; deleting it also deletes the lease row, so a later write fails.
-- Project sessions use an in-memory saver per runtime and are not fenced. Their
-  history comes from the saved transcript.
+- Project sessions use ephemeral in-memory storage per turn and are not fenced.
+  Their history comes from the saved transcript.
 - Rolling upgrade: a backend of a release before migration `093` writes
   checkpoints with no fence. Its late writes are refused only after every
   backend runs this release ([operations](../operations.md#upgrade-to-execution-stopping-and-the-checkpoint-fence)).

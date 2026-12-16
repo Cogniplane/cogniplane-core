@@ -168,9 +168,16 @@ export type ReleasedAccountSandbox = ReleasedSandbox & { userId: string };
 export async function lockAccountChats(db: Pick<PoolClient, "query">, tenantId: string, userIds: string[]): Promise<void> {
   await db.query(`SELECT s.session_id FROM sessions s
     WHERE s.tenant_id=$1 AND s.user_id = ANY($2::text[])
-      AND (s.sandbox_id IS NOT NULL OR (s.project_id IS NULL AND EXISTS (
-        SELECT 1 FROM session_executions e
-        WHERE e.tenant_id=s.tenant_id AND e.session_id=s.session_id AND e.status='active')))
+      AND (s.sandbox_id IS NOT NULL OR (s.project_id IS NULL AND (
+        EXISTS (
+          SELECT 1 FROM session_executions e
+          WHERE e.tenant_id=s.tenant_id AND e.session_id=s.session_id AND e.status='active'
+        ) OR EXISTS (
+          SELECT 1 FROM pi_durable_sessions ps
+          WHERE ps.tenant_id=s.tenant_id AND ps.session_id=s.session_id
+            AND (ps.wake_active=true OR ps.wake_at IS NOT NULL)
+        )
+      )))
     ORDER BY s.session_id FOR UPDATE OF s`, [tenantId, userIds]);
 }
 
@@ -198,6 +205,15 @@ export async function releaseAccountSandboxes(
   await db.query(`UPDATE session_executions e SET status='stopped', stop_reason='security_change', updated_at=NOW()
     FROM sessions s WHERE s.tenant_id=e.tenant_id AND s.session_id=e.session_id
       AND e.tenant_id=$1 AND e.status='active' AND s.user_id = ANY($2::text[]) AND s.project_id IS NULL`,
+  [tenantId, userIds]);
+  // Invalidate any pending Pi Durable wakeups in the same transaction so the wake
+  // worker cannot resume work that was stopped by a security change. Lock order
+  // stays tenants -> sessions -> session_executions -> pi_durable_sessions.
+  await db.query(`UPDATE pi_durable_sessions ps
+    SET wake_active=false, wake_at=NULL, wake_execution_id=NULL, wake_retry_after=NULL, updated_at=NOW()
+    FROM sessions s WHERE s.tenant_id=ps.tenant_id AND s.session_id=ps.session_id
+      AND ps.tenant_id=$1 AND s.user_id = ANY($2::text[]) AND s.project_id IS NULL
+      AND (ps.wake_active=true OR ps.wake_at IS NOT NULL)`,
   [tenantId, userIds]);
   const taken = await db.query<{ user_id: string; session_id: string; sandbox_id: string }>(
     `WITH taken AS (
@@ -529,6 +545,13 @@ export class SessionExecutionStore {
         RETURNING e.execution_id, e.owner_id, e.user_id, e.runtime_id`, [actor.tenantId, actor.sessionId, actor.userId]);
       const stopped = result.rows[0];
       if (!stopped) return null;
+      // Clear pending Pi Durable wakeups for this explicitly cancelled session
+      // inside the same transaction so recovery cannot restart cancelled work.
+      await db.query(`UPDATE pi_durable_sessions
+        SET wake_active=false, wake_at=NULL, wake_execution_id=NULL, wake_retry_after=NULL, updated_at=NOW()
+        WHERE tenant_id=$1 AND session_id=$2
+          AND (wake_active=true OR wake_at IS NOT NULL)`,
+      [actor.tenantId, actor.sessionId]);
       await AuditEventStore.createInTransaction(db, {
         ...actor, type: "turn.interrupted",
         payload: { executionId: stopped.execution_id, initiatorUserId: stopped.user_id, runtimeId: stopped.runtime_id }

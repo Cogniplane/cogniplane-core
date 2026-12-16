@@ -25,9 +25,9 @@ test("application grants replace obsolete privileges in one transaction", async 
   expect(queries.at(-1)).toBe("COMMIT");
   expect(queries.find(sql => sql.includes("CREATE ROLE"))).toContain("secret''quoted");
   const grants = queries.filter(sql => sql.startsWith("GRANT"));
-  expect(queries).toContain("REVOKE ALL ON ALL TABLES IN SCHEMA public, deep_agents FROM test_app");
-  expect(queries).toContain("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public, deep_agents FROM test_app");
-  expect(queries).toContain("REVOKE ALL ON SCHEMA public, deep_agents FROM test_app");
+  expect(queries).toContain("REVOKE ALL ON ALL TABLES IN SCHEMA public FROM test_app");
+  expect(queries).toContain("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM test_app");
+  expect(queries).toContain("REVOKE ALL ON SCHEMA public FROM test_app");
   expect(grants.every(sql => !/ALL TABLES|ALL SEQUENCES|TRUNCATE|REFERENCES|TRIGGER|CREATE/.test(sql))).toBe(true);
   expect(grants.join("\n")).not.toMatch(/schema_migrations|checkpoint_migrations|tenant_deletion_/);
   expect(queries.indexOf(grants[0]!)).toBeGreaterThan(queries.findIndex(sql => sql.startsWith("REVOKE ALL ON SCHEMA")));

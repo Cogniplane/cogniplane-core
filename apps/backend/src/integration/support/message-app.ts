@@ -1,14 +1,13 @@
 import { testTurnControls } from "../../test-helpers/composition-stubs.js";
 // A message app on real stores: the message, approval and session routes over
-// the application pool, a Deep Agents runtime adapter, and a fake provider key.
-// The model comes from the test file's own `vi.mock("langchain")`, because
-// Vitest hoists that call per file.
+// the application pool, a Pi Durable runtime adapter, and a fake provider key.
 //
 // The message route type names four stores that these tests never reach:
 // documents, uploads, provider keys and PII scan runs. They are cast here,
 // once, together with the partial tenant settings. A new required store then
 // fails the typecheck here, and not at run time in each test.
 
+import type { Models } from "@earendil-works/pi-ai";
 import Fastify, { type FastifyInstance } from "fastify";
 import { onTestFinished, vi } from "vitest";
 
@@ -21,15 +20,10 @@ import { ActiveTurnsRegistry } from "../../services/active-turns-registry.js";
 import { AuditEventStore } from "../../services/audit-event-store.js";
 import { ApprovalStore } from "../../services/auth/approval-store.js";
 import { ToolExecutionContextStore } from "../../services/auth/tool-execution-context-store.js";
-import { createDeepAgentsSessionRuntime } from "../../services/deep-agents/deep-agents-graph.js";
-import { DeepAgentsRuntimeAdapter } from "../../services/deep-agents/deep-agents-runtime-adapter.js";
-import type {
-  DeepAgentsCheckpointSaver,
-  DeepAgentsRuntimeFactory
-} from "../../services/deep-agents/deep-agents-types.js";
 import type { DynamicConfigService } from "../../services/dynamic-config-service.js";
 import type { ManagedToolCatalog } from "../../services/managed-tools/catalog.js";
 import { MessageStore } from "../../services/message-store.js";
+import { PiDurableRuntimeAdapter } from "../../services/pi-durable/pi-durable-runtime-adapter.js";
 import { ProjectStore } from "../../services/project-store.js";
 import { RuntimeSessionStore } from "../../services/runtime/runtime-session-store.js";
 import { SessionExecutionStore } from "../../services/session-execution-store.js";
@@ -56,9 +50,10 @@ export interface MessageAppOptions {
   config?: AppConfig;
   /** Replaces the default runtime config. It gets the stores, to read through them. */
   compileRuntimeConfig?: (stores: MessageAppStores) => DynamicConfigService["compileRuntimeConfig"];
-  /** Replaces the default runtime. The app records each `init` before it calls this. */
-  runtimeFactory?: DeepAgentsRuntimeFactory;
-  checkpointer?: DeepAgentsCheckpointSaver;
+  /** Optional injectable pi-ai Models instance for deterministic integration tests. */
+  models?: Models;
+  /** Optional injectable fetch implementation for GatewayMcpClient. */
+  fetchFn?: typeof fetch;
   managedToolCatalog?: ManagedToolCatalog;
   /** Replaces the rate limiter, which admits every request. The turn quota stays the `quota` mock. */
   consumeRateLimit?: MessageRouteStores["limits"]["consumeRateLimit"];
@@ -66,7 +61,7 @@ export interface MessageAppOptions {
 
 export interface MessageServer {
   app: FastifyInstance;
-  runtimeAdapter: DeepAgentsRuntimeAdapter;
+  runtimeAdapter: PiDurableRuntimeAdapter;
 }
 
 export async function buildMessageApp(options: MessageAppOptions) {
@@ -94,11 +89,6 @@ export async function buildMessageApp(options: MessageAppOptions) {
     },
     // The sandbox reads the approved hosts from the tenant settings when it checks its network.
     async getRuntimePolicy() { return testRuntimePolicy; }
-  };
-  const created: Parameters<DeepAgentsRuntimeFactory>[0][] = [];
-  const runtimeFactory: DeepAgentsRuntimeFactory = (init) => {
-    created.push(init);
-    return (options.runtimeFactory ?? createDeepAgentsSessionRuntime)(init);
   };
   const quota = vi.fn(async () => null);
   const evaluateTextWithPolicy = vi.fn(async () => ({
@@ -136,17 +126,30 @@ export async function buildMessageApp(options: MessageAppOptions) {
       };
     });
     const activeTurns = new ActiveTurnsRegistry();
-    const runtimeAdapter = new DeepAgentsRuntimeAdapter(config, dynamicConfig, app.log, {
-      ...testTurnControls,
-      ...stores,
-      activeTurns,
-      conversationMessages: stores.messages,
-      runtimeSessions: new RuntimeSessionStore(appPool()),
-      checkpointer: options.checkpointer,
-      tenantMembers: { isUserBetaTester: async () => false }
-    }, {
-      hasKey: async () => true, resolveKey: async () => "fake-provider-key", platformProviders: new Set()
-    }, runtimeFactory, options.managedToolCatalog);
+    const runtimeAdapter = new PiDurableRuntimeAdapter(
+      config,
+      dynamicConfig as unknown as DynamicConfigService,
+      app.log,
+      {
+        ...testTurnControls,
+        ...stores,
+        pool: appPool(),
+        activeTurns,
+        conversationMessages: stores.messages,
+        runtimeSessions: new RuntimeSessionStore(appPool()),
+        tenantMembers: { isUserBetaTester: async () => false }
+      },
+      {
+        hasKey: async () => true,
+        resolveKey: async () => "fake-provider-key",
+        platformProviders: new Set()
+      },
+      options.managedToolCatalog,
+      {
+        models: options.models,
+        fetchFn: options.fetchFn
+      }
+    );
     await registerMessageRoutes(app, { ...routeStores, runtimeAdapter, activeTurns });
     await registerApprovalRoutes(app, { approvals: stores.approvals, sessions: stores.sessions, runtimeAdapter });
     await registerSessionRoutes(app, {
@@ -158,7 +161,6 @@ export async function buildMessageApp(options: MessageAppOptions) {
   }
 
   const first = await addServer();
-  // The adapter closes its checkpointer.
   onTestFinished(async () => {
     await Promise.all(servers.map((server) => server.runtimeAdapter.close()));
     await Promise.all(servers.map((server) => server.app.close()));
@@ -169,7 +171,6 @@ export async function buildMessageApp(options: MessageAppOptions) {
     ...first,
     stores,
     config,
-    created,
     quota,
     evaluateTextWithPolicy,
     addServer,

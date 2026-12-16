@@ -9,7 +9,7 @@ import multipart from "@fastify/multipart";
 import Fastify from "fastify";
 import { EventType, type BaseEvent } from "@ag-ui/client";
 import { MessagePostRequestSchema } from "@cogniplane/shared-types";
-import { GatewayMcpClient } from "../services/deep-agents/gateway-mcp-client.js";
+import { GatewayMcpClient } from "../services/pi-durable/gateway-mcp-client.js";
 
 import { testRuntimePolicy } from "../test-helpers/test-runtime-policy.js";
 import { createProxyMcpUpstream } from "../test-helpers/mcp-route-test-support.js";
@@ -828,7 +828,6 @@ test("managed MCP tools/list advertises output schemas accepted by the current c
   const baseUrl = await app.listen({ host: "127.0.0.1", port: 0 });
   const client = new GatewayMcpClient({
     servers: [{ id: "managed", url: `${baseUrl}/mcp/managed-session-context`, authorization: mcpAuthHeaders().authorization }],
-    resolveInvocation: () => undefined,
     logger: { warn: () => {} },
     sessionId: "test-session"
   });

@@ -13,7 +13,7 @@ Storage and limits: `services/memory-store.ts`.
   so its cache prefix stays stable.
 - Data message: each turn, the adapter reads the recent memories
   (`WORKSPACE_MEMORY_LIMIT`) of the user (only when `memory_search` is enabled
-  and Policy Center allows it). `memory-context-middleware.ts` adds them to the
+  and Policy Center allows it). `createPromptExtension` (`services/pi-durable/pi-extensions.ts`) adds them to the
   model input as a labelled `<saved_memories>` block of JSON lines, cut to
   `EXCERPT_LENGTH` (`services/memory-workspace-section.ts`), with credentials
   redacted and non-printing characters shown as `⟦U+XXXX⟧`. The block is not

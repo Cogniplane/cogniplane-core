@@ -14,7 +14,7 @@ import {
 
 import { CUSTOM_EVENT_STORAGE } from "./agui-turn-accumulator.js";
 import { toAguiMessages, type HistoryMessage } from "./agui-history.js";
-import { interruptedResult } from "./deep-agents/agui-events.js";
+import { interruptedResult } from "./pi-durable/agui-events.js";
 import { TurnTranscript, type TurnOutcome, type TurnTranscriptMessages } from "./turn-transcript.js";
 
 const started = (id: string): BaseEvent[] => [

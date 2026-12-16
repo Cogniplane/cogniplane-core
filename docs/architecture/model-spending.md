@@ -32,7 +32,7 @@ audited in its transaction):
   the full turn amount.
 - Amounts are integer millionths of a USD, rounded up.
 - The runtime records each model call before dispatch and its usage at the end
-  (`deep-agents/model-spending-callback.ts`). Subagents, agent retries and
+  (`services/pi-durable/metered-models.ts`). Subagents, agent retries and
   summaries share the turn's reservation. With a reservation, provider SDK
   retries are off.
 - A turn starts another call only while its known cost is below its reservation

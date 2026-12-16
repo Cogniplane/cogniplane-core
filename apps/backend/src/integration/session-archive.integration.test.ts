@@ -1,15 +1,12 @@
 import { readFile } from "node:fs/promises";
-import { afterAll, describe, expect, test } from "vitest";
+import { describe, expect, test } from "vitest";
 import { SessionStore } from "../services/session-store.js";
-import { createDeepAgentsCheckpointer } from "../services/deep-agents/deep-agents-checkpointer.js";
-import { adminDatabaseUrl, appPool, runAppUserUrl, superuserPool, unfencedCheckpointWriter } from "./support/database.js";
+import { PostgresDurableStorage } from "../services/pi-durable/postgres-durable-storage.js";
+import { adminDatabaseUrl, appPool, superuserPool } from "./support/database.js";
 import { seedTenant, seedUser, seedSession, seedMessage, seedRuntimeSession, seedApproval } from "./support/fixtures.js";
 
 describe.skipIf(!adminDatabaseUrl())("session archive persistence", () => {
-  const saver = adminDatabaseUrl() ? createDeepAgentsCheckpointer(runAppUserUrl()) : null;
-  afterAll(async () => { await saver?.end(); });
-
-  test("archive and restore retain messages and checkpoints, filter lists, and enforce ownership", async () => {
+  test("archive and restore retain messages and durable entries, filter lists, and enforce ownership", async () => {
     const tenant = await seedTenant();
     const foreignTenant = await seedTenant();
     const user = await seedUser();
@@ -17,11 +14,18 @@ describe.skipIf(!adminDatabaseUrl())("session archive persistence", () => {
     const id = await seedSession(tenant, user);
     const messageId = await seedMessage(tenant, user, id);
     const store = new SessionStore(appPool());
-    const config = { configurable: { thread_id: id, checkpoint_ns: "" } };
-    await unfencedCheckpointWriter().put(config, {
-      v: 4, id: "cp-archive", ts: new Date().toISOString(),
-      channel_values: { messages: ["preserved history"] }, channel_versions: { messages: 1 }, versions_seen: {}
-    }, { source: "input", step: 1, parents: {} }, { messages: 1 });
+    await superuserPool().query(
+      "INSERT INTO pi_durable_sessions (tenant_id, session_id) VALUES ($1, $2)",
+      [tenant, id]
+    );
+    await superuserPool().query(
+      "INSERT INTO pi_durable_conversations (tenant_id, session_id, id, record) VALUES ($1, $2, 1, '{\"id\":1}')",
+      [tenant, id]
+    );
+    await superuserPool().query(
+      "INSERT INTO pi_durable_entries (tenant_id, session_id, id, conversation_id, commit_seq, record) VALUES ($1, $2, 2, 1, 1, '{\"id\":2,\"data\":\"preserved history\"}')",
+      [tenant, id]
+    );
 
     expect(await store.setArchived(foreignTenant, id, user, true)).toBeNull();
     expect(await store.setArchived(tenant, id, foreignUser, true)).toBeNull();
@@ -38,7 +42,9 @@ describe.skipIf(!adminDatabaseUrl())("session archive persistence", () => {
     expect((await store.listPage(tenant, foreignUser, { status: "archived" })).sessions).toEqual([]);
     expect(await store.setArchived(foreignTenant, id, user, false)).toBeNull();
     expect(await store.setArchived(tenant, id, foreignUser, false)).toBeNull();
-    expect((await saver!.getTuple(config))?.checkpoint.channel_values).toEqual({ messages: ["preserved history"] });
+    expect(
+      (await superuserPool().query("SELECT record FROM pi_durable_entries WHERE tenant_id = $1 AND session_id = $2", [tenant, id])).rows
+    ).toEqual([{ record: '{"id":2,"data":"preserved history"}' }]);
     expect((await superuserPool().query("SELECT message_id FROM messages WHERE session_id = $1", [id])).rows).toEqual([{ message_id: messageId }]);
 
     const restored = (await store.setArchived(tenant, id, user, false))?.session;
@@ -46,14 +52,19 @@ describe.skipIf(!adminDatabaseUrl())("session archive persistence", () => {
     expect(restored).not.toHaveProperty("archivedAt");
     expect((await store.listPage(tenant, user, { status: "archived" })).sessions).toEqual([]);
     expect((await store.listPage(tenant, user)).sessions.map((row) => row.sessionId)).toEqual([id]);
-    expect((await saver!.getTuple(config))?.checkpoint.channel_values).toEqual({ messages: ["preserved history"] });
+    expect(
+      (await superuserPool().query("SELECT record FROM pi_durable_entries WHERE tenant_id = $1 AND session_id = $2", [tenant, id])).rows
+    ).toEqual([{ record: '{"id":2,"data":"preserved history"}' }]);
     await store.setArchived(tenant, id, user, true);
     expect(await store.remove(foreignTenant, id, user)).toBeNull();
     expect(await store.remove(tenant, id, foreignUser)).toBeNull();
     expect(await store.remove(tenant, id, user)).toEqual({ releasedSandboxId: null });
     expect(await store.setArchived(tenant, id, user, false)).toBeNull();
     expect((await store.listPage(tenant, user, { status: "archived" })).sessions).toEqual([]);
-    await saver!.deleteThread(id);
+    await PostgresDurableStorage.purgeSession(appPool(), tenant, id);
+    expect(
+      (await superuserPool().query("SELECT 1 FROM pi_durable_entries WHERE tenant_id = $1 AND session_id = $2", [tenant, id])).rowCount
+    ).toBe(0);
   });
 
   test("chat archive scope retains skill improvements and excludes scheduled runs even after restore", async () => {

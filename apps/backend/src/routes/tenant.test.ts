@@ -421,6 +421,9 @@ function makeMembersDb(targetRole: string | null, targetAuthSource: "workos" | "
         tracked.statements.push("stop_leases");
         return { rows: [] };
       }
+      if (text.includes("UPDATE pi_durable_sessions")) {
+        return { rows: [] };
+      }
       if (text.includes("UPDATE sessions s SET sandbox_id=NULL")) {
         tracked.statements.push("take_sandboxes");
         return { rows: [] };

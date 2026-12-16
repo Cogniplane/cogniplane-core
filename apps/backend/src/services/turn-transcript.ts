@@ -30,7 +30,7 @@ import {
   parseCogniplaneCustomEvent,
   type AccumulatedToolResult
 } from "./agui-turn-accumulator.js";
-import { interruptedFinishReason, isAGUIInterruptedFinish } from "./deep-agents/agui-events.js";
+import { interruptedFinishReason, isAGUIInterruptedFinish } from "./pi-durable/agui-events.js";
 import type { MessageStore } from "./message-store.js";
 import { redactSecrets } from "../lib/redact-secrets.js";
 

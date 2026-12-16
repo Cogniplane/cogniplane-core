@@ -144,13 +144,39 @@ jobs. The job form of the new frontend reads its project list with
 selector shows no project while a request reaches such a backend. A save that
 reaches an earlier backend makes a personal job.
 
+### Upgrade to Pi Durable storage (migrations 107–110)
+
+This release replaces LangChain/LangGraph/Deep Agents with Pi Durable storage
+in `public.pi_durable_*` (migrations `107`, `109` and `110`) and drops the legacy
+`deep_agents` schema (migration `108`).
+
+- Backup first: take a verified PostgreSQL backup (`pg_dump` or snapshot)
+  before running the migration job; migration `108` runs
+  `DROP SCHEMA IF EXISTS deep_agents CASCADE` and cannot be reversed in place.
+- Clean cutover: drain and stop all older Deep Agents backend replicas before
+  running the migration job. Migration `108` drops the `deep_agents` schema and
+  its tables; older replicas cannot serve turns once `108` commits.
+- Existing personal chats: when a pre-cutover personal session receives its
+  first turn after the upgrade and has no `pi_durable_entries` yet, the adapter
+  seeds the Pi Durable conversation once from the saved user/assistant
+  transcript in `public.messages`. Prior LangGraph internal tool-call history
+  and in-flight `deep_agents` checkpoints are not migrated.
+- Rollback: rolling back to a Deep Agents release after migration `108`
+  requires restoring PostgreSQL from a backup taken before `108` ran.
+- Migration `110` adds the nullable `pi_durable_sessions.publication` column,
+  which records what `messages` already shows for each Pi Durable session. It
+  marks the Pi Durable sessions that exist when it runs (only a pre-release
+  build makes them), so their history is not shown again.
+- Durable wakeups: set `PI_DURABLE_WAKE_WORKER_ENABLED=true` only after all
+  replicas run this release (including migrations `109` and `110`).
+
 ### Upgrade to `deepagents` 1.17
 
 This release has no migration. It changes how checkpoints store messages and
 what runs after a declined approval.
 
 - Checkpoints store the `messages` of a personal session as deltas
-  ([checkpointer](architecture/runtime.md#checkpointer)). Existing threads
+  (superseded by [Pi Durable storage](architecture/runtime.md#durable-storage-and-wake-worker)). Existing threads
   continue. Their next turn on a new backend starts to write deltas.
 - A backend of an earlier release reads a thread with deltas only if that
   release has `@langchain/langgraph` 1.5.1 or later (`deepagents` 1.17.0 release
@@ -216,8 +242,7 @@ WHERE application_name = 'cogniplane-migrate';
 ```
 
 If you stop only the job process, PostgreSQL can continue the statement until
-it ends. The Deep Agents checkpoint setup (`setupDeepAgentsCheckpointer`) uses
-a second, short-lived connection with the server's default limits.
+it ends.
 
 ## Scale out
 
@@ -234,13 +259,14 @@ request:
   types](architecture/runtime.md#session-types). Files that existed only in an
   expired or replaced sandbox are lost.
 - Sticky sessions are not required.
-- Database connections: each replica opens up to four pools (`db` and
+- Database connections: each replica opens up to three pools (`db` and
   `privilegedDb`: `POOL_MAX` each in `lib/db.ts`; the turn control pool:
-  `TURN_CONTROL_POOL_MAX` in `lib/db.ts`; checkpointer:
-  `CHECKPOINTER_POOL_MAX` in
-  `services/deep-agents/deep-agents-checkpointer.ts`). Size PostgreSQL
-  `max_connections` for their sum per replica plus the migration job (two
-  connections) and operator tools.
+  `TURN_CONTROL_POOL_MAX` in `lib/db.ts`). Pi Durable storage shares `db` under
+  `app_user` + RLS. Size PostgreSQL `max_connections` for their sum per replica
+  plus the migration job (one connection) and operator tools.
+- Durable wakeups: set `PI_DURABLE_WAKE_WORKER_ENABLED=true` (polled every
+  `PI_DURABLE_WAKE_POLL_INTERVAL_MS`) to resume sleeping or crash-recovered
+  personal Pi Durable sessions across replicas via fenced execution leases.
 
 ## Rotate secrets
 
@@ -276,7 +302,7 @@ versions, or they stay.
 
 What to back up:
 
-- PostgreSQL, all schemas (`public` and `deep_agents`).
+- PostgreSQL, all schemas (`public`).
 - The artifact and skill bundle bucket, or the local storage roots.
 - The environment, at least `DATA_ENCRYPTION_SECRET`, `JWT_SECRET`, and
   `PII_RETENTION_KEK` when a tenant keeps encrypted PII findings. Without the

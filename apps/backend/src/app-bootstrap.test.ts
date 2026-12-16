@@ -21,8 +21,8 @@ import { ManagedToolFactoryRegistry } from "./services/managed-tools/factory.js"
 import { registerAllBuiltinManagedTools } from "./test-helpers/builtin-managed-tools.js";
 import { ActiveTurnsRegistry } from "./services/active-turns-registry.js";
 
-import { DeepAgentsRuntimeAdapter } from "./services/deep-agents/deep-agents-runtime-adapter.js";
-import type { DeepAgentsRuntimeFactory } from "./services/deep-agents/deep-agents-types.js";
+import { PiDurableRuntimeAdapter } from "./services/pi-durable/pi-durable-runtime-adapter.js";
+import { createScriptedPiModels, makePiAssistantMessage } from "./test-helpers/pi-scripted-models.js";
 import { testRuntimePolicy } from "./test-helpers/test-runtime-policy.js";
 import { generateRuntimeToken, runtimeTokenExpiry } from "./lib/runtime-token.js";
 import { devDataRoutes } from "./test-helpers/data-routes.js";
@@ -465,34 +465,51 @@ async function gatewayFixture(app: Awaited<ReturnType<typeof createRouteTestApp>
   const lookup = vi.fn(async () => server);
   deps.dynamicConfig.getMcpServerForUser = lookup;
   const outgoing: string[] = [];
-  const capture = (servers: Parameters<DeepAgentsRuntimeFactory>[0]["mcpServers"]) => {
-    expect(servers).toHaveLength(1);
-    outgoing.push(servers![0]!.authorization);
-  };
-  const factory: DeepAgentsRuntimeFactory = (init) => {
-    capture(init.mcpServers);
-    return {
-      async refreshCapabilities(next) { capture(next.mcpServers); },
-      setApprovalSettings() {},
-      async getPendingActions() { return []; },
-      buildResumeInput() { throw new Error("No approval in this fixture"); },
-      getMcpToolNames() { return new Set(); }, getMcpToolServers() { return new Map(); },
-      async getAgentForModel() { throw new Error("No model call in this fixture"); },
-      async dispose() {},
-    };
+  const fetchFn: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { id?: number; method?: string };
+    if (body.method === "initialize") {
+      const auth = (init?.headers as Record<string, string> | undefined)?.authorization;
+      if (auth) outgoing.push(auth);
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 1, result: { protocolVersion: "2025-03-26", capabilities: {} } }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    if (body.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
+    return new Response(
+      JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 2, result: { tools: [] } }),
+      { status: 200, headers: { "content-type": "application/json" } }
+    );
   };
   const stores = {
     ...testTurnControls,
     tenantMembers: { isUserBetaTester: async () => false },
     sessions: { getReadable: async () => ({ sessionId: "session-1", userId: "admin-user", status: "active" }) },
     auditEvents: deps.auditEvents,
-  } as unknown as ConstructorParameters<typeof DeepAgentsRuntimeAdapter>[3];
-  const adapter = new DeepAgentsRuntimeAdapter(app.config, deps.dynamicConfig, app.log, stores, undefined, factory);
+  } as unknown as ConstructorParameters<typeof PiDurableRuntimeAdapter>[3];
+  const { models } = createScriptedPiModels(() => makePiAssistantMessage([{ type: "text", text: "ok" }]));
+  const adapter = new PiDurableRuntimeAdapter(
+    app.config,
+    deps.dynamicConfig,
+    app.log,
+    stores,
+    { hasKey: async () => true, resolveKey: async () => "sk-test", platformProviders: new Set() },
+    undefined,
+    { fetchFn, models }
+  );
   onTestFinished(() => adapter.close());
   const actor = { tenantId: "admin-tenant", userId: "admin-user", sessionId: "session-1" };
   const session = await adapter.createSession(actor);
+  for await (const _ev of adapter.runMessageAGUI(session, { prompt: "init 1", toolContextId: null, model: "deepagents/claude-haiku-5-5" })) {
+    // drain
+  }
   generation += 1;
-  await adapter.createSession(actor);
+  const refreshed = await adapter.createSession(actor);
+  for await (const _ev of adapter.runMessageAGUI(refreshed, { prompt: "init 2", toolContextId: null, model: "deepagents/claude-haiku-5-5" })) {
+    // drain
+  }
   expect(outgoing).toHaveLength(2);
   const payload = { jsonrpc: "2.0", id: 1, method: "initialize", params: {} };
   const wrongKeyToken = generateRuntimeToken({ tid: actor.tenantId, uid: actor.userId,

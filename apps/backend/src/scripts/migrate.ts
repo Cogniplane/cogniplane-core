@@ -6,10 +6,6 @@ import { createMigrationDatabase } from "../lib/db.js";
 
 import { ensureMaintenanceRole, DEFAULT_MAINTENANCE_ROLE } from "./maintenance-role.js";
 import { applyMigrations, ensureAppUserRole, resolveAppUserPassword } from "./migrate-lib.js";
-import {
-  DEEP_AGENTS_CHECKPOINT_SCHEMA,
-  setupDeepAgentsCheckpointer
-} from "../services/deep-agents/deep-agents-checkpointer.js";
 
 const dirname = path.dirname(fileURLToPath(import.meta.url));
 const migrationsDir = path.resolve(dirname, "../../db/migrations");
@@ -52,10 +48,6 @@ async function run() {
   // loadConfig has already read apps/backend/.env into process.env.
   const appUserPassword = resolveAppUserPassword(process.env);
   await applyMigrations(db, migrationsDir, console.log, async (client) => {
-    // Checkpointer DDL and role setup share the numbered migrations' lock.
-    await setupDeepAgentsCheckpointer(migrationDatabaseUrl);
-    console.log(`Ensured Deep Agents checkpointer schema "${DEEP_AGENTS_CHECKPOINT_SCHEMA}" is up to date.`);
-
     await ensureMaintenanceRole(client, maintenancePassword);
     console.log("Ensured maintenance_user with explicit runtime grants.");
 

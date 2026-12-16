@@ -14,6 +14,7 @@ import { PasswordHasher } from "../lib/password-hash.js";
 import { bootstrapLocalTenant } from "../scripts/local-auth-commands-lib.js";
 import { LocalAccountService, type RequestMeta } from "../services/auth/local-account-service.js";
 import { stopActiveWork } from "../services/auth/security-change.js";
+import { createScriptedPiModels, makePiAssistantMessage } from "../test-helpers/pi-scripted-models.js";
 import { createSilentLogger } from "../test-helpers/silent-logger.js";
 import { adminDatabaseUrl, appPool, maintenancePool, superuserPool } from "./support/database.js";
 import { buildMessageApp } from "./support/message-app.js";
@@ -24,29 +25,7 @@ const META: RequestMeta = { ipAddress: null, userAgent: "integration" };
 
 // The first model call lists the files (a native tool with no approval and no
 // sandbox), then runs `afterFirstCall`. The second model call answers.
-const model = vi.hoisted(() => ({ calls: 0, afterFirstCall: undefined as (() => Promise<void>) | undefined }));
-
-vi.mock("langchain", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("langchain")>();
-  const { FakeStreamingChatModel } = await import("@langchain/core/utils/testing");
-  const { AIMessageChunk } = await import("@langchain/core/messages");
-  const { ChatGenerationChunk } = await import("@langchain/core/outputs");
-  class TwoStepModel extends FakeStreamingChatModel {
-    override bindTools() { return this.withConfig({}); }
-    override async *_streamResponseChunks(...[, , runManager]: Parameters<InstanceType<typeof FakeStreamingChatModel>["_streamResponseChunks"]>) {
-      model.calls += 1;
-      const text = model.calls === 1 ? "" : "Second step.";
-      const chunk = new ChatGenerationChunk({ text, message: model.calls === 1
-        ? new AIMessageChunk({ content: "", tool_calls: [{ name: "ls", id: "ls-1", args: { path: "/" } }] })
-        : new AIMessageChunk({ content: text }) });
-      yield chunk;
-      // streamEvents reports text from this callback.
-      await runManager?.handleLLMNewToken(text, undefined, undefined, undefined, undefined, { chunk });
-      if (model.calls === 1) await model.afterFirstCall?.();
-    }
-  }
-  return { ...actual, initChatModel: async () => new TwoStepModel({}) };
-});
+const model = { calls: 0, afterFirstCall: undefined as (() => Promise<void>) | undefined };
 
 /** A local owner with a session and an empty standalone conversation. */
 async function localOwner() {
@@ -72,7 +51,17 @@ function accounts(afterSecurityChange: ConstructorParameters<typeof LocalAccount
 async function replicas(owner: { tenantId: string; userId: string }) {
   model.calls = 0;
   model.afterFirstCall = undefined;
-  const messageApp = await buildMessageApp({ tenantId: owner.tenantId, auth: { userId: owner.userId } });
+  const { models } = createScriptedPiModels(async () => {
+    model.calls += 1;
+    if (model.calls === 1) {
+      await model.afterFirstCall?.();
+      return makePiAssistantMessage([
+        { type: "toolCall", id: "ls-1", name: "ls", arguments: { path: "/" } }
+      ]);
+    }
+    return makePiAssistantMessage([{ type: "text", text: "Second step." }]);
+  });
+  const messageApp = await buildMessageApp({ tenantId: owner.tenantId, auth: { userId: owner.userId }, models });
   const other = await messageApp.addServer();
   const liveness = vi.spyOn(messageApp.stores.toolContexts, "liveness");
   return { messageApp, other, liveness };

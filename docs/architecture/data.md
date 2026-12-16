@@ -19,7 +19,7 @@ The SQL in `apps/backend/db/migrations/` is authoritative for the schema.
   which every tenant shares. RLS is the second layer, not a replacement for the
   explicit `tenant_id` predicate.
 - Use parameterized SQL only (`$1`, `$2`, ...).
-- Checkpoint tables: see [runtime](runtime.md#checkpointer). RLS tests are in
+- Durable Pi Durable tables (`pi_durable_*`): see [runtime](runtime.md#durable-storage-and-wake-worker). RLS tests are in
   `apps/backend/src/integration/`.
 
 ## Add a tenant table
@@ -455,7 +455,7 @@ after the rollout, run `apps/backend/db/deferred/project-artifact-activity.sql`
 - Tables without `tenant_id` are listed in `GLOBAL_TABLES` in
   `apps/backend/src/integration/rls-catalog.integration.test.ts`; every other
   table is tenant-owned and must have RLS.
-- `deep_agents.*` holds checkpoints ([runtime](runtime.md#checkpointer)).
+- `pi_durable_*` tables in `public` hold per-session durable runtime state under RLS ([runtime](runtime.md#durable-storage-and-wake-worker)).
 - `platform_events` is global, without RLS (`services/platform-event-store.ts`).
   It holds tenant-agnostic events, such as PII breaker transitions; write no
   tenant data to it.

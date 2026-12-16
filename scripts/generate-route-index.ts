@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import ts from "typescript";
@@ -13,7 +14,11 @@ export function routeSourceFiles(): string[] {
   const output = execFileSync("git", ["ls-files", "-co", "--exclude-standard", "--",
     ":(glob)apps/backend/src/**", ":(glob)private/*-backend/src/**"], { cwd: root, encoding: "utf8" });
   return output.split("\n").filter((file) =>
-    /\.ts$/.test(file) && !/\.test\.ts$/.test(file) && !/\/(test-helpers|integration)\//.test(file));
+    /\.ts$/.test(file) &&
+    !/\.test\.ts$/.test(file) &&
+    !/\/(test-helpers|integration)\//.test(file) &&
+    existsSync(path.join(root, file))
+  );
 }
 
 // The file is type-checked alone (no libraries, no imports), which is enough to

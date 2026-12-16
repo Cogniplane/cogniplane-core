@@ -58,10 +58,6 @@ describe.skipIf(!adminDatabaseUrl())("application database privileges", () => {
     "UPDATE schema_migrations SET checksum = NULL",
     "DELETE FROM schema_migrations",
     "TRUNCATE schema_migrations",
-    "SELECT * FROM deep_agents.checkpoint_migrations",
-    "INSERT INTO deep_agents.checkpoint_migrations (v) VALUES (99999)",
-    "UPDATE deep_agents.checkpoint_migrations SET v = v",
-    "DELETE FROM deep_agents.checkpoint_migrations",
     "SELECT * FROM tenant_deletion_receipts",
     "SELECT * FROM tenant_deletion_cleanup",
     "UPDATE users SET display_name = 'Forbidden'",
@@ -76,8 +72,7 @@ describe.skipIf(!adminDatabaseUrl())("application database privileges", () => {
     "UPDATE session_storage_gc SET attempts = attempts + 1",
     "DELETE FROM skill_bundle_storage_gc",
     "SELECT setval('public.platform_events_id_seq', 1)",
-    "CREATE TABLE public.grants_forbidden (id int)",
-    "CREATE TABLE deep_agents.grants_forbidden (id int)"
+    "CREATE TABLE public.grants_forbidden (id int)"
   ])("denies %s", async sql => {
     await expect(appPool().query(sql)).rejects.toMatchObject(denied);
   });
@@ -87,24 +82,24 @@ describe.skipIf(!adminDatabaseUrl())("application database privileges", () => {
     const client = await superuserPool().connect();
     try {
       await client.query("CREATE TABLE public.grants_future_table (id int)");
-      await client.query("CREATE SEQUENCE deep_agents.grants_future_sequence");
-      await client.query(`GRANT ALL ON ALL TABLES IN SCHEMA public, deep_agents TO ${role}`);
-      await client.query(`GRANT ALL ON ALL SEQUENCES IN SCHEMA public, deep_agents TO ${role}`);
-      await client.query(`GRANT CREATE ON SCHEMA public, deep_agents TO ${role}`);
+      await client.query("CREATE SEQUENCE public.grants_future_sequence");
+      await client.query(`GRANT ALL ON ALL TABLES IN SCHEMA public TO ${role}`);
+      await client.query(`GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO ${role}`);
+      await client.query(`GRANT CREATE ON SCHEMA public TO ${role}`);
       await client.query(`GRANT UPDATE (display_name) ON public.users TO ${role}`);
       await client.query(`GRANT SELECT (checksum) ON public.schema_migrations TO ${role}`);
       // Simulate an existing deployment, including grants broader than those
       // made by the old runner. Repeating setup must give the same result.
       await ensureAppUserRole(client, APP_USER_PASSWORD, role);
       await ensureAppUserRole(client, APP_USER_PASSWORD, role);
-      for (const table of ["schema_migrations", "deep_agents.checkpoint_migrations", "tenant_deletion_receipts", "tenant_deletion_cleanup", "grants_future_table"]) {
+      for (const table of ["schema_migrations", "tenant_deletion_receipts", "tenant_deletion_cleanup", "grants_future_table"]) {
         for (const operation of ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"]) {
           const result = await client.query("SELECT has_table_privilege($1, $2, $3) AS allowed", [role, table, operation]);
           expect(result.rows[0], `${table} ${operation}`).toEqual({ allowed: false });
         }
       }
       await expect(appPool().query("SELECT * FROM grants_future_table")).rejects.toMatchObject(denied);
-      await expect(appPool().query("SELECT nextval('deep_agents.grants_future_sequence')")).rejects.toMatchObject(denied);
+      await expect(appPool().query("SELECT nextval('public.grants_future_sequence')")).rejects.toMatchObject(denied);
       await expect(appPool().query("SELECT setval('platform_events_id_seq', 1)")).rejects.toMatchObject(denied);
       await expect(appPool().query("DELETE FROM users")).rejects.toMatchObject(denied);
       await expect(appPool().query("SELECT checksum FROM schema_migrations")).rejects.toMatchObject(denied);
@@ -113,7 +108,7 @@ describe.skipIf(!adminDatabaseUrl())("application database privileges", () => {
       await expect(appPool().query("SELECT * FROM grants_after_setup")).rejects.toMatchObject(denied);
     } finally {
       await client.query("DROP TABLE IF EXISTS public.grants_future_table, public.grants_after_setup");
-      await client.query("DROP SEQUENCE IF EXISTS deep_agents.grants_future_sequence");
+      await client.query("DROP SEQUENCE IF EXISTS public.grants_future_sequence");
       client.release();
     }
   });

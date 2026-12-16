@@ -16,7 +16,7 @@ import { PersonalSkillStore } from "../services/skills/personal-skill-store.js";
 import { ProjectSkillStore } from "../services/skills/project-skill-store.js";
 import { ManagedToolCatalog } from "../services/managed-tools/catalog.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
-import { buildSkillsLibraryFiles } from "../services/deep-agents/deep-agents-skills-library.js";
+import { buildSkillsLibraryFiles } from "../services/pi-durable/workspace/skills-library.js";
 import * as crypto from "../lib/crypto-utils.js";
 import Fastify, { type FastifyBaseLogger } from "fastify";
 import { registerPersonalCapabilityRoutes } from "../routes/personal-capabilities.js";

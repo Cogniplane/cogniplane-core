@@ -57,7 +57,7 @@ selections. Routes: `routes/projects.ts`, `project-files.ts`,
   `read-write`), which limits the agent's project file tools
   (`services/managed-tools/project-tools.ts`).
 - The library keeps file versions and folders (`project_files`,
-  `project_file_versions`). `project-instructions-middleware.ts` adds project
+  `project_file_versions`). `createPromptExtension` (`services/pi-durable/pi-extensions.ts`) adds project
   instructions to the model input.
 - The project list (`GET /projects`) and the version history of a file
   (`GET /projects/:projectId/library/files/:fileId/versions`) return pages
@@ -127,7 +127,7 @@ authority either, also not that of the creator.
 Authorship: the rebuilt history labels each user message as from the member
 who sends the current message or from another member (`member 1`, `member 2`,
 in order of first message). The server writes the label from the author id of
-the saved row (`labelProjectHistory`, `deep-agents/project-history.ts`). It
+the saved row (`labelProjectHistory`, `services/pi-durable/project-history.ts`). It
 reads no name and no label from message text. Assistant replies keep their
 saved text.
 
@@ -474,10 +474,10 @@ copy](#the-workspace-copy-of-an-image).
   gets the stored bytes.
 - Transport: the images are `image` entries of the runtime user inputs
   (`RuntimeUserInput`, `runtime-contracts.ts`), as base64 data. No storage URL
-  and no download token goes to the model or the provider. `turnImagesMiddleware`
-  (`deep-agents/turn-images-middleware.ts`) adds them beside the prompt in each
-  model call of the turn. `deep-agents/turn-image-wire-format.test.ts` pins the
-  request format of each provider client.
+  and no download token goes to the model or the provider.
+  `createPromptExtension` (`services/pi-durable/pi-extensions.ts`) adds them
+  beside the prompt in the turn's initial model request without persisting them
+  to durable storage.
 - Not saved: this path writes the images to no checkpoint, message row, turn
   event or log. The saved prompt text names the images that the model got for
   that turn. So a later turn sends an image again only while it is selected. In
@@ -515,12 +515,9 @@ finds the type from the file extension). So:
   without image input not to read image files, and tells a model that got an
   image not to read its file again. This is guidance, not a control.
 - A tool result is part of the conversation. An image that the model read with
-  `read_file` is saved in the checkpoint as other tool results are (the
-  backend does not turn on the deepagents option that keeps binary tool
-  results out of the conversation), and it goes to the model again in later
-  calls.
-- deepagents decides from the LangChain model profile if it removes such a
-  tool result for a model without image input, not from `supportsImageInput`.
+  `read_file` is stored in the durable conversation entry (`pi_durable_entries`)
+  just like other tool results, and it goes to the model again in later calls
+  through `@earendil-works/pi-ai`.
 
 ### Admin file index
 

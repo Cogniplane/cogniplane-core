@@ -7,7 +7,7 @@ import { Readable } from "node:stream";
 import { AsyncQueue } from "../lib/async-queue.js";
 import { gifBytes, pngBytes } from "../test-helpers/image-fixtures.js";
 import { streamAssistantReplyAGUI, type StreamAssistantReplyAGUIInput } from "./sse-stream-writer-agui.js";
-import { AGUI_INTERRUPTED_RESULT } from "./deep-agents/agui-events.js";
+import { AGUI_INTERRUPTED_RESULT } from "./pi-durable/agui-events.js";
 import { SSE_DRAIN_DEADLINE_MS } from "./sse-writer.js";
 import { TurnEventLog } from "./turn-event-log.js";
 

@@ -29,7 +29,8 @@ function harness(input: {
     db.onQuery("INSERT INTO tenant_member_removals", () => { throw new Error("write failed"); });
   }
   for (const sql of ["UPDATE scheduled_jobs", "DELETE FROM project_memberships", "DELETE FROM tenant_memberships",
-    "INSERT INTO tenant_member_removals", "INSERT INTO audit_events", "UPDATE session_executions"]) {
+    "INSERT INTO tenant_member_removals", "INSERT INTO audit_events", "UPDATE session_executions",
+    "UPDATE pi_durable_sessions"]) {
     db.onQuery(sql, () => ({ rows: [], rowCount: sql.includes("project_memberships") ? 2 : 1 }));
   }
   db.onQuery("WITH taken AS", () => ({

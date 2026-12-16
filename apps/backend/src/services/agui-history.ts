@@ -21,9 +21,9 @@
 import { EventType, type BaseEvent, type Message as AguiMessage } from "@ag-ui/client";
 import type { CustomEventValue } from "@cogniplane/shared-types";
 
-import { GENERATIVE_UI_RENDER_TOOL, RenderUiTurn } from "./deep-agents/render-ui.js";
+import { GENERATIVE_UI_RENDER_TOOL, RenderUiTurn } from "./pi-durable/render-ui.js";
 
-import { customEvent } from "./deep-agents/agui-events.js";
+import { customEvent } from "./pi-durable/agui-events.js";
 
 type HistoryToolResult = {
   toolResultId: string;

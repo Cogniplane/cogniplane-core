@@ -3,7 +3,7 @@ import { describe, test, beforeEach, expect, vi } from "vitest";
 import { EventType, type BaseEvent } from "@ag-ui/client";
 
 import type { RuntimeSessionRef } from "../runtime-contracts.js";
-import { AGUI_INTERRUPTED_RESULT } from "./deep-agents/agui-events.js";
+import { AGUI_INTERRUPTED_RESULT } from "./pi-durable/agui-events.js";
 import type { SessionRecord } from "./session-store.js";
 import type { MessageRecord, ToolResultRecord } from "./message-store.js";
 import type { ToolExecutionContext } from "./auth/tool-execution-context-store.js";

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { AVAILABLE_MODELS } from "../domain/models.js";
-import { resolveModelConstruction } from "./deep-agents/deep-agents-graph.js";
+import { resolveModelConstruction } from "./pi-durable/model-registry.js";
 import { calculateCostUsd, hasModelPrice } from "./token-cost-calculator.js";
 import type { TokenUsageRecord } from "./message-store.js";
 

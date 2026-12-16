@@ -71,7 +71,17 @@ import { ProjectFileStore } from "../services/project-file-store.js";
 import { ProjectMemberStore } from "../services/project-member-store.js";
 import { ProjectStore } from "../services/project-store.js";
 import { RuntimeSessionStore } from "../services/runtime/runtime-session-store.js";
+import { PostgresDurableStorage } from "../services/pi-durable/postgres-durable-storage.js";
 import { SessionExecutionStore } from "../services/session-execution-store.js";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
+import {
+  ROOT_CONVERSATION_ID,
+  type DocumentId,
+  type EntryId,
+  type SubmissionId,
+  type TaskId
+} from "@earendil-works/pi-durable";
 import { SessionStore } from "../services/session-store.js";
 import { OrganizationSkillSubmissionStore } from "../services/skills/organization-skill-submission-store.js";
 import { PersonalSkillStore } from "../services/skills/personal-skill-store.js";
@@ -1445,8 +1455,153 @@ const WRITE_PATHS: Record<string, WritePath> = {
       );
       return { user_id: owner.userId };
     }
+  },
+  pi_durable_sessions: {
+    path: "PostgresDurableStorage.commit",
+    writer: "app",
+    write: async () => ({ session_id: (await piDurableFixtures()).sessionId })
+  },
+  pi_durable_record_ids: {
+    path: "PostgresDurableStorage.commit",
+    writer: "app",
+    write: async () => {
+      const f = await piDurableFixtures();
+      return { session_id: f.sessionId, id: f.conversationId };
+    }
+  },
+  pi_durable_conversations: {
+    path: "PostgresDurableStorage.commit",
+    writer: "app",
+    write: async () => {
+      const f = await piDurableFixtures();
+      return { session_id: f.sessionId, id: f.conversationId };
+    }
+  },
+  pi_durable_entries: {
+    path: "PostgresDurableStorage.commit",
+    writer: "app",
+    write: async () => {
+      const f = await piDurableFixtures();
+      return { session_id: f.sessionId, id: f.entryId };
+    }
+  },
+  pi_durable_tasks: {
+    path: "PostgresDurableStorage.commit",
+    writer: "app",
+    write: async () => {
+      const f = await piDurableFixtures();
+      return { session_id: f.sessionId, id: f.taskId };
+    }
+  },
+  pi_durable_submissions: {
+    path: "PostgresDurableStorage.commit",
+    writer: "app",
+    write: async () => {
+      const f = await piDurableFixtures();
+      return { session_id: f.sessionId, id: f.submissionId };
+    }
+  },
+  pi_durable_documents: {
+    path: "PostgresDurableStorage.commit",
+    writer: "app",
+    write: async () => {
+      const f = await piDurableFixtures();
+      return { session_id: f.sessionId, id: f.documentId };
+    }
+  },
+  pi_durable_document_revisions: {
+    path: "PostgresDurableStorage.commit",
+    writer: "app",
+    write: async () => {
+      const f = await piDurableFixtures();
+      return { session_id: f.sessionId, document_id: f.documentId, seq: f.commitSeq };
+    }
   }
 };
+
+const piDurableFixtures = once(async () => {
+  const { owner } = await people();
+  const sessionStore = new SessionStore(appPool());
+  const session = await sessionStore.create(owner.tenantId, owner.userId, unique("pi-durable-rls"));
+  const execStore = new SessionExecutionStore(appPool(), unique("rls-replica"));
+  const runtimeId = unique("rt");
+  const execution = await execStore.acquire(
+    { tenantId: owner.tenantId, sessionId: session.sessionId, userId: owner.userId },
+    60_000
+  );
+  await execStore.bindRuntime(execution, runtimeId);
+  const storage = await PostgresDurableStorage.open({
+    pool: appPool(),
+    tenantId: owner.tenantId,
+    sessionId: session.sessionId,
+    fence: {
+      tenantId: execution.tenantId,
+      sessionId: execution.sessionId,
+      userId: execution.userId,
+      executionId: execution.executionId,
+      ownerId: execution.ownerId,
+      runtimeId
+    }
+  });
+  const conversationId = ROOT_CONVERSATION_ID;
+  const entryId = (await storage.mintId<EntryId>()) as EntryId;
+  const taskId = await storage.mintId<TaskId<JsonValue>>();
+  const submissionId = (await storage.mintId<SubmissionId>()) as SubmissionId;
+  const documentId = (await storage.mintId<DocumentId>()) as DocumentId;
+  let commitSeq = 1;
+  const result = await storage.commit(
+    [
+      [
+        { type: "conversation", value: { id: conversationId } },
+        { type: "entry", value: { id: entryId, conversationId, kind: "app.test", data: { ok: true } } },
+        {
+          type: "task",
+          value: {
+            id: taskId,
+            conversationId,
+            kind: "app.task",
+            version: 1,
+            input: {},
+            background: false,
+            abortRequested: false,
+            state: { status: "pending", checkpoint: { phase: "start" } }
+          }
+        },
+        {
+          type: "submission",
+          value: {
+            id: submissionId,
+            conversationId,
+            type: "input",
+            status: "queued",
+            requestId: unique("req")
+          }
+        },
+        {
+          type: "document.create",
+          record: {
+            id: documentId,
+            kind: "app.doc",
+            scope: { kind: "conversation", conversationId },
+            history: "latest",
+            fork: "initial"
+          },
+          content: { kind: "base", version: 1, value: { hello: "world" } }
+        }
+      ]
+    ],
+    (_index, seq) => {
+      commitSeq = seq;
+    },
+    BACKGROUND_CONTEXT
+  );
+  await storage.close(BACKGROUND_CONTEXT);
+  await execStore.release(execution);
+  if (result.kind !== "stored") {
+    throw new Error(`Pi Durable RLS fixture commit was refused: ${String(result.refused)}`);
+  }
+  return { sessionId: session.sessionId, conversationId, entryId, taskId, submissionId, documentId, commitSeq };
+});
 
 const CASES = Object.entries(WRITE_PATHS).map(([table, entry]) => ({ table, ...entry }));
 

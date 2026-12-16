@@ -343,6 +343,7 @@ describe("SessionExecutionStore cancellation", () => {
   function cancelPool(stopped: Record<string, unknown> | null, auditError?: Error) {
     return new FakePool()
       .onQuery("SET status='stopping', stop_reason='cancelled'", () => (stopped ? one(stopped) : none))
+      .onQuery("UPDATE pi_durable_sessions", () => none)
       .onQuery("INSERT INTO audit_events", () => {
         if (auditError) throw auditError;
         return one({});
