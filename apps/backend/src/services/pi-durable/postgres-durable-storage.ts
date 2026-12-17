@@ -227,6 +227,16 @@ async function lockParents(client: PoolClient, tenantId: string, sessionId: stri
   }
 }
 
+// Another writer can create the row after a miss. Lock and read it again after the insert.
+async function insertSessionIfMissing(client: PoolClient, tenantId: string, sessionId: string): Promise<void> {
+  await client.query(
+    `INSERT INTO pi_durable_sessions (tenant_id, session_id)
+     VALUES ($1, $2)
+     ON CONFLICT (tenant_id, session_id) DO NOTHING`,
+    [tenantId, sessionId]
+  );
+}
+
 async function ensureAndLockSessionHeader(
   client: PoolClient,
   tenantId: string,
@@ -238,13 +248,7 @@ async function ensureAndLockSessionHeader(
   wakeAtMs: number | null;
   wakeExecutionId: string | null;
 }> {
-  await client.query(
-    `INSERT INTO pi_durable_sessions (tenant_id, session_id)
-     VALUES ($1, $2)
-     ON CONFLICT (tenant_id, session_id) DO NOTHING`,
-    [tenantId, sessionId]
-  );
-  const row = await client.query<{
+  const lockHeader = () => client.query<{
     next_id: string;
     next_seq: string;
     wake_active: boolean;
@@ -257,6 +261,11 @@ async function ensureAndLockSessionHeader(
      FOR UPDATE`,
     [tenantId, sessionId]
   );
+  let row = await lockHeader();
+  if (!row.rows[0]) {
+    await insertSessionIfMissing(client, tenantId, sessionId);
+    row = await lockHeader();
+  }
   if (!row.rows[0]) {
     throw new SessionExecutionError("execution_stopped", 403);
   }
@@ -611,12 +620,6 @@ export class PostgresDurableStorage implements Storage {
       let superseded = false;
       if (options.fenced) {
         await lockParentsAndExecution(client, this.fence);
-        await client.query(
-          `INSERT INTO pi_durable_sessions (tenant_id, session_id)
-           VALUES ($1, $2)
-           ON CONFLICT (tenant_id, session_id) DO NOTHING`,
-          [this.tenantId, this.sessionId]
-        );
       } else {
         await lockParents(client, this.tenantId, this.sessionId);
         const lease = await client.query<{ execution_id: string }>(
@@ -627,12 +630,17 @@ export class PostgresDurableStorage implements Storage {
         );
         superseded = lease.rows[0]?.execution_id !== options.executionId;
       }
-      const row = await client.query<{ publication: unknown }>(
+      const lockPublication = () => client.query<{ publication: unknown }>(
         `SELECT publication FROM pi_durable_sessions
          WHERE tenant_id = $1 AND session_id = $2
          FOR UPDATE`,
         [this.tenantId, this.sessionId]
       );
+      let row = await lockPublication();
+      if (options.fenced && !row.rows[0]) {
+        await insertSessionIfMissing(client, this.tenantId, this.sessionId);
+        row = await lockPublication();
+      }
       if (!row.rows[0]) return undefined;
       const { next, result } = await fn(client, readStoredPublication(row.rows[0].publication), { superseded });
       if (next !== null) {

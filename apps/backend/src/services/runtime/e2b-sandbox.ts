@@ -78,7 +78,7 @@ export type E2bSandboxLike = {
    * the previous call — it is not additive). This is what turns the cap from
    * an absolute deadline into an idle timeout.
    */
-  setTimeout: (timeoutMs: number) => Promise<void>;
+  setTimeout: (timeoutMs: number, limits?: E2bRequestLimits) => Promise<void>;
   // The network of a sandbox is fixed when it is created. The SDK has a call that
   // changes the egress rules of a running sandbox, and it is left out of this
   // interface on purpose: code that cannot call it cannot race it, and a sandbox

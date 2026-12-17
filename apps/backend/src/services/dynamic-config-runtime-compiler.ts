@@ -56,6 +56,8 @@ export async function compileRuntimeConfig(input: {
   tenantId: string;
   skills: Pick<SkillConfigStore, "listSkills">;
   mcpServers: Pick<McpServerStore, "listMcpServers">;
+  /** Sessions load this list alongside the tenant policy. Catalogs load it here. */
+  visibleMcpServers?: readonly AdminMcpServerRecord[];
   runtimePolicy: ResolvedRuntimePolicy;
   isBetaTester: boolean;
   selection?: SessionCapabilitySelection | null;
@@ -81,7 +83,7 @@ export async function compileRuntimeConfig(input: {
 
   const [allSkills, allMcpServers] = await Promise.all([
     input.skills.listSkills(input.tenantId, false, isBetaTester),
-    input.mcpServers.listMcpServers(input.tenantId, false, isBetaTester)
+    input.visibleMcpServers ?? input.mcpServers.listMcpServers(input.tenantId, false, isBetaTester)
   ]);
 
   const organizationSkills = allSkills

@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 import type { DocumentId, EntryId, StorageWrite } from "@earendil-works/pi-durable";
 import type { Pool } from "pg";
 
+import { FakePool } from "../../test-helpers/fake-pool.js";
 import { PostgresDurableStorage } from "./postgres-durable-storage.js";
 import {
   addressKey,
@@ -46,6 +47,29 @@ describe("PostgresDurableStorage unit guards and commit helpers", () => {
         }
       })
     ).rejects.toThrow("does not match its storage session");
+  });
+
+  test("fenced writes lock an existing session without a second tenant setup or an insert", async () => {
+    const fence = { tenantId: "t1", sessionId: "s1", userId: "u1", executionId: "e1", ownerId: "o1", runtimeId: "r1" };
+    const pool = new FakePool()
+      .onQuery(/FROM (tenants|sessions|session_executions)\b/, () => ({ rows: [{ ok: 1 }], rowCount: 1 }))
+      .onQuery("FROM pi_durable_sessions", () => ({
+        rows: [{ next_id: "2", next_seq: "1", wake_active: false, wake_at: null, publication: null }],
+        rowCount: 1
+      }))
+      .onQuery("INSERT INTO pi_durable_sessions", () => ({ rows: [], rowCount: 0 }))
+      .onQuery("UPDATE pi_durable_sessions", () => ({ rows: [], rowCount: 1 }));
+    const storage = await PostgresDurableStorage.open({ pool: pool.asPool(), tenantId: "t1", sessionId: "s1", fence });
+    pool.queries.length = 0;
+
+    await storage.setWake({ active: true });
+    const result = await storage.publish({ fenced: true }, async (_client, stored) => ({ next: null, result: stored }));
+
+    expect(result).toEqual({ kind: "none" });
+    const sql = pool.queries.map(({ text }) => text);
+    expect(sql.filter((text) => text.includes("app.current_tenant_id"))).toHaveLength(2);
+    expect(sql.filter((text) => /FROM pi_durable_sessions\b.*FOR UPDATE/s.test(text))).toHaveLength(2);
+    expect(sql.some((text) => text.includes("INSERT INTO pi_durable_sessions"))).toBe(false);
   });
 
   test("prepareDocumentActions() rejects duplicate content commands or double retirement in one batch", () => {
