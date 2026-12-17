@@ -302,6 +302,37 @@ describe.skipIf(!adminDatabaseUrl())("PostgresDurableStorage Cogniplane invarian
     await replicaB.release(turn2.execution);
   });
 
+  test("only fenced publication creates a session and a concurrent writer reads the first publication", async () => {
+    const { tenantId, sessionId, actor } = await createPersonalSession();
+    const execStore = new SessionExecutionStore(appPool(), "replica-a");
+    const { execution, fence } = await startTurn(execStore, actor, "rt-a");
+    const gate = commitGate(appPool());
+    const storage = await PostgresDurableStorage.open({ pool: gate.pool, tenantId, sessionId, fence });
+    try {
+      const missing = await storage.publish({ fenced: false, executionId: execution.executionId }, async () => {
+        throw new Error("A missing session must skip the publication callback");
+      });
+      expect(missing).toBeUndefined();
+      expect(await PostgresDurableStorage.readWake(appPool(), tenantId, sessionId)).toBeNull();
+
+      const state = { lastEntryId: 7, usage: {} };
+      gate.arm();
+      const first = storage.publish({ fenced: true }, async (_client, stored) => ({ next: state, result: stored }));
+      const writerPid = await gate.waiting;
+      const second = storage.publish({ fenced: true }, async (_client, stored) => ({ next: null, result: stored }));
+      try {
+        await backendBlockedBy(writerPid);
+      } finally {
+        gate.open();
+      }
+      expect(await first).toEqual({ kind: "none" });
+      expect(await second).toEqual({ kind: "state", state });
+    } finally {
+      await storage.close(BACKGROUND_CONTEXT);
+      await execStore.release(execution);
+    }
+  });
+
   test("serializes an in-flight fenced commit against a concurrent lease stop (no split-brain)", async () => {
     const h = await createPersonalSession();
     const execStore = new SessionExecutionStore(appPool(), "replica-a");

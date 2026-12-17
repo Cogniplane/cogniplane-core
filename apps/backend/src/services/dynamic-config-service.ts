@@ -253,11 +253,14 @@ export class DynamicConfigService {
     session?: { sessionId: string; userId: string },
     personalAuthority = true
   ): Promise<RuntimeConfigBundle> {
-    const tenantPolicy = await this.getRuntimePolicy(tenantId);
+    const [tenantPolicy, visibleMcpServers, integrations] = await Promise.all([
+      this.getRuntimePolicy(tenantId),
+      session ? this.stores.mcpServers.listMcpServers(tenantId, false, isBetaTester) : undefined,
+      session ? this.resolveIntegrations(tenantId, session.userId, personalAuthority) : undefined
+    ]);
     const personalCredentialVersions = new Map<string, number>();
-    if (session && personalAuthority && this.stores.memberMcpCredentials) {
-      const personalServers = personalServersToCheck(
-        await this.stores.mcpServers.listMcpServers(tenantId, false, isBetaTester), tenantPolicy.enabledMcpServers);
+    if (session && personalAuthority && visibleMcpServers && this.stores.memberMcpCredentials) {
+      const personalServers = personalServersToCheck(visibleMcpServers, tenantPolicy.enabledMcpServers);
       const statuses = await this.stores.memberMcpCredentials.listStatuses(tenantId, session.userId, personalServers);
       for (const [serverId, status] of statuses) {
         if (acceptsPersonalCredential(status.status)) personalCredentialVersions.set(serverId, status.credentialVersion);
@@ -277,6 +280,7 @@ export class DynamicConfigService {
       tenantId,
       skills: this.stores.skills,
       mcpServers: this.stores.mcpServers,
+      visibleMcpServers,
       runtimePolicy,
       isBetaTester,
       selection,
@@ -284,9 +288,7 @@ export class DynamicConfigService {
       personalCredentialVersions,
       executingSession: Boolean(session),
       personalAuthority,
-      ...(session
-        ? await this.resolveIntegrations(tenantId, session.userId, personalAuthority)
-        : { integrationToolIds: [], integrationAccounts: {} })
+      ...integrations
     });
   }
 

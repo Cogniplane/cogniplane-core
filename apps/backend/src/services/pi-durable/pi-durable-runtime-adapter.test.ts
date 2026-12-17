@@ -2,7 +2,7 @@ import { EventType, type BaseEvent } from "@ag-ui/client";
 import type { AssistantMessage, Context, Model, Models, UserMessage } from "@earendil-works/pi-ai";
 import { createModels, createProvider } from "@earendil-works/pi-ai/models";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
-import { describe, expect, test, vi } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 
 import { createTestConfig } from "../../test-helpers/test-config.js";
 import type { AuditEventStore } from "../audit-event-store.js";
@@ -13,6 +13,7 @@ import { MCP_INVOCATION_META_KEY } from "../mcp/invocation-metadata.js";
 import { ModelSpendingError, type ModelSpendingStore } from "../model-spending-store.js";
 import { policyArgsHash } from "../policy/policy-approval-proof.js";
 import type { PolicyService } from "../policy/policy-service.js";
+import * as e2b from "../runtime/e2b-sandbox.js";
 import type { ProviderCredentials } from "../runtime/provider-credentials.js";
 import type { SessionExecution } from "../session-execution-store.js";
 import { PiDurableRuntimeAdapter, type PiDurableRuntimeStores } from "./pi-durable-runtime-adapter.js";
@@ -131,6 +132,7 @@ function makeScriptedModels(responses: ScriptedResponse[]): {
 
 function makeHarness(overrides: {
   responses: ScriptedResponse[];
+  enableSandbox?: boolean;
   approvalPolicy?: "never" | "on-request";
   autoApproveReadOnlyTools?: boolean;
   projectId?: string | null;
@@ -151,7 +153,7 @@ function makeHarness(overrides: {
   const { models, capturedContexts } = makeScriptedModels(overrides.responses);
   const config = createTestConfig({
     ANTHROPIC_API_KEY: "test-anthropic-key",
-    E2B_API_KEY: undefined
+    E2B_API_KEY: overrides.enableSandbox ? "test-e2b-key" : undefined
   });
   const logger = {
     info: vi.fn(),
@@ -168,7 +170,7 @@ function makeHarness(overrides: {
     approvalPolicy: overrides.approvalPolicy ?? "never",
     sandboxMode: "workspace-write" as const,
     sandboxEgressDomains: [],
-    allowCommandExecution: false,
+    allowCommandExecution: overrides.enableSandbox ?? false,
     autoApproveReadOnlyTools: overrides.autoApproveReadOnlyTools ?? true,
     webSearchMode: "disabled" as const,
     enabledToolIds: [],
@@ -316,6 +318,92 @@ function textOf(events: readonly BaseEvent[]): string {
 }
 
 describe("PiDurableRuntimeAdapter", () => {
+  describe("turns with an open E2B sandbox", () => {
+    async function openSandbox() {
+      const renew = vi.fn<e2b.E2bSandboxLike["setTimeout"]>().mockResolvedValue(undefined);
+      const getInfo = vi.fn<e2b.E2bSandboxClassLike["getInfo"]>().mockResolvedValue({
+        network: { denyOut: ["0.0.0.0/0"], allowPublicTraffic: false }
+      });
+      const sandbox = {
+        sandboxId: "sbx-test",
+        commands: { run: async () => ({ exitCode: 0, stdout: "", stderr: "" }) },
+        files: { write: vi.fn(), read: vi.fn(), getInfo: vi.fn() },
+        setTimeout: renew,
+        kill: vi.fn()
+      };
+      const provider = { create: vi.fn(async () => sandbox), connect: vi.fn(), kill: vi.fn(), getInfo };
+      const loader = vi.spyOn(e2b, "loadE2bSandboxClass").mockResolvedValue(provider);
+      onTestFinished(() => loader.mockRestore());
+      const { adapter, capturedContexts } = makeHarness({ responses: [], enableSandbox: true });
+      onTestFinished(() => adapter.close());
+      const ref = await adapter.createSession({ tenantId: TENANT_ID, sessionId: SESSION_ID, userId: USER_ID });
+      const input = { prompt: "Hello", toolContextId: null, model: MODEL_ID };
+      const sync = async () => { await adapter.writeRuntimeFile(SESSION_ID, "/file.txt", "test"); };
+      await collectEvents(adapter.runMessageAGUI(ref, { ...input, onBeforeTurn: sync }));
+      expect(sandbox.files.write).toHaveBeenCalledOnce();
+      expect(renew).not.toHaveBeenCalled();
+      capturedContexts.length = 0;
+      getInfo.mockClear();
+      return { adapter, ref, input, capturedContexts, renew, provider, sandbox, sync };
+    }
+
+    test("prepares the turn during renewal and waits before sending the prompt", async () => {
+      const { adapter, ref, input, capturedContexts, renew, provider } = await openSandbox();
+      let release!: () => void;
+      renew.mockReturnValueOnce(new Promise<void>((resolve) => { release = resolve; }));
+      const events = vi.fn();
+      const done = collectEvents(adapter.runMessageAGUI(ref, input), events);
+      try {
+        await vi.waitFor(() => {
+          expect(renew).toHaveBeenCalledOnce();
+          expect(events).toHaveBeenCalledWith(expect.objectContaining({ type: EventType.RUN_STARTED }));
+        });
+        expect(capturedContexts).toHaveLength(0);
+      } finally {
+        release();
+      }
+      expect((await done).at(-1)?.type).toBe(EventType.RUN_FINISHED);
+      expect(capturedContexts).toHaveLength(1);
+      expect(provider.getInfo).toHaveBeenCalledOnce();
+    });
+
+    test.each(["text", "file"])("stopping a %s turn during renewal skips the remaining work", async (kind) => {
+      const { adapter, ref, input, capturedContexts, renew, sync } = await openSandbox();
+      const stop = new AbortController();
+      const syncFiles = vi.fn(sync);
+      const onBeforeTurn = kind === "file" ? syncFiles : undefined;
+      renew.mockImplementationOnce((_ms, limits) =>
+        new Promise<void>((resolve) => limits!.signal!.addEventListener("abort", () => resolve()))
+      );
+      const done = collectEvents(adapter.runMessageAGUI(ref, { ...input, onBeforeTurn, cancelSignal: stop.signal }));
+      await vi.waitFor(() => expect(renew).toHaveBeenCalledOnce());
+      expect(syncFiles).not.toHaveBeenCalled();
+      stop.abort();
+      expect((await done).at(-1)).toMatchObject({ type: EventType.RUN_FINISHED, result: { interrupted: true } });
+      expect(renew.mock.calls[0]![1]?.signal?.aborted).toBe(true);
+      expect(syncFiles).not.toHaveBeenCalled();
+      expect(capturedContexts).toHaveLength(0);
+    });
+
+    test.each(["expired", "network policy"])("delivers one workspace reset notice for %s", async (reason) => {
+      const { adapter, ref, input, provider, renew, sandbox, sync } = await openSandbox();
+      if (reason === "expired") provider.getInfo.mockRejectedValueOnce(new Error("sandbox not found"));
+      else provider.getInfo.mockResolvedValueOnce({ network: { allowPublicTraffic: true } });
+
+      // Expiry is detected before file sync. The policy change happens on a text-only turn.
+      const onBeforeTurn = reason === "expired" ? sync : undefined;
+      const events = await collectEvents(adapter.runMessageAGUI(ref, { ...input, onBeforeTurn }));
+      expect(events[0]?.type).toBe(EventType.RUN_STARTED);
+      expect(events.filter((e) => "name" in e && e.name === "runtime_notice")).toMatchObject([
+        { value: { noticeId: "sandbox-recreated:sbx-test", title: "Workspace reset", message: expect.stringContaining(reason) } }
+      ]);
+      expect(events.at(-1)?.type).toBe(EventType.RUN_FINISHED);
+      expect(sandbox.kill).toHaveBeenCalledTimes(reason === "expired" ? 0 : 1);
+      expect(provider.create).toHaveBeenCalledTimes(onBeforeTurn ? 2 : 1);
+      expect(renew).not.toHaveBeenCalled();
+    });
+  });
+
   test("multi-turn personal chat preserves durable history and persists token usage", async () => {
     const { adapter, capturedContexts, addTokenUsage } = makeHarness({
       responses: [

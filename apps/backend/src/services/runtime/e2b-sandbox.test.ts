@@ -236,6 +236,16 @@ describe("E2B SDK time limits and retries used by the network check", () => {
     expect(requests.length).toBe(atSettle);
   });
 
+  it("limits the renewal request independently of the sandbox lifetime", async () => {
+    connectable = true;
+    const sdk = await loadE2bSandboxClass();
+    const sandbox = await sdk.connect("sbx-1", { apiKey: "e2b_test_key", timeoutMs: 60_000 });
+    mode = "silent";
+
+    await expect(sandbox.setTimeout(60_000, { requestTimeoutMs: 300 })).rejects.toMatchObject({ name: "TimeoutError" });
+    expect(requests.at(-1)).toEqual({ method: "POST", path: "/sandboxes/sbx-1/timeout", body: { timeout: 60 } });
+  });
+
   it("gives a kill on a connected sandbox the same time limit and signal", async () => {
     connectable = true;
     const sandbox = await Sandbox.connect("sbx-1", { apiKey: "e2b_test_key", timeoutMs: 60_000 } as never);

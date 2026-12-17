@@ -74,8 +74,16 @@ the variables named here.
     ([resources outside the database](../operations.md#resources-outside-the-database)).
 - Limits: `DEEP_AGENTS_EXECUTE_TIMEOUT_MS` per command, an output cap
   (`MAX_EXECUTE_OUTPUT_CHARS` in `services/pi-durable/workspace/e2b-workspace.ts`), and
-  `E2B_SANDBOX_TIMEOUT_MS`, a lifetime deadline that each turn start extends
-  (activity inside a turn does not extend it).
+  `E2B_SANDBOX_TIMEOUT_MS`, the sandbox lifetime. When the runtime has an open
+  sandbox, it checks the network and renews the lifetime at turn start. Activity
+  during the turn does not extend the lifetime. The renewal request has a time
+  limit of `E2B_NETWORK_REQUEST_TIMEOUT_MS`. If it fails, the turn continues and
+  the sandbox can expire during the turn.
+- Interactive turns can load memory, tools and credentials during this check
+  and renewal. They wait for both before syncing files or submitting the prompt.
+  If E2B reports that the sandbox expired or its network differs from the
+  current policy, the user sees a `Workspace reset` notice. The next file or
+  shell operation creates the replacement.
 - Backend memory: one backend serves all tenants, so it limits what it reads
   from a sandbox. A command sends at most `MAX_EXECUTE_OUTPUT_BYTES` of stdout
   and of stderr: `capCommandOutput` drops the rest in the sandbox, and the

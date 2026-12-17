@@ -197,12 +197,12 @@ A turn writes durable storage only while its execution holds the session lease.
   execution id, owner and runtime id (`CheckpointWriteFence`), and passes it to
   `PostgresDurableStorage.open`. Every `commit` and `setWake` runs inside one
   RLS-scoped transaction on the shared `app_user` pool.
-- The first lock inside the transaction is `lockExecutionForCheckpointWrite`
-  (`session-execution-store.ts`), taken in global lock order (`tenants` ->
-  `sessions` -> `session_executions` -> `pi_durable_sessions`). It locks the
-  lease row `FOR SHARE` and continues only if that execution is `active`, not
-  expired, with the same owner, user and runtime. Otherwise the write rolls back
-  with `execution_stopped`.
+- The transaction sets the tenant once and locks the tenant and session rows.
+  Then `lockExecutionForCheckpointWrite` locks the lease row `FOR SHARE` and
+  checks that the execution is active and unexpired with the same owner, user
+  and runtime. If the check fails, the write rolls back with `execution_stopped`.
+  The writer locks the `pi_durable_sessions` row last. If the row is missing,
+  the writer tries to create it and repeats the locking read.
 - Guarantee: every change of the lease updates that row. A stop, a release, an
   expiry, the replacement in `acquire`, a security change and the revocation
   triggers all wait for a write in progress. A write that comes after the change

@@ -130,7 +130,8 @@ export type CheckpointWriteFence = Pick<SessionExecution, "tenantId" | "sessionI
 };
 
 /**
- * Run first in the transaction of a checkpoint write (deep-agents-checkpointer.ts).
+ * Call inside `withTenantScope` for `fence.tenantId` after locking the tenant
+ * and session rows.
  * The write may continue only while its execution holds the active lease of the
  * session, with the same owner, user and runtime.
  *
@@ -142,7 +143,6 @@ export type CheckpointWriteFence = Pick<SessionExecution, "tenantId" | "sessionI
  * new execution holds the session.
  */
 export async function lockExecutionForCheckpointWrite(db: Pick<PoolClient, "query">, fence: CheckpointWriteFence): Promise<void> {
-  await db.query("SELECT set_config('app.current_tenant_id', $1, true)", [fence.tenantId]);
   const result = await db.query(`SELECT 1 FROM session_executions
     WHERE tenant_id=$1 AND session_id=$2 AND execution_id=$3 AND owner_id=$4 AND user_id=$5
       AND runtime_id=$6 AND status='active' AND expires_at>clock_timestamp()

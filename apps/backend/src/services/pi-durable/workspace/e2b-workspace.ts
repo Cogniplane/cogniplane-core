@@ -56,7 +56,7 @@ const DEFAULT_NETWORK_RETRY_BACKOFF_MS: readonly number[] = [250, 500, 1000];
 const DELETE_NOT_FOUND_EXIT = 3;
 const DELETE_OUTSIDE_WORKSPACE_EXIT = 4;
 
-type TurnToken = { live: boolean };
+type TurnToken = { live: boolean; signal?: AbortSignal };
 type Deadline = { readonly expiresAt: number };
 type AcquiredSandbox = { bound: Promise<E2bSandboxLike>; sandbox: E2bSandboxLike };
 type NetworkMismatch = { policyHash: string; reason: string };
@@ -165,7 +165,7 @@ export class E2bWorkspace implements Workspace {
   }
 
   beginTurn(signal?: AbortSignal): () => void {
-    const turn: TurnToken = { live: true };
+    const turn: TurnToken = { live: true, signal };
     if (this.turn) this.turn.live = false;
     this.turn = turn;
     const end = () => {
@@ -220,7 +220,7 @@ export class E2bWorkspace implements Workspace {
     retryOnSandboxGone = true
   ): Promise<T> {
     this.requireLive(turn);
-    await this.reconcileSandbox();
+    await this.reconcileSandbox(turn);
     this.requireLive(turn);
     const { bound: boundPromise, sandbox } = await this.acquireSandbox(turn);
     this.requireLive(turn);
@@ -252,9 +252,10 @@ export class E2bWorkspace implements Workspace {
     }
   }
 
-  private async reconcileSandbox(): Promise<void> {
+  private async reconcileSandbox(turn: TurnToken): Promise<void> {
     if (!this.options.sandboxBinding || !this.sandboxId) return;
     const saved = await this.options.sandboxBinding.load();
+    this.requireLive(turn);
     if (saved?.sandboxId === this.sandboxId) {
       this.networkFailures = saved.networkFailures;
       return;
@@ -589,6 +590,7 @@ export class E2bWorkspace implements Workspace {
       this.sandboxId = null;
       this.failedSandboxId = sandbox.sandboxId;
     }
+    this.requireLive(turn);
     this.notifyRecreated(sandbox.sandboxId, verdict === "gone" ? "expired" : "network_policy");
     if (failure) throw failure;
   }
@@ -937,7 +939,7 @@ export class E2bWorkspace implements Workspace {
     if (this.killed) return;
     try {
       const turn = this.currentTurn();
-      await this.reconcileSandbox();
+      await this.reconcileSandbox(turn);
       this.requireLive(turn);
       const bound = this.sandboxPromise;
       if (!bound) return;
@@ -952,7 +954,12 @@ export class E2bWorkspace implements Workspace {
         }
         this.confirmed = { sandbox, turn };
       }
-      await sandbox.setTimeout(this.options.sandboxTimeoutMs);
+      await this.bounded(this.confirmationDeadline(), ({ requestTimeoutMs, signal }) =>
+        sandbox.setTimeout(this.options.sandboxTimeoutMs, {
+          requestTimeoutMs,
+          signal: turn.signal ? AbortSignal.any([turn.signal, signal]) : signal
+        })
+      );
     } catch (err: unknown) {
       this.options.logger.warn(
         { err, sessionId: this.options.sessionId, sandboxId: this.sandboxId },

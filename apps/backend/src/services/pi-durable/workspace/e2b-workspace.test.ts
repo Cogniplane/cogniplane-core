@@ -87,7 +87,7 @@ function makeFakeSandbox(overrides: {
     // The real SDK has this call, and the backend must never make it: the interface that the backend
     // uses does not have it. The guard after every test fails if it was called anyway.
     updateNetwork: vi.fn(() => { throw new Error("the backend must never change the network of a running sandbox"); }),
-    setTimeout: vi.fn(async (timeoutMs: number) => {
+    setTimeout: vi.fn(async (timeoutMs: number, _limits?: E2bRequestLimits) => {
       setTimeoutCalls.push(timeoutMs);
     }),
     files: {
@@ -2042,6 +2042,22 @@ describe("E2bWorkspace network policy", () => {
         expect(r.provider.create).not.toHaveBeenCalled();
       });
 
+      it("does not send a reset to a later turn when a kill finishes late", async () => {
+        const r = reconnect({ live: APPROVED_NETWORK, policy: approved });
+        await r.backend.execute("echo one");
+        r.backend.beginTurn();
+        r.settings.state.current = denyAll;
+        let finishKill!: () => void;
+        r.saved.killed.mockReturnValueOnce(new Promise<void>((resolve) => { finishKill = resolve; }));
+        const pending = r.backend.extendTimeout();
+        await vi.waitFor(() => expect(r.saved.killed).toHaveBeenCalledOnce());
+
+        r.backend.beginTurn();
+        finishKill();
+        await pending;
+        expect(r.onSandboxRecreated).not.toHaveBeenCalled();
+      });
+
       it("drops a sandbox that the provider no longer has without creating one", async () => {
         const r = reconnect({ live: DENY_ALL_NETWORK });
         await r.backend.execute("echo turn1");
@@ -2757,6 +2773,28 @@ describe("E2bWorkspace network policy", () => {
     /** The `requestTimeoutMs` of each request that the backend made to `getInfo`. */
     const readTimeouts = (r: ReturnType<typeof reconnect>) =>
       r.provider.getInfo.mock.calls.map((call) => call[1]?.requestTimeoutMs);
+
+    it("cancels a stalled renewal at the configured request timeout and keeps the confirmed sandbox", async () => {
+      const r = timed({ options: { networkRequestTimeoutMs: 750 } });
+      await r.backend.execute("echo one");
+      r.backend.beginTurn();
+      r.saved.sandbox.setTimeout.mockImplementationOnce(never);
+
+      const renewal = track(r.backend.extendTimeout());
+      await at(749);
+      const [lifetime, limits] = r.saved.sandbox.setTimeout.mock.calls[0]!;
+      expect(lifetime).toBe(60_000);
+      expect(limits?.requestTimeoutMs).toBe(750);
+      expect(limits?.signal?.aborted).toBe(false);
+      expect(renewal.state).toBe("pending");
+
+      await at(1);
+      expect(limits?.signal?.aborted).toBe(true);
+      expect(renewal.state).toBe("resolved");
+      await r.backend.execute("echo two");
+      expect(r.provider.getInfo).toHaveBeenCalledTimes(2);
+      expect(r.saved.runCalls.map((call) => call.command)).toEqual(["echo one", "echo two"]);
+    });
 
     it("gives up a read that gets no answer after the request timeout, cancels it, and reads again", async () => {
       const r = timed();

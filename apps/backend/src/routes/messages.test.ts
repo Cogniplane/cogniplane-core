@@ -334,6 +334,58 @@ test("the rate limit runs before the turn slot and the lease: a 429 or a Redis f
   expect(harness.consumedQuota).toEqual([]);
 });
 
+test("an explicit built-in model skips the custom catalog and applies tenant settings", async () => {
+  const model = "deepagents/claude-haiku-5-5";
+  const hasProviderKey = vi.fn(async () => true);
+  const h = makeStores({ gateRuntime: async () => {}, hasProviderKey });
+  const list = vi.fn(async () => []);
+  h.stores.customModels = { list };
+  const settings = { enabledProviders: ["anthropic"], enabledModelIds: [model], modelDefaultEfforts: { [model]: "high" } };
+  h.stores.dynamicConfig.getOrCreateTenantSettings = vi.fn().mockResolvedValueOnce(settings)
+    .mockResolvedValueOnce({ ...settings, enabledModelIds: [] });
+  const run = vi.spyOn(h.stores.runtimeAdapter, "runMessageAGUI");
+  const app = await buildApp(h.stores);
+  activeApp = app;
+  const send = () => app.inject({
+    method: "POST", url: "/messages", payload: { sessionId: SESSION_ID, text: "hi", model }
+  });
+
+  expect((await send()).statusCode).toBe(200);
+  expect(hasProviderKey).toHaveBeenCalledWith("test-tenant", "anthropic");
+  expect(run).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ model, effort: "high" }));
+  const disabled = await send();
+  expect(disabled.statusCode).toBe(400);
+  expect(disabled.json().details[0]).toMatchObject({ path: "model", message: expect.stringContaining("not enabled") });
+  expect(run).toHaveBeenCalledOnce();
+  expect(list).not.toHaveBeenCalled();
+});
+
+test.each(["explicit", "default"])("resolves the tenant's %s custom model from the catalog", async (choice) => {
+  const h = makeStores({ gateRuntime: async () => {} });
+  const model = "openrouter/acme/chat";
+  const list = vi.fn(async () => [{
+    modelId: model, provider: "openrouter" as const, vendorModelId: "acme/chat",
+    displayName: "Acme Chat", description: "", contextWindow: 100_000, createdBy: null,
+    createdAt: "2026-12-06T00:00:00.000Z", updatedAt: "2026-12-06T00:00:00.000Z"
+  }]);
+  h.stores.customModels = { list };
+  if (choice === "default") {
+    h.stores.dynamicConfig.getOrCreateTenantSettings = vi.fn().mockResolvedValue({
+      enabledProviders: ["openrouter"], enabledModelIds: null, modelDefaultEfforts: {}, defaultModelId: model
+    });
+  }
+  const run = vi.spyOn(h.stores.runtimeAdapter, "runMessageAGUI");
+  activeApp = await buildApp(h.stores);
+  const response = await activeApp.inject({
+    method: "POST", url: "/messages",
+    payload: { sessionId: SESSION_ID, text: "hi", ...(choice === "explicit" && { model }) }
+  });
+
+  expect(response.statusCode).toBe(200);
+  expect(list).toHaveBeenCalledExactlyOnceWith("test-tenant");
+  expect(run).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ model }));
+});
+
 test("returns the resolver's provider-key error without reserving a slot or persisting", async () => {
   // Model resolution runs BEFORE slot reservation/persistence. When the selected
   // provider has no key, the resolver returns a 400 and the route returns it
@@ -405,6 +457,19 @@ test("hijacked SSE responses set security and no-store cache headers directly", 
   expect(response.headers["content-type"]).toBe("text/event-stream; charset=utf-8");
   expect(response.headers["x-content-type-options"]).toBe("nosniff");
   expect(response.headers["cache-control"]).toBe("no-store, no-cache, no-transform");
+});
+
+test.each([{}, { artifactIds: [] }])("POST /messages skips the artifact lookup with no selection (%j)", async (selection) => {
+  const h = makeStores({ gateRuntime: async () => {} });
+  const listArtifacts = vi.spyOn(h.stores.artifacts, "listBySession");
+  activeApp = await buildApp(h.stores);
+  const response = await activeApp.inject({
+    method: "POST", url: "/messages", payload: { sessionId: SESSION_ID, text: "Hello", ...selection }
+  });
+
+  expect(response.statusCode).toBe(200);
+  expect(response.body).toContain("hello from agui");
+  expect(listArtifacts).not.toHaveBeenCalled();
 });
 
 test("POST /messages dispatches AG-UI, persists the user turn, and releases the slot", async () => {
@@ -743,18 +808,16 @@ test("lost execution keeps admission until the old turn ends, also when the runt
 });
 
 test("a lease lost during setup stops the setup before it persists or spends quota", async () => {
-  let reachLimits!: () => void;
-  const reached = new Promise<void>(resolve => { reachLimits = resolve; });
+  let reachScan!: () => void;
+  const reached = new Promise<void>(resolve => { reachScan = resolve; });
   let resumeSetup!: () => void;
   const setupGate = new Promise<void>(resolve => { resumeSetup = resolve; });
   const h = makeStores({ gateRuntime: async () => {} });
   vi.mocked(h.stores.executions.heartbeat).mockResolvedValue(false);
-  // A setup step after the lease: the artifact lookup.
-  const listBySession = h.stores.artifacts.listBySession.bind(h.stores.artifacts);
-  vi.spyOn(h.stores.artifacts, "listBySession").mockImplementation(async (...args) => {
-    reachLimits();
+  h.stores.piiProtection = textEvaluation(async () => {
+    reachScan();
     await setupGate;
-    return listBySession(...args);
+    return { action: "allow", reason: "no_findings" };
   });
   const abort = vi.fn(async () => {});
   h.stores.runtimeAdapter.abortSession = abort;

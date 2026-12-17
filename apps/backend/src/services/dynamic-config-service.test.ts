@@ -3,7 +3,7 @@ import { Response, type fetch as undiciFetch } from "undici";
 import os from "node:os";
 import path from "node:path";
 import { mkdtemp, rm } from "node:fs/promises";
-import { test, expect, onTestFinished } from "vitest";
+import { test, expect, onTestFinished, vi } from "vitest";
 
 import JSZip from "jszip";
 
@@ -749,6 +749,53 @@ function makeTenantSettingsRecord(enabledToolIds: string[]): TenantSettingsRecor
   };
 }
 
+function mcpServer(serverId: string, credentialScope: "personal" | "organization"): AdminMcpServerRecord {
+  return {
+    serverId, ownerTenantId: "tenant", serverName: serverId, description: null, transportKind: "http", mode: "proxy",
+    routePath: `/mcp/${serverId}`, upstreamUrl: "https://example.test/mcp", upstreamAuthType: "bearer",
+    upstreamAuthName: null, upstreamAuthConfigured: false, credentialScope, credentialBindingId: "binding-1",
+    version: 1, configHash: `hash-${serverId}`, enabled: true, isPublished: true, createdBy: "admin", createdAt: "", updatedAt: ""
+  };
+}
+
+test("session config starts policy, MCP and integration reads together before checking credentials", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const allowed = mcpServer("docs", "personal");
+  const getPolicy = vi.fn(async () => {
+    await gate;
+    return { ...testRuntimePolicy, enabledMcpServers: [allowed.serverId] };
+  });
+  const listMcpServers = vi.fn(async () => { await gate; return [allowed, mcpServer("blocked", "personal")]; });
+  const resolveSessionIntegrations = vi.fn(async () => { await gate; return { toolIds: [], accounts: {} }; });
+  const listStatuses = vi.fn(async () => new Map());
+  const service = new DynamicConfigService(createTestConfig(), {
+    ...makeStores({ mcpServers: { listMcpServers } }),
+    sessions: {
+      async getCapabilitySelection() { throw new Error("Unexpected legacy lookup"); },
+      async getRuntimeCapabilities() {
+        return { selection: null, personalUserId: "member", projectId: null, personalAuthority: true };
+      }
+    },
+    memberMcpCredentials: { listStatuses, async getRuntimeCredential() { throw new Error("unused"); } }
+  }, unusedSkillBundleStorage, makeManagedToolCatalog(), { resolveSessionIntegrations });
+  service.getRuntimePolicy = getPolicy;
+
+  const pending = service.compileRuntimeConfig("tenant", true, { sessionId: "s", userId: "member" });
+  try {
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(getPolicy).toHaveBeenCalledWith("tenant");
+    expect(listMcpServers).toHaveBeenCalledWith("tenant", false, true);
+    expect(resolveSessionIntegrations).toHaveBeenCalledWith("tenant", "member", { personalConnections: true });
+    expect(listStatuses).not.toHaveBeenCalled();
+  } finally {
+    release();
+  }
+  await pending;
+  expect(listMcpServers).toHaveBeenCalledOnce();
+  expect(listStatuses).toHaveBeenCalledExactlyOnceWith("tenant", "member", [allowed]);
+});
+
 test("compileRuntimeConfig takes integration tools from the toggles, not tenant settings", async () => {
   const resolved: Array<[string, string]> = [];
   const service = new DynamicConfigService(
@@ -863,17 +910,12 @@ test("resolves only the acting member's current personal MCP credential", async 
 // GHSA-v366-9wpc-xrm7: a project session gets no personal authority. Tenant and
 // project authority stay; the member's own chat keeps everything.
 test("a project session compiles without memories, own chats, personal connections or personal credentials", async () => {
-  const mcpServer = (serverId: string, credentialScope: "personal" | "organization"): AdminMcpServerRecord => ({
-    serverId, ownerTenantId: "tenant", serverName: serverId, description: null, transportKind: "http", mode: "proxy",
-    routePath: `/mcp/${serverId}`, upstreamUrl: "https://example.test/mcp", upstreamAuthType: "bearer",
-    upstreamAuthName: null, upstreamAuthConfigured: false, credentialScope, credentialBindingId: "binding-1",
-    version: 1, configHash: `hash-${serverId}`, enabled: true, isPublished: true, createdBy: "admin", createdAt: "", updatedAt: ""
-  });
   let personalAuthority = true;
   const credentialReads: string[] = [];
   const integrationReads: unknown[] = [];
+  const listMcpServers = vi.fn(async () => [mcpServer("docs", "personal"), mcpServer("org-docs", "organization")]);
   const service = new DynamicConfigService(createTestConfig(), {
-    ...makeStores({ mcpServers: { async listMcpServers() { return [mcpServer("docs", "personal"), mcpServer("org-docs", "organization")]; } } }),
+    ...makeStores({ mcpServers: { listMcpServers } }),
     sessions: {
       async getCapabilitySelection() { throw new Error("Legacy selection lookup must not run"); },
       async getRuntimeCapabilities() {
@@ -901,6 +943,7 @@ test("a project session compiles without memories, own chats, personal connectio
   const session = { sessionId: "s", userId: "member" };
 
   const own = await service.compileRuntimeConfig("tenant", false, session);
+  expect(listMcpServers).toHaveBeenCalledExactlyOnceWith("tenant", false, false);
   expect(own.runtimePolicy.enabledToolIds).toEqual(["write_artifact", "memory_search", "memory_save",
     "memory_delete", "read_skill_corpus", "github_read_file"]);
   expect(own.runtimePolicy.enabledMcpServers).toEqual(["docs", "org-docs"]);
@@ -909,6 +952,7 @@ test("a project session compiles without memories, own chats, personal connectio
 
   personalAuthority = false;
   const project = await service.compileRuntimeConfig("tenant", false, session);
+  expect(listMcpServers).toHaveBeenCalledTimes(2);
   expect(project.runtimePolicy.enabledToolIds).toEqual(["write_artifact"]);
   expect(project.runtimePolicy.enabledMcpServers).toEqual(["org-docs"]);
   expect(project.sources.integrationAccounts).toBeUndefined();

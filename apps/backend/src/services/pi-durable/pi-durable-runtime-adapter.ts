@@ -1140,16 +1140,16 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         this.spending.set(state.runtimeId, spendingMeter);
       }
 
-      if (state.e2bWorkspace) {
-        endSandboxTurn = state.e2bWorkspace.beginTurn(turnAbort.signal);
-        try {
-          await this.waitForTurnSetup(state.e2bWorkspace.extendTimeout(), turnAbort.signal);
-        } catch (err) {
-          this.log.warn({ err, sessionId: session.sessionId }, "Failed to extend sandbox lifetime at turn start; continuing");
-        }
-      }
+      // A turn-start check can report a workspace reset before the event stream opens.
       state.activeTurnResponseId.current = responseId;
       state.pendingTurnEvents = [];
+      let sandboxReady: Promise<void> | undefined;
+      if (state.e2bWorkspace) {
+        endSandboxTurn = state.e2bWorkspace.beginTurn(turnAbort.signal);
+        sandboxReady = this.waitForTurnSetup(state.e2bWorkspace.extendTimeout(), turnAbort.signal).catch((err: unknown) => {
+          this.log.warn({ err, sessionId: session.sessionId }, "Failed to extend sandbox lifetime at turn start; continuing");
+        });
+      }
 
       state.approvals = {
         ...resolveTurnApprovalSettings(state.configBundle.runtimePolicy, input.projectApprovalMode),
@@ -1157,7 +1157,11 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       };
 
       if (input.onBeforeTurn) {
-        await this.waitForTurnSetup(input.onBeforeTurn(turnAbort.signal), turnAbort.signal);
+        // Artifact sync can write files. Other setup can proceed while E2B responds.
+        await sandboxReady;
+        if (!turnAbort.signal.aborted) {
+          await this.waitForTurnSetup(input.onBeforeTurn(turnAbort.signal), turnAbort.signal);
+        }
       }
 
       let conversationMessages: Array<{ role: "user" | "assistant"; content: string }> = [];
@@ -1968,6 +1972,8 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
                 throw err;
               }
             }
+            if (sandboxReady) await sandboxReady;
+            turnAbort.signal.throwIfAborted();
             const submission = await root.submit(
               {
                 type: "input",

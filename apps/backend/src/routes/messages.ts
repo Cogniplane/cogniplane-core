@@ -146,12 +146,13 @@ export async function registerMessageRoutes(
         // API calls that bypass the /models-filtered picker.
         getModelAvailability: tenantId =>
           stores.dynamicConfig.getOrCreateTenantSettings(tenantId),
-        listModels: async (tenantId) => [
-          ...AVAILABLE_MODELS,
-          ...(stores.customModels
-            ? (await stores.customModels.list(tenantId)).map(toAvailableModel)
-            : [])
-        ]
+        listModels: async (tenantId) => {
+          if (!stores.customModels || AVAILABLE_MODELS.some(model => model.id === input.model)) {
+            return AVAILABLE_MODELS;
+          }
+          const customModels = await stores.customModels.list(tenantId);
+          return [...AVAILABLE_MODELS, ...customModels.map(toAvailableModel)];
+        }
       }
     });
 
@@ -494,6 +495,9 @@ async function resolveEligibleArtifacts(
   | { ok: false; response: unknown }
   | { ok: true; readyArtifactById: Map<string, ArtifactRecord>; selectedArtifactIds: string[] }
 > {
+  if (!input.requestedArtifactIds?.length) {
+    return { ok: true, readyArtifactById: new Map(), selectedArtifactIds: [] };
+  }
   const sessionArtifacts = await stores.artifacts.listBySession(
     input.tenantId,
     input.sessionId,
@@ -503,9 +507,7 @@ async function resolveEligibleArtifacts(
   const readyArtifactById = new Map(
     readyArtifacts.map((artifact) => [artifact.artifactId, artifact])
   );
-  const selectedArtifactIds = input.requestedArtifactIds
-    ? Array.from(new Set(input.requestedArtifactIds))
-    : [];
+  const selectedArtifactIds = Array.from(new Set(input.requestedArtifactIds));
 
   for (const artifactId of selectedArtifactIds) {
     if (!readyArtifactById.has(artifactId)) {
