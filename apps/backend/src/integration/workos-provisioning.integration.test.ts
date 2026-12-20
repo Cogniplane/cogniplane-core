@@ -4,12 +4,22 @@
 // with a removal never leaves a membership behind it.
 
 import { randomUUID } from "node:crypto";
+import cookie from "@fastify/cookie";
+import Fastify from "fastify";
 import type pg from "pg";
 import { describe, expect, test, vi } from "vitest";
 
+import { registerAuthRoutes } from "../routes/auth.js";
+import { AuditEventStore } from "../services/audit-event-store.js";
+import { IntegrationRegistry } from "../services/integrations/integration-registry.js";
+import { MailOutbox } from "../services/mail/mail-outbox.js";
+import { createTestConfig } from "../test-helpers/test-config.js";
+import { FakeRefreshTokenRedis } from "../test-helpers/fake-refresh-token-redis.js";
+
 import { withTenantScope } from "../lib/db.js";
 import { provisionTenantIdentity, WorkOsOwnerBootstrapError } from "../services/auth/workos-tenant-provisioning.js";
-import { WorkOsMembershipRevalidation } from "../services/auth/workos-membership-revalidation.js";
+import { buildWorkOsAuth, WorkOsMembershipRevalidation } from "../services/auth/workos-membership-revalidation.js";
+import { PrivilegedAuthStateLookup } from "../services/tenant-member-store.js";
 import { createFakeWorkOS } from "../test-helpers/fake-workos.js";
 import { lockTenantMembership, TENANT_MEMBERSHIP_LOCK_SQL } from "../services/member-authority.js";
 import { endTenantMembership, MemberRemovedError } from "../services/tenant-member-removal.js";
@@ -343,5 +353,120 @@ describe.skipIf(!adminDatabaseUrl())("WorkOS provisioning and concurrent role ch
     const t = await tenantWith("member");
     const newcomer = await login(t.organizationId, `user_${randomUUID()}`, `${randomUUID()}@example.test`, "admin");
     expect(newcomer).toMatchObject({ role: "admin", previousRole: undefined });
+  });
+
+  test("HTTP /auth/callback keeps owner_notice_pending true when email_outbox write fails and clears it on retry", async () => {
+    const t = await tenantWith("member");
+    const newAdminWorkosId = `user_${randomUUID()}`;
+    const newAdminEmail = `${randomUUID()}@example.test`;
+    const config = createTestConfig({
+      AUTH_MODE: "jwt",
+      AUTH_LOGIN_TYPES: ["workos"],
+      API_ORIGIN: "http://localhost:3000",
+      WORKOS_CLIENT_ID: "client_test",
+      WORKOS_API_KEY: "sk_test_fake",
+      WORKOS_REDIRECT_URI: "http://localhost:3000/auth/callback"
+    });
+    const { workos: fakeWorkos, mocks: workosMocks } = createFakeWorkOS();
+    workosMocks.authenticateWithCode.mockResolvedValue({
+      user: { id: newAdminWorkosId, email: newAdminEmail, firstName: "New", lastName: "Admin" },
+      organizationId: t.organizationId
+    });
+    workosMocks.listOrganizationMemberships.mockResolvedValue({
+      data: [
+        {
+          id: `om_${randomUUID()}`,
+          userId: newAdminWorkosId,
+          organizationId: t.organizationId,
+          status: "active",
+          role: { slug: "admin" }
+        }
+      ]
+    });
+    workosMocks.getOrganization.mockResolvedValue({ id: t.organizationId, name: "Race Org" });
+
+    const realOutbox = new MailOutbox({ secret: "test-secret-workos-callback-outbox-32-characters" });
+    let failOutbox = true;
+    const app = Fastify();
+    app.decorate("config", config);
+    app.decorate("redis", new FakeRefreshTokenRedis() as never);
+    await app.register(cookie);
+    await registerAuthRoutes(app, {
+      db: maintenancePool(),
+      appDb: appPool(),
+      authStates: new PrivilegedAuthStateLookup(maintenancePool()),
+      config,
+      auditEvents: new AuditEventStore(appPool()),
+      ownerNotices: {
+        queueOwnerNotice: async (client, tenantId, input) => {
+          if (failOutbox) throw new Error("Simulated email_outbox outage");
+          return realOutbox.queueOwnerNotice(client, tenantId, input);
+        }
+      },
+      integrationDescriptors: new IntegrationRegistry(),
+      workosAuth: buildWorkOsAuth({
+        workos: fakeWorkos,
+        lookupDb: maintenancePool(),
+        db: appPool(),
+        afterSecurityChange: async () => undefined,
+        integrationDescriptors: new IntegrationRegistry(),
+        logger: app.log
+      })
+    });
+
+    const state1 = "state_token_123456_attempt_1";
+    const verifier1 = "pkce_verifier_1234567890_abcdefghijklmnopqrstuvwxyz_1";
+    const cookieHeader1 = `cogniplane_oauth_state=${state1}; cogniplane_oauth_pkce=${verifier1}`;
+
+    // 1. First /auth/callback fails while writing email_outbox -> 500, owner_notice_pending stays true and 0 outbox rows exist.
+    const failedRes = await app.inject({
+      method: "POST",
+      url: "/auth/callback",
+      headers: { origin: "http://localhost:3000", cookie: cookieHeader1 },
+      payload: { code: "code-1", state: state1 }
+    });
+    expect(failedRes.statusCode).toBe(500);
+
+    const pendingAfterFail = await superuserPool().query<{ owner_notice_pending: boolean; user_id: string }>(
+      `SELECT tm.owner_notice_pending, tm.user_id
+       FROM tenant_memberships tm
+       JOIN users u ON u.user_id = tm.user_id
+       WHERE tm.tenant_id = $1 AND u.email = $2`,
+      [t.tenantId, newAdminEmail]
+    );
+    expect(pendingAfterFail.rows[0]?.owner_notice_pending).toBe(true);
+
+    const outboxBeforeRetry = await superuserPool().query<{ kind: string }>(
+      `SELECT kind FROM email_outbox WHERE tenant_id = $1 AND user_id = $2`,
+      [t.tenantId, t.ownerId]
+    );
+    expect(outboxBeforeRetry.rows).toHaveLength(0);
+
+    // 2. Retry /auth/callback with fresh single-use OAuth cookies & outbox healthy -> 200, 1 email_outbox row written, owner_notice_pending cleared!
+    failOutbox = false;
+    const state2 = "state_token_123456_attempt_2";
+    const verifier2 = "pkce_verifier_1234567890_abcdefghijklmnopqrstuvwxyz_2";
+    const cookieHeader2 = `cogniplane_oauth_state=${state2}; cogniplane_oauth_pkce=${verifier2}`;
+    const retryRes = await app.inject({
+      method: "POST",
+      url: "/auth/callback",
+      headers: { origin: "http://localhost:3000", cookie: cookieHeader2 },
+      payload: { code: "code-2", state: state2 }
+    });
+    expect(retryRes.statusCode).toBe(200);
+
+    const afterRetry = await superuserPool().query<{ owner_notice_pending: boolean }>(
+      `SELECT owner_notice_pending FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2`,
+      [t.tenantId, pendingAfterFail.rows[0]!.user_id]
+    );
+    expect(afterRetry.rows[0]?.owner_notice_pending).toBe(false);
+
+    const outboxRows = await superuserPool().query<{ kind: string }>(
+      `SELECT kind FROM email_outbox WHERE tenant_id = $1 AND user_id = $2`,
+      [t.tenantId, t.ownerId]
+    );
+    expect(outboxRows.rows).toHaveLength(1);
+    expect(outboxRows.rows.map((r) => r.kind)).toContain("tenant_setting_changed");
+    await app.close();
   });
 });

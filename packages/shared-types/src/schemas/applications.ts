@@ -161,6 +161,67 @@ export const ApplicationSchema = z.object({
 });
 export type ApplicationRecord = z.infer<typeof ApplicationSchema>;
 
+export const ApplicationSqlAstAnalysisSchema = z.object({
+  readOnly: z.boolean(),
+  ordered: z.boolean(),
+  deterministic: z.boolean(),
+  hasJoins: z.boolean(),
+  hasCtes: z.boolean(),
+  hasSubqueries: z.boolean(),
+  inputsUsed: z.array(z.string()),
+  columnsByInput: z.record(z.string(), z.array(z.string())),
+  cteNames: z.array(z.string()),
+  projectedColumns: z.array(z.string())
+});
+export type ApplicationSqlAstAnalysis = z.infer<typeof ApplicationSqlAstAnalysisSchema>;
+
+export const ApplicationTestFixtureInputSchema = z.object({
+  alias: z.string().regex(/^[a-z][a-z0-9_]{0,62}$/),
+  format: z.enum(["csv"]).default("csv"),
+  csvText: z.string().min(1).max(200_000)
+});
+export type ApplicationTestFixtureInput = z.infer<typeof ApplicationTestFixtureInputSchema>;
+
+export const ApplicationTestCaseSchema = z.object({
+  testCaseId: z.string(),
+  tenantId: z.string(),
+  applicationId: z.string(),
+  name: z.string(),
+  description: z.string(),
+  status: z.enum(["active", "archived", "unavailable"]),
+  sourceErrorReportId: z.string().nullable(),
+  fixtureId: z.string().nullable(),
+  fixtureStatus: z.enum(["present", "erased"]),
+  referenceTime: IsoDateSchema,
+  timezone: z.string(),
+  fixtureInputs: z.array(ApplicationTestFixtureInputSchema),
+  expectedColumns: z.array(ApplicationManifestOutputColumnSchema),
+  expectedRows: z.array(z.record(z.string(), z.unknown())),
+  createdByUserId: z.string().nullable(),
+  reviewedByUserId: z.string().nullable(),
+  reviewedAt: IsoDateSchema.nullable(),
+  createdAt: IsoDateSchema,
+  updatedAt: IsoDateSchema
+});
+export type ApplicationTestCaseRecord = z.infer<typeof ApplicationTestCaseSchema>;
+
+export const ApplicationTestResultSchema = z.object({
+  resultId: z.string(),
+  tenantId: z.string(),
+  applicationId: z.string(),
+  releaseId: z.string(),
+  testCaseId: z.string(),
+  revisionHash: z.string(),
+  passed: z.boolean(),
+  actualRowCount: z.number().int().min(0),
+  actualRows: z.array(z.record(z.string(), z.unknown())),
+  diffSummary: z.string(),
+  durationMs: z.number().int().min(0),
+  errorMessage: z.string().nullable(),
+  executedAt: IsoDateSchema
+});
+export type ApplicationTestResultRecord = z.infer<typeof ApplicationTestResultSchema>;
+
 export const ApplicationReleaseSchema = z.object({
   releaseId: z.string(),
   tenantId: z.string(),
@@ -181,6 +242,7 @@ export const ApplicationReleaseSchema = z.object({
   approvedByRole: z.string().nullable(),
   approvedAt: IsoDateSchema.nullable(),
   approvalNote: z.string().nullable(),
+  astAnalysis: ApplicationSqlAstAnalysisSchema.optional(),
   createdAt: IsoDateSchema
 });
 export type ApplicationReleaseRecord = z.infer<typeof ApplicationReleaseSchema>;
@@ -337,12 +399,115 @@ export const ReportApplicationErrorRequestSchema = z.object({
   expectedBehavior: z.string().trim().max(2000).default("")
 });
 
+export const CreateApplicationTestCaseRequestSchema = z.object({
+  name: z.string().trim().min(1).max(160),
+  description: z.string().trim().max(1000).default(""),
+  referenceTime: IsoDateSchema,
+  timezone: z.string().trim().min(1).max(64).default("UTC"),
+  fixtureInputs: z.array(ApplicationTestFixtureInputSchema).min(1).max(10),
+  expectedColumns: z.array(ApplicationManifestOutputColumnSchema).min(1),
+  expectedRows: z.array(z.record(z.string(), z.unknown())).max(1000)
+});
+
+export const ConvertErrorReportToTestCaseRequestSchema = z.object({
+  name: z.string().trim().min(1).max(160),
+  description: z.string().trim().max(1000).default(""),
+  referenceTime: IsoDateSchema,
+  timezone: z.string().trim().min(1).max(64).default("UTC"),
+  fixtureInputs: z.array(ApplicationTestFixtureInputSchema).min(1).max(10),
+  expectedColumns: z.array(ApplicationManifestOutputColumnSchema).min(1),
+  expectedRows: z.array(z.record(z.string(), z.unknown())).max(1000)
+});
+
+export const AuthorApplicationTestCaseProposalSchema = z.object({
+  name: z.string().trim().min(1).max(160),
+  description: z.string().trim().max(1000).default(""),
+  referenceTime: IsoDateSchema,
+  timezone: z.string().trim().min(1).max(64).default("UTC"),
+  fixtureInputs: z.array(ApplicationTestFixtureInputSchema).min(1).max(10),
+  expectedColumns: z.array(ApplicationManifestOutputColumnSchema).min(1),
+  expectedRows: z.array(z.record(z.string(), z.unknown())).max(1000)
+});
+export type AuthorApplicationTestCaseProposal = z.infer<typeof AuthorApplicationTestCaseProposalSchema>;
+
+export const AuthorApplicationFromSessionRequestSchema = z.object({
+  sessionId: z.string().min(1),
+  datasetId: z.string().min(1).optional(),
+  datasetName: z.string().trim().min(1).max(120).optional(),
+  slug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/).optional(),
+  name: z.string().trim().min(1).max(120).optional(),
+  description: z.string().trim().max(500).optional(),
+  scheduleCron: z.string().trim().min(1).max(100).nullable().optional(),
+  scheduleTimezone: z.string().trim().min(1).max(64).default("UTC"),
+  sqlQuery: z.string().trim().min(1).max(20_000).optional(),
+  manifest: ApplicationManifestSchema.optional(),
+  metricDefinition: z.string().trim().max(2000).optional(),
+  testCases: z.array(AuthorApplicationTestCaseProposalSchema).max(20).optional(),
+  submitForApproval: z.boolean().default(false),
+  previewOnly: z.boolean().default(false)
+});
+export type AuthorApplicationFromSessionRequest = z.infer<typeof AuthorApplicationFromSessionRequestSchema>;
+
+export const AuthorApplicationPreviewSchema = z.object({
+  previewOnly: z.literal(true),
+  sessionId: z.string(),
+  slug: z.string(),
+  name: z.string(),
+  description: z.string(),
+  datasetId: z.string().nullable(),
+  datasetName: z.string(),
+  scheduleCron: z.string().nullable(),
+  scheduleTimezone: z.string(),
+  sqlQuery: z.string(),
+  manifest: ApplicationManifestSchema,
+  metricDefinition: z.string(),
+  astAnalysis: ApplicationSqlAstAnalysisSchema,
+  testCases: z.array(AuthorApplicationTestCaseProposalSchema),
+  synthesisSource: z.enum(["llm", "deterministic"])
+});
+export type AuthorApplicationPreview = z.infer<typeof AuthorApplicationPreviewSchema>;
+
+export const AuthorApplicationCreatedSchema = z.object({
+  previewOnly: z.literal(false),
+  sessionId: z.string(),
+  dataset: DatasetSchema,
+  application: ApplicationSchema,
+  release: ApplicationReleaseSchema,
+  astAnalysis: ApplicationSqlAstAnalysisSchema,
+  testCases: z.array(ApplicationTestCaseSchema),
+  synthesisSource: z.enum(["llm", "deterministic"])
+});
+export type AuthorApplicationCreated = z.infer<typeof AuthorApplicationCreatedSchema>;
+
+export const AuthorApplicationFromSessionResponseSchema = z.discriminatedUnion("previewOnly", [
+  AuthorApplicationPreviewSchema,
+  AuthorApplicationCreatedSchema
+]);
+
+export const RunApplicationReleaseTestsResponseSchema = z.object({
+  releaseId: z.string(),
+  revisionHash: z.string(),
+  results: z.array(ApplicationTestResultSchema)
+});
+
+export const ReleaseTestSummarySchema = z.object({
+  totalActiveCases: z.number().int().min(0),
+  passedCount: z.number().int().min(0),
+  failedCount: z.number().int().min(0),
+  unexecutedCount: z.number().int().min(0),
+  allPassedForRevision: z.boolean()
+});
+export type ReleaseTestSummary = z.infer<typeof ReleaseTestSummarySchema>;
+
 export const ApplicationDetailResponseSchema = z.object({
   application: ApplicationSchema,
   activeRelease: ApplicationReleaseSchema.nullable(),
   releases: z.array(ApplicationReleaseSchema),
   currentOutput: ApplicationOutputSchema.nullable(),
   recentRuns: z.array(ApplicationRunSchema),
-  errorReports: z.array(ApplicationErrorReportSchema)
+  errorReports: z.array(ApplicationErrorReportSchema),
+  testCases: z.array(ApplicationTestCaseSchema).default([]),
+  testResults: z.array(ApplicationTestResultSchema).default([]),
+  releaseTestSummaries: z.record(z.string(), ReleaseTestSummarySchema).optional()
 });
 export type ApplicationDetailResponse = z.infer<typeof ApplicationDetailResponseSchema>;

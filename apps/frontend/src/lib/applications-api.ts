@@ -7,15 +7,26 @@ import {
   ApplicationRunEventSchema,
   ApplicationRunSchema,
   ApplicationSchema,
+  ApplicationTestCaseSchema,
+  AuthorApplicationFromSessionResponseSchema,
   DatasetSchema,
   DatasetSnapshotSchema,
+  RunApplicationReleaseTestsResponseSchema,
   z,
   type ApplicationDetailResponse,
   type ApplicationErrorReportRecord,
+  type ApplicationManifest,
   type ApplicationRecord,
   type ApplicationReleaseRecord,
   type ApplicationRunEventRecord,
   type ApplicationRunRecord,
+  type ApplicationTestCaseRecord,
+  type ApplicationTestFixtureInput,
+  type ApplicationTestResultRecord,
+  type AuthorApplicationCreated,
+  type AuthorApplicationFromSessionRequest,
+  type AuthorApplicationPreview,
+  type DatasetColumn,
   type DatasetRecord,
   type DatasetSnapshotRecord
 } from "@cogniplane/shared-types";
@@ -135,4 +146,89 @@ export async function reportApplicationError(
     ApplicationErrorReportSchema,
     { method: "POST", body: JSON.stringify(input) }
   );
+}
+
+export async function authorApplicationFromSession(
+  input: AuthorApplicationFromSessionRequest & { previewOnly: true }
+): Promise<AuthorApplicationPreview>;
+export async function authorApplicationFromSession(
+  input: AuthorApplicationFromSessionRequest & { previewOnly?: false }
+): Promise<AuthorApplicationCreated>;
+export async function authorApplicationFromSession(
+  input: AuthorApplicationFromSessionRequest
+): Promise<AuthorApplicationPreview | AuthorApplicationCreated> {
+  return requestJson("/applications/from-session", AuthorApplicationFromSessionResponseSchema, {
+    method: "POST",
+    body: JSON.stringify(input)
+  });
+}
+
+export async function createApplicationTestCase(
+  applicationId: string,
+  input: {
+    name: string;
+    description?: string;
+    referenceTime: string;
+    timezone?: string;
+    fixtureInputs: ApplicationTestFixtureInput[];
+    expectedColumns: Array<{ name: string; type: DatasetColumn["type"] }>;
+    expectedRows: Array<Record<string, unknown>>;
+  }
+): Promise<ApplicationTestCaseRecord> {
+  return requestJson(`/applications/${encodeURIComponent(applicationId)}/test-cases`, ApplicationTestCaseSchema, {
+    method: "POST",
+    body: JSON.stringify(input)
+  });
+}
+
+export async function eraseApplicationTestFixture(
+  applicationId: string,
+  testCaseId: string
+): Promise<ApplicationTestCaseRecord> {
+  return requestJson(
+    `/applications/${encodeURIComponent(applicationId)}/test-cases/${encodeURIComponent(testCaseId)}/erase-fixture`,
+    ApplicationTestCaseSchema,
+    { method: "POST", body: JSON.stringify({}) }
+  );
+}
+
+export async function convertErrorReportToTestCase(
+  applicationId: string,
+  reportId: string,
+  input: {
+    name: string;
+    description?: string;
+    referenceTime: string;
+    timezone?: string;
+    fixtureInputs: ApplicationTestFixtureInput[];
+    expectedColumns: Array<{ name: string; type: DatasetColumn["type"] }>;
+    expectedRows: Array<Record<string, unknown>>;
+  }
+): Promise<ApplicationTestCaseRecord> {
+  return requestJson(
+    `/applications/${encodeURIComponent(applicationId)}/error-reports/${encodeURIComponent(reportId)}/convert-to-test-case`,
+    ApplicationTestCaseSchema,
+    { method: "POST", body: JSON.stringify(input) }
+  );
+}
+
+export async function runApplicationReleaseTests(
+  applicationId: string,
+  releaseId: string
+): Promise<{ releaseId: string; revisionHash: string; results: ApplicationTestResultRecord[] }> {
+  return requestJson(
+    `/applications/${encodeURIComponent(applicationId)}/releases/${encodeURIComponent(releaseId)}/run-tests`,
+    RunApplicationReleaseTestsResponseSchema,
+    { method: "POST", body: JSON.stringify({}) }
+  );
+}
+
+export async function createApplicationReleaseDraft(
+  applicationId: string,
+  input: { sqlQuery: string; manifest: ApplicationManifest; metricDefinition?: string }
+): Promise<ApplicationReleaseRecord> {
+  return requestJson(`/applications/${encodeURIComponent(applicationId)}/releases`, ApplicationReleaseSchema, {
+    method: "POST",
+    body: JSON.stringify(input)
+  });
 }

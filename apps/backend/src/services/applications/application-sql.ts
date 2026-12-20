@@ -1,6 +1,17 @@
 import { createHash } from "node:crypto";
+import {
+  parse,
+  type Expr,
+  type From,
+  type OrderByStatement,
+  type SelectFromStatement,
+  type SelectStatement,
+  type SelectedColumn,
+  type Statement,
+  type WithStatementBinding
+} from "pgsql-ast-parser";
 
-import type { ApplicationManifest, DatasetColumn } from "@cogniplane/shared-types";
+import type { ApplicationManifest, ApplicationSqlAstAnalysis, DatasetColumn } from "@cogniplane/shared-types";
 
 export const APPLICATION_ENGINE_VERSION = "duckdb-e2b-v1";
 export const APPLICATION_DUCKDB_VERSION = "1.2.2";
@@ -11,164 +22,721 @@ export function resolveExecutorTemplateVersion(templateId: string): string {
   return `${templateId}:duckdb-${APPLICATION_DUCKDB_VERSION}`;
 }
 
-const FORBIDDEN_SQL_PATTERNS: ReadonlyArray<{ pattern: RegExp; reason: string }> = [
-  { pattern: /\b(insert|update|delete|merge|replace|create|alter|drop|truncate|grant|revoke|vacuum|attach|detach|copy|export|import|pragma|install|load|set|reset|call|use)\b/i, reason: "Only read-only SELECT/WITH queries are allowed." },
-  { pattern: /\b(now|random|uuid|gen_random_uuid|setseed)\s*\(/i, reason: "Non-deterministic time/random functions are forbidden; use __cogniplane_context.ref_time instead." },
-  { pattern: /\b(current_timestamp|current_date|current_time|localtimestamp|today|current_user|session_user|current_catalog|current_schema|current_role)\b/i, reason: "Ambient time/session expressions are forbidden; use __cogniplane_context.ref_time instead." },
-  { pattern: /\b(read_csv|read_csv_auto|read_parquet|read_json|read_json_auto|read_text|read_blob|glob|http_get|parquet_scan|csv_scan|sqlite_scan|postgres_scan|duckdb_[a-z0-9_]*|pragma_[a-z0-9_]*|current_setting|getenv|which_secret)\s*\(/i, reason: "Direct file, metadata, or network functions are forbidden; query registered manifest aliases only." }
-];
-
-const SQL_KEYWORDS_AND_TYPES = new Set([
-  "select", "with", "recursive", "from", "where", "and", "or", "not", "in", "is", "null", "true", "false",
-  "as", "order", "by", "asc", "desc", "nulls", "first", "last", "group", "having", "limit", "offset",
-  "distinct", "all", "case", "when", "then", "else", "end", "cast", "interval", "over", "partition",
-  "filter", "within", "join", "inner", "left", "right", "full", "outer", "cross", "on", "using",
-  "union", "intersect", "except", "exists", "between", "like", "ilike", "similar", "to", "escape",
-  "bigint", "integer", "int", "int4", "int8", "smallint", "tinyint", "double", "float", "real", "numeric",
-  "decimal", "varchar", "text", "boolean", "bool", "date", "time", "timestamp", "timestamptz",
-  "year", "month", "day", "hour", "minute", "second", "epoch", "rows", "range", "preceding", "following",
-  "unbounded", "current", "row", "__cogniplane_context", "ref_time", "tz"
+const FORBIDDEN_TIME_RANDOM_FUNCTIONS = new Set([
+  "now",
+  "today",
+  "random",
+  "uuid",
+  "gen_random_uuid",
+  "setseed",
+  "clock_timestamp",
+  "statement_timestamp",
+  "transaction_timestamp",
+  "timeofday"
 ]);
+
+const FORBIDDEN_EXTERNAL_FUNCTIONS = new Set([
+  "read_csv",
+  "read_csv_auto",
+  "read_parquet",
+  "read_json",
+  "read_json_auto",
+  "read_text",
+  "read_blob",
+  "glob",
+  "http_get",
+  "parquet_scan",
+  "csv_scan",
+  "sqlite_scan",
+  "postgres_scan",
+  "current_setting",
+  "getenv",
+  "which_secret"
+]);
+
+/**
+ * Reviewed allowlist of pure, deterministic DuckDB scalar, aggregate, window,
+ * and string/date functions. Any function not listed is rejected by default (H4).
+ */
+const ALLOWED_DETERMINISTIC_FUNCTIONS = new Set([
+  "abs",
+  "acos",
+  "asin",
+  "atan",
+  "atan2",
+  "avg",
+  "bit_length",
+  "btrim",
+  "ceil",
+  "ceiling",
+  "char_length",
+  "character_length",
+  "coalesce",
+  "concat",
+  "concat_ws",
+  "cos",
+  "count",
+  "date_diff",
+  "date_part",
+  "date_sub",
+  "date_trunc",
+  "datediff",
+  "dense_rank",
+  "epoch",
+  "epoch_ms",
+  "epoch_ns",
+  "epoch_sec",
+  "epoch_us",
+  "exp",
+  "extract",
+  "first_value",
+  "floor",
+  "greatest",
+  "initcap",
+  "instr",
+  "lag",
+  "last_value",
+  "lcase",
+  "lead",
+  "least",
+  "left",
+  "length",
+  "ln",
+  "log",
+  "log10",
+  "log2",
+  "lower",
+  "lpad",
+  "ltrim",
+  "max",
+  "md5",
+  "min",
+  "mod",
+  "nth_value",
+  "ntile",
+  "nullif",
+  "octet_length",
+  "percent_rank",
+  "pi",
+  "position",
+  "pow",
+  "power",
+  "radians",
+  "rank",
+  "regexp_extract",
+  "regexp_matches",
+  "regexp_replace",
+  "replace",
+  "reverse",
+  "right",
+  "round",
+  "row_number",
+  "rpad",
+  "rtrim",
+  "sha256",
+  "sign",
+  "sin",
+  "split_part",
+  "sqrt",
+  "stddev",
+  "stddev_pop",
+  "stddev_samp",
+  "strftime",
+  "string_agg",
+  "strlen",
+  "strpos",
+  "strptime",
+  "substr",
+  "substring",
+  "sum",
+  "tan",
+  "to_timestamp",
+  "trim",
+  "trunc",
+  "ucase",
+  "upper",
+  "var_pop",
+  "var_samp",
+  "variance"
+]);
+
+const FORBIDDEN_AMBIENT_KEYWORDS = new Set([
+  "current_timestamp",
+  "current_date",
+  "current_time",
+  "localtimestamp",
+  "localtime",
+  "current_user",
+  "session_user",
+  "current_catalog",
+  "current_schema",
+  "current_role",
+  "user"
+]);
+
+const FORBIDDEN_AMBIENT_IDENTIFIERS = new Set(["today", ...FORBIDDEN_AMBIENT_KEYWORDS]);
 
 export class ApplicationSqlValidationError extends Error {
   readonly code = "invalid_application_sql" as const;
 }
 
-function stripParenthesizedSubexpressions(strippedSql: string): string {
-  let out = "";
-  let depth = 0;
-  for (let i = 0; i < strippedSql.length; i += 1) {
-    const ch = strippedSql[i]!;
-    if (ch === "(") {
-      depth += 1;
-      out += " ";
-    } else if (ch === ")") {
-      depth = Math.max(0, depth - 1);
-      out += " ";
-    } else if (depth === 0) {
-      out += ch;
-    } else {
-      out += " ";
-    }
+type ColumnBinding = {
+  sourceInputAlias: string | null;
+  columns: Set<string>;
+};
+
+type AnalysisState = {
+  manifestInputsByAlias: Map<string, Set<string>>;
+  inputsUsed: Set<string>;
+  columnsByInput: Map<string, Set<string>>;
+  cteNames: Set<string>;
+  hasJoins: boolean;
+  hasCtes: boolean;
+  hasSubqueries: boolean;
+};
+
+const ORDER_REQUIRED_WINDOW_FUNCTIONS = new Set([
+  "row_number",
+  "rank",
+  "dense_rank",
+  "lag",
+  "lead",
+  "first_value",
+  "last_value",
+  "nth_value",
+  "ntile",
+  "percent_rank"
+]);
+
+const ORDER_REQUIRED_AGGREGATE_FUNCTIONS = new Set([
+  "string_agg"
+]);
+
+function assertAllowedFunctionName(name: string, schema?: string): void {
+  if (schema) {
+    throw new ApplicationSqlValidationError(
+      `Schema-qualified function "${schema}.${name}" is forbidden in governed application SQL.`
+    );
   }
-  return out;
+  const lower = name.toLowerCase();
+  if (FORBIDDEN_TIME_RANDOM_FUNCTIONS.has(lower)) {
+    throw new ApplicationSqlValidationError(
+      `Non-deterministic time/random function "${name}()" is forbidden; use __cogniplane_context.ref_time instead.`
+    );
+  }
+  if (
+    FORBIDDEN_EXTERNAL_FUNCTIONS.has(lower) ||
+    lower.startsWith("duckdb_") ||
+    lower.startsWith("pragma_") ||
+    lower.endsWith("_scan")
+  ) {
+    throw new ApplicationSqlValidationError(
+      `Direct file, metadata, or network function "${name}()" is forbidden; query registered manifest aliases only.`
+    );
+  }
+  if (!ALLOWED_DETERMINISTIC_FUNCTIONS.has(lower)) {
+    throw new ApplicationSqlValidationError(
+      `Function "${name}()" is not in the reviewed deterministic function allowlist.`
+    );
+  }
 }
 
-/**
- * Strips SQL comments, single-quoted string literals, and optionally double-quoted
- * identifiers so identifier names like `"order by"` cannot satisfy keyword checks.
- */
-function stripSqlCommentsAndLiterals(sql: string, stripDoubleQuoted = false): string {
-  let out = sql
-    .replace(/--[^\n]*/g, " ")
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .replace(/'(?:''|[^'])*'/g, "''");
-  if (stripDoubleQuoted) {
-    out = out.replace(/"(?:""|[^"])*"/g, '""');
+function inferSelectedColumnName(col: SelectedColumn, idx: number): string {
+  if (col.alias?.name) return col.alias.name;
+  if (col.expr.type === "ref" && col.expr.name !== "*") {
+    return col.expr.name;
   }
-  return out;
+  return `__col_${idx}`;
 }
 
-function hasSelectWildcard(structuralSql: string): boolean {
+function isSelectLikeStatement(
+  stmt: Statement | WithStatementBinding
+): stmt is SelectStatement {
   return (
-    /\.\s*\*/.test(structuralSql) ||
-    /(?:\bselect\s+(?:distinct\s+)?|,\s*)\*(?=\s*(?:,|\bfrom\b|$))/i.test(structuralSql)
+    stmt.type === "select" ||
+    stmt.type === "union" ||
+    stmt.type === "union all" ||
+    stmt.type === "values" ||
+    stmt.type === "with" ||
+    stmt.type === "with recursive"
   );
 }
 
-function validateDeclaredColumnsReferenced(strippedWithoutStrings: string, manifest: ApplicationManifest): void {
-  const inputColsByAlias = new Map<string, Set<string>>();
-  const allDeclaredCols = new Set<string>();
-  for (const input of manifest.inputs) {
-    inputColsByAlias.set(input.alias.toLowerCase(), new Set(input.requiredColumns.map((c) => c.toLowerCase())));
-    for (const col of input.requiredColumns) allDeclaredCols.add(col.toLowerCase());
+function hasTopLevelOrderBy(stmt: SelectStatement): boolean {
+  if (stmt.type === "select") {
+    return Array.isArray(stmt.orderBy) && stmt.orderBy.length > 0;
+  }
+  if (stmt.type === "with" || stmt.type === "with recursive") {
+    return isSelectLikeStatement(stmt.in) && hasTopLevelOrderBy(stmt.in);
+  }
+  return false;
+}
+
+function validateExpr(
+  expr: Expr,
+  state: AnalysisState,
+  cteScopes: Map<string, Set<string>>,
+  localBindings: Map<string, ColumnBinding>,
+  parentScopes: Array<Map<string, ColumnBinding>>,
+  options: { allowOutputAliases?: Set<string> } = {}
+): void {
+  switch (expr.type) {
+    case "ref": {
+      if (expr.name === "*") {
+        throw new ApplicationSqlValidationError(
+          "Wildcard SELECT (* or alias.*) is forbidden; select explicit approved output columns."
+        );
+      }
+      const colLower = expr.name.toLowerCase();
+      if (expr.table) {
+        if (expr.table.schema) {
+          throw new ApplicationSqlValidationError(
+            `Schema-qualified reference "${expr.table.schema}.${expr.table.name}.${expr.name}" is forbidden.`
+          );
+        }
+        const qual = expr.table.name.toLowerCase();
+        const binding =
+          localBindings.get(qual) ??
+          [...parentScopes].reverse().map((s) => s.get(qual)).find((b) => b !== undefined);
+        if (!binding) {
+          throw new ApplicationSqlValidationError(
+            `Query references undeclared table or alias "${expr.table.name}".`
+          );
+        }
+        if (!binding.columns.has(colLower)) {
+          throw new ApplicationSqlValidationError(
+            `Query references undeclared column "${qual}.${expr.name}" outside manifest requiredColumns.`
+          );
+        }
+        if (binding.sourceInputAlias) {
+          state.columnsByInput.get(binding.sourceInputAlias)?.add(colLower);
+        }
+        return;
+      }
+
+      if (FORBIDDEN_AMBIENT_IDENTIFIERS.has(colLower)) {
+        throw new ApplicationSqlValidationError(
+          `Ambient time/session expression "${expr.name}" is forbidden; use __cogniplane_context.ref_time instead.`
+        );
+      }
+
+      const matchingLocal = [...localBindings.values()].filter((b) => b.columns.has(colLower));
+      if (matchingLocal.length > 1) {
+        throw new ApplicationSqlValidationError(
+          `Ambiguous unqualified column reference "${expr.name}". Qualify it with a table alias.`
+        );
+      }
+      if (matchingLocal.length === 1) {
+        const match = matchingLocal[0]!;
+        if (match.sourceInputAlias) {
+          state.columnsByInput.get(match.sourceInputAlias)?.add(colLower);
+        }
+        return;
+      }
+
+      if (options.allowOutputAliases?.has(colLower)) {
+        return;
+      }
+
+      for (let i = parentScopes.length - 1; i >= 0; i -= 1) {
+        const outerMatches = [...parentScopes[i]!.values()].filter((b) => b.columns.has(colLower));
+        if (outerMatches.length > 1) {
+          throw new ApplicationSqlValidationError(
+            `Ambiguous unqualified column reference "${expr.name}". Qualify it with a table alias.`
+          );
+        }
+        if (outerMatches.length === 1) {
+          const match = outerMatches[0]!;
+          if (match.sourceInputAlias) {
+            state.columnsByInput.get(match.sourceInputAlias)?.add(colLower);
+          }
+          return;
+        }
+      }
+
+      throw new ApplicationSqlValidationError(`Query references undeclared identifier "${expr.name}".`);
+    }
+    case "keyword": {
+      if (FORBIDDEN_AMBIENT_KEYWORDS.has(expr.keyword.toLowerCase())) {
+        throw new ApplicationSqlValidationError(
+          `Ambient time/session expression "${expr.keyword}" is forbidden; use __cogniplane_context.ref_time instead.`
+        );
+      }
+      return;
+    }
+    case "call": {
+      const fnName = expr.function.name.toLowerCase();
+      assertAllowedFunctionName(expr.function.name, expr.function.schema);
+      if (
+        ORDER_REQUIRED_WINDOW_FUNCTIONS.has(fnName) &&
+        (!expr.over?.orderBy || expr.over.orderBy.length === 0)
+      ) {
+        throw new ApplicationSqlValidationError(
+          `Window function "${expr.function.name}()" requires OVER (... ORDER BY ...) for deterministic output (M1).`
+        );
+      }
+      if (
+        ORDER_REQUIRED_AGGREGATE_FUNCTIONS.has(fnName) &&
+        (!expr.orderBy || expr.orderBy.length === 0)
+      ) {
+        throw new ApplicationSqlValidationError(
+          `Order-sensitive aggregate "${expr.function.name}(...)" requires an inline ORDER BY clause for deterministic output (M1).`
+        );
+      }
+      const isCountStar =
+        fnName === "count" &&
+        expr.args.length === 1 &&
+        expr.args[0]?.type === "ref" &&
+        expr.args[0].name === "*" &&
+        !expr.args[0].table;
+      if (!isCountStar) {
+        for (const arg of expr.args) {
+          validateExpr(arg, state, cteScopes, localBindings, parentScopes, options);
+        }
+      }
+      if (expr.filter) {
+        validateExpr(expr.filter, state, cteScopes, localBindings, parentScopes, options);
+      }
+      if (expr.orderBy) {
+        for (const ob of expr.orderBy) {
+          validateExpr(ob.by, state, cteScopes, localBindings, parentScopes, options);
+        }
+      }
+      if (expr.withinGroup) {
+        validateExpr(expr.withinGroup.by, state, cteScopes, localBindings, parentScopes, options);
+      }
+      if (expr.over) {
+        for (const p of expr.over.partitionBy ?? []) {
+          validateExpr(p, state, cteScopes, localBindings, parentScopes, options);
+        }
+        for (const ob of expr.over.orderBy ?? []) {
+          validateExpr(ob.by, state, cteScopes, localBindings, parentScopes, options);
+        }
+      }
+      return;
+    }
+    case "binary":
+      validateExpr(expr.left, state, cteScopes, localBindings, parentScopes, options);
+      validateExpr(expr.right, state, cteScopes, localBindings, parentScopes, options);
+      return;
+    case "unary":
+      validateExpr(expr.operand, state, cteScopes, localBindings, parentScopes, options);
+      return;
+    case "cast":
+      validateExpr(expr.operand, state, cteScopes, localBindings, parentScopes, options);
+      return;
+    case "case":
+      if (expr.value) validateExpr(expr.value, state, cteScopes, localBindings, parentScopes, options);
+      for (const w of expr.whens) {
+        validateExpr(w.when, state, cteScopes, localBindings, parentScopes, options);
+        validateExpr(w.value, state, cteScopes, localBindings, parentScopes, options);
+      }
+      if (expr.else) validateExpr(expr.else, state, cteScopes, localBindings, parentScopes, options);
+      return;
+    case "ternary":
+      validateExpr(expr.value, state, cteScopes, localBindings, parentScopes, options);
+      validateExpr(expr.lo, state, cteScopes, localBindings, parentScopes, options);
+      validateExpr(expr.hi, state, cteScopes, localBindings, parentScopes, options);
+      return;
+    case "list":
+    case "array":
+      for (const item of expr.expressions) {
+        validateExpr(item, state, cteScopes, localBindings, parentScopes, options);
+      }
+      return;
+    case "arrayIndex":
+      validateExpr(expr.array, state, cteScopes, localBindings, parentScopes, options);
+      validateExpr(expr.index, state, cteScopes, localBindings, parentScopes, options);
+      return;
+    case "member":
+      validateExpr(expr.operand, state, cteScopes, localBindings, parentScopes, options);
+      return;
+    case "extract":
+      validateExpr(expr.from, state, cteScopes, localBindings, parentScopes, options);
+      return;
+    case "overlay":
+      validateExpr(expr.value, state, cteScopes, localBindings, parentScopes, options);
+      validateExpr(expr.placing, state, cteScopes, localBindings, parentScopes, options);
+      validateExpr(expr.from, state, cteScopes, localBindings, parentScopes, options);
+      if (expr.for) validateExpr(expr.for, state, cteScopes, localBindings, parentScopes, options);
+      return;
+    case "substring":
+      validateExpr(expr.value, state, cteScopes, localBindings, parentScopes, options);
+      if (expr.from) validateExpr(expr.from, state, cteScopes, localBindings, parentScopes, options);
+      if (expr.for) validateExpr(expr.for, state, cteScopes, localBindings, parentScopes, options);
+      return;
+    case "array select":
+      state.hasSubqueries = true;
+      analyzeSelectStatement(expr.select, state, cteScopes, [...parentScopes, localBindings]);
+      return;
+    case "select":
+    case "union":
+    case "union all":
+    case "values":
+    case "with":
+    case "with recursive":
+      state.hasSubqueries = true;
+      analyzeSelectStatement(expr, state, cteScopes, [...parentScopes, localBindings]);
+      return;
+    case "parameter":
+      throw new ApplicationSqlValidationError("Unbound SQL parameters are not allowed in governed application queries.");
+    case "null":
+    case "integer":
+    case "numeric":
+    case "string":
+    case "boolean":
+    case "constant":
+    case "default":
+      return;
+    default: {
+      const unknownType = (expr as { type?: unknown }).type;
+      throw new ApplicationSqlValidationError(
+        `Unsupported SQL expression "${typeof unknownType === "string" ? unknownType : "unknown"}" is forbidden in governed application SQL.`
+      );
+    }
+  }
+}
+
+function bindFromItem(
+  from: From,
+  state: AnalysisState,
+  cteScopes: Map<string, Set<string>>,
+  localBindings: Map<string, ColumnBinding>,
+  parentScopes: Array<Map<string, ColumnBinding>>
+): void {
+  if ((from as { lateral?: boolean }).lateral) {
+    throw new ApplicationSqlValidationError("LATERAL FROM clauses are not supported in governed application SQL.");
   }
 
-  const cteNames = new Set<string>();
-  for (const m of strippedWithoutStrings.matchAll(/\bwith\s+(?:recursive\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s+as\b/gi)) {
-    cteNames.add(m[1]!.toLowerCase());
-  }
-  for (const m of strippedWithoutStrings.matchAll(/,\s*([a-zA-Z_][a-zA-Z0-9_]*)\s+as\s*\(/gi)) {
-    cteNames.add(m[1]!.toLowerCase());
+  let joinUsing: Array<{ name: string }> | null = null;
+  if (from.join) {
+    state.hasJoins = true;
+    if (from.join.using && from.join.using.length > 0) {
+      joinUsing = from.join.using;
+    }
   }
 
-  const tableAliases = new Set<string>();
-  for (const m of strippedWithoutStrings.matchAll(/\b(?:from|join)\s+([a-zA-Z_][a-zA-Z0-9_]*)(?:\s+as)?\s+([a-zA-Z_][a-zA-Z0-9_]*)\b/gi)) {
-    const source = m[1]!.toLowerCase();
-    const alias = m[2]!.toLowerCase();
-    if (!SQL_KEYWORDS_AND_TYPES.has(alias)) {
-      tableAliases.add(alias);
-      const sourceCols = inputColsByAlias.get(source);
-      if (sourceCols && !inputColsByAlias.has(alias)) {
-        inputColsByAlias.set(alias, sourceCols);
+  if (from.type === "call") {
+    throw new ApplicationSqlValidationError(
+      `Direct file, metadata, or table-valued function "${from.function.name}()" is forbidden; query registered manifest aliases only.`
+    );
+  }
+
+  let bindingKey: string;
+  let newBinding: ColumnBinding;
+
+  if (from.type === "table") {
+    if (from.name.schema) {
+      throw new ApplicationSqlValidationError(
+        `Schema-qualified table "${from.name.schema}.${from.name.name}" is forbidden; query registered manifest aliases only.`
+      );
+    }
+    if (from.name.columnNames && from.name.columnNames.length > 0) {
+      throw new ApplicationSqlValidationError(
+        `Column alias lists on table "${from.name.name}" are forbidden; alias columns explicitly in SELECT.`
+      );
+    }
+    const tableName = from.name.name.toLowerCase();
+    bindingKey = (from.name.alias ?? from.name.name).toLowerCase();
+
+    if (tableName === "__cogniplane_context") {
+      newBinding = { sourceInputAlias: null, columns: new Set(["ref_time", "tz"]) };
+    } else {
+      const cteCols = cteScopes.get(tableName);
+      if (cteCols) {
+        newBinding = { sourceInputAlias: null, columns: cteCols };
+      } else {
+        const manifestCols = state.manifestInputsByAlias.get(tableName);
+        if (!manifestCols) {
+          throw new ApplicationSqlValidationError(`Query references undeclared table "${from.name.name}".`);
+        }
+        state.inputsUsed.add(tableName);
+        newBinding = { sourceInputAlias: tableName, columns: manifestCols };
+      }
+    }
+  } else {
+    state.hasSubqueries = true;
+    const subCols = analyzeSelectStatement(from.statement, state, cteScopes, parentScopes);
+    if (from.columnNames && from.columnNames.length > 0 && from.columnNames.length !== subCols.length) {
+      throw new ApplicationSqlValidationError(
+        `Subquery column alias count (${from.columnNames.length}) does not match subquery output count (${subCols.length}).`
+      );
+    }
+    const effectiveCols =
+      from.columnNames && from.columnNames.length > 0
+        ? from.columnNames.map((c) => c.name.toLowerCase())
+        : subCols.map((c) => c.toLowerCase());
+    bindingKey = from.alias.toLowerCase();
+    newBinding = { sourceInputAlias: null, columns: new Set(effectiveCols) };
+  }
+
+  if (localBindings.has(bindingKey)) {
+    throw new ApplicationSqlValidationError(`Duplicate table alias "${bindingKey}" in FROM clause.`);
+  }
+
+  if (joinUsing) {
+    if (localBindings.size === 0) {
+      throw new ApplicationSqlValidationError("JOIN USING has no preceding table binding.");
+    }
+    for (const u of joinUsing) {
+      const colLower = u.name.toLowerCase();
+      const leftMatches = [...localBindings.values()].filter((b) => b.columns.has(colLower));
+      if (leftMatches.length !== 1) {
+        throw new ApplicationSqlValidationError(
+          leftMatches.length === 0
+            ? `JOIN USING references undeclared left column "${u.name}".`
+            : `Ambiguous JOIN USING column "${u.name}" in left join operands.`
+        );
+      }
+      if (!newBinding.columns.has(colLower)) {
+        throw new ApplicationSqlValidationError(
+          `JOIN USING references undeclared right column "${u.name}" on "${bindingKey}".`
+        );
+      }
+      const leftMatch = leftMatches[0]!;
+      if (leftMatch.sourceInputAlias) {
+        state.columnsByInput.get(leftMatch.sourceInputAlias)?.add(colLower);
+      }
+      if (newBinding.sourceInputAlias) {
+        state.columnsByInput.get(newBinding.sourceInputAlias)?.add(colLower);
       }
     }
   }
 
-  // Reject qualified references `<alias>.<col>` where `<col>` is outside requiredColumns.
-  const qualifiedMatches = strippedWithoutStrings.matchAll(/\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\.\s*([a-zA-Z_][a-zA-Z0-9_]*)/g);
-  for (const match of qualifiedMatches) {
-    const qual = match[1]!.toLowerCase();
-    const col = match[2]!.toLowerCase();
-    const cols = inputColsByAlias.get(qual);
-    if (cols && !cols.has(col)) {
-      throw new ApplicationSqlValidationError(`Query references undeclared column "${qual}.${match[2]}" outside manifest requiredColumns.`);
+  localBindings.set(bindingKey, newBinding);
+
+  if (from.join?.on) {
+    // Validate JOIN ... ON immediately against the left prefix + newly joined
+    // table so earlier joins cannot reference later FROM items (M2).
+    validateExpr(from.join.on, state, cteScopes, localBindings, parentScopes);
+  }
+}
+
+function analyzeSelectFromStatement(
+  stmt: SelectFromStatement,
+  state: AnalysisState,
+  cteScopes: Map<string, Set<string>>,
+  parentScopes: Array<Map<string, ColumnBinding>>
+): string[] {
+  if (stmt.for) {
+    throw new ApplicationSqlValidationError("Row-locking SELECT ... FOR clauses are forbidden in read-only queries.");
+  }
+
+  const localBindings = new Map<string, ColumnBinding>();
+
+  for (const from of stmt.from ?? []) {
+    bindFromItem(from, state, cteScopes, localBindings, parentScopes);
+  }
+
+  if (stmt.where) {
+    validateExpr(stmt.where, state, cteScopes, localBindings, parentScopes);
+  }
+
+  const projectedColumns: string[] = [];
+  const outputAliasSet = new Set<string>();
+  const columns = stmt.columns ?? [];
+  if (columns.length === 0) {
+    throw new ApplicationSqlValidationError("SELECT query must project explicit output columns.");
+  }
+
+  for (let i = 0; i < columns.length; i += 1) {
+    const col = columns[i]!;
+    validateExpr(col.expr, state, cteScopes, localBindings, parentScopes);
+    const outName = inferSelectedColumnName(col, i);
+    projectedColumns.push(outName);
+    outputAliasSet.add(outName.toLowerCase());
+  }
+
+  if (Array.isArray(stmt.distinct)) {
+    for (const d of stmt.distinct) {
+      validateExpr(d, state, cteScopes, localBindings, parentScopes);
     }
   }
 
-  const structural = stripSqlCommentsAndLiterals(strippedWithoutStrings, true);
-  const outAliases = new Set(manifest.outputColumns.map((c) => c.name.toLowerCase()));
-  const asAliases = new Set<string>();
-  for (const m of structural.matchAll(/\bas\s+([a-zA-Z_][a-zA-Z0-9_]*)/gi)) {
-    asAliases.add(m[1]!.toLowerCase());
+  for (const gb of stmt.groupBy ?? []) {
+    validateExpr(gb, state, cteScopes, localBindings, parentScopes, { allowOutputAliases: outputAliasSet });
   }
-  const cleanForTokens = structural.replace(/\bas\s+[a-zA-Z_][a-zA-Z0-9_]*/gi, " ");
-  for (const m of cleanForTokens.matchAll(/\b([a-zA-Z_][a-zA-Z0-9_]*)\b(?!\s*\()/g)) {
-    const ident = m[1]!.toLowerCase();
-    if (
-      SQL_KEYWORDS_AND_TYPES.has(ident) ||
-      inputColsByAlias.has(ident) ||
-      cteNames.has(ident) ||
-      tableAliases.has(ident) ||
-      allDeclaredCols.has(ident) ||
-      outAliases.has(ident) ||
-      asAliases.has(ident)
-    ) {
-      continue;
+
+  if (stmt.having) {
+    validateExpr(stmt.having, state, cteScopes, localBindings, parentScopes, { allowOutputAliases: outputAliasSet });
+  }
+
+  for (const ob of stmt.orderBy ?? ([] as OrderByStatement[])) {
+    validateExpr(ob.by, state, cteScopes, localBindings, parentScopes, { allowOutputAliases: outputAliasSet });
+  }
+
+  if (stmt.limit?.limit) {
+    validateExpr(stmt.limit.limit, state, cteScopes, localBindings, parentScopes);
+  }
+  if (stmt.limit?.offset) {
+    validateExpr(stmt.limit.offset, state, cteScopes, localBindings, parentScopes);
+  }
+
+  return projectedColumns;
+}
+
+function analyzeSelectStatement(
+  stmt: SelectStatement,
+  state: AnalysisState,
+  cteScopes: Map<string, Set<string>>,
+  parentScopes: Array<Map<string, ColumnBinding>>
+): string[] {
+  switch (stmt.type) {
+    case "select":
+      return analyzeSelectFromStatement(stmt, state, cteScopes, parentScopes);
+    case "union":
+    case "union all": {
+      const leftCols = analyzeSelectStatement(stmt.left, state, cteScopes, parentScopes);
+      analyzeSelectStatement(stmt.right, state, cteScopes, parentScopes);
+      return leftCols;
     }
-    throw new ApplicationSqlValidationError(`Query references undeclared identifier "${m[1]}".`);
+    case "values":
+      for (const row of stmt.values) {
+        for (const expr of row) {
+          validateExpr(expr, state, cteScopes, new Map(), parentScopes);
+        }
+      }
+      return stmt.values[0]?.map((_, i) => `column${i + 1}`) ?? [];
+    case "with": {
+      state.hasCtes = true;
+      const childCtes = new Map(cteScopes);
+      for (const binding of stmt.bind) {
+        if (!isSelectLikeStatement(binding.statement)) {
+          throw new ApplicationSqlValidationError("Only read-only SELECT/WITH queries are allowed inside CTEs.");
+        }
+        const cteName = binding.alias.name.toLowerCase();
+        if (childCtes.has(cteName)) {
+          throw new ApplicationSqlValidationError(`Duplicate CTE name "${cteName}" in WITH clause.`);
+        }
+        state.cteNames.add(cteName);
+        const cols = analyzeSelectStatement(binding.statement, state, childCtes, parentScopes);
+        childCtes.set(cteName, new Set(cols.map((c) => c.toLowerCase())));
+      }
+      if (!isSelectLikeStatement(stmt.in)) {
+        throw new ApplicationSqlValidationError("Only read-only SELECT/WITH queries are allowed.");
+      }
+      return analyzeSelectStatement(stmt.in, state, childCtes, parentScopes);
+    }
+    case "with recursive": {
+      throw new ApplicationSqlValidationError("Recursive CTEs (WITH RECURSIVE) are forbidden in governed application SQL.");
+    }
   }
 }
 
 /**
- * Validates that `sqlQuery` is a single deterministic read-only query over the
- * manifest inputs, with an outer ORDER BY clause for stable row ordering (D-5).
+ * Parses `sqlQuery` into a real SQL AST and validates read-only invariants,
+ * deterministic ordering, absence of wildcards/ambient expressions, and full
+ * column lineage across CTEs, joins, and subqueries against `manifest` (D-5, Phase 1B).
  */
-export function validateSqlForApplication(sqlQuery: string, manifest: ApplicationManifest): void {
+export function analyzeApplicationSqlAst(
+  sqlQuery: string,
+  manifest: ApplicationManifest
+): ApplicationSqlAstAnalysis {
   const trimmed = sqlQuery.trim().replace(/;+\s*$/, "");
   if (!trimmed) {
     throw new ApplicationSqlValidationError("SQL query must not be empty.");
   }
-  const stripped = stripSqlCommentsAndLiterals(trimmed, false);
-  const structural = stripSqlCommentsAndLiterals(trimmed, true);
-  if (structural.includes(";")) {
-    throw new ApplicationSqlValidationError("Multiple SQL statements are not allowed.");
-  }
-  if (!/^(select|with)\b/i.test(structural.trimStart())) {
-    throw new ApplicationSqlValidationError("Query must start with SELECT or WITH.");
-  }
-  if (hasSelectWildcard(structural)) {
-    throw new ApplicationSqlValidationError("Wildcard SELECT (* or alias.*) is forbidden; select explicit approved output columns.");
-  }
-  for (const rule of FORBIDDEN_SQL_PATTERNS) {
-    if (rule.pattern.test(stripped)) {
-      throw new ApplicationSqlValidationError(rule.reason);
-    }
-  }
-  const topLevel = stripParenthesizedSubexpressions(structural);
-  if (!/\border\s+by\b/i.test(topLevel)) {
-    throw new ApplicationSqlValidationError("Query must include a top-level ORDER BY clause for deterministic results.");
-  }
+
   const outputNames = new Set<string>();
   for (const col of manifest.outputColumns) {
     if (outputNames.has(col.name)) {
@@ -176,19 +744,102 @@ export function validateSqlForApplication(sqlQuery: string, manifest: Applicatio
     }
     outputNames.add(col.name);
   }
-  const aliasSet = new Set<string>();
-  const lowerStructural = structural.toLowerCase();
+
+  const manifestInputsByAlias = new Map<string, Set<string>>();
+  const columnsByInput = new Map<string, Set<string>>();
   for (const input of manifest.inputs) {
-    if (aliasSet.has(input.alias)) {
+    const aliasLower = input.alias.toLowerCase();
+    if (manifestInputsByAlias.has(aliasLower)) {
       throw new ApplicationSqlValidationError(`Manifest inputs contains duplicate alias "${input.alias}".`);
     }
-    aliasSet.add(input.alias);
-    const aliasRegex = new RegExp(`\\b${input.alias.toLowerCase()}\\b`);
-    if (!aliasRegex.test(lowerStructural)) {
+    manifestInputsByAlias.set(aliasLower, new Set(input.requiredColumns.map((c) => c.toLowerCase())));
+    columnsByInput.set(aliasLower, new Set<string>());
+  }
+
+  let statements: Statement[];
+  try {
+    statements = parse(trimmed);
+  } catch (error) {
+    throw new ApplicationSqlValidationError(
+      error instanceof Error
+        ? `SQL syntax error: ${error.message.split("\n")[0]}`
+        : "SQL query could not be parsed."
+    );
+  }
+
+  if (statements.length !== 1) {
+    throw new ApplicationSqlValidationError(
+      statements.length === 0 ? "SQL query must not be empty." : "Multiple SQL statements are not allowed."
+    );
+  }
+
+  const root = statements[0]!;
+  if (root.type === "with recursive") {
+    throw new ApplicationSqlValidationError("Recursive CTEs (WITH RECURSIVE) are forbidden in governed application SQL.");
+  }
+  if (!isSelectLikeStatement(root) || root.type === "values") {
+    throw new ApplicationSqlValidationError("Only read-only SELECT/WITH queries are allowed.");
+  }
+
+  if (!hasTopLevelOrderBy(root)) {
+    throw new ApplicationSqlValidationError("Query must include a top-level ORDER BY clause for deterministic results.");
+  }
+
+  const state: AnalysisState = {
+    manifestInputsByAlias,
+    inputsUsed: new Set<string>(),
+    columnsByInput,
+    cteNames: new Set<string>(),
+    hasJoins: false,
+    hasCtes: false,
+    hasSubqueries: false
+  };
+
+  const projectedColumns = analyzeSelectStatement(root, state, new Map(), []);
+
+  if (projectedColumns.length !== manifest.outputColumns.length) {
+    throw new ApplicationSqlValidationError(
+      `Projected column count (${projectedColumns.length}) does not match manifest outputColumns (${manifest.outputColumns.length}).`
+    );
+  }
+  for (let i = 0; i < manifest.outputColumns.length; i += 1) {
+    const expected = manifest.outputColumns[i]!.name;
+    const actual = projectedColumns[i]!;
+    if (actual !== expected) {
+      throw new ApplicationSqlValidationError(
+        `Projected column ${i + 1} ("${actual}") does not match manifest outputColumns["${expected}"].`
+      );
+    }
+  }
+
+  for (const input of manifest.inputs) {
+    if (!state.inputsUsed.has(input.alias.toLowerCase())) {
       throw new ApplicationSqlValidationError(`Query must reference declared input alias "${input.alias}".`);
     }
   }
-  validateDeclaredColumnsReferenced(stripped, manifest);
+
+  return {
+    readOnly: true,
+    ordered: true,
+    deterministic: true,
+    hasJoins: state.hasJoins,
+    hasCtes: state.hasCtes,
+    hasSubqueries: state.hasSubqueries,
+    inputsUsed: [...state.inputsUsed].sort(),
+    columnsByInput: Object.fromEntries(
+      [...state.columnsByInput.entries()].map(([alias, cols]) => [alias, [...cols].sort()])
+    ),
+    cteNames: [...state.cteNames].sort(),
+    projectedColumns
+  };
+}
+
+/**
+ * Validates that `sqlQuery` is a single deterministic read-only query over the
+ * manifest inputs, with an outer ORDER BY clause for stable row ordering (D-5).
+ */
+export function validateSqlForApplication(sqlQuery: string, manifest: ApplicationManifest): void {
+  analyzeApplicationSqlAst(sqlQuery, manifest);
 }
 
 function canonicalizeJsonValue(value: unknown): unknown {
@@ -232,6 +883,43 @@ export function computeReleaseHash(input: {
     })
   );
   return createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+/**
+ * Verifies a release's SHA-256 revision hash and deployed engine/template
+ * version compatibility before production or regression test execution (D-3, H5).
+ */
+export function verifyReleaseRuntimeAndHash(
+  release: {
+    sqlQuery: string;
+    manifest: ApplicationManifest;
+    metricDefinition: string;
+    mandateVersion: number;
+    engineVersion: string;
+    templateVersion: string;
+    revisionHash: string;
+  },
+  executor: { engineVersion: string; templateVersion: string }
+): { ok: true } | { ok: false; reason: string } {
+  const recomputedHash = computeReleaseHash({
+    sqlQuery: release.sqlQuery,
+    manifest: release.manifest,
+    metricDefinition: release.metricDefinition,
+    mandateVersion: release.mandateVersion,
+    engineVersion: release.engineVersion,
+    templateVersion: release.templateVersion
+  });
+  if (
+    recomputedHash !== release.revisionHash ||
+    release.engineVersion !== executor.engineVersion ||
+    release.templateVersion !== executor.templateVersion
+  ) {
+    return {
+      ok: false,
+      reason: "Approved release digest or runtime version does not match the deployed executor."
+    };
+  }
+  return { ok: true };
 }
 
 function maxAgeScore(maxAgeSeconds: number | null | undefined): number {

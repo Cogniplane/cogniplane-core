@@ -50,9 +50,33 @@ snapshots, the run event ledger, and retirement of `tool_events`. Decisions:
   `session_id`, `user_id`, and `runtime_id` with `ON DELETE CASCADE` to
   `sessions` (`001_init.sql`, `036_tenant_scoped_session_foreign_keys.sql`), and
   no production code writes to `ToolEventStore.create`.
-- **Removal sequence:**
+- **Retirement plan for `tool_events`:**
   1. Replace any new run telemetry with `application_run_events`.
   2. Keep existing `tool_events` rows under the current retention window, then
      remove `admin-session-timeline.ts` reads of `tool_events`, `ToolEventStore`,
      and drop `tool_events` via deferred SQL after all backend replicas stop
      referencing it.
+
+## Phase 1B authoring, AST verification, and regression loop
+
+- **AI authoring from chat (`POST /applications/from-session`):** extracts
+  deterministic DuckDB SQL, typed manifests (`requiredColumns`,
+  `requiredNonNullColumns`, `columnTypes`, `outputColumns`, `limits`), metric
+  definitions, and proposed test cases from an authorized chat session after
+  `redactSecrets()` and `PiiProtectionService` checks.
+- **SQL AST validation (`analyzeApplicationSqlAst`):** parses queries with
+  `pgsql-ast-parser` (MIT) and enforces single-statement read-only `SELECT`/`WITH`,
+  top-level `ORDER BY`, strict wildcard and ambient-time bans, and lexical
+  column/table lineage across CTEs, joins, and subqueries.
+- **Principle 12 test cases and error-report loop:** synthetic test fixtures
+  live in `application_test_fixtures`, separate from `application_releases`.
+  Reviewers convert `application_error_reports` into active test cases via
+  `POST /applications/:applicationId/error-reports/:reportId/convert-to-test-case`,
+  run them against candidate releases via `POST .../releases/:releaseId/run-tests`
+  before D-3 approval, and can erase fixtures (`.../erase-fixture`) to mark the
+  test `unavailable` without modifying any immutable release revision.
+- **D-10 E2B measurement protocol:** run
+  `E2B_API_KEY=<key> E2B_TEMPLATE_ID=<pinned-duckdb-template-id> pnpm --filter @cogniplane/backend exec tsx src/scripts/measure-e2b-duckdb.ts`
+  (single-sample measurement per dataset size; repeat across multiple trials for
+  production capacity planning) to benchmark startup latency, execution duration,
+  input/output volume, and estimated cost across 100 / 1,000 / 10,000 rows.

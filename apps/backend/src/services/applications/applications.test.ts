@@ -5,6 +5,7 @@ import type { PolicyRule } from "@cogniplane/shared-types";
 import { ApplicationPolicyGuard } from "./application-policy.js";
 import { E2bApplicationExecutor, ApplicationExecutorError } from "./application-executor.js";
 import {
+  analyzeApplicationSqlAst,
   ApplicationOutputContractError,
   ApplicationSqlValidationError,
   buildPilotManifest,
@@ -115,9 +116,161 @@ describe("Application SQL validation and release helpers", () => {
     expect(() =>
       validateSqlForApplication(
         "WITH c AS (SELECT ticket_id FROM tickets) SELECT ticket_id FROM c ORDER BY ticket_id",
-        manifest
+        { ...manifest, outputColumns: [{ name: "ticket_id", type: "text" }] }
       )
     ).not.toThrow();
+    expect(() =>
+      validateSqlForApplication(
+        "WITH c AS (SELECT ticket_id FROM tickets) SELECT ticket_id FROM c ORDER BY ticket_id",
+        manifest
+      )
+    ).toThrow(ApplicationSqlValidationError);
+  });
+
+  test("AST analyzer traces column lineage across CTEs, joins, subqueries, and COUNT(*) while rejecting leaks", () => {
+    const joinedManifest = {
+      ...manifest,
+      inputs: [
+        manifest.inputs[0]!,
+        {
+          alias: "owners",
+          datasetId: "ds-2",
+          requiredColumns: ["email", "team"],
+          requiredNonNullColumns: ["email"],
+          columnTypes: { email: "text" as const, team: "text" as const },
+          maxAgeSeconds: 86400
+        }
+      ],
+      outputColumns: [
+        { name: "team", type: "text" as const },
+        { name: "ticket_count", type: "integer" as const }
+      ]
+    };
+
+    const ast = analyzeApplicationSqlAst(
+      `WITH open_t AS (
+         SELECT t.ticket_id, t.assignee
+         FROM tickets t
+         WHERE t.status = 'open'
+       )
+       SELECT o.team, COUNT(*) AS ticket_count
+       FROM open_t ot
+       JOIN owners o ON ot.assignee = o.email
+       GROUP BY o.team
+       ORDER BY ticket_count DESC, o.team ASC`,
+      joinedManifest
+    );
+    expect(ast.readOnly).toBe(true);
+    expect(ast.ordered).toBe(true);
+    expect(ast.deterministic).toBe(true);
+    expect(ast.hasCtes).toBe(true);
+    expect(ast.hasJoins).toBe(true);
+    expect(ast.inputsUsed).toEqual(["owners", "tickets"]);
+    expect(ast.columnsByInput.tickets).toEqual(["assignee", "status", "ticket_id"]);
+    expect(ast.columnsByInput.owners).toEqual(["email", "team"]);
+    expect(ast.cteNames).toEqual(["open_t"]);
+
+    // Correlated / FROM subquery lineage works for declared columns
+    const singleColManifest = { ...manifest, outputColumns: [{ name: "ticket_id", type: "text" as const }] };
+    const subAst = analyzeApplicationSqlAst(
+      `SELECT sub.ticket_id
+       FROM (SELECT ticket_id, status FROM tickets) sub
+       WHERE sub.status = 'open'
+       ORDER BY sub.ticket_id`,
+      singleColManifest
+    );
+    expect(subAst.hasSubqueries).toBe(true);
+    expect(subAst.columnsByInput.tickets).toEqual(["status", "ticket_id"]);
+
+    // Rejects undeclared column through join, ambient keywords/functions (today, today()), unknown UDFs, recursive CTEs, duplicate aliases, ambiguous columns, bad JOIN USING, FOR UPDATE, and unbound params
+    expect(() =>
+      analyzeApplicationSqlAst(
+        "SELECT o.secret_note FROM tickets t JOIN owners o ON t.assignee = o.email ORDER BY t.ticket_id",
+        joinedManifest
+      )
+    ).toThrow(ApplicationSqlValidationError);
+    expect(() =>
+      analyzeApplicationSqlAst("SELECT ticket_id FROM tickets WHERE updated_at < LOCALTIMESTAMP ORDER BY ticket_id", singleColManifest)
+    ).toThrow(ApplicationSqlValidationError);
+    expect(() =>
+      analyzeApplicationSqlAst("SELECT ticket_id FROM tickets WHERE status = today ORDER BY ticket_id", singleColManifest)
+    ).toThrow(ApplicationSqlValidationError);
+    expect(() =>
+      analyzeApplicationSqlAst("SELECT ticket_id FROM tickets WHERE updated_at < today() ORDER BY ticket_id", singleColManifest)
+    ).toThrow(ApplicationSqlValidationError);
+    expect(() =>
+      analyzeApplicationSqlAst("SELECT ticket_id FROM tickets WHERE custom_non_det(status) = 'open' ORDER BY ticket_id", singleColManifest)
+    ).toThrow(ApplicationSqlValidationError);
+    expect(() =>
+      analyzeApplicationSqlAst(
+        "WITH RECURSIVE r AS (SELECT ticket_id FROM tickets UNION ALL SELECT r.ticket_id FROM r) SELECT ticket_id FROM r ORDER BY ticket_id",
+        singleColManifest
+      )
+    ).toThrow(ApplicationSqlValidationError);
+    expect(() =>
+      analyzeApplicationSqlAst(
+        "SELECT t1.ticket_id FROM tickets t1 JOIN tickets t1 ON t1.ticket_id = t1.ticket_id ORDER BY t1.ticket_id",
+        singleColManifest
+      )
+    ).toThrow(ApplicationSqlValidationError);
+    expect(() =>
+      analyzeApplicationSqlAst(
+        "SELECT ticket_id FROM tickets t1 JOIN tickets t2 ON t1.ticket_id = t2.ticket_id ORDER BY t1.ticket_id",
+        singleColManifest
+      )
+    ).toThrow(ApplicationSqlValidationError);
+    expect(() =>
+      analyzeApplicationSqlAst(
+        "SELECT t.ticket_id FROM tickets t JOIN owners o USING (ticket_id) ORDER BY t.ticket_id",
+        {
+          ...joinedManifest,
+          outputColumns: [{ name: "ticket_id", type: "text" }]
+        }
+      )
+    ).toThrow(ApplicationSqlValidationError);
+    expect(() =>
+      analyzeApplicationSqlAst("SELECT ticket_id FROM public.tickets ORDER BY ticket_id", singleColManifest)
+    ).toThrow(ApplicationSqlValidationError);
+    expect(() =>
+      analyzeApplicationSqlAst("SELECT ticket_id FROM tickets ORDER BY ticket_id FOR UPDATE", singleColManifest)
+    ).toThrow(ApplicationSqlValidationError);
+    expect(() =>
+      analyzeApplicationSqlAst("SELECT ticket_id FROM tickets WHERE ticket_id = $1 ORDER BY ticket_id", singleColManifest)
+    ).toThrow(ApplicationSqlValidationError);
+    expect(() =>
+      analyzeApplicationSqlAst("SELECT ticket_id FROM tickets ORDER BY ticket_id; SELECT 1", singleColManifest)
+    ).toThrow(ApplicationSqlValidationError);
+    // Reject unordered window function, unordered string_agg, out-of-order JOIN reference, and case mismatch on output column
+    expect(() =>
+      analyzeApplicationSqlAst(
+        "SELECT ticket_id, row_number() OVER () AS rn FROM tickets ORDER BY ticket_id",
+        { ...singleColManifest, outputColumns: [{ name: "ticket_id", type: "text" }, { name: "rn", type: "integer" }] }
+      )
+    ).toThrow(ApplicationSqlValidationError);
+    expect(() =>
+      analyzeApplicationSqlAst(
+        "SELECT status, string_agg(ticket_id, ',') AS ids FROM tickets GROUP BY status ORDER BY status",
+        { ...singleColManifest, outputColumns: [{ name: "status", type: "text" }, { name: "ids", type: "text" }] }
+      )
+    ).toThrow(ApplicationSqlValidationError);
+    expect(() =>
+      analyzeApplicationSqlAst(
+        "SELECT t.ticket_id FROM tickets t JOIN tickets t2 ON t2.ticket_id = o.email JOIN owners o ON o.email = t.assignee ORDER BY t.ticket_id",
+        { ...joinedManifest, outputColumns: [{ name: "ticket_id", type: "text" }] }
+      )
+    ).toThrow(ApplicationSqlValidationError);
+    expect(() =>
+      analyzeApplicationSqlAst(
+        'SELECT ticket_id AS "Ticket_Id" FROM tickets ORDER BY ticket_id',
+        singleColManifest
+      )
+    ).toThrow(ApplicationSqlValidationError);
+    // Mixed-case quoted CTE columns resolve in intermediate bindings while keeping exact outer output name
+    const mixedCteAst = analyzeApplicationSqlAst(
+      'WITH c AS (SELECT ticket_id AS "TicketId" FROM tickets) SELECT c."TicketId" AS "TicketId" FROM c ORDER BY c."TicketId"',
+      { ...singleColManifest, outputColumns: [{ name: "TicketId", type: "text" }] }
+    );
+    expect(mixedCteAst.projectedColumns).toEqual(["TicketId"]);
   });
 
   test("computes canonical hash across key reorderings and detects wider rollbacks across all dimensions", () => {

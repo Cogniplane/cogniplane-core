@@ -1,7 +1,7 @@
 "use client";
 
 import { useId, useRef } from "react";
-import { ArchiveIcon, ClipboardIcon, FolderPlusIcon, LinkIcon, MoreHorizontalIcon, PencilIcon, PinIcon, Trash2Icon } from "lucide-react";
+import { ArchiveIcon, ClipboardIcon, FolderPlusIcon, LinkIcon, MoreHorizontalIcon, PencilIcon, PinIcon, SparklesIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -16,6 +16,7 @@ export type SessionActionMenuProps = {
   onRename?: () => void;
   onTogglePin: () => void;
   onAddToProject?: () => void;
+  onTurnIntoApplication?: () => void;
   /** Copies the session transcript. Set by a header that has no room for its own copy button. */
   onCopyConversation?: () => void;
   onArchive?: () => void;
@@ -73,6 +74,7 @@ export function SessionActionMenu(props: SessionActionMenuProps) {
         <DropdownMenuItem onSelect={() => { void copyLink(); }}><LinkIcon />Copy session link</DropdownMenuItem>
         {props.onCopyConversation ? <DropdownMenuItem onSelect={props.onCopyConversation}><ClipboardIcon />Copy session to clipboard</DropdownMenuItem> : null}
         {props.onAddToProject ? <DropdownMenuItem disabled={props.busy} onSelect={() => { actionAfterClose.current = props.onAddToProject ?? null; }}><FolderPlusIcon />Add to project</DropdownMenuItem> : null}
+        {props.onTurnIntoApplication ? <DropdownMenuItem disabled={props.busy} onSelect={() => { actionAfterClose.current = props.onTurnIntoApplication ?? null; }}><SparklesIcon />Turn into application</DropdownMenuItem> : null}
         <DropdownMenuSeparator />
         {props.onArchive ? <>
           <DropdownMenuItem disabled={archiveDisabledReason !== null} aria-describedby={archiveDisabledReason ? archiveReasonId : undefined} onSelect={() => { actionAfterClose.current = props.onArchive ?? null; }}><ArchiveIcon />Archive session</DropdownMenuItem>

@@ -1,9 +1,13 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 vi.mock("next/link", () => ({
   default: ({ href, children }: { href: string; children: React.ReactNode }) => <a href={href}>{children}</a>
+}));
+
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: vi.fn() })
 }));
 
 vi.mock("../../lib/auth-context", () => ({
@@ -18,12 +22,18 @@ const apiMocks = vi.hoisted(() => ({
   rollbackApplicationRelease: vi.fn(),
   revokeApplicationMandate: vi.fn(),
   listApplicationRunEvents: vi.fn(),
-  reportApplicationError: vi.fn()
+  reportApplicationError: vi.fn(),
+  convertErrorReportToTestCase: vi.fn(),
+  createApplicationReleaseDraft: vi.fn(),
+  eraseApplicationTestFixture: vi.fn(),
+  runApplicationReleaseTests: vi.fn(),
+  authorApplicationFromSession: vi.fn()
 }));
 
 vi.mock("../../lib/applications-api", () => apiMocks);
 
 import { ApplicationReportView } from "./application-report-view";
+import { TurnIntoApplicationModal } from "./turn-into-application-modal";
 
 afterEach(() => {
   cleanup();
@@ -130,5 +140,156 @@ describe("ApplicationReportView", () => {
     await waitFor(() => expect(screen.getByText("Stale Open Tickets (168h)")).toBeTruthy());
     expect(screen.getByText(/Showing the last valid result below/)).toBeTruthy();
     expect(screen.getByText("TCK-101")).toBeTruthy();
+  });
+
+  test("renders D-3 AST lineage, requires review checkbox before approval, and converts error report to test case", async () => {
+    const hash = "a".repeat(64);
+    apiMocks.getApplicationDetail.mockResolvedValue({
+      application: {
+        applicationId: "app-1",
+        tenantId: "t-1",
+        slug: "stale-open-tickets-168h",
+        name: "Stale Open Tickets (168h)",
+        description: "Daily report",
+        status: "active",
+        mandateVersion: 1,
+        activeReleaseId: null,
+        scheduleCron: "0 8 * * *",
+        scheduleTimezone: "UTC",
+        nextRunAt: null,
+        maxExecutorMsPerDay: null,
+        createdByUserId: "u-1",
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z"
+      },
+      activeRelease: null,
+      releases: [
+        {
+          releaseId: "rel-pending",
+          tenantId: "t-1",
+          applicationId: "app-1",
+          version: 1,
+          status: "pending_approval",
+          revisionHash: hash,
+          mandateVersion: 1,
+          sqlQuery: "SELECT ticket_id FROM tickets ORDER BY ticket_id",
+          manifest: {
+            inputs: [{ alias: "tickets", datasetId: "ds-1", requiredColumns: ["ticket_id"] }],
+            outputColumns: [{ name: "ticket_id", type: "text" }],
+            maxOutputRows: 1000,
+            declaredActions: [],
+            limits: { timeoutMs: 60000, memoryMb: 512, threads: 2 },
+            executor: "e2b_duckdb"
+          },
+          metricDefinition: "Open tickets >= 168h",
+          engineVersion: "duckdb-e2b-v1",
+          templateVersion: "tpl",
+          createdByUserId: "u-2",
+          submittedByUserId: "u-2",
+          submittedAt: "2026-12-20T00:00:00.000Z",
+          approvedByUserId: null,
+          approvedByRole: null,
+          approvedAt: null,
+          approvalNote: null,
+          astAnalysis: {
+            readOnly: true,
+            ordered: true,
+            deterministic: true,
+            hasJoins: false,
+            hasCtes: false,
+            hasSubqueries: false,
+            inputsUsed: ["tickets"],
+            columnsByInput: { tickets: ["ticket_id"] },
+            cteNames: [],
+            projectedColumns: ["ticket_id"]
+          },
+          createdAt: "2026-12-20T00:00:00.000Z"
+        }
+      ],
+      currentOutput: null,
+      recentRuns: [],
+      errorReports: [
+        {
+          reportId: "rep-1",
+          tenantId: "t-1",
+          applicationId: "app-1",
+          releaseId: "rel-pending",
+          runId: "run-1",
+          outputId: null,
+          reportedByUserId: "u-2",
+          summary: "Missing TCK-102",
+          expectedBehavior: "Should include TCK-102",
+          status: "open",
+          createdAt: "2026-12-20T00:00:00.000Z"
+        }
+      ],
+      testCases: [],
+      testResults: []
+    });
+
+    render(<ApplicationReportView applicationId="app-1" />);
+    await waitFor(() => expect(screen.getByText(/AST Column Lineage:/)).toBeTruthy());
+    const approveBtn = screen.getByRole("button", { name: /Approve & activate/i }) as HTMLButtonElement;
+    expect(approveBtn.disabled).toBe(true);
+
+    const checkbox = screen.getByRole("checkbox");
+    fireEvent.click(checkbox);
+    expect(approveBtn.disabled).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: /Convert to test case/i }));
+    expect(screen.getByText(/Review & convert report into synthetic test case/)).toBeTruthy();
+  });
+
+  test("TurnIntoApplicationModal previews chat authoring extraction", async () => {
+    apiMocks.authorApplicationFromSession.mockResolvedValue({
+      previewOnly: true,
+      sessionId: "sess-1",
+      slug: "stale-open-tickets-168h",
+      name: "Stale Open Tickets (168h)",
+      description: "Authored from chat",
+      datasetId: null,
+      datasetName: "Tickets",
+      scheduleCron: "0 8 * * *",
+      scheduleTimezone: "UTC",
+      sqlQuery: "SELECT ticket_id FROM tickets ORDER BY ticket_id",
+      manifest: {
+        inputs: [{ alias: "tickets", datasetId: "pending-dataset", requiredColumns: ["ticket_id"] }],
+        outputColumns: [{ name: "ticket_id", type: "text" }],
+        maxOutputRows: 1000,
+        declaredActions: [],
+        limits: { timeoutMs: 60000, memoryMb: 512, threads: 2 },
+        executor: "e2b_duckdb"
+      },
+      metricDefinition: "Stale tickets",
+      astAnalysis: {
+        readOnly: true,
+        ordered: true,
+        deterministic: true,
+        hasJoins: false,
+        hasCtes: false,
+        hasSubqueries: false,
+        inputsUsed: ["tickets"],
+        columnsByInput: { tickets: ["ticket_id"] },
+        cteNames: [],
+        projectedColumns: ["ticket_id"]
+      },
+      testCases: [
+        {
+          name: "TC 1",
+          description: "",
+          referenceTime: "2026-12-20T12:00:00.000Z",
+          timezone: "UTC",
+          fixtureInputs: [{ alias: "tickets", format: "csv", csvText: "ticket_id\nTCK-1\n" }],
+          expectedColumns: [{ name: "ticket_id", type: "text" }],
+          expectedRows: []
+        }
+      ],
+      synthesisSource: "deterministic"
+    });
+
+    render(<TurnIntoApplicationModal open={true} onOpenChange={vi.fn()} sessionId="sess-1" sessionName="Tickets Analysis" />);
+    await waitFor(() => expect(screen.getByDisplayValue("Stale Open Tickets (168h)")).toBeTruthy());
+    expect(screen.getByText(/AST verification \(read-only · deterministic · top-level ORDER BY\)/)).toBeTruthy();
+    expect(screen.getByText(/1 proposed test case/)).toBeTruthy();
   });
 });
