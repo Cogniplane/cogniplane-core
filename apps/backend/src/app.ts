@@ -37,6 +37,7 @@ import { MessageStore } from "./services/message-store.js";
 import { RequestLimitsUnavailableError } from "./services/redis-request-limits.js";
 import { resolveStaleMessageDeadline } from "./services/runtime/stale-message-sweeper.js";
 import { PiDurableWakeWorker } from "./services/pi-durable/pi-durable-wake-worker.js";
+import { ApplicationRunWorker } from "./services/applications/application-run-worker.js";
 
 /**
  * Map unhandled errors to a safe envelope so internal Error messages and stack
@@ -303,11 +304,12 @@ export async function buildApp() {
   // Data routes (tenant settings that change where data goes): step-up for
   // local sessions, refusal for WorkOS sessions without fresh proof, a notice
   // to every owner when email is on, and the admin rate limit.
+  const ownerNotices = isMailEnabled(config) ? new MailOutbox({ secret: config.DATA_ENCRYPTION_SECRET }) : null;
   const dataRoutes = new DataRouteControl({
     authMode: config.AUTH_MODE,
     loginTypes: config.AUTH_LOGIN_TYPES,
     localAuth,
-    ownerNotices: isMailEnabled(config) ? new MailOutbox({ secret: config.DATA_ENCRYPTION_SECRET }) : null,
+    ownerNotices,
     limits: deps.limits,
     logger: app.log
   });
@@ -394,6 +396,7 @@ export async function buildApp() {
     config,
     auditEvents: deps.auditEvents,
     limits: deps.limits,
+    ownerNotices,
     integrationDescriptors: deps.integrationDescriptors
   });
 
@@ -440,6 +443,19 @@ export async function buildApp() {
       })
     : null;
 
+  const applicationRunWorker = config.APPLICATION_WORKER_ENABLED
+    ? new ApplicationRunWorker({
+        db: app.db,
+        maintenanceDb: privilegedDb,
+        applications: deps.applications,
+        datasets: deps.datasets,
+        executor: deps.applicationExecutor,
+        policyGuard: deps.applicationPolicyGuard,
+        logger: app.log,
+        pollIntervalMs: config.APPLICATION_WORKER_POLL_INTERVAL_MS
+      })
+    : null;
+
   registerAppLifecycle({
     app,
     config,
@@ -453,6 +469,7 @@ export async function buildApp() {
     privilegedDb,
     turnControlDb,
     schedulerWorker,
+    applicationRunWorker,
     piDurableWakeWorker,
     passwordResets: authRoutes.passwordResets,
     // Cross-tenant mail queue: the maintenance pool sees every tenant's

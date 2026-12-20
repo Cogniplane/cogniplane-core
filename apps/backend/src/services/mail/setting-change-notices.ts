@@ -55,7 +55,9 @@ export type DataSettingChange =
   | PolicyRuleChange
   | { setting: "pii_protection"; fields: string[] }
   | SkillReleaseChange
-  | { setting: "skill_marketplace" };
+  | { setting: "skill_marketplace" }
+  | { setting: "application_release"; applicationId: string; releaseId: string; action: "approved" | "rolled_back" | "mandate_revoked" }
+  | { setting: "member_role"; targetUserId: string; previousRole: string; role: string };
 
 const POLICY_RULE_CHANGES: Record<PolicyRuleChange["change"], string> = {
   rule_added: "A rule was added.",
@@ -141,6 +143,26 @@ export function describeChange(change: DataSettingChange): Field[] {
       ];
     case "skill_marketplace":
       return [["Setting", "Skill marketplace address"], ["Change", "A new address was saved."]];
+    case "application_release":
+      return [
+        ["Setting", "Governed application release"],
+        ["Application ID", headerSafe(change.applicationId)],
+        ["Release ID", headerSafe(change.releaseId)],
+        [
+          "Change",
+          change.action === "approved"
+            ? "A release was approved and activated."
+            : change.action === "rolled_back"
+              ? "The active release was rolled back."
+              : "The application mandate was revoked."
+        ]
+      ];
+    case "member_role":
+      return [
+        ["Setting", "Organization member role"],
+        ["Member ID", headerSafe(change.targetUserId)],
+        ["Change", `Role changed from ${headerSafe(change.previousRole)} to ${headerSafe(change.role)}.`]
+      ];
   }
 }
 

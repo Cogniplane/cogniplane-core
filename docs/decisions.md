@@ -125,6 +125,146 @@ audit event that names the admin and the project. On every other route the
 project role decides. Rules for each action:
 [auth](architecture/auth.md#admin-access-to-session-content).
 
+### D18. Application principal and run context
+
+Every chat security control assumes a member inside a session (`uid`, `sid`,
+`owner_security_version`, `session_executions`). A governed application belongs
+to the enterprise, not to an individual account, and runs autonomously outside
+any chat session. Mixing the two would let a background program inherit a
+member's personal connections or stop working when one employee leaves, so
+applications introduce a distinct principal and execution context:
+
+- **Principal (`ApplicationPrincipalType`: `"member" | "application"`):** an application is
+  `tenant`-scoped with designated maintainers and a revocable organization
+  **mandate** (`mandate_version`) approved at publish time. It never borrows a
+  member's session or account, and never reads personal chats or personal
+  integration connections.
+- **Execution (`execution_type: "session" | "run"`):** every trigger (`schedule`,
+  `webhook`, `data_event`, `agent_call`, `manual`) creates one logical `run`
+  with one or more `attempts` holding a fencing token and execution lease.
+  `trigger_kind`, `human_presence` and nullable `initiated_by_user_id` record
+  who or what started the run without granting the initiator's personal rights.
+- **Release binding:** every run binds to an immutable `release_id`, revision
+  hash, engine/template version and `mandate_version`, re-checked at admission
+  and at transactional output publication.
+- **Tokens and gateway dispatch:** run-scoped tokens carry the principal type,
+  `tid`, `application_id`, `release_id`, `run_id`, `attempt_id`, `jti` and `exp`
+  instead of `sid`/`uid`, leaving room for declared read requests from a later
+  capability broker. HTTP `/mcp/:serverId` admission stays loopback-only;
+  backend workers call a shared authorization and dispatch service with a
+  verified run context rather than minting loopback HTTP tokens.
+- **Subsystems updated for runs:**
+  - *Tool execution context:* liveness checks the live application, active
+    mandate version, release and attempt lease instead of `tenant_memberships`,
+    `owner_security_version` and `session_executions`.
+  - *MCP proxy signature:* bump the upstream header protocol before
+    applications call proxy MCP servers so headers carry the principal type,
+    `application_id` and `run_id` rather than forged `userId`/`sessionId`.
+  - *Model spending reservations:* allow a `'application'` principal,
+    `application_id`, nullable `session_id`/`user_id` and
+    `turn_context = 'application'` for runs that invoke a model; executor and
+    storage budgets stay separate.
+  - *Audit events:* keep `session_id` and `user_id` nullable at the database
+    layer and record the principal type, `application_id`, `release_id`, `run_id`
+    and optional `initiated_by_user_id`.
+- **RLS (`withTenantScope`) and worker deployment:** `withTenantScope` binds only
+  `app.current_tenant_id` (`app_user`) and requires no member id. A worker
+  claims a due run in a non-RLS queue step, then runs all tenant queries inside
+  `withTenantScope` as `app_user`. The API server defaults
+  `APPLICATION_WORKER_ENABLED=false` so runs execute in the standalone
+  `apps/backend/src/application-worker.ts` process (with optional opt-in in-process polling for
+  single-process deployments).
+- **Revocation and departures:** a maintainer leaving the tenant does not
+  stop the enterprise application or delete its outputs (the removed member
+  immediately loses read access to outputs). Revoking or suspending the
+  application's mandate or release invalidates active attempts on commit
+  across all replicas, blocks transactional publication, and destroys active run
+  sandboxes after commit.
+
+### D19. Application release approval and two-person governance
+
+An enterprise application acts without a user present in a session, so a
+single stolen admin or owner token must not be able to publish or broaden an
+unattended program unseen. Every active change to an application therefore goes
+through an explicit **release** approval:
+
+- **Release contents:** each immutable release holds the revision hash
+  (canonical SQL query, typed input/output manifest, limits, engine and E2B
+  template version), `mandate_version`, enterprise input contracts, declared
+  actions and output destinations.
+- **Two-person separation:** the release author/submitter cannot approve it. A
+  second `owner` or `admin` approves, and the release stores the approver and
+  their role at approval time.
+- **Cooling-off for new roles:** because a WorkOS role change requires no
+  step-up, a member newly promoted to `owner` or `admin` enters a cooling-off
+  window (and triggers an owner notice) before they may approve a release.
+- **One-admin tenants:** a local tenant with a single eligible owner/admin uses
+  action-bound local step-up (`application.release_approve`). A WorkOS tenant
+  with a single eligible approver cannot publish until a second eligible
+  approver exists or a verified fresh WorkOS reauthentication flow exists
+  (follow-up spike; see D14).
+- **Admission and rollback:** every run re-checks the active release against
+  current mandate and Policy Center restrictions before executing and before
+  publishing outputs. Rolling back to an earlier release requires a new
+  approval whenever the target release is wider than the current one; no
+  automatic promotion is permitted, including for read-only applications.
+- **Audit and notice:** every approval, rollback, and mandate revocation writes
+  an atomic audit event and queues an owner notice ([sensitive
+  changes](architecture/sensitive-changes.md#owner-notices)). Skill releases
+  (D6, D14) remain separate from application releases.
+
+### D20. Dataset storage, catalog, and enterprise output access
+
+Customer datasets have arbitrary schemas that do not fit per-table migrations
+in the application PostgreSQL database, and running heavy analytical queries on
+the operational pool would contend with chat turns:
+
+- **Immutable snapshots in object storage:** raw uploads and curated snapshots
+  are stored as immutable objects (Parquet preferred; CSV uploads undergo RFC-4180
+  shape, type, and tenant PII upload checks) in `ArtifactStorage` (`artifact_object`),
+  with `datasets` and `dataset_snapshots` tables in PostgreSQL tracking version,
+  schema, SHA-256 checksum, row count, byte size, `source_snapshot_at` and
+  freshness limits.
+- **Size-capped Gold outputs:** small tabular Gold results (`application_run_outputs`)
+  stay in PostgreSQL for fast report rendering up to `manifest.maxOutputRows`
+  (capped at 10,000 rows per release), with the complete JSON result stored in
+  `ArtifactStorage` (`output_storage_key`) and checksum-verified.
+- **Enterprise-owned single-scope access:** every application has one
+  enterprise scope (`tenant`-owned); multi-team per-audience execution slicing
+  and declassified cross-audience aggregates are deferred. Active tenant
+  members read outputs, and every read, export and download re-checks live
+  membership so removed or revoked members lose access immediately.
+- **Deletion and retention:** every storage locator column (`storage_key`,
+  `output_storage_key`) is registered in `STORAGE_LOCATOR_COLUMNS` and drained
+  through `application_storage_gc` and tenant deletion ([data](architecture/data.md#stored-objects)).
+  In Phase 1A, dataset snapshots and archived full run outputs stay governed by
+  tenant deletion and explicit catalog retention rather than indefinite
+  untracked blobs; error reports (`application_error_reports`) hold only
+  structural descriptions and run/output references without duplicating raw
+  dataset rows.
+- **Backend abstraction:** the `Dataset` catalog contract keeps room for
+  reading in place from a customer warehouse or Iceberg lake behind the same
+  interface in phase 2+.
+
+### D21. Autonomous application execution and Policy Center kill-switch
+
+Once a release is approved under D19, the application runs **autonomously**
+against its manifest-declared inputs and actions without prompting for per-run
+approvals:
+
+- **No inheritance of chat `scheduled` rules:** Policy Center rules scoped to
+  `turnContexts: ["scheduled"]` exist for unattended chat prompts and do not
+  block approved application runs.
+- **Explicit kill-switch semantics:** Policy Center evaluates
+  `turnContext: "application"` only as an organization-level override/kill-switch
+  (explicit `block` rules matching `application` or a tool/category), alongside
+  immediate mandate revocation on the application or release.
+- **Per-application permissions stay in the manifest:** per-app and per-release
+  bounds live in the approved release manifest, not in Policy Center rules,
+  avoiding `MAX_WORK` explosions in policy-weakening checks.
+- **Rolling-upgrade safety:** reader support for the `application` turn context
+  ships before any writer persists `"application"` conditions in `policy_rule`.
+
 ## Superseded
 
 | Record | Replaced by |

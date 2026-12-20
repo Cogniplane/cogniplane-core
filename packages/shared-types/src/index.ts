@@ -51,3 +51,4 @@ export * from "./schemas/member-mcp.js";
 
 export * from "./schemas/admin-history.js";
 export * from "./schemas/admin-person-access.js";
+export * from "./schemas/applications.js";

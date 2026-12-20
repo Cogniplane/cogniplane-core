@@ -110,7 +110,10 @@ export async function registerTenantRoutes(
 ): Promise<void> {
   if (!integrationDescriptors) throw new Error("Tenant routes require the app integration registry.");
   if (localAuth) {
-    await registerLocalMemberRoutes(app, { localAuth });
+    await registerLocalMemberRoutes(app, {
+      localAuth,
+      ownerNotice: (request, change) => dataRoutes.ownerNotice(request, change)
+    });
   }
 
   /**
@@ -480,7 +483,7 @@ export async function registerTenantRoutes(
       }
 
       const result = await client.query(
-        `UPDATE tenant_memberships SET role = $1, updated_at = NOW()
+        `UPDATE tenant_memberships SET role = $1, role_granted_at = CASE WHEN role IS DISTINCT FROM $1 THEN NOW() ELSE role_granted_at END, updated_at = NOW()
           WHERE tenant_id = $2 AND user_id = $3
           RETURNING tenant_id, user_id, role`,
         [role, tenantId, targetUserId]
@@ -494,11 +497,23 @@ export async function registerTenantRoutes(
         // sessions when the member has no second factor yet.
         await LocalMfaService.applyPolicyToRoleChange(change, targetUserId, target.rows[0].role, role as "owner" | "admin" | "member");
       }
-      await AuditEventStore.createInTransaction(client, tenantAudit(request, "tenant.member.role_changed", {
-        targetUserId,
-        previousRole: target.rows[0].role,
-        role
-      }));
+      const isPromotionToPrivileged =
+        target.rows[0].role !== role && (role === "owner" || role === "admin");
+      await AuditEventStore.createInTransaction(client, {
+        ...tenantAudit(request, "tenant.member.role_changed", {
+          targetUserId,
+          previousRole: target.rows[0].role,
+          role
+        }),
+        alsoInTransaction: isPromotionToPrivileged
+          ? dataRoutes.ownerNotice(request, {
+              setting: "member_role",
+              targetUserId,
+              previousRole: String(target.rows[0].role),
+              role
+            })
+          : undefined
+      });
 
       return { kind: "updated" as const, row: result.rows[0] };
     });

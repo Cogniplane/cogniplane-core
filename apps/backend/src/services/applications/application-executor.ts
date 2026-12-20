@@ -1,0 +1,396 @@
+import { Buffer } from "node:buffer";
+import type { DatasetColumn } from "@cogniplane/shared-types";
+
+import { redactSecrets } from "../../lib/redact-secrets.js";
+import {
+  type E2bSandboxClassLike,
+  type E2bSandboxLike,
+  loadE2bSandboxClass,
+  toE2bCreateOptions
+} from "../runtime/e2b-sandbox.js";
+import {
+  checkReportedNetwork,
+  resolveSandboxNetworkPolicy,
+  toE2bCreateNetwork
+} from "../runtime/sandbox-network-policy.js";
+import {
+  APPLICATION_DUCKDB_VERSION,
+  APPLICATION_ENGINE_VERSION,
+  resolveExecutorTemplateVersion
+} from "./application-sql.js";
+
+export type ExecutorInputDataset = {
+  alias: string;
+  format: "csv" | "parquet";
+  bytes: Buffer;
+  requiredColumns?: string[];
+  requiredNonNullColumns?: string[];
+  columnTypes?: Record<string, DatasetColumn["type"]>;
+};
+
+export type ExecuteDuckDbInput = {
+  tenantId: string;
+  applicationId: string;
+  runId: string;
+  attemptId: string;
+  sqlQuery: string;
+  referenceTime: string;
+  timezone: string;
+  limits: { timeoutMs: number; memoryMb: number; threads: number };
+  maxOutputRows: number;
+  fullExportRowLimit?: number;
+  inputs: ExecutorInputDataset[];
+  onSandboxCreated?: (sandboxId: string) => Promise<void>;
+  onSandboxKillFailed?: (sandboxId: string, reason: string) => Promise<void>;
+};
+
+export type ExecuteDuckDbResult = {
+  sandboxId: string | null;
+  duckdbVersion?: string;
+  columns: Array<{ name: string; type: DatasetColumn["type"] }>;
+  rows: Array<Record<string, unknown>>;
+  fullRows?: Array<Record<string, unknown>>;
+  totalRowCount: number;
+  executorStartMs: number;
+  executorDurationMs: number;
+  inputBytes: number;
+  outputBytes: number;
+  estimatedCostMicrousd: number;
+};
+
+export interface ApplicationExecutor {
+  readonly engineVersion: string;
+  readonly templateVersion: string;
+  executeDuckDb(input: ExecuteDuckDbInput): Promise<ExecuteDuckDbResult>;
+  killSandbox?(sandboxId: string): Promise<void>;
+}
+
+export class ApplicationExecutorError extends Error {
+  constructor(
+    readonly code: string,
+    message: string
+  ) {
+    super(message);
+    this.name = "ApplicationExecutorError";
+  }
+}
+
+const RUNNER_PYTHON_SCRIPT = `import json, math, os, sys
+from datetime import date, datetime
+import duckdb
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    spec = json.load(f)
+
+expected_ver = spec.get("expectedDuckdbVersion")
+if expected_ver and duckdb.__version__ != expected_ver:
+    raise RuntimeError(f"Unexpected DuckDB version {duckdb.__version__}, expected {expected_ver}")
+
+con = duckdb.connect(database=":memory:")
+con.execute("SET enable_progress_bar = false")
+con.execute(f"SET threads = {int(spec['limits']['threads'])}")
+con.execute(f"SET memory_limit = '{int(spec['limits']['memoryMb'])}MB'")
+tz = spec.get("timezone", "UTC")
+con.execute("SET TimeZone = ?", [tz])
+
+TYPE_SQL = {
+    "integer": "BIGINT",
+    "number": "DOUBLE",
+    "boolean": "BOOLEAN",
+    "timestamp": "TIMESTAMPTZ",
+    "text": "VARCHAR",
+    "unknown": "VARCHAR",
+}
+
+def quote_ident(name):
+    return '"' + name.replace('"', '""') + '"'
+
+for idx, item in enumerate(spec["inputs"]):
+    alias = item["alias"]
+    path = item["path"]
+    raw_name = f"__raw_input_{idx}"
+    if item["format"] == "parquet":
+        con.execute(f'CREATE TEMP TABLE {quote_ident(raw_name)} AS SELECT * FROM read_parquet(?)', [path])
+    else:
+        con.execute(f'CREATE TEMP TABLE {quote_ident(raw_name)} AS SELECT * FROM read_csv_auto(?, header=true, all_varchar=true)', [path])
+    req_cols = item.get("requiredColumns") or []
+    col_types = item.get("columnTypes") or {}
+    if req_cols:
+        empty_sql = "''"
+        projections = []
+        for col in req_cols:
+            qcol = quote_ident(col)
+            sql_t = TYPE_SQL.get(col_types.get(col, "text"), "VARCHAR")
+            projections.append(f'CAST(NULLIF(CAST({qcol} AS VARCHAR), {empty_sql}) AS {sql_t}) AS {qcol}')
+        con.execute(f'CREATE TEMP TABLE {quote_ident(alias)} AS SELECT {", ".join(projections)} FROM {quote_ident(raw_name)}')
+    else:
+        con.execute(f'CREATE TEMP TABLE {quote_ident(alias)} AS SELECT * FROM {quote_ident(raw_name)}')
+    for nn_col in (item.get("requiredNonNullColumns") or []):
+        qnn = quote_ident(nn_col)
+        null_cnt = con.execute(f'SELECT COUNT(*) FROM {quote_ident(alias)} WHERE {qnn} IS NULL').fetchone()[0]
+        if null_cnt > 0:
+            raise RuntimeError(f'Required non-null column {nn_col} contains {null_cnt} null values')
+    con.execute(f'DROP TABLE {quote_ident(raw_name)}')
+
+con.execute("CREATE TEMP TABLE __cogniplane_context AS SELECT CAST(? AS TIMESTAMPTZ) AS ref_time, CAST(? AS VARCHAR) AS tz", [spec["referenceTime"], spec["timezone"]])
+
+con.execute("SET autoinstall_known_extensions = false")
+con.execute("SET autoload_known_extensions = false")
+con.execute("SET enable_external_access = false")
+con.execute("SET lock_configuration = true")
+
+cur = con.execute(spec["sqlQuery"])
+desc = cur.description or []
+max_rows = int(spec["maxOutputRows"])
+export_limit = max(max_rows, int(spec.get("fullExportRowLimit", 25000)))
+capped_rows = []
+total_rows = 0
+while True:
+    batch = cur.fetchmany(500)
+    if not batch:
+        break
+    total_rows += len(batch)
+    if len(capped_rows) < export_limit:
+        need = export_limit - len(capped_rows)
+        capped_rows.extend(batch[:need])
+
+def map_col_type(type_obj):
+    s = str(type_obj).lower()
+    if "int" in s or "bigint" in s:
+        return "integer"
+    if "float" in s or "double" in s or "decimal" in s or "numeric" in s:
+        return "number"
+    if "bool" in s:
+        return "boolean"
+    if "time" in s or "date" in s:
+        return "timestamp"
+    return "text"
+
+def json_val(v):
+    if v is None or isinstance(v, (bool, int, str)):
+        return v
+    if isinstance(v, float):
+        return None if (math.isnan(v) or math.isinf(v)) else v
+    if isinstance(v, (datetime, date)):
+        return v.isoformat()
+    return str(v)
+
+columns = [{"name": col[0], "type": map_col_type(col[1])} for col in desc]
+full_rows = [{columns[i]["name"]: json_val(r[i]) for i in range(len(columns))} for r in capped_rows]
+rows = full_rows[:max_rows]
+
+with open(sys.argv[2], "w", encoding="utf-8") as out:
+    json.dump({"duckdbVersion": duckdb.__version__, "columns": columns, "rows": rows, "fullRows": full_rows, "totalRowCount": total_rows}, out, ensure_ascii=False)
+`;
+
+async function readSandboxFileBytes(
+  sandbox: E2bSandboxLike,
+  filePath: string,
+  maxBytes: number
+): Promise<Buffer> {
+  const info = await sandbox.files.getInfo(filePath);
+  if (info.size > maxBytes) {
+    throw new ApplicationExecutorError("output_too_large", "Application output exceeds maximum readable byte limit.");
+  }
+  const stream = await sandbox.files.read(filePath, { format: "stream" });
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const reader = stream.getReader();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const buf = Buffer.from(value);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new ApplicationExecutorError("output_too_large", "Application output exceeds maximum readable byte limit.");
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
+
+// Rough E2B sandbox-second rate estimate in micro-USD for Phase 1A D-10 telemetry.
+const ESTIMATED_MICROUSD_PER_SANDBOX_SECOND = 15;
+
+export class E2bApplicationExecutor implements ApplicationExecutor {
+  readonly engineVersion = APPLICATION_ENGINE_VERSION;
+  readonly templateVersion: string;
+
+  constructor(
+    private readonly deps: {
+      apiKey: string | undefined;
+      templateId: string;
+      sandboxTimeoutMs: number;
+      networkConfirmTimeoutMs: number;
+      networkRequestTimeoutMs: number;
+      maxReadBytes: number;
+      sandboxClass?: E2bSandboxClassLike;
+    }
+  ) {
+    this.templateVersion = resolveExecutorTemplateVersion(deps.templateId);
+  }
+
+  async killSandbox(sandboxId: string): Promise<void> {
+    if (!this.deps.apiKey) return;
+    const SandboxClass = this.deps.sandboxClass ?? (await loadE2bSandboxClass());
+    await SandboxClass.kill(sandboxId, {
+      apiKey: this.deps.apiKey,
+      requestTimeoutMs: this.deps.networkRequestTimeoutMs
+    });
+  }
+
+  async executeDuckDb(input: ExecuteDuckDbInput): Promise<ExecuteDuckDbResult> {
+    if (!this.deps.apiKey) {
+      throw new ApplicationExecutorError(
+        "executor_not_configured",
+        "E2B_API_KEY is required to run application DuckDB jobs."
+      );
+    }
+
+    const startWall = Date.now();
+    const SandboxClass = this.deps.sandboxClass ?? (await loadE2bSandboxClass());
+    const denyAllPolicy = resolveSandboxNetworkPolicy([]);
+    const e2bNetwork = toE2bCreateNetwork(denyAllPolicy);
+
+    const sandbox = await SandboxClass.create(
+      this.deps.templateId,
+      toE2bCreateOptions({
+        apiKey: this.deps.apiKey,
+        timeoutMs: Math.max(this.deps.sandboxTimeoutMs, input.limits.timeoutMs + 30_000),
+        metadata: {
+          cogniplane_kind: "application_run",
+          tenant_id: input.tenantId,
+          application_id: input.applicationId,
+          run_id: input.runId,
+          attempt_id: input.attemptId
+        },
+        network: e2bNetwork
+      })
+    );
+
+    const sandboxId = sandbox.sandboxId;
+    const executorStartMs = Date.now() - startWall;
+
+    try {
+      await input.onSandboxCreated?.(sandboxId);
+
+      // Verify deny-all network policy before uploading any tenant data (Principle 2).
+      const info = await SandboxClass.getInfo(sandboxId, {
+        apiKey: this.deps.apiKey,
+        requestTimeoutMs: this.deps.networkRequestTimeoutMs,
+        signal: AbortSignal.timeout(this.deps.networkConfirmTimeoutMs)
+      });
+      const netCheck = checkReportedNetwork(info, denyAllPolicy);
+      if (!netCheck.ok) {
+        throw new ApplicationExecutorError(
+          "sandbox_network_mismatch",
+          `Refused to run in sandbox with unconfirmed deny-all network: ${netCheck.reason}`
+        );
+      }
+
+      const workDir = `/home/user/workspace/app-${input.attemptId}`;
+      const specPath = `${workDir}/spec.json`;
+      const scriptPath = `${workDir}/run_duckdb.py`;
+      const outputPath = `${workDir}/output.json`;
+
+      const filesToWrite: Array<{ path: string; data: string | ArrayBuffer }> = [];
+      let inputBytes = 0;
+      const specInputs: Array<{
+        alias: string;
+        format: "csv" | "parquet";
+        path: string;
+        requiredColumns?: string[];
+        requiredNonNullColumns?: string[];
+        columnTypes?: Record<string, DatasetColumn["type"]>;
+      }> = [];
+
+      for (const item of input.inputs) {
+        const ext = item.format === "parquet" ? "parquet" : "csv";
+        const path = `${workDir}/inputs/${item.alias}.${ext}`;
+        inputBytes += item.bytes.byteLength;
+        const copy = new Uint8Array(item.bytes.byteLength);
+        copy.set(item.bytes);
+        filesToWrite.push({ path, data: copy.buffer });
+        specInputs.push({
+          alias: item.alias,
+          format: item.format,
+          path,
+          ...(item.requiredColumns ? { requiredColumns: item.requiredColumns } : {}),
+          ...(item.requiredNonNullColumns ? { requiredNonNullColumns: item.requiredNonNullColumns } : {}),
+          ...(item.columnTypes ? { columnTypes: item.columnTypes } : {})
+        });
+      }
+
+      filesToWrite.push({
+        path: specPath,
+        data: JSON.stringify({
+          expectedDuckdbVersion: APPLICATION_DUCKDB_VERSION,
+          inputs: specInputs,
+          sqlQuery: input.sqlQuery,
+          referenceTime: input.referenceTime,
+          timezone: input.timezone,
+          limits: input.limits,
+          maxOutputRows: input.maxOutputRows,
+          fullExportRowLimit: input.fullExportRowLimit ?? 25_000
+        })
+      });
+      filesToWrite.push({ path: scriptPath, data: RUNNER_PYTHON_SCRIPT });
+
+      await sandbox.commands.run(`mkdir -p "${workDir}/inputs"`, { timeoutMs: 10_000 });
+      await sandbox.files.write(filesToWrite);
+
+      const execStart = Date.now();
+      const cmdResult = await sandbox.commands.run(`python3 "${scriptPath}" "${specPath}" "${outputPath}"`, {
+        cwd: workDir,
+        timeoutMs: input.limits.timeoutMs
+      });
+      const executorDurationMs = Date.now() - execStart;
+
+      if (cmdResult.exitCode !== 0) {
+        throw new ApplicationExecutorError(
+          "duckdb_execution_failed",
+          redactSecrets(`DuckDB execution failed (exit ${cmdResult.exitCode})`)
+        );
+      }
+
+      const rawOutput = await readSandboxFileBytes(sandbox, outputPath, this.deps.maxReadBytes);
+      const parsed = JSON.parse(rawOutput.toString("utf8")) as {
+        duckdbVersion?: string;
+        columns: Array<{ name: string; type: DatasetColumn["type"] }>;
+        rows: Array<Record<string, unknown>>;
+        fullRows?: Array<Record<string, unknown>>;
+        totalRowCount: number;
+      };
+      if (parsed.duckdbVersion && parsed.duckdbVersion !== APPLICATION_DUCKDB_VERSION) {
+        throw new ApplicationExecutorError(
+          "runtime_version_mismatch",
+          `Unexpected DuckDB runtime version "${parsed.duckdbVersion}".`
+        );
+      }
+
+      const totalMs = Date.now() - startWall;
+      const estimatedCostMicrousd = Math.max(1, Math.ceil((totalMs / 1000) * ESTIMATED_MICROUSD_PER_SANDBOX_SECOND));
+
+      return {
+        sandboxId,
+        duckdbVersion: parsed.duckdbVersion,
+        columns: parsed.columns,
+        rows: parsed.rows,
+        fullRows: parsed.fullRows ?? parsed.rows,
+        totalRowCount: Number(parsed.totalRowCount ?? parsed.rows.length),
+        executorStartMs,
+        executorDurationMs,
+        inputBytes,
+        outputBytes: rawOutput.byteLength,
+        estimatedCostMicrousd
+      };
+    } finally {
+      try {
+        await sandbox.kill({ requestTimeoutMs: this.deps.networkRequestTimeoutMs });
+      } catch (killErr) {
+        const reason = redactSecrets(killErr instanceof Error ? killErr.message : String(killErr));
+        await input.onSandboxKillFailed?.(sandboxId, reason).catch(() => undefined);
+      }
+    }
+  }
+}

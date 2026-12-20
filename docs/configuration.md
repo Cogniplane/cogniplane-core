@@ -199,6 +199,9 @@ from build arguments). Frontend variables are in `apps/frontend/.env.example`
 | `SCHEDULER_MAX_CONCURRENT_JOBS` | number, integer, > 0 | `2` | [runtime](architecture/runtime.md), [self-hosting](self-hosting.md) |
 | `SCHEDULER_JOB_TIMEOUT_MS` | number, integer, > 0 | `300000` | [startup rules](#startup-rules), [pii](architecture/pii.md) |
 | `SCHEDULER_MAX_CONSECUTIVE_FAILURES` | number, integer, > 0 | `5` | [runtime](architecture/runtime.md), [self-hosting](self-hosting.md) |
+| `APPLICATION_WORKER_ENABLED` | boolean | `false` | [applications](architecture/applications.md), [decisions](decisions.md) |
+| `APPLICATION_WORKER_POLL_INTERVAL_MS` | number, integer, > 0 | `5000` | [applications](architecture/applications.md) |
+| `APPLICATION_APPROVER_COOLING_OFF_MS` | number, integer, minimum 0 | `86400000` | [applications](architecture/applications.md) |
 | `PII_SCAN_MAX_CONCURRENT_JOBS` | number, integer, > 0 | `2` | [pii](architecture/pii.md) |
 | `AUTH_MODE` | one of ["jwt", "workos", "dev-headers"] | `"dev-headers"` | [startup rules](#startup-rules), [auth](architecture/auth.md) |
 | `AUTH_LOGIN_TYPES` | string | `unset` | [startup rules](#startup-rules), [auth](architecture/auth.md) |

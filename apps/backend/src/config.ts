@@ -315,6 +315,9 @@ export const envSchema = z.object({
   // rate-limit/turn-quota; the scheduler is governed by its concurrency cap and
   // this poison guard instead.
   SCHEDULER_MAX_CONSECUTIVE_FAILURES: z.coerce.number().int().positive().default(5),
+  APPLICATION_WORKER_ENABLED: booleanFromEnvSchema.default(false),
+  APPLICATION_WORKER_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(5_000),
+  APPLICATION_APPROVER_COOLING_OFF_MS: z.coerce.number().int().min(0).default(24 * 60 * 60 * 1000),
   // Max queued `pii_scan_jobs` that one worker runs at the same time. Independent
   // of SCHEDULER_MAX_CONCURRENT_JOBS so PII async scans and cron jobs don't
   // share a single budget. The worker's PII drain runs whenever the async PII

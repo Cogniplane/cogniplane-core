@@ -66,6 +66,11 @@ export class DataRouteControl {
     return this.check(request, reply, STEP_UP_ROUTES[route]);
   }
 
+  /** Step-up check for a conditional action such as single-admin release approval. */
+  requireStepUpForAction(request: FastifyRequest, reply: FastifyReply, action: StepUpAction): Promise<boolean> {
+    return this.check(request, reply, action);
+  }
+
   /** The same check for an overlay's data route, which the core list cannot name. */
   requireStepUpForOverlay(request: FastifyRequest, reply: FastifyReply, action: OverlayStepUpAction): Promise<boolean> {
     return this.check(request, reply, action);

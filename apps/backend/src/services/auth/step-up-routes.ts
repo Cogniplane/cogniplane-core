@@ -94,7 +94,8 @@ export const STEP_UP_ROUTES = {
   "POST /admin/skills/:skillId/revisions/:skillRevisionId/activate": "skill.revision_activate",
   "POST /admin/skills/:skillId/publish": "skill.publish",
   "POST /admin/skill-submissions/:id/release": "skill.submission_release",
-  "POST /projects/:projectId/skills/:skillId/action": "skill.project_release"
+  "POST /projects/:projectId/skills/:skillId/action": "skill.project_release",
+  "POST /applications/:applicationId/releases/:releaseId/approve": "application.release_approve"
 } as const satisfies Record<string, StepUpAction>;
 
 /**

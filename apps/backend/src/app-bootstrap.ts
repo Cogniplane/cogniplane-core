@@ -33,6 +33,8 @@ import { registerMemoryRoutes } from "./routes/memories.js";
 import { registerPersonalSkillRoutes } from "./routes/personal-skills.js";
 import { registerOrganizationSkillSubmissionRoutes } from "./routes/organization-skill-submissions.js";
 import { registerProjectSkillRoutes } from "./routes/project-skills.js";
+import { registerApplicationRoutes } from "./routes/applications.js";
+import type { ApplicationRunWorker } from "./services/applications/application-run-worker.js";
 import { buildSettingsRouteStores, registerSettingsRoutes } from "./routes/settings.js";
 import type { RuntimeAdapter } from "./runtime-contracts.js";
 import type { AppDependencies } from "./app-dependencies.js";
@@ -140,6 +142,14 @@ export async function registerAppRoutes(
   );
   await registerMessageFeedbackRoutes(app, buildMessageFeedbackRouteStores(deps));
   await registerApprovalRoutes(app, buildApprovalRouteStores(deps));
+  await registerApplicationRoutes(app, {
+    db: deps.db,
+    datasets: deps.datasets,
+    applications: deps.applications,
+    dataRoutes: routeControls.dataRoutes,
+    piiProtection: deps.piiProtection,
+    config: app.config
+  });
   await registerMcpRoutes(
     app,
     buildMcpRouteStores(deps, {
@@ -188,6 +198,8 @@ export function registerAppLifecycle(input: {
   /** The turn control pool; closed with the other pools. */
   turnControlDb?: { end: () => Promise<void> } | null;
   schedulerWorker: SchedulerWorker | null;
+  /** Polls application_runs and scheduled applications. */
+  applicationRunWorker?: ApplicationRunWorker | null;
   /** Polls pi_durable_sessions for due background/sleeping wakes. */
   piDurableWakeWorker?: { start: (intervalMs: number) => void; stop: () => Promise<void> } | null;
   /** Sends and cleans email_outbox; null in dev-headers mode. */
@@ -228,6 +240,7 @@ export function registerAppLifecycle(input: {
     privilegedDb,
     turnControlDb,
     schedulerWorker,
+    applicationRunWorker,
     piDurableWakeWorker,
     mailWorker,
     passwordResets,
@@ -240,6 +253,7 @@ export function registerAppLifecycle(input: {
   const sseConnections = registerSseConnections(app);
 
   schedulerWorker?.start(config.SCHEDULER_POLL_INTERVAL_MS);
+  applicationRunWorker?.start();
   piDurableWakeWorker?.start(config.PI_DURABLE_WAKE_POLL_INTERVAL_MS);
   mailWorker?.start();
 
@@ -315,6 +329,9 @@ export function registerAppLifecycle(input: {
   app.addHook("preClose", async () => {
     activeTurns?.beginDrain();
     schedulerWorker?.stop();
+    if (applicationRunWorker) {
+      await waitWithinBudget(applicationRunWorker.close(), stageMs.schedulerDrain);
+    }
     if (piDurableWakeWorker) {
       await waitWithinBudget(piDurableWakeWorker.stop(), stageMs.schedulerDrain);
     }

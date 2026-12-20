@@ -164,4 +164,15 @@ describe("weakensPolicy", () => {
       expect(weakensPolicy(before, after, [target, edited]), JSON.stringify({ before, after })).toBe(truth);
     }
   });
+
+  test("disabling or deleting an application kill-switch block behind a catch-all allow rule still counts as weakening", () => {
+    const catchAll = rule("r-allow", "allow", 1);
+    const appBlock = rule("r-app-block", "block", 10, {
+      categories: ["applications"],
+      turnContexts: ["application"]
+    });
+    const before = [catchAll, appBlock];
+    expect(weakensPolicy(before, [catchAll], [appBlock])).toBe(true);
+    expect(weakensPolicy(before, [catchAll, { ...appBlock, enabled: false }], [appBlock, { ...appBlock, enabled: false }])).toBe(true);
+  });
 });

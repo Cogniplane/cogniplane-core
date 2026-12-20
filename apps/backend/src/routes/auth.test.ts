@@ -193,6 +193,7 @@ async function buildHarness(opts: {
   pool.onQuery(/SELECT u\.workos_user_id, t\.workos_org_id/, () => ({
     rows: [{ workos_user_id: "workos-user-123", workos_org_id: "org_456" }], rowCount: 1
   }));
+  pool.onQuery(/FROM pg_attribute/, () => ({ rows: [], rowCount: 0 }));
 
   const logLines = opts.logLines;
   const app = Fastify({

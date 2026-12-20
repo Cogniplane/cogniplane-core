@@ -128,10 +128,12 @@ export function AdminPolicyRulesCard({ rules, lintWarnings, busyKey, onSave, onD
   const [base, setBase] = useState<PolicyRule | null>(null);
   // The server's answer to the last save of this edit.
   const [refusal, setRefusal] = useState<"conflict" | "missing" | null>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
   function openEditor(next: PolicyRuleDraft | null, from: PolicyRule | null) {
     setDraft(next);
     setBase(from);
     setRefusal(null);
+    setLocalError(null);
   }
 
   // Group lint warnings by the rule they're about so each row can show its own.
@@ -189,9 +191,15 @@ export function AdminPolicyRulesCard({ rules, lintWarnings, busyKey, onSave, onD
   async function handleSave() {
     if (!draft || !isDraftValid(draft) || busy || actionLock.current || !editable || conflict) return;
     let save: PolicyRuleSave;
-    if (draft.ruleId === null) save = { ruleId: null, input: draftToInput(draft) };
-    else if (base) save = { ruleId: draft.ruleId, patch: draftToPatch(draft, base) };
-    else return;
+    try {
+      if (draft.ruleId === null) save = { ruleId: null, input: draftToInput(draft) };
+      else if (base) save = { ruleId: draft.ruleId, patch: draftToPatch(draft, base) };
+      else return;
+    } catch (error) {
+      setLocalError(error instanceof Error ? error.message : "Unable to prepare rule update.");
+      return;
+    }
+    setLocalError(null);
     actionLock.current = true;
     setLocalPending("save");
     try {
@@ -283,12 +291,12 @@ export function AdminPolicyRulesCard({ rules, lintWarnings, busyKey, onSave, onD
       {busyKey === "reorder" ? <p role="status" className="mt-3 text-sm text-on-surface-variant">Saving rule order...</p> : null}
       {(creating || orphaned) && draft ? <div className="mt-4"><RuleEditor
             draft={draft}
-            onChange={setDraft}
+            onChange={(next) => { setLocalError(null); setDraft(next); }}
             onCancel={() => closeEditor(NEW_RULE_ID)}
             onSave={handleSave}
             saving={saving}
             deleting={deleting}
-            error={actionError}
+            error={localError ?? actionError}
             disabled={busy || !editable}
             conflict={conflictNotice}
           /></div> : null}
@@ -315,13 +323,14 @@ export function AdminPolicyRulesCard({ rules, lintWarnings, busyKey, onSave, onD
                   >
                     {draft?.ruleId === rule.ruleId ? <RuleEditor
             draft={draft}
-            onChange={setDraft}
+            onChange={(next) => { setLocalError(null); setDraft(next); }}
             onCancel={() => closeEditor(editButtonId(rule.ruleId))}
             onSave={handleSave}
             saving={saving}
             deleting={deleting}
-            error={actionError}
+            error={localError ?? actionError}
             disabled={busy || !editable}
+            conditionsLocked={Boolean(base?.conditions.turnContexts?.includes("application"))}
             conflict={conflictNotice}
             onDelete={() => { void handleDelete(rule.ruleId); }}
           /> : null}
@@ -543,6 +552,7 @@ function RuleEditor({
   saving,
   deleting,
   disabled,
+  conditionsLocked = false,
   error,
   conflict,
   onDelete
@@ -554,6 +564,7 @@ function RuleEditor({
   saving: boolean;
   deleting: boolean;
   disabled: boolean;
+  conditionsLocked?: boolean;
   error?: string | null;
   /** Why the draft cannot be saved yet (RuleConflictNotice). Save waits until it is gone. */
   conflict?: ReactNode;
@@ -602,6 +613,7 @@ function RuleEditor({
           <Input
             id="policy-tools"
             value={draft.toolNamesText}
+            disabled={disabled || conditionsLocked}
             onChange={(e) => update({ toolNamesText: e.target.value })}
             placeholder="github_write_file, notion_create_page"
           />
@@ -611,13 +623,14 @@ function RuleEditor({
           <Input
             id="policy-categories"
             value={draft.categoriesText}
+            disabled={disabled || conditionsLocked}
             onChange={(e) => update({ categoriesText: e.target.value })}
             placeholder="github, notion"
           />
         </div>
       </div>
 
-      <fieldset className="flex flex-col gap-1.5">
+      <fieldset disabled={disabled || conditionsLocked} className="flex flex-col gap-1.5">
         <legend className="mb-1.5 text-sm leading-none font-medium">Severities</legend>
         <div className="flex flex-wrap gap-3">
           {ALL_SEVERITIES.map((severity) => (
@@ -636,7 +649,7 @@ function RuleEditor({
         </p>
       </fieldset>
 
-      <fieldset className="flex flex-col gap-1.5">
+      <fieldset disabled={disabled || conditionsLocked} className="flex flex-col gap-1.5">
         <legend className="mb-1.5 text-sm leading-none font-medium">Turn context</legend>
         <div className="flex flex-wrap gap-3">
           {ALL_TURN_CONTEXTS.map((tc) => (
@@ -651,7 +664,9 @@ function RuleEditor({
           ))}
         </div>
         <p className="text-xs text-on-surface-faint">
-          None checked matches any turn. Choose Scheduled to control runs that nobody watches.
+          {conditionsLocked
+            ? "Conditions on rules scoped to the 'application' turn context are locked in this editor."
+            : "None checked matches any turn. Choose Scheduled to control runs that nobody watches."}
         </p>
       </fieldset>
 

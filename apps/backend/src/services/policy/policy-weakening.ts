@@ -2,6 +2,7 @@ import type { PolicyEffect } from "@cogniplane/shared-types";
 
 import {
   type EvaluableRule,
+  evaluateApplicationKillSwitch,
   evaluatePolicy,
   hasUnreadableConditions,
   normalizeToolName,
@@ -85,6 +86,10 @@ function sampleValues(rules: readonly EvaluableRule[]): Record<Dimension, Array<
         if (!listed.has(key(value))) listed.set(key(value), value);
       }
     }
+    if (dimension === "turnContexts" && !listed.has("application")) {
+      // Approved enterprise application runs always execute under `application` context (D21).
+      listed.set("application", "application");
+    }
     let unlisted = "cogniplane-unlisted";
     for (let index = 1; listed.has(key(unlisted)); index += 1) unlisted = `cogniplane-unlisted-${index}`;
     samples[dimension] = [...listed.values(), unlisted, ...(dimension === "toolNames" ? [] : [null])];
@@ -145,7 +150,15 @@ export function weakensPolicy(
 
   for (const region of regions) {
     for (const action of actions(region)) {
-      if (STRICTNESS[evaluatePolicy(after, action).outcome] < STRICTNESS[evaluatePolicy(before, action).outcome]) return true;
+      const beforeOutcome =
+        action.turnContext === "application"
+          ? evaluateApplicationKillSwitch(before, { ...action, turnContext: "application" }).outcome
+          : evaluatePolicy(before, action).outcome;
+      const afterOutcome =
+        action.turnContext === "application"
+          ? evaluateApplicationKillSwitch(after, { ...action, turnContext: "application" }).outcome
+          : evaluatePolicy(after, action).outcome;
+      if (STRICTNESS[afterOutcome] < STRICTNESS[beforeOutcome]) return true;
     }
   }
   return false;

@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "build:bundle": "esbuild src/server.ts src/scripts/migrate.ts src/scripts/delete-tenant.ts src/scripts/auth-bootstrap.ts src/scripts/auth-recover-owner.ts --bundle --packages=external --platform=node --format=esm --outdir=bundle --outbase=src --alias:@cogniplane-private/sharepoint-overlay-backend=../../private/sharepoint-overlay-backend/src/index.ts",
+    "build:bundle": "esbuild src/server.ts src/application-worker.ts src/scripts/migrate.ts src/scripts/delete-tenant.ts src/scripts/auth-bootstrap.ts src/scripts/auth-recover-owner.ts --bundle --packages=external --platform=node --format=esm --outdir=bundle --outbase=src --alias:@cogniplane-private/sharepoint-overlay-backend=../../private/sharepoint-overlay-backend/src/index.ts",
     "db:migrate": "tsx src/scripts/migrate.ts",
     "db:seed-dev": "tsx src/scripts/seed-dev-data.ts",
     "tenant:delete": "tsx src/scripts/delete-tenant.ts",
@@ -15,6 +15,7 @@
     "lint:cycles": "dpdm --transform --include /apps/backend/src/ --no-tree --no-warning --no-progress --exit-code circular:1 \"src/**/!(*.test|*.d).ts\"",
     "lint": "eslint src --ext .ts",
     "start": "node dist/server.js",
+    "start:app-worker": "node dist/application-worker.js",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "typecheck:test": "tsc -p tsconfig.test.json --noEmit"

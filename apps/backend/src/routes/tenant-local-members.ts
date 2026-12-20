@@ -8,6 +8,8 @@ import { parseRequestInput } from "../lib/route-validation.js";
 import { LocalAccountError, managerMayAct, type RequestMeta } from "../services/auth/local-account-service.js";
 import { type LocalAuth, requireStepUp } from "../services/auth/local-auth.js";
 import { MFA_POLICIES } from "../services/auth/local-mfa-service.js";
+import type { DataSettingChange } from "../services/mail/setting-change-notices.js";
+import type { PoolClient } from "pg";
 
 // Manager actions on local accounts (docs/architecture/local-accounts.md).
 // Same rights as the role routes in tenant.ts: owner and admin manage; nobody
@@ -51,7 +53,13 @@ function managerActor(request: FastifyRequest) {
 
 export async function registerLocalMemberRoutes(
   app: FastifyInstance,
-  { localAuth }: { localAuth: LocalAuth }
+  {
+    localAuth,
+    ownerNotice
+  }: {
+    localAuth: LocalAuth;
+    ownerNotice?: (request: FastifyRequest, change: DataSettingChange) => ((client: PoolClient) => Promise<void>) | undefined;
+  }
 ): Promise<void> {
   const { accounts } = localAuth;
 
@@ -100,7 +108,18 @@ export async function registerLocalMemberRoutes(
         role: body.value.role,
         actorUserId: request.auth.userId,
         actorVersion: request.auth.session?.securityVersion,
-        meta: requestMeta(request)
+        meta: requestMeta(request),
+        alsoInTransaction:
+          (body.value.role === "owner" || body.value.role === "admin") && ownerNotice
+            ? async (client, createdUserId) => {
+                await ownerNotice(request, {
+                  setting: "member_role",
+                  targetUserId: createdUserId,
+                  previousRole: "none",
+                  role: body.value.role
+                })?.(client);
+              }
+            : undefined
       });
       return reply.code(201).send(created);
     } catch (error) {

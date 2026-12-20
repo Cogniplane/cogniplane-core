@@ -1,0 +1,502 @@
+import { Buffer } from "node:buffer";
+import { describe, expect, test, vi } from "vitest";
+import type { PolicyRule } from "@cogniplane/shared-types";
+
+import { ApplicationPolicyGuard } from "./application-policy.js";
+import { E2bApplicationExecutor, ApplicationExecutorError } from "./application-executor.js";
+import {
+  ApplicationOutputContractError,
+  ApplicationSqlValidationError,
+  buildPilotManifest,
+  computeReleaseHash,
+  isReleaseWider,
+  PILOT_METRIC_DEFINITION,
+  PILOT_STALE_TICKETS_SQL,
+  resolveExecutorTemplateVersion,
+  validateExecutionOutputAgainstManifest,
+  validateSqlForApplication
+} from "./application-sql.js";
+import { PolicyRuleStore } from "../policy/policy-rule-store.js";
+import { CsvValidationError, inspectCsvBuffer, parseCsvRecords, validateInputCsvContent } from "./dataset-store.js";
+import type { E2bSandboxClassLike, E2bSandboxLike } from "../runtime/e2b-sandbox.js";
+
+describe("CSV snapshot parser", () => {
+  test("parses quoted CSV fields and infers column types", () => {
+    const csv = [
+      'ticket_id,title,open_flag,priority,updated_at',
+      'TCK-1,"Comma, inside title",true,1,2026-12-01T10:00:00Z',
+      'TCK-2,"Escaped ""quote""",false,2,2026-12-02T12:30:00Z'
+    ].join("\n");
+    const parsed = parseCsvRecords(csv);
+    expect(parsed.headers).toEqual(["ticket_id", "title", "open_flag", "priority", "updated_at"]);
+    expect(parsed.rows[0]).toEqual(["TCK-1", "Comma, inside title", "true", "1", "2026-12-01T10:00:00Z"]);
+    expect(parsed.rows[1]).toEqual(["TCK-2", 'Escaped "quote"', "false", "2", "2026-12-02T12:30:00Z"]);
+
+    const info = inspectCsvBuffer(Buffer.from(csv, "utf8"));
+    expect(info.rowCount).toBe(2);
+    expect(info.schema).toEqual([
+      { name: "ticket_id", type: "text" },
+      { name: "title", type: "text" },
+      { name: "open_flag", type: "boolean" },
+      { name: "priority", type: "integer" },
+      { name: "updated_at", type: "timestamp" }
+    ]);
+  });
+
+  test("rejects mismatched column counts, empty files, and header-only CSVs; keeps leading zeros as text and enforces input value contracts", () => {
+    expect(() => parseCsvRecords("")).toThrow(CsvValidationError);
+    expect(() => parseCsvRecords("a,b\n1\n")).toThrow(CsvValidationError);
+    expect(() => parseCsvRecords("ticket_id,title\n")).toThrow(CsvValidationError);
+
+    const zeroInfo = inspectCsvBuffer(Buffer.from("code,count\n001,1\n002,2\n", "utf8"));
+    expect(zeroInfo.schema).toEqual([
+      { name: "code", type: "text" },
+      { name: "count", type: "integer" }
+    ]);
+
+    expect(() =>
+      validateInputCsvContent(Buffer.from("ticket_id,updated_at\nTCK-1,\n", "utf8"), {
+        requiredNonNullColumns: ["ticket_id", "updated_at"],
+        columnTypes: { updated_at: "timestamp" }
+      })
+    ).toThrow(/blank required value/i);
+
+    expect(() =>
+      validateInputCsvContent(Buffer.from("ticket_id,updated_at\nTCK-1,not-a-timestamp\n", "utf8"), {
+        requiredNonNullColumns: ["ticket_id"],
+        columnTypes: { updated_at: "timestamp" }
+      })
+    ).toThrow(/not a valid timestamp/i);
+  });
+});
+
+describe("Application SQL validation and release helpers", () => {
+  const manifest = buildPilotManifest("ds-1");
+
+  test("accepts deterministic pilot query and rejects non-deterministic or mutating SQL", () => {
+    expect(() => validateSqlForApplication(PILOT_STALE_TICKETS_SQL, manifest)).not.toThrow();
+
+    expect(() => validateSqlForApplication("DROP TABLE tickets", manifest)).toThrow(ApplicationSqlValidationError);
+    expect(() => validateSqlForApplication("SELECT * FROM tickets WHERE updated_at < now() ORDER BY ticket_id", manifest)).toThrow(ApplicationSqlValidationError);
+    expect(() => validateSqlForApplication("SELECT * FROM tickets", manifest)).toThrow(ApplicationSqlValidationError);
+    expect(() => validateSqlForApplication("SELECT * FROM read_csv('a.csv') ORDER BY 1", manifest)).toThrow(ApplicationSqlValidationError);
+    expect(() => validateSqlForApplication("SELECT * FROM other_table ORDER BY 1", manifest)).toThrow(ApplicationSqlValidationError);
+    // Subquery ORDER BY does not satisfy the top-level ORDER BY requirement (M2).
+    expect(() => validateSqlForApplication("SELECT * FROM (SELECT ticket_id FROM tickets ORDER BY ticket_id) sub", manifest)).toThrow(
+      ApplicationSqlValidationError
+    );
+    expect(() => validateSqlForApplication("SELECT * FROM tickets WHERE current_setting('x') = 'y' ORDER BY ticket_id", manifest)).toThrow(
+      ApplicationSqlValidationError
+    );
+    expect(() => validateSqlForApplication("SELECT ticket_id FROM tickets WHERE updated_at < CURRENT_TIMESTAMP ORDER BY ticket_id", manifest)).toThrow(
+      ApplicationSqlValidationError
+    );
+    expect(() => validateSqlForApplication("SELECT ticket_id FROM tickets WHERE updated_at < CURRENT_DATE ORDER BY ticket_id", manifest)).toThrow(
+      ApplicationSqlValidationError
+    );
+    expect(() => validateSqlForApplication('SELECT ticket_id, 1 AS "order by" FROM tickets', manifest)).toThrow(
+      ApplicationSqlValidationError
+    );
+    expect(() => validateSqlForApplication("SELECT secret_col FROM tickets ORDER BY ticket_id", manifest)).toThrow(
+      ApplicationSqlValidationError
+    );
+    expect(() => validateSqlForApplication("SELECT tickets.* FROM tickets ORDER BY ticket_id", manifest)).toThrow(
+      ApplicationSqlValidationError
+    );
+    expect(() => validateSqlForApplication('SELECT "t".* FROM tickets AS "t" ORDER BY ticket_id', manifest)).toThrow(
+      ApplicationSqlValidationError
+    );
+    expect(() =>
+      validateSqlForApplication(
+        "WITH c AS (SELECT secret_col FROM tickets) SELECT ticket_id FROM c ORDER BY ticket_id",
+        manifest
+      )
+    ).toThrow(ApplicationSqlValidationError);
+    expect(() =>
+      validateSqlForApplication(
+        "WITH c AS (SELECT ticket_id FROM tickets) SELECT ticket_id FROM c ORDER BY ticket_id",
+        manifest
+      )
+    ).not.toThrow();
+  });
+
+  test("computes canonical hash across key reorderings and detects wider rollbacks across all dimensions", () => {
+    const h1 = computeReleaseHash({
+      sqlQuery: PILOT_STALE_TICKETS_SQL,
+      manifest,
+      metricDefinition: PILOT_METRIC_DEFINITION,
+      mandateVersion: 1,
+      engineVersion: "duckdb-e2b-v1",
+      templateVersion: "tpl-v1"
+    });
+    const reorderedManifest = {
+      executor: manifest.executor,
+      limits: { threads: 2, memoryMb: 512, timeoutMs: 60_000 },
+      maxOutputRows: manifest.maxOutputRows,
+      declaredActions: [...manifest.declaredActions],
+      outputColumns: [...manifest.outputColumns],
+      inputs: [...manifest.inputs]
+    };
+    const hReordered = computeReleaseHash({
+      sqlQuery: PILOT_STALE_TICKETS_SQL,
+      manifest: reorderedManifest,
+      metricDefinition: PILOT_METRIC_DEFINITION,
+      mandateVersion: 1,
+      engineVersion: "duckdb-e2b-v1",
+      templateVersion: "tpl-v1"
+    });
+    expect(h1).toBe(hReordered);
+
+    const h2 = computeReleaseHash({
+      sqlQuery: PILOT_STALE_TICKETS_SQL,
+      manifest,
+      metricDefinition: PILOT_METRIC_DEFINITION,
+      mandateVersion: 1,
+      engineVersion: "duckdb-e2b-v1",
+      templateVersion: "tpl-v2"
+    });
+    expect(h1).not.toBe(h2);
+
+    const narrower = { sqlQuery: PILOT_STALE_TICKETS_SQL, manifest, mandateVersion: 1, engineVersion: "duckdb-e2b-v1", templateVersion: "tpl-v1" };
+    expect(isReleaseWider({ ...narrower, manifest: { ...manifest, declaredActions: ["slack_post"] } }, narrower)).toBe(true);
+    expect(isReleaseWider({ ...narrower, manifest: { ...manifest, limits: { ...manifest.limits, threads: 4 } } }, narrower)).toBe(true);
+    expect(isReleaseWider({ ...narrower, manifest: { ...manifest, outputColumns: [...manifest.outputColumns, { name: "extra", type: "text" }] } }, narrower)).toBe(true);
+    expect(isReleaseWider({ ...narrower, manifest: { ...manifest, inputs: [{ ...manifest.inputs[0]!, maxAgeSeconds: null }] } }, narrower)).toBe(true);
+    expect(isReleaseWider({ ...narrower, manifest: { ...manifest, inputs: [{ ...manifest.inputs[0]!, requiredNonNullColumns: ["ticket_id"] }] } }, narrower)).toBe(true);
+    expect(isReleaseWider({ ...narrower, manifest: { ...manifest, inputs: [{ ...manifest.inputs[0]!, columnTypes: { ticket_id: "integer" } }] } }, narrower)).toBe(true);
+    expect(isReleaseWider({ ...narrower, engineVersion: "duckdb-e2b-v2" }, narrower)).toBe(true);
+    expect(isReleaseWider({ ...narrower, sqlQuery: "SELECT ticket_id FROM tickets ORDER BY ticket_id" }, narrower)).toBe(true);
+    expect(isReleaseWider(narrower, { ...narrower, manifest: { ...manifest, declaredActions: ["slack_post"] } })).toBe(false);
+  });
+
+  test("validates output schema and row caps strictly against manifest (C1)", () => {
+    expect(() =>
+      validateExecutionOutputAgainstManifest(
+        [
+          { name: "ticket_id", type: "text" },
+          { name: "title", type: "text" },
+          { name: "status", type: "text" },
+          { name: "assignee", type: "text" },
+          { name: "updated_at", type: "timestamp" },
+          { name: "hours_since_update", type: "integer" }
+        ],
+        [
+          {
+            ticket_id: "TCK-1",
+            title: "Stale",
+            status: "open",
+            assignee: "a@b.c",
+            updated_at: "2026-12-01T00:00:00Z",
+            hours_since_update: 200
+          }
+        ],
+        manifest
+      )
+    ).not.toThrow();
+
+    expect(() =>
+      validateExecutionOutputAgainstManifest([{ name: "ticket_id", type: "text" }], [{ ticket_id: "TCK-1" }], manifest)
+    ).toThrow(ApplicationOutputContractError);
+    expect(() =>
+      validateExecutionOutputAgainstManifest(
+        manifest.outputColumns,
+        [{ ticket_id: "TCK-1", title: "x", status: "open", assignee: "a", updated_at: "2026-12-01T00:00:00Z", hours_since_update: 1, leaked: "secret" }],
+        manifest
+      )
+    ).toThrow(ApplicationOutputContractError);
+
+    const cappedManifest = { ...manifest, maxOutputRows: 1 };
+    const twoValidRows = [
+      { ticket_id: "TCK-1", title: "a", status: "open", assignee: "u", updated_at: "2026-12-01T00:00:00Z", hours_since_update: 1 },
+      { ticket_id: "TCK-2", title: "b", status: "open", assignee: "u", updated_at: "2026-12-01T00:00:00Z", hours_since_update: 2 }
+    ];
+    expect(() => validateExecutionOutputAgainstManifest(manifest.outputColumns, twoValidRows, cappedManifest)).toThrow(
+      ApplicationOutputContractError
+    );
+    expect(() =>
+      validateExecutionOutputAgainstManifest(manifest.outputColumns, twoValidRows, cappedManifest, { maxRowsOverride: 25_000 })
+    ).not.toThrow();
+  });
+});
+
+describe("ApplicationPolicyGuard (D21)", () => {
+  const scheduledBlock: PolicyRule = {
+    ruleId: "rule-sched",
+    tenantId: "t-1",
+    name: "Block scheduled",
+    description: null,
+    priority: 1,
+    enabled: true,
+    effect: "block",
+    conditions: { turnContexts: ["scheduled"] },
+    reason: "No scheduled chat tools",
+    createdBy: "u-1",
+    revision: 1,
+    createdAt: "2026-12-01T00:00:00Z",
+    updatedAt: "2026-12-01T00:00:00Z"
+  };
+
+  const appKillSwitch: PolicyRule = {
+    ...scheduledBlock,
+    ruleId: "rule-app-kill",
+    name: "Kill pilot app",
+    priority: 2,
+    conditions: { categories: ["applications"], toolNames: ["stale-open-tickets-168h"], turnContexts: ["application"] },
+    reason: "Emergency stop"
+  };
+
+  function makeGuard(rules: PolicyRule[], mode: "monitor" | "enforce") {
+    const record = vi.fn().mockResolvedValue(undefined);
+    const guard = new ApplicationPolicyGuard({
+      rules: { list: vi.fn().mockResolvedValue(rules) } as never,
+      decisions: { record } as never,
+      tenantSettings: { get: vi.fn().mockResolvedValue({ policyEnforcementMode: mode }) } as never
+    });
+    return { guard, record };
+  }
+
+  test("does NOT inherit chat scheduled rules for approved application runs", async () => {
+    const { guard } = makeGuard([scheduledBlock], "enforce");
+    const result = await guard.checkRunKillSwitch({
+      tenantId: "t-1",
+      applicationId: "app-1",
+      slug: "stale-open-tickets-168h",
+      runId: "run-1"
+    });
+    expect(result).toEqual({ allowed: true, matchedRuleId: null, mode: "enforce" });
+  });
+
+  test("enforces explicit application kill-switch block rule even when preceded by catch-all allow or require_approval rule (H7)", async () => {
+    const catchAllApproval: PolicyRule = {
+      ...scheduledBlock,
+      ruleId: "rule-catchall-approval",
+      name: "Catch-all chat approval",
+      priority: 0,
+      effect: "require_approval",
+      conditions: {}
+    };
+    const catchAllAllow: PolicyRule = {
+      ...catchAllApproval,
+      ruleId: "rule-catchall-allow",
+      effect: "allow"
+    };
+
+    const { guard, record } = makeGuard([catchAllApproval, catchAllAllow, scheduledBlock, appKillSwitch], "enforce");
+    const result = await guard.checkRunKillSwitch({
+      tenantId: "t-1",
+      applicationId: "app-1",
+      slug: "stale-open-tickets-168h",
+      runId: "run-1"
+    });
+    expect(result).toEqual({ allowed: false, matchedRuleId: "rule-app-kill", reason: "Emergency stop", mode: "enforce" });
+    expect(record).toHaveBeenCalledTimes(1);
+  });
+
+  test("PolicyRuleStore reads stored application-context rules without marking them invalid (H6)", async () => {
+    const fakeClient = {
+      query: vi.fn().mockImplementation(async (sql: string) => {
+        if (sql.includes("set_config")) return { rows: [] };
+        return {
+          rows: [
+            {
+              rule_id: "pol_app_1",
+              tenant_id: "t-1",
+              name: "App kill rule",
+              description: null,
+              priority: 10,
+              enabled: true,
+              effect: "block",
+              conditions_json: { categories: ["applications"], turnContexts: ["application"] },
+              reason: "Pause all apps",
+              created_by: null,
+              revision: 1,
+              created_at: new Date("2026-12-01T00:00:00Z"),
+              updated_at: new Date("2026-12-01T00:00:00Z")
+            }
+          ]
+        };
+      }),
+      release: vi.fn()
+    };
+    const store = new PolicyRuleStore({ connect: vi.fn().mockResolvedValue(fakeClient) } as never);
+    const listed = await store.list("t-1");
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.conditionsInvalid).toBeUndefined();
+    expect(listed[0]?.conditions.turnContexts).toEqual(["application"]);
+
+    const lintable = await store.listForLint("t-1");
+    expect(lintable[0]?.conditionsInvalid).toBeUndefined();
+  });
+});
+
+describe("E2bApplicationExecutor", () => {
+  test("confirms deny-all network, runs DuckDB, and always kills sandbox", async () => {
+    const kill = vi.fn().mockResolvedValue(undefined);
+    const write = vi.fn().mockResolvedValue(undefined);
+    const run = vi.fn().mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+    const outputJson = JSON.stringify({
+      columns: [{ name: "ticket_id", type: "text" }],
+      rows: [{ ticket_id: "TCK-101" }],
+      totalRowCount: 1
+    });
+
+    const sandbox: E2bSandboxLike = {
+      sandboxId: "sbx-app-1",
+      files: {
+        write,
+        getInfo: vi.fn().mockResolvedValue({ size: Buffer.byteLength(outputJson) }),
+        read: vi.fn().mockResolvedValue(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(Buffer.from(outputJson));
+              controller.close();
+            }
+          })
+        )
+      },
+      commands: { run },
+      setTimeout: vi.fn().mockResolvedValue(undefined),
+      kill
+    };
+
+    const create = vi.fn().mockResolvedValue(sandbox);
+    const getInfo = vi.fn().mockResolvedValue({
+      network: { denyOut: ["0.0.0.0/0"], allowPublicTraffic: false }
+    });
+
+    const executor = new E2bApplicationExecutor({
+      apiKey: "test-key",
+      templateId: "tpl-1",
+      sandboxTimeoutMs: 60_000,
+      networkConfirmTimeoutMs: 5_000,
+      networkRequestTimeoutMs: 5_000,
+      maxReadBytes: 1024 * 1024,
+      sandboxClass: {
+        create,
+        connect: vi.fn(),
+        getInfo,
+        kill: vi.fn().mockResolvedValue(true)
+      } satisfies E2bSandboxClassLike
+    });
+
+    const onSandboxCreated = vi.fn().mockResolvedValue(undefined);
+    const onSandboxKillFailed = vi.fn().mockResolvedValue(undefined);
+    expect(executor.templateVersion).toBe(resolveExecutorTemplateVersion("tpl-1"));
+    const res = await executor.executeDuckDb({
+      tenantId: "t-1",
+      applicationId: "app-1",
+      runId: "run-1",
+      attemptId: "att-1",
+      sqlQuery: PILOT_STALE_TICKETS_SQL,
+      referenceTime: "2026-12-20T06:00:00Z",
+      timezone: "UTC",
+      limits: { timeoutMs: 60_000, memoryMb: 512, threads: 2 },
+      maxOutputRows: 1000,
+      inputs: [{ alias: "tickets", format: "csv", bytes: Buffer.from("ticket_id\nTCK-101\n"), requiredColumns: ["ticket_id"] }],
+      onSandboxCreated,
+      onSandboxKillFailed
+    });
+
+    const writtenScript = write.mock.calls[0]?.[0]?.find((f: { path: string }) => f.path.endsWith("/run_duckdb.py"))?.data as string;
+    expect(writtenScript).toContain("SET autoinstall_known_extensions = false");
+    expect(writtenScript).toContain("SET autoload_known_extensions = false");
+    expect(writtenScript).toContain("CAST(NULLIF(CAST(");
+    expect(writtenScript).not.toContain("TRY_CAST(");
+    expect(writtenScript).not.toContain("except Exception:\n    con.execute(\"SET TimeZone = 'UTC'\")");
+    expect(create).toHaveBeenCalledWith(
+      "tpl-1",
+      expect.objectContaining({
+        network: { denyOut: ["0.0.0.0/0"], allowPublicTraffic: false }
+      })
+    );
+    expect(onSandboxCreated).toHaveBeenCalledWith("sbx-app-1");
+    expect(onSandboxKillFailed).not.toHaveBeenCalled();
+    expect(res.rows).toEqual([{ ticket_id: "TCK-101" }]);
+    expect(res.fullRows).toEqual([{ ticket_id: "TCK-101" }]);
+    expect(kill).toHaveBeenCalledTimes(1);
+  });
+
+  test("queues sandbox cleanup callback when sandbox kill fails", async () => {
+    const kill = vi.fn().mockRejectedValue(new Error("e2b kill timeout"));
+    const onSandboxKillFailed = vi.fn().mockResolvedValue(undefined);
+    const sandbox: E2bSandboxLike = {
+      sandboxId: "sbx-stuck",
+      files: { write: vi.fn().mockResolvedValue(undefined), getInfo: vi.fn(), read: vi.fn() },
+      commands: { run: vi.fn().mockResolvedValue({ exitCode: 1, stdout: "", stderr: "boom" }) },
+      setTimeout: vi.fn(),
+      kill
+    };
+    const executor = new E2bApplicationExecutor({
+      apiKey: "test-key",
+      templateId: "tpl-1",
+      sandboxTimeoutMs: 60_000,
+      networkConfirmTimeoutMs: 5_000,
+      networkRequestTimeoutMs: 5_000,
+      maxReadBytes: 1024 * 1024,
+      sandboxClass: {
+        create: vi.fn().mockResolvedValue(sandbox),
+        connect: vi.fn(),
+        getInfo: vi.fn().mockResolvedValue({ network: { denyOut: ["0.0.0.0/0"], allowPublicTraffic: false } }),
+        kill: vi.fn().mockResolvedValue(true)
+      }
+    });
+
+    await expect(
+      executor.executeDuckDb({
+        tenantId: "t-1",
+        applicationId: "app-1",
+        runId: "run-1",
+        attemptId: "att-1",
+        sqlQuery: PILOT_STALE_TICKETS_SQL,
+        referenceTime: "2026-12-20T06:00:00Z",
+        timezone: "UTC",
+        limits: { timeoutMs: 60_000, memoryMb: 512, threads: 2 },
+        maxOutputRows: 1000,
+        inputs: [{ alias: "tickets", format: "csv", bytes: Buffer.from("ticket_id\n") }],
+        onSandboxKillFailed
+      })
+    ).rejects.toThrow(ApplicationExecutorError);
+    expect(onSandboxKillFailed).toHaveBeenCalledWith("sbx-stuck", "e2b kill timeout");
+  });
+
+  test("refuses and kills sandbox when network policy is not deny-all", async () => {
+    const kill = vi.fn().mockResolvedValue(undefined);
+    const sandbox: E2bSandboxLike = {
+      sandboxId: "sbx-bad",
+      files: { write: vi.fn(), getInfo: vi.fn(), read: vi.fn() },
+      commands: { run: vi.fn() },
+      setTimeout: vi.fn(),
+      kill
+    };
+    const executor = new E2bApplicationExecutor({
+      apiKey: "test-key",
+      templateId: "tpl-1",
+      sandboxTimeoutMs: 60_000,
+      networkConfirmTimeoutMs: 5_000,
+      networkRequestTimeoutMs: 5_000,
+      maxReadBytes: 1024 * 1024,
+      sandboxClass: {
+        create: vi.fn().mockResolvedValue(sandbox),
+        connect: vi.fn(),
+        getInfo: vi.fn().mockResolvedValue({ network: { allowOut: ["evil.test"], denyOut: ["0.0.0.0/0"], allowPublicTraffic: false } }),
+        kill: vi.fn().mockResolvedValue(true)
+      }
+    });
+
+    await expect(
+      executor.executeDuckDb({
+        tenantId: "t-1",
+        applicationId: "app-1",
+        runId: "run-1",
+        attemptId: "att-1",
+        sqlQuery: PILOT_STALE_TICKETS_SQL,
+        referenceTime: "2026-12-20T06:00:00Z",
+        timezone: "UTC",
+        limits: { timeoutMs: 60_000, memoryMb: 512, threads: 2 },
+        maxOutputRows: 1000,
+        inputs: [{ alias: "tickets", format: "csv", bytes: Buffer.from("ticket_id\n") }]
+      })
+    ).rejects.toThrow(ApplicationExecutorError);
+    expect(kill).toHaveBeenCalledTimes(1);
+  });
+});

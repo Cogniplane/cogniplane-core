@@ -19,7 +19,7 @@ const INSTALL_APT_BASE =
 // Pinned for reproducible builds.
 const INSTALL_PYTHON_PACKAGES =
   'pip3 install --no-cache-dir --break-system-packages ' +
-  'pandas==3.1.2 openpyxl==3.1.5 matplotlib==3.11.2 jinja2==3.1.6';
+  'pandas==3.1.2 openpyxl==3.1.5 matplotlib==3.11.2 jinja2==3.1.6 duckdb==1.2.2';
 
 // Session workspaces are rooted at /home/user/workspace/<sessionId>/ — the
 // backend uploads files there at turn start.

@@ -145,7 +145,8 @@ export const StepUpActionSchema = z.enum([
   "skill.revision_activate",
   "skill.publish",
   "skill.submission_release",
-  "skill.project_release"
+  "skill.project_release",
+  "application.release_approve"
 ]);
 export type StepUpAction = z.infer<typeof StepUpActionSchema>;
 
