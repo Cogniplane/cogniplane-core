@@ -395,7 +395,7 @@ test("loadConfig accepts PII provider config when enabled with an API key", () =
   expect(config.PII_PROVIDER_TIMEOUT_MS).toBe(7500);
 });
 
-// The Deep Agents runtime executes exclusively inside E2B, so E2B config is
+// The agent runtime executes shell and file tools only inside E2B, so E2B config is
 // validated at boot unconditionally — there is no in-process local execution
 // mode.
 
@@ -486,7 +486,7 @@ test("loadConfig skipRuntimeChecks still enforces DB-backed (workos) validations
 });
 
 test("loadConfig does not warn on a localhost RUNTIME_GATEWAY_BASE_URL", () => {
-  // The MCP client runs in the backend process (deep-agents-graph.ts), so
+  // The MCP client runs in the backend process (pi-durable/gateway-mcp-client.ts), so
   // localhost is reachable. That is the right default for local dev.
   const warnings: Array<{ meta: object; msg: string }> = [];
   loadConfig(

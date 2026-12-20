@@ -1,7 +1,7 @@
 /**
  * Wall-clock stage timer for session-startup latency instrumentation. It collects
  * named stage durations, so the caller can log them in one structured line per
- * session start (the `session_startup_timing` line in deep-agents-runtime-adapter.ts).
+ * session start (the `session_startup_timing` line in pi-durable-runtime-adapter.ts).
  */
 export type StartupStageTimings = Record<string, number>;
 

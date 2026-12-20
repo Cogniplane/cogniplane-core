@@ -1,5 +1,5 @@
-// Runtime SQL only. Operator deletion, migration metadata and checkpointer
-// setup use the migration role; cross-tenant retention uses maintenance_user.
+// Runtime SQL only. Operator deletion and migration metadata use the migration
+// role; cross-tenant retention uses maintenance_user.
 // New tables receive no grant until their runtime operations are listed here.
 export const APP_USER_GRANTS = {
   "SELECT": ["applied_migration_versions"],
@@ -40,8 +40,7 @@ export const APP_USER_GRANTS = {
 // tenant key only; RLS refuses a change to another tenant. No content UPDATE.
 export const APP_USER_LOCK_GRANTS = ["GRANT UPDATE (tenant_id) ON public.personal_skill_revisions"] as const;
 
-// USAGE permits nextval/currval, but not setval. No sequence belongs to the
-// checkpointer: its runtime keys are supplied by the saver.
+// USAGE permits nextval/currval, but not setval.
 export const APP_USER_SEQUENCES = [
   "admin_skill_revisions_skill_revision_id_seq", "approvals_id_seq", "artifact_download_tokens_id_seq",
   "artifacts_id_seq", "audit_events_id_seq", "message_tool_results_id_seq", "messages_id_seq",

@@ -1612,7 +1612,7 @@ test("POST /messages passes a supported effort through to the runtime", async ()
   });
 
   expect(msgResponse.statusCode).toBe(200);
-  // Effort reaches runMessage so the graph can bake it into initChatModel.
+  // Effort reaches runMessage so the runtime can set the thinking level of the model call.
   expect(runtimeManager.runMessageInputs.at(-1)?.effort).toBe("medium");
 });
 

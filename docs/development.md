@@ -53,7 +53,7 @@ Run from the repository root with the
   smaller set of cross-layer tests for wiring and security.
 - Database race tests must observe the blocked statement in PostgreSQL, and roll
   back before they release a lock.
-- Keep tests that use real hashing, signing, SDK wire formats or the real graph,
+- Keep tests that use real hashing, signing, SDK wire formats or the real runtime,
   even when a mock would be faster.
 
 ## CI gates

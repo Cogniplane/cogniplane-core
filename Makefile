@@ -24,7 +24,7 @@ help:
 	@echo "  dev                  Start Postgres, run migrations, then start the frontend and backend in dev mode"
 	@echo "  start                Start PostgreSQL, run migrations, then start dev servers"
 	@echo "  clean                Remove local build outputs"
-	@echo "  e2b-build            Build the Deep Agents code-execution E2B template"
+	@echo "  e2b-build            Build the agent code-execution E2B template"
 
 install:
 	$(PNPM) install
@@ -83,7 +83,7 @@ start:
 # silently if it does not exist.
 -include Makefile.local
 
-# Builds the Deep Agents code-execution E2B template (docker/template.ts +
+# Builds the agent code-execution E2B template (docker/template.ts +
 # docker/build.ts) using the v2 Template SDK. Wire the printed id via
 # E2B_TEMPLATE_ID.
 e2b-build:

@@ -11,7 +11,7 @@ Current behavior is in the [architecture](architecture/overview.md) documents.
 
 The backend owns auth, persistence, tool routing, policy and audit. The agent
 loop (planning, subagents, interrupts, checkpoints) comes from an agent runtime
-library instead of app code. Since D9 that runtime is Deep Agents in-process.
+library instead of app code. Since D9 that runtime is Pi Durable in-process.
 
 ### D2. MCP gateway inside the backend
 
@@ -21,7 +21,7 @@ tools share connection pools.
 
 ### D3. PostgreSQL is the source of truth
 
-History (`messages`) and agent state (checkpoints) both live in PostgreSQL, so a
+History (`messages`) and agent state (the `pi_durable_*` tables) both live in PostgreSQL, so a
 lost workspace or process cannot lose a conversation. Sandboxes and caches are
 disposable: a file that exists only in a sandbox workspace, and was not saved as
 an artifact, is lost when the sandbox expires.
@@ -50,7 +50,7 @@ Operators must reason about rules under incident pressure. Connector, role, PII
 and per-rule enforcement concepts added state faster than control, so they were
 removed. One tenant switch (monitor or enforce) lets admins test a whole rule
 set on real traffic, then enforce it at once. Policy Center approvals use the
-native graph interrupt, not a held HTTP response.
+runtime's native approval wait, not a held HTTP response.
 
 ### D9. Pi Durable is the only runtime
 

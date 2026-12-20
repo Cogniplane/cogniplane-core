@@ -1,14 +1,15 @@
 import { Template } from 'e2b';
 
-// Code-execution template for the Deep Agents runtime.
+// Code-execution template for the Pi Durable agent runtime.
 //
 // The agent loop runs in the Fastify backend. The sandbox is only a
 // code-execution box, so this template omits agent CLIs and SDKs. It adds
 // Python with the data stack (pandas, openpyxl, matplotlib) to the stock e2b
 // base image, which already ships Node.
 //
-// Built by `make e2b-build` under the name `deep-agents-runtime-dev`. The
-// backend reads the resulting template id from E2B_TEMPLATE_ID.
+// Built by `make e2b-build` under the name `deep-agents-runtime-dev` (a legacy
+// name; renaming it needs a rebuild in each E2B account). The backend reads the
+// resulting template id from E2B_TEMPLATE_ID.
 
 const INSTALL_APT_BASE =
   'apt-get update && apt-get install -y --no-install-recommends ' +

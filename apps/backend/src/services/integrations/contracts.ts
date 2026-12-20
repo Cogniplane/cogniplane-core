@@ -2,7 +2,7 @@
 //
 // Integration connection services (for example `github-connection-service.ts`)
 // must invalidate live runtimes when a user (re)connects or disconnects a provider.
-// Importing `DeepAgentsRuntimeAdapter` directly would create a cycle through the
+// Importing `PiDurableRuntimeAdapter` directly would create a cycle through the
 // managed-tool catalog. This narrowed interface captures only the structural
 // shape integrations need; the real adapter already implements it.
 

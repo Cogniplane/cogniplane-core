@@ -28,7 +28,11 @@ export type SessionExecution = ExecutionActor & {
   ownerId: string;
   /** Database-issued lease expiry used by the local watchdog. */
   expiresAt: string;
-  /** Absent means interactive. A scheduled runtime saves no sandbox record (deep-agents-runtime-adapter.ts). */
+  /**
+   * Absent means interactive. A scheduled runtime saves no sandbox record, except
+   * in a durable wake turn (buildE2bOptions and wakeDurableSession in
+   * pi-durable-runtime-adapter.ts).
+   */
   turnContext?: ExecutionTurnContext;
 };
 export type TurnOwner = { executionId: string; ownerId: string | null };
@@ -291,7 +295,7 @@ export class SessionExecutionStore {
     });
   }
 
-  /** See DeepAgentsSandboxBinding.release. */
+  /** See E2bSandboxBinding.release (pi-durable/workspace/e2b-workspace.ts). */
   async releaseSandboxId(execution: SessionExecution, sandboxId: string | null, networkFailures?: SandboxNetworkFailures): Promise<void> {
     await withTenantScope(this.controlPool, execution.tenantId, async db => {
       await lockSessionRow(db, execution);

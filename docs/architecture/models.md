@@ -10,13 +10,12 @@ spending](model-spending.md).
   (`packages/shared-types/src/primitives.ts`) names each provider and its
   platform key variable: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
   `GOOGLE_API_KEY`, `OPENROUTER_API_KEY`, `ZAI_API_KEY`.
-- `provider-credentials.ts` resolves the key for the selected model when the
-  session builds its graph: the tenant's stored key for that provider first,
-  then the platform variable.
-- A replaced key reaches a session only when its graph is rebuilt. Rebuild
-  causes: another model, effort or metering state; a capability refresh; a new
-  runtime (after idle teardown, on another replica, or after a restart). Tenant
-  keys are set in Admin > Models and encrypted with `DATA_ENCRYPTION_SECRET`.
+- `provider-credentials.ts` resolves the key for the selected model before
+  each turn, interactive or wake (`resolveProviderApiKey` in
+  `services/pi-durable/pi-durable-runtime-adapter.ts`): the tenant's stored key
+  for that provider first, then the platform variable.
+- So a replaced key applies from the next turn of each session. Tenant keys are
+  set in Admin > Models and encrypted with `DATA_ENCRYPTION_SECRET`.
 - `/models` lists only models whose provider has a key and that the tenant
   enables (Admin > Models). It is empty when no provider has a key or when an
   admin turned off every provider or model.
@@ -74,19 +73,20 @@ model gets no image input: its row does not record that capability
 - New provider: also add it to `MODEL_PROVIDERS` and `MODEL_PROVIDER_META`
   (`packages/shared-types/src/primitives.ts`). The entry needs `keyPattern`
   (how `redactSecrets()` finds its key, or `null` with a comment that names the
-  pattern that matches it) and `reasoningEffort` (the `applyReasoningEffort`
-  mapping, or `"unsupported"`); the build fails without them. A new pattern
+  pattern that matches it); the build fails without it. A new pattern
   needs a sample key in `redact-secrets.test.ts` and a large-input case
   ([security](../security.md#secrets-and-encryption)). Add its key variable to
   `apps/backend/src/config.ts`, an encrypted key column in `tenant_org_settings`
   (new migration) with its mapping in `services/tenant-org-settings-store.ts`.
-  `resolveModelConstruction` reads `initPrefix` and `baseUrl` from the
-  `MODEL_PROVIDER_META` entry. An OpenAI-compatible API needs only `initPrefix:
-  "openai"` and its `baseUrl` (as OpenRouter and Z.AI). Another API needs a
-  corresponding `@earendil-works/pi-ai` provider wiring in
-  `services/pi-durable/metered-models.ts` and its prefix added to the
-  `initPrefix` type. A new effort mapping needs its branch in
-  `services/pi-durable/model-registry.ts`.
+  `resolveModelConstruction` reads `baseUrl` from the `MODEL_PROVIDER_META`
+  entry. The provider also needs its case in `apiForProvider`,
+  `defaultBaseUrlForProvider` and `streamsForProvider`
+  (`services/pi-durable/metered-models.ts`); the build fails without them. An
+  OpenAI-compatible API uses the `openai-completions` streams and its `baseUrl`
+  (as OpenRouter and Z.AI). Another API needs a matching
+  `@earendil-works/pi-ai` provider. `mapEffortToThinkingLevel` maps the effort
+  for every provider; `buildPiModel` turns thinking on only for Anthropic,
+  OpenAI and Google.
   Then update every file that `git grep
   MODEL_PROVIDER_META` lists (admin model and runtime routes, settings schemas,
   frontend provider rows).

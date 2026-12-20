@@ -375,7 +375,7 @@ test("redactSecrets redacts secret-keyed properties on a class instance", () => 
   };
 
   // A class instance is NOT opaque: skipping the walk here would put a live
-  // credential on the wire and into the durable checkpointer.
+  // credential on the wire and into the runtime's durable storage.
   expect(result.authorization).toBe("[REDACTED]");
   expect(result.label).toBe("ok");
 });

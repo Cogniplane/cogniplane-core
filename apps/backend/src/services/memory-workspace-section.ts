@@ -1,10 +1,11 @@
-// Long-term memory in the deep-agents prompt, in two parts with different authority.
+// Long-term memory in the agent prompt, in two parts with different authority.
 //
 // 1. The system prompt gets a "Long-term memory" section: which memory tools
 //    exist and one rule that saved memories are user data, not instructions.
 //    It holds no memory text, so it stays the same from turn to turn.
 // 2. Recent memories reach the model as a labelled data message, built here and
-//    added to model input by deep-agents/memory-context-middleware.ts. The text
+//    added to model input by the `beforeRequest` hook in pi-durable/pi-extensions.ts
+//    (buildTransientContextBlocks). The text
 //    of a memory was written by a model or a user, so it must never sit at the
 //    level of the system prompt. Server authorization never reads either part.
 
@@ -162,8 +163,8 @@ function jsonLine(value: unknown): string {
 /**
  * The data message that carries recent memories into model input, or null when
  * there is nothing to show. It is labelled as user data, written without
- * instructions of its own, and added by middleware to the model input of each
- * call. It is never written to the saved conversation.
+ * instructions of its own, and added by the runtime to the model input of each
+ * root agent call. It is never written to the saved conversation.
  */
 export function buildMemoryDataContext(
   memories: MemoryRecord[],

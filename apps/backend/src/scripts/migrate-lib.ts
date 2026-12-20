@@ -113,8 +113,8 @@ export async function applyMigrations(
       }
     }
 
-    // Production also performs checkpointer DDL and role setup. Keep those
-    // under the same deployment lock as the numbered SQL migrations.
+    // Production also performs role setup. Keep it under the same deployment
+    // lock as the numbered SQL migrations.
     await afterMigrations?.(client);
     return applied;
   } finally {

@@ -78,7 +78,7 @@ describe.skipIf(!adminDatabaseUrl())("tool execution context store", () => {
   });
 
   // The runtime reads `liveness` at each model start and before each native tool
-  // (deep-agents-runtime-adapter.ts). It must agree with `get`, which the
+  // (requireLiveToolContext in pi-durable-runtime-adapter.ts). It must agree with `get`, which the
   // gateway uses, and tell a security change from the other ends.
   test("liveness agrees with get, and names a security change of the owner", async () => {
     const boot = await bootstrapLocalTenant(superuserPool(), "https://app.test", {

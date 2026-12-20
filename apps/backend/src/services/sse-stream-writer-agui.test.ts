@@ -301,7 +301,7 @@ class StalledResponse extends EventEmitter {
 
 test("a client that stops reading cannot hold the turn past the drain deadline", async () => {
   vi.useFakeTimers();
-  // As in DeepAgentsRuntimeAdapter: the graph pushes into an unbounded queue
+  // As in PiDurableRuntimeAdapter: the runtime pushes into an unbounded queue
   // without waiting for the consumer. Usage is saved before the terminal event
   // is yielded, and runtime cleanup runs when the consumer finishes the stream.
   const queue = new AsyncQueue<BaseEvent>();

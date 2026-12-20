@@ -1,10 +1,10 @@
 // Session deletion → durable runtime-data purge.
 //
-// The Deep Agents checkpointer tables have no tenant column and no RLS —
-// tenant→thread isolation is enforced at the app layer because thread_id is
-// the session id and every route resolves the session through the
-// tenant-scoped session store first. These tests pin that boundary at the
-// route level: a foreign tenant's DELETE 404s BEFORE any adapter purge runs.
+// The route resolves the session through the tenant-scoped session store
+// before it asks the runtime adapter to purge anything. These tests pin that
+// boundary at the route level: a foreign tenant's DELETE 404s BEFORE any
+// adapter purge runs. (The Pi Durable tables also have RLS by tenant,
+// migration 107.)
 
 import Fastify from "fastify";
 import { describe, expect, it, vi } from "vitest";
@@ -63,7 +63,7 @@ function makeAdapterSpy(id: string) {
 async function makeApp(sandboxId: string | null = "sandbox-one") {
   const app = Fastify();
   const sessions = makeFakeSessions(sandboxId);
-  const deepAgents = makeAdapterSpy("deep-agents");
+  const runtime = makeAdapterSpy("deep-agents");
   app.addHook("preHandler", async (request) => {
     request.auth = {
       userId: request.headers["x-user-id"]?.toString() ?? "anon",
@@ -75,48 +75,48 @@ async function makeApp(sandboxId: string | null = "sandbox-one") {
   await registerSessionRoutes(app, {
     sessions,
     messages: {},
-    runtimeAdapter: deepAgents,
+    runtimeAdapter: runtime,
     limits: { consumeRateLimit: async () => null }
   } as unknown as SessionRouteStores);
-  return { app, deepAgents, sessions };
+  return { app, runtime, sessions };
 }
 
 describe("DELETE /sessions/:sessionId recovery", () => {
   it("keeps durable runtime data available during the recovery window", async () => {
-    const { app, deepAgents } = await makeApp();
+    const { app, runtime } = await makeApp();
     const response = await app.inject({
       method: "DELETE",
       url: `/sessions/${SESSION_ID}`,
       headers: { "x-tenant-id": OWNER.tenantId, "x-user-id": OWNER.userId }
     });
     expect(response.statusCode).toBe(204);
-    expect(deepAgents.purgeSessionData).not.toHaveBeenCalled();
+    expect(runtime.purgeSessionData).not.toHaveBeenCalled();
   });
 
   it("404s a foreign tenant before any purge or abort runs (thread-ownership boundary)", async () => {
-    const { app, deepAgents } = await makeApp();
+    const { app, runtime } = await makeApp();
     const response = await app.inject({
       method: "DELETE",
       url: `/sessions/${SESSION_ID}`,
       headers: { "x-tenant-id": "tenant-b", "x-user-id": "user-b" }
     });
     expect(response.statusCode).toBe(404);
-    expect(deepAgents.purgeSessionData).not.toHaveBeenCalled();
-    expect(deepAgents.abortSession).not.toHaveBeenCalled();
-    expect(deepAgents.destroySandbox).not.toHaveBeenCalled();
+    expect(runtime.purgeSessionData).not.toHaveBeenCalled();
+    expect(runtime.abortSession).not.toHaveBeenCalled();
+    expect(runtime.destroySandbox).not.toHaveBeenCalled();
   });
 
   it("does not fail the delete when the adapter's abort throws", async () => {
-    const { app, deepAgents } = await makeApp();
-    deepAgents.abortSession.mockRejectedValueOnce(new Error("runtime down"));
+    const { app, runtime } = await makeApp();
+    runtime.abortSession.mockRejectedValueOnce(new Error("runtime down"));
     const response = await app.inject({
       method: "DELETE",
       url: `/sessions/${SESSION_ID}`,
       headers: { "x-tenant-id": OWNER.tenantId, "x-user-id": OWNER.userId }
     });
     expect(response.statusCode).toBe(204);
-    expect(deepAgents.abortSession).toHaveBeenCalled();
-    expect(deepAgents.destroySandbox).toHaveBeenCalledOnce();
+    expect(runtime.abortSession).toHaveBeenCalled();
+    expect(runtime.destroySandbox).toHaveBeenCalledOnce();
   });
 });
 
@@ -127,28 +127,28 @@ describe("DELETE /sessions/:sessionId sandbox", () => {
   const owner = { "x-tenant-id": OWNER.tenantId, "x-user-id": OWNER.userId };
 
   it("kills the sandbox that the delete took from the session, after the local runtime stops", async () => {
-    const { app, deepAgents } = await makeApp("sandbox-one");
+    const { app, runtime } = await makeApp("sandbox-one");
     const response = await app.inject({ method: "DELETE", url: `/sessions/${SESSION_ID}`, headers: owner });
     expect(response.statusCode).toBe(204);
-    expect(deepAgents.destroySandbox).toHaveBeenCalledExactlyOnceWith({
+    expect(runtime.destroySandbox).toHaveBeenCalledExactlyOnceWith({
       tenantId: OWNER.tenantId, sessionId: SESSION_ID, sandboxId: "sandbox-one"
     });
-    expect(deepAgents.calls).toEqual(["abortSession", "destroySandbox"]);
+    expect(runtime.calls).toEqual(["abortSession", "destroySandbox"]);
   });
 
   it("kills nothing when the session had no saved sandbox", async () => {
-    const { app, deepAgents } = await makeApp(null);
+    const { app, runtime } = await makeApp(null);
     const response = await app.inject({ method: "DELETE", url: `/sessions/${SESSION_ID}`, headers: owner });
     expect(response.statusCode).toBe(204);
-    expect(deepAgents.destroySandbox).not.toHaveBeenCalled();
+    expect(runtime.destroySandbox).not.toHaveBeenCalled();
   });
 
   it("does not fail the committed delete when the kill throws", async () => {
-    const { app, deepAgents } = await makeApp("sandbox-one");
-    deepAgents.destroySandbox.mockRejectedValueOnce(new Error("provider down"));
+    const { app, runtime } = await makeApp("sandbox-one");
+    runtime.destroySandbox.mockRejectedValueOnce(new Error("provider down"));
     const response = await app.inject({ method: "DELETE", url: `/sessions/${SESSION_ID}`, headers: owner });
     expect(response.statusCode).toBe(204);
-    expect(deepAgents.destroySandbox).toHaveBeenCalledOnce();
+    expect(runtime.destroySandbox).toHaveBeenCalledOnce();
   });
 });
 
@@ -167,13 +167,13 @@ describe("DELETE /sessions/:sessionId audit", () => {
 
   // The delete rolled back: the session keeps its sandbox, so the route must not kill it.
   it("fails the delete and stops nothing when its audit event fails", async () => {
-    const { app, deepAgents, sessions } = await makeApp("sandbox-one");
+    const { app, runtime, sessions } = await makeApp("sandbox-one");
     sessions.state.failEvent = true;
     const response = await app.inject({ method: "DELETE", url: `/sessions/${SESSION_ID}`, headers: owner });
     expect(response.statusCode).toBe(500);
     expect(sessions.events).toEqual([]);
     expect(sessions.rows.has(SESSION_ID)).toBe(true);
-    expect(deepAgents.abortSession).not.toHaveBeenCalled();
-    expect(deepAgents.destroySandbox).not.toHaveBeenCalled();
+    expect(runtime.abortSession).not.toHaveBeenCalled();
+    expect(runtime.destroySandbox).not.toHaveBeenCalled();
   });
 });

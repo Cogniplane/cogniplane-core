@@ -60,7 +60,8 @@ export type RuntimeTextInput = { type: "text"; text: string };
 export type RuntimeImageInput = { type: "image"; name: string; mimeType: string; data: string };
 export type RuntimeUserInput = RuntimeTextInput | RuntimeImageInput;
 
-// Deep Agents is the only runtime adapter. Every method below is therefore required.
+// Pi Durable is the only runtime adapter (PiDurableRuntimeAdapter). Every method
+// below is therefore required.
 export interface RuntimeAdapter {
   readonly id: string;
   hasActiveTurn(sessionId: string): boolean;
@@ -145,7 +146,7 @@ export interface RuntimeAdapter {
     rememberForTurn?: boolean;
   }): Promise<"resolved" | "missing" | "conflict">;
   /**
-   * Delete durable per-session runtime data (e.g. checkpointer threads) after
+   * Delete durable per-session runtime data (the `pi_durable_*` rows) after
    * the session row itself is deleted. Unlike {@link abortSession} — which
    * also fires on idle teardown and config invalidation and must NOT destroy
    * conversation state — this is called after session or project deletion.

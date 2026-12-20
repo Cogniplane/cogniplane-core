@@ -13,7 +13,7 @@ Each invariant has its own heading; link to it by name, not by number.
 
 Use `withTenantScope` and `app_user` for every tenant query. Use `privilegedDb`
 only with a reason in a comment at the call site, and keep tenant predicates in
-the query. Validate session access before any checkpoint access.
+the query. Validate session access before any access to durable runtime state.
 [data](architecture/data.md#tenant-isolation)
 
 Runtime roles have explicit table and sequence grants. `app_user` can read
@@ -124,7 +124,7 @@ redirect and hide. Every rule is enforced in the backend.
   results that the model reads and edits keep code such as `password = getpass()`.
   This is pattern-based protection, not a guarantee that every opaque secret
   can be recognized. The gateway also removes its configured upstream secret.
-  New rules do not rewrite old database rows or checkpoints. Remove any
+  New rules do not rewrite old database rows or durable runtime state. Remove any
   credentials already stored there and rotate credentials that were exposed.
 - Each `redactSecrets()` rule must take linear time. It runs on the event
   loop, so a regex that reads a long run again from each start position lets
@@ -182,7 +182,9 @@ redirect and hide. Every rule is enforced in the backend.
 
 ## Supply chain
 
-- `pnpm-lock.yaml` locks all dependencies; `deepagents` has an exact version.
+- `pnpm-lock.yaml` locks all dependencies; the agent runtime packages
+  (`@earendil-works/pi-durable`, `@earendil-works/pi-ai`,
+  `@earendil-works/chord`) have exact versions.
 - License gate: [contributing](../CONTRIBUTING.md#dependency-licenses).
   Dependency audit and secret scan: the `dependency-audit` and `gitleaks` CI
   jobs ([development](development.md#ci-gates)).

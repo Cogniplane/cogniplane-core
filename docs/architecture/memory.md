@@ -17,7 +17,7 @@ Storage and limits: `services/memory-store.ts`.
   model input as a labelled `<saved_memories>` block of JSON lines, cut to
   `EXCERPT_LENGTH` (`services/memory-workspace-section.ts`), with credentials
   redacted and non-printing characters shown as `⟦U+XXXX⟧`. The block is not
-  saved in the transcript or the checkpoint.
+  saved in the transcript or the runtime's durable storage.
 - Project chats: a turn in a project chat gets no memory tools and no data
   message, and the gateway refuses the memory tools for a session in a project
   ([project chats and personal data](projects-and-files.md#project-chats-and-personal-data)).
@@ -25,7 +25,7 @@ Storage and limits: `services/memory-store.ts`.
 ## Consent and provenance
 
 - Consent: `memory_save` has `requiresUserApproval`. On every interactive turn
-  the graph interrupts before it, whatever the approval policy. The card shows
+  the runtime's approval gate stops before it, whatever the approval policy. The card shows
   the exact new text and the text it replaces (`memory-consent.ts`). The gateway
   accepts the call only with the claimed approval for that call and argument
   hash. A replacement also checks, under a row lock, that the replaced text is

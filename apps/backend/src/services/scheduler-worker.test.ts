@@ -1720,8 +1720,8 @@ describe("SchedulerWorker", () => {
     await worker.tick();
 
     expect(abortSessionCalls.length).toBeGreaterThanOrEqual(1);
-    // Purging here would delete the checkpointer thread beneath a graph that may
-    // still be writing. An orphaned thread is the cheaper failure.
+    // Purging here would delete the durable runtime rows beneath a runtime that may
+    // still be writing. Orphaned rows are the cheaper failure.
     expect(purgeSessionDataCalls.length).toBe(0);
   });
 

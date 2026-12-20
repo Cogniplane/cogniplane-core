@@ -165,9 +165,10 @@ the active and accepted rules again under the skill row lock.
   under production load exists. The cache does not read a bundle again when its
   bytes change under the same URI (see the content hash note in [bundle
   storage](#bundle-storage)); the change shows after eviction or a restart.
-- The deepagents skills middleware puts only each skill's name, description and
-  path in the system prompt; the instructions stay in the file, and the model
-  reads `SKILL.md` when it needs it.
+- `buildSkillsPromptSection` (`services/pi-durable/workspace/skills-library.ts`)
+  puts only each skill's name, description and path in the system prompt; the
+  instructions stay in the file, and the model reads `SKILL.md` with
+  `read_file` when it needs it.
 - `ActivationTracker` writes `resource_activations`: `materialized` when a skill
   is available in a turn, `invoked` when a gateway tool call matches the skill's
   `associatedToolIds`.

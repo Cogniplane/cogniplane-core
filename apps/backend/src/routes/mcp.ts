@@ -4,8 +4,8 @@
 // dispatches to managed tools or proxies to upstream servers.
 //
 // The gateway resolves the per-turn `toolContextId` from four sources, in this
-// order. The deep-agents loop sends the id and any approval proof in the
-// request's trusted `params._meta` entry (services/mcp/invocation-metadata.ts).
+// order. The runtime's gateway client (services/pi-durable/gateway-mcp-client.ts)
+// sends the id and any approval proof in the request's trusted `params._meta` entry (services/mcp/invocation-metadata.ts).
 // Older callers put the id in the args or in the URL query param. When none of
 // these is present, the gateway looks up the latest context of the session in
 // the runtime token's `sid` claim. Keep all four paths. Do not collapse them
@@ -632,8 +632,8 @@ async function handleToolsCall(input: {
 /**
  * Redact credentials in a tool response at the gateway boundary, BEFORE it
  * reaches the runtime or telemetry. The transcript/tool-result stores already
- * run redactSecrets(), but the LangGraph result is separately persisted into
- * the durable checkpointer as a ToolMessage and restored into model context
+ * run redactSecrets(), but the runtime separately persists the result in its
+ * durable storage (`pi_durable_entries`) and restores it into model context
  * on later turns — a path the store-layer redaction never touches. A proxy
  * upstream's JSON-RPC error envelope is forwarded as-is (message, data and
  * extension members), so it is redacted like a result.
@@ -713,7 +713,7 @@ async function recordToolCallTelemetry(input: {
  *
  * Resolution order:
  *   0. toolContextId in the request's trusted `_meta` entry. This is the
- *      primary path. The deep-agents loop sends it at call time. When it is
+ *      primary path. The runtime's gateway client sends it at call time. When it is
  *      present, the gateway ignores a toolContextId in the args, because the
  *      model wrote that value.
  *   1. toolContextId in the RPC args (older callers).
@@ -820,12 +820,12 @@ async function handleManagedToolCall(
       );
     }
     // Native approval for managed tool calls is NOT enforced here. The
-    // deep-agents HITL interceptor gates every tool call (including MCP)
-    // in-process before the HTTP request is made, where
+    // runtime's approval gate (services/pi-durable/approval-gate.ts) gates every
+    // tool call (including MCP) in-process before the HTTP request is made, where
     // autoApproveReadOnlyTools decides whether read-only tools skip the prompt
     // — by the time the call arrives the native approval already happened.
     // Policy Center (below) remains the gateway-side enforcement point. Its
-    // require_approval rules arrive with the graph's call-bound proof.
+    // require_approval rules arrive with the runtime's call-bound proof.
     //
     // Policy Center gate — records a decision and, in enforce mode, verifies
     // approval proof or throws PolicyBlockedError (block / approval denied —
@@ -876,7 +876,7 @@ async function handleManagedToolCall(
     // `{"api_key": "abc123"}` with no recognisable prefix) match object keys,
     // and once the value is inside content[0].text there are no keys left to
     // match. If redaction ran after serialising, the text channel (which the
-    // model reads and the checkpointer persists) could hold a live credential
+    // model reads and the runtime persists) could hold a live credential
     // while structuredContent showed [REDACTED]. Redacting the object first means
     // both channels are built from the same cleaned value.
     const result = redactSecrets(rawResult);

@@ -4,7 +4,7 @@ import { MODEL_PROVIDERS, MODEL_PROVIDER_META } from "@cogniplane/shared-types";
 import type { AppConfig } from "../../config.js";
 
 /**
- * Resolves LLM-provider credentials for the Deep Agents runtime.
+ * Resolves LLM-provider credentials for the agent runtime.
  *
  * Resolution is DEFERRED to model-selection time (not session creation): a
  * session's provider is only known once the turn's model is chosen, so the

@@ -287,7 +287,7 @@ describe.skipIf(!adminDatabaseUrl())("scheduled jobs after a security change of 
 
   // A turn that already runs stops at the change. The production
   // adapter's invalidateRuntimesForUser aborts the turn, and its stream ends
-  // with an interrupted RUN_FINISHED (deep-agents-runtime-adapter.test.ts);
+  // with an interrupted RUN_FINISHED (pi-durable-runtime-adapter.test.ts);
   // this runtime does the same. The gateway refuses the turn's tool calls on
   // every replica (mcp-gateway-security-version.integration.test.ts).
   test("a scheduled turn in progress stops when the owner signs out everywhere", async () => {

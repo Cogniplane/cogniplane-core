@@ -10,7 +10,6 @@ import path from "node:path";
 
 import { EventType, type BaseEvent } from "@ag-ui/client";
 import {
-  MODEL_PROVIDERS,
   type ModelProvider,
   type PolicyTurnContext,
   type ProjectApprovalMode,
@@ -362,8 +361,6 @@ export type PiDurableRuntimeStores = {
     tenantId: string,
     requestedModel: string | undefined
   ) => Promise<{ ok: true; modelId: string; contextWindow?: number } | { ok: false; message: string }>;
-  /** Optional legacy checkpointer cleanup hook during transition. */
-  purgeLegacyThread?: (tenantId: string, sessionId: string) => Promise<void>;
 };
 
 export type PiDurableRuntimeOptions = {
@@ -2820,7 +2817,6 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       if (this.stores.pool) {
         await PostgresDurableStorage.purgeSession(this.stores.pool, input.tenantId, input.sessionId);
       }
-      await this.stores.purgeLegacyThread?.(input.tenantId, input.sessionId);
     } finally {
       this.clearPendingWorkspaceResetNotice(input.sessionId);
     }
@@ -4054,6 +4050,3 @@ function buildRuntimeManifest(
     }
   };
 }
-
-// Keep unused MODEL_PROVIDERS reference clean if needed by callers.
-export const PI_DURABLE_SUPPORTED_PROVIDERS = MODEL_PROVIDERS;

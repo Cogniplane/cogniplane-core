@@ -266,16 +266,30 @@ A turn writes durable storage only while its execution holds the session lease.
 - `RUNTIME_TURN_TIMEOUT_MS` aborts a stuck turn and is paused while an approval
   waits; `0` turns it off. Its relation to the other timeouts: [startup
   rules](../configuration.md#startup-rules).
-- Error text (`clientSafeTurnFailureMessage`): `Error` instances with a 4xx
-  status and `ToolContextUnverifiedError` (also when wrapped in `cause`) pass
-  their message to the client. Other errors get a generic message;
-  `GraphRecursionError` and `ModelRefusalError` (the model refused the request;
-  also when wrapped in `cause`) each have a fixed one. A 4xx status does not
-  prove that provider text is safe to show.
-- A refusal in a subagent is not a turn error. deepagents returns a notice as
-  the result of the `task` tool, with the category and the explanation from the
-  provider. The main model uses it to continue, and the client gets it as a
-  tool result. The fixed refusal text does not apply there.
+- Error text (`clientSafeTurnFailureMessage` in
+  `services/pi-durable/pi-durable-runtime-adapter.ts`):
+  `ToolContextUnverifiedError` passes its message to the client.
+  `GraphRecursionError` (the root agent reached its turn limit), and
+  `ModelRefusalError` (the model refused the request) each have a fixed
+  message. `ProviderHttpError` (only 4xx statuses, `classifyProviderError` in
+  `services/pi-durable/metered-models.ts`) gets a fixed message for its status
+  (401 or 403, 429, other 4xx). Other `Error` instances with a 4xx status pass
+  their message, for example `ModelSpendingError` (402). All other errors get a
+  generic message. `ToolContextUnverifiedError`,
+  `ModelRefusalError` and `ProviderHttpError` are also found when wrapped in
+  `cause`. A 4xx status does not prove that provider text is safe to show.
+- A subagent uses the model context of its turn (`createMeteredModels` in
+  `services/pi-durable/metered-models.ts`). A refusal, a spending refusal or a
+  provider HTTP error in a subagent model call records the turn's
+  `fatalError`, and Pi Durable ends the subagent run as a model error. The
+  `task` tool then returns `Subagent did not complete (model_error).` as an
+  error tool result. The turn stops sending events to the client at once, but
+  the root run is not aborted: it can go on until it settles. Then the turn
+  fails with the recorded error and its client text (above). In a durable wake
+  turn, a subagent 429 that schedules a retry clears the error. When a subagent
+  ends without an answer for another reason, the `task` tool returns
+  `Subagent did not complete (<reason>).` and the main model continues. Read
+  from the code; no test covers a refusal in a subagent.
 
 ### Turn finalization
 

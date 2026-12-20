@@ -100,7 +100,7 @@ Attribution: caniuse-lite, © Ben Briggs and contributors, distributed under [CC
 
 ## Permissive bulk: MIT, ISC, BlueOak-1.0.0, BSD-2/3-Clause, 0BSD, CC0-1.0, Unlicense
 
-The remaining ~530 production dependencies are under permissive or public-domain-equivalent licenses (MIT, ISC, BlueOak-1.0.0, BSD-2-Clause, BSD-3-Clause, 0BSD, CC0-1.0, Unlicense, and the dual-permissive `MIT AND ISC`). This includes the agent-runtime stack itself — `deepagents`, `langchain`, `@langchain/anthropic`, `@langchain/core`, `@langchain/langgraph`, `@langchain/langgraph-checkpoint-postgres`, `@langchain/mcp-adapters`, and `@langchain/openai` are all MIT-licensed. Each upstream package's `LICENSE` file is installed by pnpm into `node_modules/<pkg>/` and preserved in any deployment artifact that includes those modules. Cogniplane Core does not reproduce per-dependency notice text inline here because none of these licenses require centralized attribution beyond the per-package `LICENSE` files.
+The remaining ~530 production dependencies are under permissive or public-domain-equivalent licenses (MIT, ISC, BlueOak-1.0.0, BSD-2-Clause, BSD-3-Clause, 0BSD, CC0-1.0, Unlicense, and the dual-permissive `MIT AND ISC`). This includes the agent-runtime stack itself — `@earendil-works/pi-durable`, `@earendil-works/pi-ai`, and `@earendil-works/chord` are all MIT-licensed. Each upstream package's `LICENSE` file is installed by pnpm into `node_modules/<pkg>/` and preserved in any deployment artifact that includes those modules. Cogniplane Core does not reproduce per-dependency notice text inline here because none of these licenses require centralized attribution beyond the per-package `LICENSE` files.
 
 For an exact, version-pinned list at any point in time, run:
 

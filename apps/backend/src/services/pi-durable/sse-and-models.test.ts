@@ -1,13 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AVAILABLE_MODELS } from "../../domain/models.js";
-import {
-  applyReasoningEffort,
-  defaultEffortForModel,
-  defaultModelId,
-  ProviderKeyMissingError,
-  resolveModelConstruction
-} from "./model-registry.js";
+import { defaultEffortForModel, defaultModelId, resolveModelConstruction } from "./model-registry.js";
 import { readSseStream, type SseEvent } from "./sse.js";
 
 const encoder = new TextEncoder();
@@ -143,7 +137,6 @@ describe("resolveModelConstruction", () => {
     expect(resolveModelConstruction(model.id)).toEqual({
       provider: "anthropic",
       vendorModel: model.id.slice(model.id.indexOf("/") + 1),
-      initModelId: `anthropic:${model.id.slice(model.id.indexOf("/") + 1)}`,
       baseUrl: null,
       contextWindow: model.contextWindow
     });
@@ -153,7 +146,6 @@ describe("resolveModelConstruction", () => {
     expect(resolveModelConstruction("openrouter/vendor/model-x", 64_000)).toEqual({
       provider: "openrouter",
       vendorModel: "vendor/model-x",
-      initModelId: "openai:vendor/model-x",
       baseUrl: "https://openrouter.ai/api/v1",
       contextWindow: 64_000
     });
@@ -169,33 +161,6 @@ describe("resolveModelConstruction", () => {
   });
 });
 
-describe("applyReasoningEffort", () => {
-  it("sends nothing when no effort is set", () => {
-    expect(applyReasoningEffort("anthropic", null)).toEqual({});
-    expect(applyReasoningEffort("openai", undefined)).toEqual({});
-  });
-
-  it("maps efforts to the Anthropic adaptive thinking payload", () => {
-    expect(applyReasoningEffort("anthropic", "none")).toEqual({});
-    expect(applyReasoningEffort("anthropic", "minimal")).toEqual({ thinking: { type: "adaptive" }, output_config: { effort: "low" } });
-    expect(applyReasoningEffort("anthropic", "high")).toEqual({ thinking: { type: "adaptive" }, output_config: { effort: "high" } });
-  });
-
-  it("passes the effort to OpenAI-compatible providers as it is", () => {
-    for (const provider of ["openai", "openrouter", "zai"] as const) {
-      expect(applyReasoningEffort(provider, "minimal")).toEqual({ reasoning: { effort: "minimal" } });
-    }
-  });
-
-  it("maps efforts to Google thinking levels", () => {
-    expect(applyReasoningEffort("google", "none")).toEqual({ thinkingConfig: { thinkingBudget: 0 } });
-    expect(applyReasoningEffort("google", "minimal")).toEqual({ thinkingConfig: { thinkingLevel: "LOW" } });
-    expect(applyReasoningEffort("google", "low")).toEqual({ thinkingConfig: { thinkingLevel: "LOW" } });
-    expect(applyReasoningEffort("google", "medium")).toEqual({ thinkingConfig: { thinkingLevel: "MEDIUM" } });
-    expect(applyReasoningEffort("google", "xhigh")).toEqual({ thinkingConfig: { thinkingLevel: "HIGH" } });
-  });
-});
-
 describe("model defaults", () => {
   it("returns the default model of the catalog and the default effort of a model", () => {
     const expected = AVAILABLE_MODELS.find((model) => model.isDefault) ?? AVAILABLE_MODELS[0]!;
@@ -203,12 +168,5 @@ describe("model defaults", () => {
     expect(defaultModelId()).toBe(expected.id);
     expect(defaultEffortForModel(expected.id)).toBe(expected.defaultEffort);
     expect(defaultEffortForModel("not-a-model")).toBeNull();
-  });
-
-  it("tells the user which provider key is missing", () => {
-    const error = new ProviderKeyMissingError("google");
-
-    expect(error).toMatchObject({ name: "ProviderKeyMissingError", statusCode: 400, provider: "google" });
-    expect(error.message).toContain('"google" model provider');
   });
 });
