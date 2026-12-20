@@ -6,11 +6,12 @@ import { z } from "zod";
 
 import { type AppConfig, arePasskeysEnabled, isLoginTypeEnabled, isPasswordRecoveryEnabled } from "../config.js";
 import { requireBrowserAuthOrigin } from "../lib/browser-auth-origin.js";
-import type { Pool } from "../lib/db.js";
+import { type Pool, withTenantScope } from "../lib/db.js";
 import { apiError } from "../lib/http-errors.js";
 import type { AuditEventStore } from "../services/audit-event-store.js";
 import type { RefreshTokenRotationService } from "../services/auth/refresh-token-rotation-service.js";
 import {
+  hasOwnerNoticePendingColumn,
   provisionTenantIdentity,
   resolveWorkOsOrganization,
   WorkOsEmailConflictError,
@@ -21,6 +22,7 @@ import type { IntegrationRegistry } from "../services/integrations/integration-r
 import { MemberRemovedError } from "../services/tenant-member-removal.js";
 import { clientIpKey, enforceRateLimit } from "../services/rate-limit-reply.js";
 import type { LocalAuth } from "../services/auth/local-auth.js";
+import type { OwnerNoticeQueue } from "../services/mail/mail-outbox.js";
 import type { RequestLimitsInterface } from "../services/request-limits.js";
 import type { PrivilegedAuthStateLookup } from "../services/tenant-member-store.js";
 import type { WorkOsMembershipRevalidation } from "../services/auth/workos-membership-revalidation.js";
@@ -77,6 +79,7 @@ type AuthRouteDeps = {
   config: AppConfig;
   auditEvents: AuditEventStore;
   limits?: RequestLimitsInterface;
+  ownerNotices?: Pick<OwnerNoticeQueue, "queueOwnerNotice"> | null;
   integrationDescriptors: IntegrationRegistry;
   workosAuth?: {
     client: WorkOS;
@@ -140,9 +143,11 @@ function registerWorkosAuthRoutes(
   app: FastifyInstance,
   {
     db,
+    appDb,
     config,
     auditEvents,
     limits,
+    ownerNotices,
     refreshTokens,
     workos
   }: AuthRouteDeps & { refreshTokens: RefreshTokenRotationService; workos: WorkOS }
@@ -308,6 +313,30 @@ function registerWorkosAuthRoutes(
         "auth callback 409: email already bound to a different WorkOS identity"
       );
       return reply.code(409).send({ error: "email_in_use" });
+    }
+
+    // Queue pending owner notice under app_user (`email_outbox` forbids maintenance INSERT)
+    // and clear `owner_notice_pending` atomically so any outage retries on next login.
+    if (ownerNotices && identity.needsOwnerNotice) {
+      await withTenantScope(appDb ?? db, identity.tenantId, async (client) => {
+        await ownerNotices.queueOwnerNotice(client, identity.tenantId, {
+          actorUserId: identity.userId,
+          change: {
+            setting: "member_role",
+            targetUserId: identity.userId,
+            previousRole: "none",
+            role: identity.role
+          }
+        });
+        if (await hasOwnerNoticePendingColumn(client)) {
+          await client.query(
+            `UPDATE tenant_memberships
+             SET owner_notice_pending = false
+             WHERE tenant_id = $1 AND user_id = $2`,
+            [identity.tenantId, identity.userId]
+          );
+        }
+      });
     }
 
     if (identity.previousRole !== undefined && identity.previousRole !== identity.role) {

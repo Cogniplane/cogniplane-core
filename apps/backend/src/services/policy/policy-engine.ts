@@ -1,21 +1,21 @@
 import {
-  PolicyConditionsInputSchema,
+  PolicyConditionsStoredSchema,
   type PolicyConditions,
   type PolicyEffect,
-  type PolicySeverity,
-  type PolicyTurnContext
+  type PolicyReadableTurnContext,
+  type PolicySeverity
 } from "@cogniplane/shared-types";
 
 // The action being evaluated. Keys off tool name, MCP server category, read/write
-// severity, and whether the turn is interactive or scheduled/unattended.
+// severity, and whether the turn is interactive, scheduled, or an application run.
 // `serverId` is also carried for evidence.
 export type PolicyActionContext = {
   toolName: string;
   category: string | null;
   severity: PolicySeverity | null;
   serverId: string | null;
-  // interactive vs scheduled/unattended; null when unknown.
-  turnContext: PolicyTurnContext | null;
+  // interactive, scheduled, or application; null when unknown.
+  turnContext: PolicyReadableTurnContext | null;
 };
 
 // The minimal rule shape the engine needs — a subset of the stored rule,
@@ -65,7 +65,7 @@ export function hasUnreadableConditions(rule: Pick<EvaluableRule, "conditions" |
   if (conditions === null || typeof conditions !== "object") return true;
   let readable = readableConditions.get(conditions);
   if (readable === undefined) {
-    readable = PolicyConditionsInputSchema.safeParse(conditions).success;
+    readable = PolicyConditionsStoredSchema.safeParse(conditions).success;
     readableConditions.set(conditions, readable);
   }
   return !readable;
@@ -163,6 +163,57 @@ export function evaluatePolicy(
 
   return {
     outcome: DEFAULT_OUTCOME,
+    matchedRuleId: null,
+    matchedRuleName: null,
+    gating: false,
+    explanation: null
+  };
+}
+
+/**
+ * Evaluates Policy Center kill-switch rules for an approved application run (D21).
+ *
+ * Unlike interactive/scheduled chat evaluation, a higher-priority `allow` or
+ * `require_approval` rule never shields an application from a lower-priority
+ * `block` kill-switch rule. Enabled rules with unreadable conditions fail closed
+ * as `block`.
+ */
+export function evaluateApplicationKillSwitch(
+  rules: readonly EvaluableRule[],
+  action: Omit<PolicyActionContext, "turnContext"> & { turnContext?: PolicyReadableTurnContext }
+): PolicyEvaluation {
+  const appAction: PolicyActionContext = {
+    ...action,
+    turnContext: action.turnContext ?? "application"
+  };
+  const candidates = rules
+    .filter((rule) => rule.enabled)
+    .slice()
+    .sort(compareRuleEvaluationOrder);
+
+  for (const rule of candidates) {
+    if (hasUnreadableConditions(rule)) {
+      return {
+        outcome: "block",
+        matchedRuleId: rule.ruleId,
+        matchedRuleName: rule.name,
+        gating: true,
+        explanation: `Application blocked: the conditions of policy rule "${rule.name}" cannot be read. An admin must fix, disable or delete the rule.`
+      };
+    }
+    if (rule.effect !== "block") continue;
+    if (!ruleMatches(rule, appAction)) continue;
+    return {
+      outcome: "block",
+      matchedRuleId: rule.ruleId,
+      matchedRuleName: rule.name,
+      gating: true,
+      explanation: rule.reason ?? defaultExplanation(rule)
+    };
+  }
+
+  return {
+    outcome: "allow",
     matchedRuleId: null,
     matchedRuleName: null,
     gating: false,

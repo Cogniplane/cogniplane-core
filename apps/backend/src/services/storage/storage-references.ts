@@ -77,6 +77,27 @@ export const STORAGE_LOCATOR_COLUMNS: readonly StorageLocatorColumn[] = [
     note: "Project file retention and permanent deletion queue keys here."
   },
   {
+    table: "dataset_snapshots",
+    column: "storage_key",
+    storage: "artifact_object",
+    role: "live",
+    note: "Every dataset snapshot keeps its Parquet/CSV object until dataset/tenant deletion."
+  },
+  {
+    table: "application_run_outputs",
+    column: "output_storage_key",
+    storage: "artifact_object",
+    role: "live",
+    note: "Null when the full Gold result fits in PostgreSQL preview_rows_json."
+  },
+  {
+    table: "application_storage_gc",
+    column: "storage_key",
+    storage: "artifact_object",
+    role: "queue",
+    note: "Application dataset and output object cleanup queue."
+  },
+  {
     table: "admin_skill_revisions",
     column: "bundle_storage_uri",
     storage: "skill_bundle",
@@ -134,6 +155,12 @@ export function artifactObjectReferencedSql(
     ) OR EXISTS (
       SELECT 1 FROM artifacts live_artifact
       WHERE live_artifact.storage_key = ${key} AND ${liveArtifactSql("live_artifact")}
+    ) OR EXISTS (
+      SELECT 1 FROM dataset_snapshots live_snapshot
+      WHERE live_snapshot.storage_key = ${key}
+    ) OR EXISTS (
+      SELECT 1 FROM application_run_outputs live_output
+      WHERE live_output.output_storage_key = ${key}
     ))`;
 }
 

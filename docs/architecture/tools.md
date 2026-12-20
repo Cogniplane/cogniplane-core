@@ -126,8 +126,10 @@ Rules:
 6. Before a result reaches the runtime or telemetry, the gateway removes the
    server's upstream secret (raw and URL-encoded) and applies `redactSecrets()`
    (`lib/redact-secrets.ts`) to the result and the JSON-RPC error
-   (`services/mcp/scrub-upstream-credential.ts`). Tool events are redacted
-   before they are saved.
+   (`services/mcp/scrub-upstream-credential.ts`). Legacy session `tool_events`
+   persistence is retired in favor of governed application run events
+   (`application_run_events`), which are passed through `redactSecrets()` before
+   they are saved.
 
 Upstream MCP elicitation is not a confirmation: only approvals and Policy Center
 at the gateway confirm an action.

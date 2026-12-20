@@ -6,6 +6,21 @@ import { uuidv7 } from "../../lib/uuid.js";
 import { lockTenantMembership } from "../member-authority.js";
 import { assertMemberNotRemoved } from "../tenant-member-removal.js";
 
+/** Checks whether migration 111's `owner_notice_pending` column exists (safe for rolling upgrades and staged-migration tests). */
+export async function hasOwnerNoticePendingColumn(
+  client: { query: Pool["query"] }
+): Promise<boolean> {
+  const res = await client.query<{ ok: number }>(
+    `SELECT 1 AS ok
+     FROM pg_attribute
+     WHERE attrelid = 'public.tenant_memberships'::regclass
+       AND attname = 'owner_notice_pending'
+       AND NOT attisdropped
+     LIMIT 1`
+  );
+  return res.rowCount !== null && res.rowCount > 0;
+}
+
 /**
  * Raised when the email on an incoming WorkOS login already belongs to a
  * different WorkOS identity. The login cannot proceed without taking over that
@@ -126,6 +141,8 @@ export interface ProvisionedTenantIdentity {
   userId: string;
   role: "owner" | "admin" | "member";
   previousRole: string | undefined;
+  isFirstMember: boolean;
+  needsOwnerNotice: boolean;
 }
 
 /**
@@ -279,17 +296,45 @@ export async function provisionTenantIdentity(
       isFirstMember,
       workosRoleSlug: input.workosRoleSlug
     });
-    const membership = await client.query<{ role: "owner" | "admin" | "member"; inserted: boolean }>(
-      `INSERT INTO tenant_memberships (tenant_id, user_id, role)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (tenant_id, user_id) DO UPDATE SET
-         updated_at = NOW()
-       RETURNING role, (xmax = 0) AS inserted`,
-      [tenantId, userId, newMemberRole]
-    );
-    const { role, inserted } = membership.rows[0]!;
+    const ownerNoticePending = !isFirstMember && (newMemberRole === "owner" || newMemberRole === "admin");
+    const hasPendingCol = await hasOwnerNoticePendingColumn(client);
+    const membership = hasPendingCol
+      ? await client.query<{
+          role: "owner" | "admin" | "member";
+          inserted: boolean;
+          owner_notice_pending: boolean;
+        }>(
+          `INSERT INTO tenant_memberships (tenant_id, user_id, role, owner_notice_pending)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT (tenant_id, user_id) DO UPDATE SET
+             updated_at = NOW()
+           RETURNING role, (xmax = 0) AS inserted, owner_notice_pending`,
+          [tenantId, userId, newMemberRole, ownerNoticePending]
+        )
+      : await client.query<{
+          role: "owner" | "admin" | "member";
+          inserted: boolean;
+          owner_notice_pending?: boolean;
+        }>(
+          `INSERT INTO tenant_memberships (tenant_id, user_id, role)
+           VALUES ($1, $2, $3)
+           ON CONFLICT (tenant_id, user_id) DO UPDATE SET
+             updated_at = NOW()
+           RETURNING role, (xmax = 0) AS inserted`,
+          [tenantId, userId, newMemberRole]
+        );
+    const { role, inserted, owner_notice_pending } = membership.rows[0]!;
 
     // An existing membership is unchanged, so its previous role is its role.
-    return { tenantId, userId, role, previousRole: inserted ? undefined : role };
+    return {
+      tenantId,
+      userId,
+      role,
+      previousRole: inserted ? undefined : role,
+      isFirstMember,
+      needsOwnerNotice: hasPendingCol
+        ? Boolean(owner_notice_pending)
+        : inserted && !isFirstMember && (role === "owner" || role === "admin")
+    };
   });
 }

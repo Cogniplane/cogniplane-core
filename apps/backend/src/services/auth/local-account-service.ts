@@ -173,6 +173,8 @@ export type CreateMemberInput = {
   /** The security version of the manager's session (local sessions). */
   actorVersion?: number;
   meta: RequestMeta;
+  /** Optional transaction hook (e.g. owner notice on initial privileged creation). */
+  alsoInTransaction?: (client: PoolClient, createdUserId: string) => Promise<void>;
 };
 
 export type LockedIdentity = {
@@ -770,10 +772,13 @@ export class LocalAccountService {
       createdBy: input.actorUserId, ttlMs: ACCOUNT_SETUP_TTL_MS
     });
     const delivery = await this.deliverLink(client, input.tenantId, userId, issued, "setup");
-    await AuditEventStore.createInTransaction(client, auditInput(input.tenantId, input.actorUserId, "tenant.member.created", {
-      targetUserId: userId, role: input.role, linkDelivery: delivery.email ? "email" : "shown",
-      ...(input.actorUserId === null ? { actor: "operator" } : {})
-    }, input.meta));
+    await AuditEventStore.createInTransaction(client, {
+      ...auditInput(input.tenantId, input.actorUserId, "tenant.member.created", {
+        targetUserId: userId, role: input.role, linkDelivery: delivery.email ? "email" : "shown",
+        ...(input.actorUserId === null ? { actor: "operator" } : {})
+      }, input.meta),
+      alsoInTransaction: input.alsoInTransaction ? (txClient) => input.alsoInTransaction!(txClient, userId) : undefined
+    });
     return { userId, ...delivery };
   }
 

@@ -93,6 +93,9 @@ import { TenantSettingsStore } from "../services/tenant-settings-store.js";
 import { endTenantMembership } from "../services/tenant-member-removal.js";
 import { ToolEventStore } from "../services/tool-event-store.js";
 import { UserSettingsStore } from "../services/user-settings-store.js";
+import { ApplicationStore } from "../services/applications/application-store.js";
+import { buildPilotManifest, PILOT_METRIC_DEFINITION, PILOT_STALE_TICKETS_SQL } from "../services/applications/application-sql.js";
+import { DatasetStore } from "../services/applications/dataset-store.js";
 import { createSilentLogger } from "../test-helpers/silent-logger.js";
 import { PasswordHasher } from "../lib/password-hash.js";
 import { hashActionToken, LocalAccountService } from "../services/auth/local-account-service.js";
@@ -1516,8 +1519,188 @@ const WRITE_PATHS: Record<string, WritePath> = {
       const f = await piDurableFixtures();
       return { session_id: f.sessionId, document_id: f.documentId, seq: f.commitSeq };
     }
+  },
+  datasets: {
+    path: "DatasetStore.createDataset",
+    writer: "app",
+    write: async () => ({ dataset_id: (await applicationFixtures()).datasetId })
+  },
+  dataset_snapshots: {
+    path: "DatasetStore.uploadCsvSnapshot",
+    writer: "app",
+    write: async () => ({ snapshot_id: (await applicationFixtures()).snapshotId })
+  },
+  applications: {
+    path: "ApplicationStore.createApplication",
+    writer: "app",
+    write: async () => ({ application_id: (await applicationFixtures()).applicationId })
+  },
+  application_releases: {
+    path: "ApplicationStore.createDraftRelease",
+    writer: "app",
+    write: async () => ({ release_id: (await applicationFixtures()).releaseId })
+  },
+  application_runs: {
+    path: "ApplicationStore.enqueueRun",
+    writer: "app",
+    write: async () => ({ run_id: (await applicationFixtures()).runId })
+  },
+  application_run_attempts: {
+    path: "ApplicationStore.claimRunAttempt",
+    writer: "app",
+    write: async () => ({ attempt_id: (await applicationFixtures()).attemptId })
+  },
+  application_run_outputs: {
+    path: "ApplicationStore.publishAttemptOutput",
+    writer: "app",
+    write: async () => ({ output_id: (await applicationFixtures()).outputId })
+  },
+  application_run_events: {
+    path: "ApplicationStore.recordRunEventInTx",
+    writer: "app",
+    write: async () => ({ event_id: (await applicationFixtures()).eventId })
+  },
+  application_error_reports: {
+    path: "ApplicationStore.reportOutputError",
+    writer: "app",
+    write: async () => ({ report_id: (await applicationFixtures()).reportId })
+  },
+  application_storage_gc: {
+    path: "StorageGc (application storage cleanup queue)",
+    writer: "maintenance",
+    reason: "Application storage GC runs cross-tenant on the maintenance pool; app_user only enqueues rows.",
+    write: async () => ({ application_id: (await applicationFixtures()).applicationId, storage_key: (await applicationFixtures()).gcKey })
+  },
+  application_sandbox_cleanup: {
+    path: "ApplicationStore.queueSandboxCleanup / ApplicationRunWorker (sandbox cleanup queue)",
+    writer: "maintenance",
+    reason: "Sandbox cleanup runs cross-tenant on the maintenance pool; app_user only enqueues failed kills.",
+    write: async () => ({ sandbox_id: (await applicationFixtures()).sandboxCleanupId })
   }
 };
+
+const applicationFixtures = once(async () => {
+  const { owner } = await people();
+  const fakeStorage = {
+    put: async ({ storageKey }: { storageKey: string }) => ({
+      storageBackend: "local" as const,
+      storageKey,
+      fileSizeBytes: 24,
+      checksumSha256: "abc123"
+    }),
+    openReadStream: async () => {
+      throw new Error("unused");
+    },
+    delete: async () => undefined
+  };
+  const dsStore = new DatasetStore(appPool(), fakeStorage);
+  const appStore = new ApplicationStore(appPool());
+  const ds = await dsStore.createDataset(owner.tenantId, { name: unique("rls-ds") }, owner.userId);
+  const snap = await dsStore.uploadCsvSnapshot(
+    owner.tenantId,
+    ds.datasetId,
+    Buffer.from("ticket_id,title,status,assignee,updated_at\nT1,Help,open,a@b.c,2026-12-01T00:00:00Z\n"),
+    { uploadedByUserId: owner.userId }
+  );
+  const app = await appStore.createApplication(
+    owner.tenantId,
+    { slug: `rls-app-${randomUUID().slice(0, 8)}`, name: "RLS App" },
+    owner.userId
+  );
+  const rel = await appStore.createDraftRelease(
+    owner.tenantId,
+    app.applicationId,
+    {
+      sqlQuery: PILOT_STALE_TICKETS_SQL,
+      manifest: buildPilotManifest(ds.datasetId),
+      metricDefinition: PILOT_METRIC_DEFINITION
+    },
+    owner.userId
+  );
+  await appStore.submitReleaseForApproval(owner.tenantId, app.applicationId, rel.releaseId, owner.userId);
+  await appStore.approveRelease(
+    owner.tenantId,
+    app.applicationId,
+    rel.releaseId,
+    {
+      userId: owner.userId,
+      role: "owner",
+      coolingOffMs: 0,
+      verifyLocalOrWorkOsStepUp: async () => "ok"
+    },
+    { expectedRevisionHash: rel.revisionHash }
+  );
+  const run = await appStore.enqueueRun(owner.tenantId, app.applicationId, {
+    triggerKind: "manual",
+    humanPresence: true,
+    initiatedByUserId: owner.userId
+  });
+  const claimed = await appStore.claimRunAttempt(owner.tenantId, run.runId, "rls-worker", 60_000);
+  if (!claimed) throw new Error("Failed to claim attempt in RLS fixture");
+  const pub = await appStore.publishAttemptOutput({
+    tenantId: owner.tenantId,
+    runId: run.runId,
+    attemptId: claimed.attempt.attemptId,
+    fencingToken: claimed.attempt.fencingToken,
+    inputSnapshotIds: { tickets: snap.snapshotId },
+    sourceSnapshotAt: new Date(snap.sourceSnapshotAt),
+    columns: [
+      { name: "ticket_id", type: "text" },
+      { name: "title", type: "text" },
+      { name: "status", type: "text" },
+      { name: "assignee", type: "text" },
+      { name: "updated_at", type: "timestamp" },
+      { name: "hours_since_update", type: "integer" }
+    ],
+    previewRows: [
+      {
+        ticket_id: "T1",
+        title: "Help",
+        status: "open",
+        assignee: "a@b.c",
+        updated_at: "2026-12-01T00:00:00Z",
+        hours_since_update: 200
+      }
+    ],
+    totalRowCount: 1,
+    executorStartMs: 10,
+    executorDurationMs: 20,
+    inputBytes: 50,
+    outputBytes: 30,
+    estimatedCostMicrousd: 1
+  });
+  if (!pub.output) throw new Error("Failed to publish output in RLS fixture");
+  const events = await appStore.listRunEvents(owner.tenantId, app.applicationId, run.runId);
+  if (!events || events.length === 0) throw new Error("Failed to read run events in RLS fixture");
+  const report = await appStore.reportOutputError(
+    owner.tenantId,
+    app.applicationId,
+    { runId: run.runId, outputId: pub.output.outputId, summary: "Check threshold" },
+    owner.userId
+  );
+  const gcKey = `${owner.tenantId}/app-gc/${randomUUID()}`;
+  const sandboxCleanupId = `sbx-gc-${randomUUID()}`;
+  await appStore.queueSandboxCleanup(owner.tenantId, sandboxCleanupId, "test kill error");
+  await withTenantScope(appPool(), owner.tenantId, async (client) => {
+    await client.query(
+      `INSERT INTO application_storage_gc (tenant_id, application_id, storage_key) VALUES ($1, $2, $3)`,
+      [owner.tenantId, app.applicationId, gcKey]
+    );
+  });
+  return {
+    datasetId: ds.datasetId,
+    snapshotId: snap.snapshotId,
+    applicationId: app.applicationId,
+    releaseId: rel.releaseId,
+    runId: run.runId,
+    attemptId: claimed.attempt.attemptId,
+    outputId: pub.output.outputId,
+    eventId: events[0]!.eventId,
+    reportId: report.reportId,
+    gcKey,
+    sandboxCleanupId
+  };
+});
 
 const piDurableFixtures = once(async () => {
   const { owner } = await people();
@@ -1670,7 +1853,7 @@ describe.skipIf(!adminDatabaseUrl())("RLS through production write paths", () =>
     // The GC rows stay due for the retention jobs. Remove them so a later
     // file's cleanup run does not count them as its own work.
     const { owner } = await people();
-    for (const table of ["session_storage_gc", "session_runtime_gc", "project_file_storage_gc", "skill_bundle_storage_gc"]) {
+    for (const table of ["session_storage_gc", "session_runtime_gc", "project_file_storage_gc", "skill_bundle_storage_gc", "application_storage_gc", "application_sandbox_cleanup"]) {
       await superuserPool().query(`DELETE FROM ${table} WHERE tenant_id = $1`, [owner.tenantId]);
     }
   });
@@ -1774,7 +1957,7 @@ describe.skipIf(!adminDatabaseUrl())("RLS through production write paths", () =>
     test("one stored row, visible to its tenant, hidden from the peer", async () => {
       // Present at all, and not ambiguous: the zero under the peer means nothing otherwise.
       expect(await countRows(superuserPool(), table, key), `${table} row was not written`).toBe(1);
-      const queue = ["session_storage_gc", "session_runtime_gc", "project_file_storage_gc", "skill_bundle_storage_gc"].includes(table);
+      const queue = ["session_storage_gc", "session_runtime_gc", "project_file_storage_gc", "skill_bundle_storage_gc", "application_storage_gc", "application_sandbox_cleanup"].includes(table);
       // Queue reads are maintenance-only. Probe their tenant policy with a
       // temporary SELECT grant; every other read uses the real runtime grants.
       const read = (tenantId: string) => queue

@@ -1,5 +1,5 @@
 import {
-  PolicyConditionsInputSchema,
+  PolicyConditionsStoredSchema,
   PolicyEffectSchema,
   type PolicyConditions,
   type PolicyRule,
@@ -27,8 +27,8 @@ import { readStoredControl } from "../admin-config-store-mappers.js";
  * The effect has a CHECK constraint; a value outside it throws, so the tenant's
  * rules cannot be evaluated and the gateway refuses tool calls.
  */
-function mapRow(row: Record<string, unknown>): PolicyRule {
-  const conditions = PolicyConditionsInputSchema.safeParse(row.conditions_json);
+export function mapPolicyRuleRow(row: Record<string, unknown>): PolicyRule {
+  const conditions = PolicyConditionsStoredSchema.safeParse(row.conditions_json);
   return {
     ruleId: String(row.rule_id),
     tenantId: String(row.tenant_id),
@@ -46,6 +46,7 @@ function mapRow(row: Record<string, unknown>): PolicyRule {
     updatedAt: isoTimestamp(row.updated_at)
   };
 }
+const mapRow = mapPolicyRuleRow;
 
 /**
  * How a rule change is written. Each write classifies the change in its own
@@ -90,7 +91,7 @@ export class PolicyRuleStore {
       );
       return result.rows.map((row: Record<string, unknown>) => {
         const raw = row.conditions_json;
-        const readable = PolicyConditionsInputSchema.safeParse(raw).success;
+        const readable = PolicyConditionsStoredSchema.safeParse(raw).success;
         return {
           ruleId: String(row.rule_id),
           name: String(row.name),
@@ -331,7 +332,7 @@ async function finish<T>(client: PoolClient, saved: T, weaker: boolean, options:
 
 // Every policy rule write of a tenant takes this transaction lock first, so a
 // create, update, delete and reorder see each other's committed result.
-async function lockPolicyRules(client: PoolClient, tenantId: string): Promise<void> {
+export async function lockPolicyRules(client: PoolClient, tenantId: string): Promise<void> {
   await client.query("SELECT pg_advisory_xact_lock(hashtextextended('policy_rule:' || $1, 0))", [tenantId]);
 }
 

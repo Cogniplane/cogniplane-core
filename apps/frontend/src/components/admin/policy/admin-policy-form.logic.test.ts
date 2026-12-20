@@ -221,6 +221,27 @@ describe("draftToPatch", () => {
     const draft = { ...draftFromRule(base), name: "  Block all GH writes " };
     expect(draftToPatch(draft, base)).toEqual({ ...draftToInput(draft), name: "Block all GH writes", expectedRevision: 4 });
   });
+
+  test("preserves stored application turnContexts when toggling or renaming an application rule and blocks condition edits", () => {
+    const appRule = rule({
+      revision: 3,
+      effect: "block",
+      conditions: { categories: ["applications"], turnContexts: ["application"] }
+    });
+    const safeDraft = { ...draftFromRule(appRule), enabled: false, name: "Pause app" };
+    const safePatch = draftToPatch(safeDraft, appRule);
+    expect(safePatch).toEqual({
+      name: "Pause app",
+      enabled: false,
+      effect: "block",
+      reason: "External writes need review.",
+      expectedRevision: 3
+    });
+    expect("conditions" in safePatch).toBe(false);
+
+    const editedCondDraft = { ...draftFromRule(appRule), turnContexts: ["scheduled" as const] };
+    expect(() => draftToPatch(editedCondDraft, appRule)).toThrow(/'application' turn context/i);
+  });
 });
 
 // Admin A opened `base`. Admin B saved `saved`. A's form is `draft`.

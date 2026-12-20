@@ -22,6 +22,11 @@ import { RedisPolicyInvalidationBus } from "./services/policy/policy-cache-inval
 import { PolicyService } from "./services/policy/policy-service.js";
 import { buildRuntimeAdapter } from "./services/runtime/build-runtime-adapters.js";
 import { TurnCoordinationBus } from "./services/turn-coordination-bus.js";
+import { ApplicationPolicyGuard } from "./services/applications/application-policy.js";
+import { E2bApplicationExecutor } from "./services/applications/application-executor.js";
+import { APPLICATION_ENGINE_VERSION, resolveExecutorTemplateVersion } from "./services/applications/application-sql.js";
+import { ApplicationStore } from "./services/applications/application-store.js";
+import { DatasetStore } from "./services/applications/dataset-store.js";
 
 export { buildSchedulerWorker } from "./services/build-scheduler-worker.js";
 
@@ -105,6 +110,24 @@ export function buildAppDependencies(input: {
     importScopes: piiImportScopes
   });
   const projectFiles = new ProjectFileStore(db, logger, pii.piiProtection, privilegedDb, extractPdfText);
+  const datasets = new DatasetStore(db, bootstrap.artifactStorage);
+  const applications = new ApplicationStore(db, {
+    engineVersion: APPLICATION_ENGINE_VERSION,
+    templateVersion: resolveExecutorTemplateVersion(config.E2B_TEMPLATE_ID)
+  });
+  const applicationPolicyGuard = new ApplicationPolicyGuard({
+    rules: stores.policyRules,
+    decisions: stores.policyDecisions,
+    tenantSettings: stores.tenantSettings
+  });
+  const applicationExecutor = new E2bApplicationExecutor({
+    apiKey: config.E2B_API_KEY,
+    templateId: config.E2B_TEMPLATE_ID,
+    sandboxTimeoutMs: config.E2B_SANDBOX_TIMEOUT_MS,
+    networkConfirmTimeoutMs: config.E2B_NETWORK_CONFIRM_TIMEOUT_MS,
+    networkRequestTimeoutMs: config.E2B_NETWORK_REQUEST_TIMEOUT_MS,
+    maxReadBytes: config.ARTIFACT_MAX_UPLOAD_BYTES
+  });
 
   // Built-in connector modules and optional overlays get the same input. Only
   // the config differs: connectors get the full config, overlays a narrow one.
@@ -228,6 +251,10 @@ export function buildAppDependencies(input: {
     policyRules: stores.policyRules,
     policyDecisions: stores.policyDecisions,
     policyService,
+    datasets,
+    applications,
+    applicationPolicyGuard,
+    applicationExecutor,
     builtinConnectors,
     overlays
   };

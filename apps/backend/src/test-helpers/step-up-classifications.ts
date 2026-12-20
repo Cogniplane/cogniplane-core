@@ -122,7 +122,17 @@ export const CORE_NO_STEP_UP: Record<string, string> = {
   "PUT /sessions/:sessionId/name": "renames owned session; does not alter execution settings",
   "PUT /projects/:projectId/archive": "project owner changes archive state under project access checks; later writes still require project access",
   "PUT /projects/:projectId": "project editor renames the project; does not change sharing or instructions",
-  "PUT /projects/:projectId/sessions": "moves owned sessions after checking source and target project access; no new member grant"
+  "PUT /projects/:projectId/sessions": "moves owned sessions after checking source and target project access; no new member grant",
+  "POST /datasets": "owner/admin creates an organization dataset container; contains no data or executable program",
+  "POST /datasets/:datasetId/snapshots/csv": "owner/admin uploads an immutable CSV snapshot; no program executes until a release is approved",
+  "POST /applications": "owner/admin creates an inactive enterprise application container with no active release",
+  "POST /applications/pilot-seed": "owner/admin seeds the inactive pilot dataset, application and pending-approval draft; nothing runs until D-3 approval",
+  "POST /applications/:applicationId/releases": "owner/admin saves an inactive draft release; nothing runs until D-3 approval",
+  "POST /applications/:applicationId/releases/:releaseId/submit": "owner/admin submits a draft for D-3 approval; nothing runs yet",
+  "POST /applications/:applicationId/releases/:releaseId/rollback": "owner/admin activates an earlier approved release only when its scope and limits are not wider than the current release, with owner notice",
+  "POST /applications/:applicationId/revoke-mandate": "owner/admin revokes the application mandate, increments mandate_version, cancels active runs and queues owner notice",
+  "POST /applications/:applicationId/runs": "queues a run of an already-approved active release under its approved mandate",
+  "POST /applications/:applicationId/error-reports": "member records a bug report on an application run output; changes no release or permissions"
 };
 
 // These are risks, not exemptions. Each reason states what persists and the follow-up.

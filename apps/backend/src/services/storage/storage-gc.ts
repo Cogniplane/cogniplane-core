@@ -23,7 +23,8 @@ type Queryable = Pick<PoolClient, "query">;
 /** Queues of artifact storage keys, with the column that names the owner of each row. */
 export const ARTIFACT_OBJECT_QUEUES = {
   session_storage_gc: "session_id",
-  project_file_storage_gc: "project_id"
+  project_file_storage_gc: "project_id",
+  application_storage_gc: "application_id"
 } as const;
 export type ArtifactObjectQueue = keyof typeof ARTIFACT_OBJECT_QUEUES;
 
@@ -69,6 +70,19 @@ export async function enqueueSessionStorageGc(
      VALUES ($1, $2, $3, CASE WHEN $4 THEN 1 ELSE 0 END, CASE WHEN $4 THEN ${LEASE_SQL} ELSE NOW() END)
      ON CONFLICT DO NOTHING`,
     [row.tenantId, row.sessionId, row.storageKey, row.leased === true]
+  );
+}
+
+/** Queues a governed application or dataset object in the caller's transaction. */
+export async function enqueueApplicationStorageGc(
+  client: Queryable,
+  row: { tenantId: string; applicationId: string; storageKey: string; leased?: boolean }
+): Promise<void> {
+  await client.query(
+    `INSERT INTO application_storage_gc (tenant_id, application_id, storage_key, attempts, next_attempt_at)
+     VALUES ($1, $2, $3, CASE WHEN $4 THEN 1 ELSE 0 END, CASE WHEN $4 THEN ${LEASE_SQL} ELSE NOW() END)
+     ON CONFLICT DO NOTHING`,
+    [row.tenantId, row.applicationId, row.storageKey, row.leased === true]
   );
 }
 

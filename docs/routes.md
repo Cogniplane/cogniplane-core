@@ -134,6 +134,25 @@ Other auth rules are in the subsystem documents.
 - GET `/admin/users` (admin)
 - POST `/admin/users/:userId/set-beta-tester` (admin)
 
+## [routes/applications.ts](../apps/backend/src/routes/applications.ts)
+
+- GET `/datasets`
+- POST `/datasets`
+- POST `/datasets/:datasetId/snapshots/csv`
+- GET `/applications`
+- POST `/applications`
+- POST `/applications/pilot-seed`
+- GET `/applications/:applicationId`
+- POST `/applications/:applicationId/releases`
+- POST `/applications/:applicationId/releases/:releaseId/submit`
+- POST `/applications/:applicationId/releases/:releaseId/approve` (step-up)
+- POST `/applications/:applicationId/releases/:releaseId/rollback`
+- POST `/applications/:applicationId/revoke-mandate`
+- POST `/applications/:applicationId/runs`
+- GET `/applications/:applicationId/runs/:runId/events`
+- GET `/applications/:applicationId/runs/:runId/output`
+- POST `/applications/:applicationId/error-reports`
+
 ## [routes/approvals.ts](../apps/backend/src/routes/approvals.ts)
 
 - GET `/sessions/:sessionId/approvals`

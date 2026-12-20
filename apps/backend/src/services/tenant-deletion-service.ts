@@ -238,8 +238,11 @@ async function countExternalResources(client: PoolClient, tenantId: string): Pro
         SELECT DISTINCT pipedream_external_user_id AS id FROM user_jira_cleanups WHERE tenant_id = $1
       )
       SELECT
-        (SELECT COUNT(DISTINCT sandbox_id) FROM sessions
-          WHERE tenant_id = $1 AND sandbox_id IS NOT NULL)::int AS e2b_sandboxes,
+        (SELECT COUNT(DISTINCT sandbox_id) FROM (
+          SELECT sandbox_id FROM sessions WHERE tenant_id = $1 AND sandbox_id IS NOT NULL
+          UNION
+          SELECT sandbox_id FROM application_run_attempts WHERE tenant_id = $1 AND sandbox_id IS NOT NULL
+        ) sandboxes)::int AS e2b_sandboxes,
         (SELECT COUNT(*) FROM (SELECT id FROM active_jira UNION SELECT id FROM retired_jira) ids)::int
           AS jira_external_user_ids,
         (SELECT COUNT(*) FROM active_jira)::int AS jira_active_external_user_ids,
@@ -373,6 +376,14 @@ async function enqueueCleanup(client: PoolClient, requestId: string, tenantId: s
       SELECT $1, 'artifact', storage_key FROM project_file_storage_gc WHERE tenant_id = $2
       UNION
       SELECT $1, 'artifact', storage_key FROM session_storage_gc WHERE tenant_id = $2
+      UNION
+      SELECT $1, 'artifact', storage_key FROM dataset_snapshots WHERE tenant_id = $2
+      UNION
+      SELECT $1, 'artifact', output_storage_key
+        FROM application_run_outputs
+       WHERE tenant_id = $2 AND output_storage_key IS NOT NULL
+      UNION
+      SELECT $1, 'artifact', storage_key FROM application_storage_gc WHERE tenant_id = $2
       UNION
       SELECT $1, 'skill_bundle', bundle_storage_uri
         FROM admin_skill_revisions

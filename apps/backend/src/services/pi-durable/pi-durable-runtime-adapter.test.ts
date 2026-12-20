@@ -771,6 +771,48 @@ describe("PiDurableRuntimeAdapter", () => {
     await adapter.close();
   });
 
+  test("model refusal in a subagent stops the whole turn with fatalError", async () => {
+    const { adapter, capturedContexts } = makeHarness({
+      responses: [
+        // Root turn 1: delegates to task subagent
+        makeAssistant([
+          {
+            type: "toolCall",
+            id: "tc-sub-refuse",
+            name: "task",
+            arguments: { description: "Run risky step", subagent_type: "general-purpose" }
+          }
+        ]),
+        // Subagent turn 1: provider returns a safety refusal matching ModelRefusalError classification
+        makeAssistant([], {
+          stopReason: "error",
+          errorMessage: "Model output blocked by refusal safety policy"
+        }),
+        // Guard against erroneous parent continuation after refusal
+        makeAssistant([{ type: "text", text: "Parent should not run again" }])
+      ]
+    });
+
+    const ref = await adapter.createSession({ tenantId: TENANT_ID, sessionId: SESSION_ID, userId: USER_ID });
+    const events = await collectEvents(
+      adapter.runMessageAGUI(ref, {
+        prompt: "Delegate and hit refusal",
+        generativeUiTransport: "tool",
+        toolContextId: null,
+        model: MODEL_ID
+      })
+    );
+
+    const runError = events.find((e) => e.type === EventType.RUN_ERROR) as { message?: string } | undefined;
+    expect(runError).toBeDefined();
+    expect(runError?.message).toBe("The model refused this request. Change the request, or select another model.");
+    expect(capturedContexts).toHaveLength(2);
+    expect(textOf(events)).toBe("");
+    expect(events.some((e) => e.type === EventType.RUN_FINISHED)).toBe(false);
+
+    await adapter.close();
+  });
+
   test("project chat seeds author-labeled history, emits Workspace reset notice, and tears down after turn", async () => {
     const execution: SessionExecution = {
       tenantId: TENANT_ID,

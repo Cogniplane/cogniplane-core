@@ -225,7 +225,20 @@ export const AUDIT_EVENT_TYPES = [
   "user.memory.updated",
   "user.memory.deleted",
 
-  "user.settings.updated"
+  "user.settings.updated",
+
+  "application.dataset_created",
+  "application.dataset_uploaded",
+  "application.created",
+  "application.release_draft_created",
+  "application.release_submitted",
+  "application.release_approved",
+  "application.release_rolled_back",
+  "application.mandate_revoked",
+  "application.run_queued",
+  "application.run_published",
+  "application.run_failed",
+  "application.error_reported"
 ] as const;
 
 // An overlay adds its event types to `OverlayAuditEventTypes` (overlay-contracts.ts).

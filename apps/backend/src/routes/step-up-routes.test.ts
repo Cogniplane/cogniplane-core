@@ -30,6 +30,8 @@ import { PrivilegedAuthStateLookup } from "../services/tenant-member-store.js";
 import { registerAuthRoutes } from "./auth.js";
 import { registerOrganizationSkillSubmissionRoutes, type SubmissionStores } from "./organization-skill-submissions.js";
 import { registerProjectSkillRoutes, type ProjectSkillStores } from "./project-skills.js";
+import { registerApplicationRoutes } from "./applications.js";
+import { ApplicationDomainError } from "../services/applications/application-store.js";
 import { registerTenantRoutes } from "./tenant.js";
 import { IGNORE_SECURITY_CHANGE } from "../test-helpers/security-change.js";
 import { DEFAULT_PII_PROTECTION, type PiiProtectionSettings, type PolicyRule } from "@cogniplane/shared-types";
@@ -174,6 +176,9 @@ const CASES: Record<StepUpRoute, Case> = {
   // A release; turning the skill off needs no step-up.
   "POST /projects/:projectId/skills/:skillId/action": {
     url: `/projects/${PROJECT_ID}/skills/${PROJECT_SKILL_ID}/action`, payload: { scope: PROJECT_SCOPE, version: 1, action: "release" }
+  },
+  "POST /applications/:applicationId/releases/:releaseId/approve": {
+    url: "/applications/app-1/releases/rel-1/approve", payload: { expectedRevisionHash: "a".repeat(64) }
   }
 };
 
@@ -209,6 +214,9 @@ const DATA_ROUTES: Partial<Record<StepUpRoute, DataSettingChange>> = {
   },
   "POST /projects/:projectId/skills/:skillId/action": {
     setting: "skill_release", skillId: PROJECT_SKILL_ID, change: "project_released", audience: null, projectId: PROJECT_ID
+  },
+  "POST /applications/:applicationId/releases/:releaseId/approve": {
+    setting: "application_release", applicationId: "app-1", releaseId: "rel-1", action: "approved"
   }
 };
 const DATA_ROUTE_KEYS = Object.keys(DATA_ROUTES) as StepUpRoute[];
@@ -619,6 +627,45 @@ async function buildApp(options: { authSource?: "local" | "workos" } = {}) {
       }
     }),
     dataRoutes
+  });
+  await registerApplicationRoutes(app, {
+    db: pool.asPool(),
+    datasets: recordingStore(calls, "datasets", {}),
+    applications: recordingStore(calls, "applications", {
+      approveRelease: async (...args: unknown[]) => {
+        const [, applicationId, releaseId, actor] = args as [
+          string,
+          string,
+          string,
+          { verifyLocalOrWorkOsStepUp: () => Promise<string>; ownerNotice?: (change: DataSettingChange) => ((client: unknown) => Promise<void>) | undefined }
+        ];
+        const res = await actor.verifyLocalOrWorkOsStepUp();
+        if (res === "workos_blocked") {
+          throw new ApplicationDomainError(403, "workos_step_up_unavailable", "WorkOS step-up unavailable.");
+        }
+        if (res !== "ok") throw new Error("step-up check should have replied already");
+        calls.push("applications.approveRelease");
+        await actor.ownerNotice?.({ setting: "application_release", applicationId, releaseId, action: "approved" })?.(CHANGE_TRANSACTION);
+        return {
+          releaseId, tenantId: IDENTITY.tenantId, applicationId, version: 1, status: "approved",
+          revisionHash: "hash-1", mandateVersion: 1, sqlQuery: "SELECT 1 ORDER BY 1",
+          manifest: {
+            inputs: [{ alias: "tickets", datasetId: "ds-1", requiredColumns: ["ticket_id"] }],
+            outputColumns: [{ name: "ticket_id", type: "text" }],
+            maxOutputRows: 100, declaredActions: [],
+            limits: { timeoutMs: 60_000, memoryMb: 512, threads: 2 },
+            executor: "e2b_duckdb"
+          },
+          metricDefinition: "", engineVersion: "duckdb-e2b-v1", templateVersion: "tpl",
+          createdByUserId: IDENTITY.userId, submittedByUserId: IDENTITY.userId,
+          submittedAt: "2026-10-28T00:00:00.000Z", approvedByUserId: IDENTITY.userId,
+          approvedByRole: "owner", approvedAt: "2026-10-28T00:00:00.000Z",
+          approvalNote: null, createdAt: "2026-10-28T00:00:00.000Z"
+        };
+      }
+    }, ["approveRelease"]),
+    dataRoutes,
+    config: CONFIG
   });
   await app.ready();
   return { app, calls, consume, pool, stepUp, notices, writes, checkpoint };

@@ -57,6 +57,12 @@ export const POLICY_TURN_CONTEXTS = ["interactive", "scheduled"] as const;
 export const PolicyTurnContextSchema = z.enum(POLICY_TURN_CONTEXTS);
 export type PolicyTurnContext = (typeof POLICY_TURN_CONTEXTS)[number];
 
+// Reader support for application runs ships before writer support (D21), so
+// existing replicas never mark stored `"application"` conditions unreadable.
+export const POLICY_READABLE_TURN_CONTEXTS = ["interactive", "scheduled", "application"] as const;
+export const PolicyReadableTurnContextSchema = z.enum(POLICY_READABLE_TURN_CONTEXTS);
+export type PolicyReadableTurnContext = (typeof POLICY_READABLE_TURN_CONTEXTS)[number];
+
 // Conditions are AND-ed together; within a dimension the listed values are
 // OR-ed. An empty/omitted dimension means "matches anything" for that
 // dimension. An all-empty condition set matches every action (a catch-all).
@@ -94,11 +100,21 @@ const policyConditionDimensions = {
   turnContexts: z.array(PolicyTurnContextSchema).optional()
 } as const;
 
-export const PolicyConditionsSchema = z.object(policyConditionDimensions).passthrough();
+const policyReadableConditionDimensions = {
+  toolNames: z.array(z.string().min(1)).optional(),
+  categories: z.array(z.string().min(1)).optional(),
+  severities: z.array(PolicySeveritySchema).optional(),
+  turnContexts: z.array(PolicyReadableTurnContextSchema).optional()
+} as const;
+
+export const PolicyConditionsSchema = z.object(policyReadableConditionDimensions).passthrough();
 export type PolicyConditions = z.infer<typeof PolicyConditionsSchema>;
 
 export const PolicyConditionsInputSchema = z.object(policyConditionDimensions).strict();
 export type PolicyConditionsInput = z.infer<typeof PolicyConditionsInputSchema>;
+
+/** Stored-rule reader schema: includes `"application"` before writers emit it (D21). */
+export const PolicyConditionsStoredSchema = z.object(policyReadableConditionDimensions).strict();
 
 // The dimension keys that the engine evaluates. A stored key outside this set
 // makes the condition set unreadable (see above).

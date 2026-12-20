@@ -6,11 +6,13 @@ export const APP_USER_GRANTS = {
   "SELECT, UPDATE": ["tenants"],
   "SELECT, INSERT": [
     "users", "platform_events", "audit_events", "resource_activations", "tool_events",
-    "policy_decision", "project_file_versions",
+    "policy_decision", "project_file_versions", "dataset_snapshots", "application_run_events",
     "pi_durable_record_ids", "pi_durable_conversations", "pi_durable_entries"
   ],
   "SELECT, INSERT, UPDATE": [
     "admin_mcp_servers", "admin_mcp_connection_tests", "admin_mcp_app_csp_requests", "admin_skills",
+    "application_error_reports", "application_releases", "application_run_attempts", "application_run_outputs",
+    "application_runs", "applications", "datasets",
     "approvals", "artifact_download_tokens", "artifacts", "user_jira_identities",
     "email_outbox", "local_identities", "member_mcp_credentials", "messages", "message_tool_results",
     "model_spending_calls", "model_spending_reservations", "organization_skill_author_updates",
@@ -33,7 +35,7 @@ export const APP_USER_GRANTS = {
     "user_notion_connections", "user_passkeys", "user_recovery_codes", "user_totp_factors"
   ],
   // Tenant workflows enqueue work. Only maintenance_user drains these queues.
-  "INSERT": ["project_file_storage_gc", "session_storage_gc", "skill_bundle_storage_gc"]
+  "INSERT": ["application_sandbox_cleanup", "application_storage_gc", "project_file_storage_gc", "session_storage_gc", "skill_bundle_storage_gc"]
 } as const;
 
 // SELECT ... FOR SHARE needs UPDATE on at least one column. Grant it on the
@@ -42,7 +44,7 @@ export const APP_USER_LOCK_GRANTS = ["GRANT UPDATE (tenant_id) ON public.persona
 
 // USAGE permits nextval/currval, but not setval.
 export const APP_USER_SEQUENCES = [
-  "admin_skill_revisions_skill_revision_id_seq", "approvals_id_seq", "artifact_download_tokens_id_seq",
+  "admin_skill_revisions_skill_revision_id_seq", "application_run_events_id_seq", "approvals_id_seq", "artifact_download_tokens_id_seq",
   "artifacts_id_seq", "audit_events_id_seq", "message_tool_results_id_seq", "messages_id_seq",
   "platform_events_id_seq", "resource_activations_id_seq", "runtime_sessions_id_seq",
   "tool_events_id_seq", "tool_execution_contexts_id_seq"

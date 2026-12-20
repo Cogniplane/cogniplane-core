@@ -434,6 +434,9 @@ export function SessionSidebar({ list, rename, deletion, pinning, archive, proje
           <Link href="/projects"><FolderIcon />Projects</Link>
         </Button>
         <Button asChild variant="ghost" className="h-10 w-full justify-start md:h-9">
+          <Link href="/applications"><FolderIcon />Applications</Link>
+        </Button>
+        <Button asChild variant="ghost" className="h-10 w-full justify-start md:h-9">
           <Link href="/sessions/archived"><ArchiveIcon />Archived sessions</Link>
         </Button>
       </div>

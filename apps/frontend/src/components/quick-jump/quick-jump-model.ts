@@ -55,6 +55,7 @@ const PAGE_KEYWORDS: Record<AdminSectionId, string> = {
 const APP_PAGES: readonly QuickJumpItem[] = [
   page("page:chat", "Chat", "Workspace", "/", "home sessions conversations"),
   page("page:projects", "Projects", "Workspace", "/projects", "folders"),
+  page("page:applications", "Applications", "Workspace", "/applications", "apps reports datasets runs"),
   page("page:artifacts", "Artifacts", "Workspace", "/artifacts", "files downloads"),
   page("page:archived", "Archived sessions", "Workspace", "/sessions/archived", "archive old chats")
 ];

@@ -133,6 +133,79 @@ const TENANT_LOCATOR_SEEDERS: Record<string, (fixture: TenantFixture) => Promise
       [fixture.tenantId, storageUri]
     );
     return storageUri;
+  },
+  "dataset_snapshots.storage_key": async (fixture) => {
+    const datasetId = randomUUID();
+    const snapshotId = randomUUID();
+    const storageKey = `${fixture.tenantId}/datasets/${datasetId}/${snapshotId}.csv`;
+    await superuserPool().query(
+      `INSERT INTO datasets (tenant_id, dataset_id, name, source_kind, created_by_user_id)
+       VALUES ($1, $2, 'Storage test', 'csv_upload', $3)`,
+      [fixture.tenantId, datasetId, fixture.userId]
+    );
+    await superuserPool().query(
+      `INSERT INTO dataset_snapshots (
+         tenant_id, dataset_id, snapshot_id, version, storage_backend, storage_key,
+         source_format, checksum_sha256, row_count, file_size_bytes, schema_json,
+         source_snapshot_at, uploaded_by_user_id
+       )
+       VALUES ($1, $2, $3, 1, 'local', $4, 'csv', 'abc', 1, 10, '[]'::jsonb, NOW(), $5)`,
+      [fixture.tenantId, datasetId, snapshotId, storageKey, fixture.userId]
+    );
+    return storageKey;
+  },
+  "application_run_outputs.output_storage_key": async (fixture) => {
+    const appId = randomUUID();
+    const relId = randomUUID();
+    const runId = randomUUID();
+    const attId = randomUUID();
+    const outId = randomUUID();
+    const storageKey = `${fixture.tenantId}/app-outputs/${outId}.json`;
+    await superuserPool().query(
+      `INSERT INTO applications (tenant_id, application_id, slug, name, created_by_user_id)
+       VALUES ($1, $2, $3, 'Storage app', $4)`,
+      [fixture.tenantId, appId, `storage-${appId.slice(0, 8)}`, fixture.userId]
+    );
+    await superuserPool().query(
+      `INSERT INTO application_releases (
+         tenant_id, application_id, release_id, version, status, revision_hash,
+         mandate_version, sql_query, manifest_json, engine_version, template_version
+       )
+       VALUES ($1, $2, $3, 1, 'approved', 'hash', 1, 'SELECT 1 ORDER BY 1', '{}'::jsonb, 'v1', 'tpl')`,
+      [fixture.tenantId, appId, relId]
+    );
+    await superuserPool().query(
+      `INSERT INTO application_runs (
+         tenant_id, run_id, application_id, release_id, mandate_version, trigger_kind, reference_time, status
+       )
+       VALUES ($1, $2, $3, $4, 1, 'manual', NOW(), 'succeeded')`,
+      [fixture.tenantId, runId, appId, relId]
+    );
+    await superuserPool().query(
+      `INSERT INTO application_run_attempts (
+         tenant_id, run_id, attempt_id, attempt_number, fencing_token, worker_owner_id, lease_expires_at, status
+       )
+       VALUES ($1, $2, $3, 1, 1, 'w1', NOW(), 'succeeded')`,
+      [fixture.tenantId, runId, attId]
+    );
+    await superuserPool().query(
+      `INSERT INTO application_run_outputs (
+         tenant_id, output_id, application_id, release_id, run_id, attempt_id,
+         is_current, input_snapshot_ids, source_snapshot_at, reference_time,
+         row_count, columns_json, preview_rows_json, output_storage_key
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, true, '{}'::jsonb, NOW(), NOW(), 0, '[]'::jsonb, '[]'::jsonb, $7)`,
+      [fixture.tenantId, outId, appId, relId, runId, attId, storageKey]
+    );
+    return storageKey;
+  },
+  "application_storage_gc.storage_key": async (fixture) => {
+    const storageKey = `${fixture.tenantId}/app-queue/${randomUUID()}`;
+    await superuserPool().query(
+      `INSERT INTO application_storage_gc (tenant_id, application_id, storage_key) VALUES ($1, $2, $3)`,
+      [fixture.tenantId, randomUUID(), storageKey]
+    );
+    return storageKey;
   }
 };
 

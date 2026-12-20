@@ -3,6 +3,7 @@ import {
   POLICY_SEVERITIES,
   POLICY_TURN_CONTEXTS,
   type PolicyConditions,
+  type PolicyConditionsInput,
   type PolicyEffect,
   type PolicyRule,
   type PolicyRuleInput,
@@ -57,7 +58,9 @@ export function draftFromRule(rule: PolicyRule): PolicyRuleDraft {
     toolNamesText: (rule.conditions.toolNames ?? []).join(", "),
     categoriesText: (rule.conditions.categories ?? []).join(", "),
     severities: rule.conditions.severities ?? [],
-    turnContexts: rule.conditions.turnContexts ?? [],
+    turnContexts: (rule.conditions.turnContexts ?? []).filter(
+      (t): t is PolicyTurnContext => t === "interactive" || t === "scheduled"
+    ),
     reason: rule.reason ?? ""
   };
 }
@@ -105,8 +108,8 @@ export function decisionFiltersFromDraft(draft: DecisionFilterDraft): DecisionFi
   };
 }
 
-export function draftConditions(draft: PolicyRuleDraft): PolicyConditions {
-  const conditions: PolicyConditions = {};
+export function draftConditions(draft: PolicyRuleDraft): PolicyConditionsInput {
+  const conditions: PolicyConditionsInput = {};
   const toolNames = parseCsv(draft.toolNamesText);
   const categories = parseCsv(draft.categoriesText);
   if (toolNames.length > 0) conditions.toolNames = toolNames;
@@ -132,7 +135,27 @@ export function draftToInput(draft: PolicyRuleDraft): PolicyRuleInput {
  * the rule has another revision.
  */
 export function draftToPatch(draft: PolicyRuleDraft, base: PolicyRule): PolicyRulePatch {
-  return { ...draftToInput(draft), expectedRevision: base.revision };
+  const hadApplicationContext = (base.conditions.turnContexts ?? []).includes("application");
+  if (!hadApplicationContext) {
+    return { ...draftToInput(draft), expectedRevision: base.revision };
+  }
+  const baseDraft = draftFromRule(base);
+  const conditionsUnchanged =
+    parseCsv(draft.toolNamesText).join(",") === parseCsv(baseDraft.toolNamesText).join(",") &&
+    parseCsv(draft.categoriesText).join(",") === parseCsv(baseDraft.categoriesText).join(",") &&
+    draft.severities.join(",") === baseDraft.severities.join(",") &&
+    draft.turnContexts.join(",") === baseDraft.turnContexts.join(",");
+  if (!conditionsUnchanged) {
+    throw new Error("Rules scoped to the 'application' turn context cannot have their conditions modified in this editor.");
+  }
+  // Omit `conditions` so PolicyRuleStore preserves stored `["application"]` unchanged (H6).
+  return {
+    name: draft.name.trim(),
+    enabled: draft.enabled,
+    effect: draft.effect,
+    reason: draft.reason.trim() ? draft.reason.trim() : null,
+    expectedRevision: base.revision
+  };
 }
 
 /** A rule save: a new rule, or an edit with the revision that it is based on. */
