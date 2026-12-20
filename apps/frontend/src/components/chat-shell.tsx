@@ -28,6 +28,7 @@ import { SessionSidebar } from "./session-sidebar";
 import { SESSION_DRAWER, WorkspaceSidebarFrame } from "./workspace-sidebar-frame";
 import { SessionCreateDialog } from "./session-create-dialog";
 import { SessionDeleteDialog } from "./session-delete-dialog";
+import { TurnIntoApplicationModal } from "./applications/turn-into-application-modal";
 import type { ArtifactCardInventory } from "./artifact-card";
 import { ArtifactPanel } from "./artifact-panel";
 import { ArtifactPreviewModal } from "./artifact-preview-modal";
@@ -87,6 +88,7 @@ export function ChatShell() {
   const [activeFileSourceId, setActiveFileSourceId] = useState<string | null>(null);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [isMobile, setIsMobile] = useState(false);
+  const [turnIntoAppOpen, setTurnIntoAppOpen] = useState(false);
   const [artifactPaneWidth, setArtifactPaneWidth] = useState<number>(ARTIFACT_PANE_WIDTH.default);
   // Grid-column transitions ease the pane open/closed, but the same transition
   // would rubber-band live drag-resizing — suppress it while a drag is active.
@@ -632,6 +634,14 @@ export function ChatShell() {
         onConfirm={sessionList.confirmDelete}
         onCancel={sessionList.cancelDelete}
       />
+      {turnIntoAppOpen && selectedDisplaySession ? (
+        <TurnIntoApplicationModal
+          open={turnIntoAppOpen}
+          onOpenChange={setTurnIntoAppOpen}
+          sessionId={selectedDisplaySession.sessionId}
+          sessionName={selectedDisplaySession.sessionName}
+        />
+      ) : null}
 
       <main className="flex min-h-0 min-w-0 flex-col">
         <WorkspaceHeader
@@ -644,6 +654,9 @@ export function ChatShell() {
             isRunning: streamingSessionIds.has(selectedDisplaySession.sessionId) || Boolean(selectedDisplaySession.isRunning),
             hasPendingApprovals: attentionSessionIds.has(selectedDisplaySession.sessionId),
             onTogglePin: () => sessionList.togglePinSession(selectedDisplaySession.sessionId),
+            onTurnIntoApplication: user?.role === "owner" || user?.role === "admin"
+              ? () => setTurnIntoAppOpen(true)
+              : undefined,
             onRename: selectedDisplaySession.canEdit === false ? undefined : () => sessionList.renameSessionDirect(selectedDisplaySession.sessionId, selectedDisplaySession.sessionName),
             onArchive: selectedDisplaySession.canEdit === false ? undefined : () => sessionList.archiveSession(selectedDisplaySession.sessionId),
             onDelete: selectedDisplaySession.canEdit === false ? undefined : () => sessionList.deleteSession(selectedDisplaySession.sessionId)

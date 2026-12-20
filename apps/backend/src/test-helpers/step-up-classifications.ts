@@ -132,7 +132,12 @@ export const CORE_NO_STEP_UP: Record<string, string> = {
   "POST /applications/:applicationId/releases/:releaseId/rollback": "owner/admin activates an earlier approved release only when its scope and limits are not wider than the current release, with owner notice",
   "POST /applications/:applicationId/revoke-mandate": "owner/admin revokes the application mandate, increments mandate_version, cancels active runs and queues owner notice",
   "POST /applications/:applicationId/runs": "queues a run of an already-approved active release under its approved mandate",
-  "POST /applications/:applicationId/error-reports": "member records a bug report on an application run output; changes no release or permissions"
+  "POST /applications/:applicationId/error-reports": "member records a bug report on an application run output; changes no release or permissions",
+  "POST /applications/from-session": "owner/admin synthesizes an inactive application draft and test cases from a chat session; nothing executes until D-3 approval",
+  "POST /applications/:applicationId/test-cases": "owner/admin registers a synthetic test fixture and expected output for release verification",
+  "POST /applications/:applicationId/test-cases/:testCaseId/erase-fixture": "owner/admin erases a test fixture and marks the test case unavailable without mutating releases",
+  "POST /applications/:applicationId/error-reports/:reportId/convert-to-test-case": "owner/admin reviews an error report and converts it into a reproducible test case",
+  "POST /applications/:applicationId/releases/:releaseId/run-tests": "owner/admin runs synthetic test cases against a release in the isolated executor before D-3 approval"
 };
 
 // These are risks, not exemptions. Each reason states what persists and the follow-up.

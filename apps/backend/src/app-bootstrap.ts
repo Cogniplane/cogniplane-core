@@ -146,6 +146,8 @@ export async function registerAppRoutes(
     db: deps.db,
     datasets: deps.datasets,
     applications: deps.applications,
+    authoring: deps.applicationAuthoring,
+    testRunner: deps.applicationTestRunner,
     dataRoutes: routeControls.dataRoutes,
     piiProtection: deps.piiProtection,
     config: app.config

@@ -6,13 +6,19 @@ import {
   ApplicationRunEventSchema,
   ApplicationRunSchema,
   ApplicationSchema,
+  ApplicationTestCaseSchema,
   ApproveApplicationReleaseRequestSchema,
+  AuthorApplicationFromSessionRequestSchema,
+  AuthorApplicationFromSessionResponseSchema,
+  ConvertErrorReportToTestCaseRequestSchema,
   CreateApplicationReleaseRequestSchema,
   CreateApplicationRequestSchema,
+  CreateApplicationTestCaseRequestSchema,
   CreateDatasetRequestSchema,
   DatasetSchema,
   DatasetSnapshotSchema,
   ReportApplicationErrorRequestSchema,
+  RunApplicationReleaseTestsResponseSchema,
   TriggerApplicationRunRequestSchema
 } from "@cogniplane/shared-types";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -26,6 +32,10 @@ import { requireRole } from "../lib/rbac.js";
 import { parseRequestInput } from "../lib/route-validation.js";
 import { serialize } from "../lib/serialize-response.js";
 import {
+  assertPiiSafeTestFixtures,
+  type ApplicationAuthoringService
+} from "../services/applications/application-authoring.js";
+import {
   ApplicationDomainError,
   type ApplicationStore,
   type ReleaseApprovalActor
@@ -36,6 +46,7 @@ import {
   PILOT_METRIC_DEFINITION,
   PILOT_STALE_TICKETS_SQL
 } from "../services/applications/application-sql.js";
+import type { ApplicationTestRunner } from "../services/applications/application-test-runner.js";
 import {
   CsvValidationError,
   DatasetNotFoundError,
@@ -49,6 +60,8 @@ const datasetIdParams = z.object({ datasetId: z.string().min(1) });
 const applicationIdParams = z.object({ applicationId: z.string().min(1) });
 const releaseParams = z.object({ applicationId: z.string().min(1), releaseId: z.string().min(1) });
 const runParams = z.object({ applicationId: z.string().min(1), runId: z.string().min(1) });
+const testCaseParams = z.object({ applicationId: z.string().min(1), testCaseId: z.string().min(1) });
+const errorReportParams = z.object({ applicationId: z.string().min(1), reportId: z.string().min(1) });
 
 const JsonCsvUploadSchema = z.object({
   csvText: z.string().min(1),
@@ -86,6 +99,8 @@ export type ApplicationRouteDeps = {
   db: Parameters<typeof ensureUser>[0];
   datasets: DatasetStore;
   applications: ApplicationStore;
+  authoring?: Pick<ApplicationAuthoringService, "authorFromSession">;
+  testRunner?: Pick<ApplicationTestRunner, "runReleaseTests">;
   dataRoutes: DataRouteControl;
   piiProtection?: Pick<PiiProtectionService, "evaluateText">;
   config: Pick<
@@ -508,6 +523,134 @@ export async function registerApplicationRoutes(
         request.auth.userId
       );
       return reply.code(201).send(serialize(ApplicationErrorReportSchema, report));
+    } catch (error) {
+      return handleDomainError(reply, error);
+    }
+  });
+
+  app.post("/applications/from-session", async (request, reply) => {
+    if (!requireRole(request, reply, "owner", "admin")) return;
+    await ensureUser(deps.db, request.auth.userId);
+    if (!deps.authoring) {
+      return reply.code(503).send(apiError("authoring_unavailable", "Application authoring service is not configured."));
+    }
+    const body = parseRequestInput(reply, AuthorApplicationFromSessionRequestSchema, request.body);
+    if (!body.ok) return body.response;
+    try {
+      const result = await deps.authoring.authorFromSession(
+        request.auth.tenantId,
+        request.auth.userId,
+        body.value
+      );
+      return reply.code(result.previewOnly ? 200 : 201).send(serialize(AuthorApplicationFromSessionResponseSchema, result));
+    } catch (error) {
+      return handleDomainError(reply, error);
+    }
+  });
+
+  app.post("/applications/:applicationId/test-cases", async (request, reply) => {
+    if (!requireRole(request, reply, "owner", "admin")) return;
+    await ensureUser(deps.db, request.auth.userId);
+    const params = parseRequestInput(reply, applicationIdParams, request.params);
+    if (!params.ok) return params.response;
+    const body = parseRequestInput(reply, CreateApplicationTestCaseRequestSchema, request.body);
+    if (!body.ok) return body.response;
+    try {
+      await assertPiiSafeTestFixtures(deps.piiProtection, request.auth.tenantId, [
+        { fixtureInputs: body.value.fixtureInputs, expectedRows: body.value.expectedRows }
+      ]);
+      const created = await deps.applications.createTestCase(
+        request.auth.tenantId,
+        params.value.applicationId,
+        {
+          name: body.value.name,
+          description: body.value.description,
+          referenceTime: new Date(body.value.referenceTime),
+          timezone: body.value.timezone,
+          fixtureInputs: body.value.fixtureInputs,
+          expectedColumns: body.value.expectedColumns,
+          expectedRows: body.value.expectedRows
+        },
+        request.auth.userId
+      );
+      return reply.code(201).send(serialize(ApplicationTestCaseSchema, created));
+    } catch (error) {
+      return handleDomainError(reply, error);
+    }
+  });
+
+  app.post("/applications/:applicationId/test-cases/:testCaseId/erase-fixture", async (request, reply) => {
+    if (!requireRole(request, reply, "owner", "admin")) return;
+    await ensureUser(deps.db, request.auth.userId);
+    const params = parseRequestInput(reply, testCaseParams, request.params);
+    if (!params.ok) return params.response;
+    try {
+      const updated = await deps.applications.eraseTestFixture(
+        request.auth.tenantId,
+        params.value.applicationId,
+        params.value.testCaseId,
+        request.auth.userId
+      );
+      return reply.send(serialize(ApplicationTestCaseSchema, updated));
+    } catch (error) {
+      return handleDomainError(reply, error);
+    }
+  });
+
+  app.post("/applications/:applicationId/error-reports/:reportId/convert-to-test-case", async (request, reply) => {
+    if (!requireRole(request, reply, "owner", "admin")) return;
+    await ensureUser(deps.db, request.auth.userId);
+    const params = parseRequestInput(reply, errorReportParams, request.params);
+    if (!params.ok) return params.response;
+    const body = parseRequestInput(reply, ConvertErrorReportToTestCaseRequestSchema, request.body);
+    if (!body.ok) return body.response;
+    try {
+      await assertPiiSafeTestFixtures(deps.piiProtection, request.auth.tenantId, [
+        { fixtureInputs: body.value.fixtureInputs, expectedRows: body.value.expectedRows }
+      ]);
+      const created = await deps.applications.convertErrorReportToTestCase(
+        request.auth.tenantId,
+        params.value.applicationId,
+        params.value.reportId,
+        {
+          name: body.value.name,
+          description: body.value.description,
+          referenceTime: new Date(body.value.referenceTime),
+          timezone: body.value.timezone,
+          fixtureInputs: body.value.fixtureInputs,
+          expectedColumns: body.value.expectedColumns,
+          expectedRows: body.value.expectedRows
+        },
+        request.auth.userId
+      );
+      return reply.code(201).send(serialize(ApplicationTestCaseSchema, created));
+    } catch (error) {
+      return handleDomainError(reply, error);
+    }
+  });
+
+  app.post("/applications/:applicationId/releases/:releaseId/run-tests", async (request, reply) => {
+    if (!requireRole(request, reply, "owner", "admin")) return;
+    await ensureUser(deps.db, request.auth.userId);
+    const params = parseRequestInput(reply, releaseParams, request.params);
+    if (!params.ok) return params.response;
+    if (!deps.testRunner) {
+      return reply.code(503).send(apiError("test_runner_unavailable", "Application test runner is not configured."));
+    }
+    try {
+      const outcome = await deps.testRunner.runReleaseTests(
+        request.auth.tenantId,
+        params.value.applicationId,
+        params.value.releaseId,
+        request.auth.userId
+      );
+      return reply.send(
+        serialize(RunApplicationReleaseTestsResponseSchema, {
+          releaseId: outcome.release.releaseId,
+          revisionHash: outcome.release.revisionHash,
+          results: outcome.results
+        })
+      );
     } catch (error) {
       return handleDomainError(reply, error);
     }

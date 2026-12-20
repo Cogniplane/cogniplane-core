@@ -8,8 +8,13 @@ import type {
   ApplicationRunAttemptRecord,
   ApplicationRunEventRecord,
   ApplicationRunRecord,
+  ApplicationSqlAstAnalysis,
+  ApplicationTestCaseRecord,
+  ApplicationTestFixtureInput,
+  ApplicationTestResultRecord,
   ApplicationTriggerKind,
-  PinnedInputSnapshot
+  PinnedInputSnapshot,
+  ReleaseTestSummary
 } from "@cogniplane/shared-types";
 import type { PoolClient } from "pg";
 
@@ -25,6 +30,7 @@ import { lockTenantMembership } from "../member-authority.js";
 import { lockPolicyRules } from "../policy/policy-rule-store.js";
 import { checkRunKillSwitchInTx } from "./application-policy.js";
 import {
+  analyzeApplicationSqlAst,
   APPLICATION_ENGINE_VERSION,
   APPLICATION_TEMPLATE_VERSION,
   ApplicationOutputContractError,
@@ -109,7 +115,19 @@ function mapApplication(row: Record<string, unknown>): ApplicationRecord {
   };
 }
 
-function mapRelease(row: Record<string, unknown>): ApplicationReleaseRecord {
+function safeAnalyzeSqlAst(sqlQuery: string, manifest: ApplicationManifest): ApplicationSqlAstAnalysis | undefined {
+  if (!sqlQuery) return undefined;
+  try {
+    return analyzeApplicationSqlAst(sqlQuery, manifest);
+  } catch {
+    return undefined;
+  }
+}
+
+function mapRelease(row: Record<string, unknown>, includeAst = false): ApplicationReleaseRecord {
+  const sqlQuery = String(row.sql_query);
+  const manifest = row.manifest_json as ApplicationManifest;
+  const astAnalysis = includeAst ? safeAnalyzeSqlAst(sqlQuery, manifest) : undefined;
   return {
     releaseId: String(row.release_id),
     tenantId: String(row.tenant_id),
@@ -118,8 +136,8 @@ function mapRelease(row: Record<string, unknown>): ApplicationReleaseRecord {
     status: String(row.status) as ApplicationReleaseRecord["status"],
     revisionHash: String(row.revision_hash),
     mandateVersion: Number(row.mandate_version),
-    sqlQuery: String(row.sql_query),
-    manifest: row.manifest_json as ApplicationManifest,
+    sqlQuery,
+    manifest,
     metricDefinition: String(row.metric_definition ?? ""),
     engineVersion: String(row.engine_version),
     templateVersion: String(row.template_version),
@@ -130,11 +148,62 @@ function mapRelease(row: Record<string, unknown>): ApplicationReleaseRecord {
     approvedByRole: row.approved_by_role ? String(row.approved_by_role) : null,
     approvedAt: row.approved_at ? isoTimestamp(row.approved_at) : null,
     approvalNote: row.approval_note ? String(row.approval_note) : null,
+    ...(astAnalysis ? { astAnalysis } : {}),
     createdAt: isoTimestamp(row.created_at)
   };
 }
 
-function validateScheduleInputs(scheduleCron: string | null | undefined, tz: string): string | null {
+function mapTestCase(row: Record<string, unknown>): ApplicationTestCaseRecord {
+  const rawInputs = Array.isArray(row.inputs_json) ? (row.inputs_json as ApplicationTestFixtureInput[]) : [];
+  const fixtureErased = !row.fixture_id || Boolean(row.erased_at) || row.status === "unavailable";
+  return {
+    testCaseId: String(row.test_case_id),
+    tenantId: String(row.tenant_id),
+    applicationId: String(row.application_id),
+    name: String(row.name),
+    description: String(row.description ?? ""),
+    status: String(row.status) as ApplicationTestCaseRecord["status"],
+    sourceErrorReportId: row.source_error_report_id ? String(row.source_error_report_id) : null,
+    fixtureId: row.fixture_id ? String(row.fixture_id) : null,
+    fixtureStatus: fixtureErased ? "erased" : "present",
+    referenceTime: isoTimestamp(row.reference_time),
+    timezone: String(row.timezone ?? "UTC"),
+    fixtureInputs: fixtureErased ? [] : rawInputs,
+    expectedColumns: Array.isArray(row.expected_columns_json)
+      ? (row.expected_columns_json as ApplicationTestCaseRecord["expectedColumns"])
+      : [],
+    expectedRows: Array.isArray(row.expected_rows_json)
+      ? (row.expected_rows_json as Array<Record<string, unknown>>)
+      : [],
+    createdByUserId: row.created_by_user_id ? String(row.created_by_user_id) : null,
+    reviewedByUserId: row.reviewed_by_user_id ? String(row.reviewed_by_user_id) : null,
+    reviewedAt: row.reviewed_at ? isoTimestamp(row.reviewed_at) : null,
+    createdAt: isoTimestamp(row.created_at),
+    updatedAt: isoTimestamp(row.updated_at)
+  };
+}
+
+function mapTestResult(row: Record<string, unknown>): ApplicationTestResultRecord {
+  return {
+    resultId: String(row.result_id),
+    tenantId: String(row.tenant_id),
+    applicationId: String(row.application_id),
+    releaseId: String(row.release_id),
+    testCaseId: String(row.test_case_id),
+    revisionHash: String(row.revision_hash),
+    passed: Boolean(row.passed),
+    actualRowCount: Number(row.actual_row_count),
+    actualRows: Array.isArray(row.actual_rows_json)
+      ? (row.actual_rows_json as Array<Record<string, unknown>>)
+      : [],
+    diffSummary: String(row.diff_summary ?? ""),
+    durationMs: Number(row.duration_ms ?? 0),
+    errorMessage: row.error_message ? String(row.error_message) : null,
+    executedAt: isoTimestamp(row.executed_at)
+  };
+}
+
+export function validateScheduleInputs(scheduleCron: string | null | undefined, tz: string): string | null {
   try {
     Intl.DateTimeFormat(undefined, { timeZone: tz });
   } catch {
@@ -425,9 +494,37 @@ export class ApplicationStore {
         `SELECT * FROM application_error_reports WHERE tenant_id = $1 AND application_id = $2 ORDER BY created_at DESC LIMIT 20`,
         [tenantId, applicationId]
       );
+      const seenRunIds = new Set(runsRes.rows.map((r) => String(r.run_id)));
+      const missingReportRunIds = [...new Set(reportsRes.rows.map((r) => String(r.run_id)))].filter(
+        (id) => !seenRunIds.has(id)
+      );
+      const extraReportRunsRows =
+        missingReportRunIds.length > 0
+          ? (
+              await client.query<Record<string, unknown>>(
+                `SELECT * FROM application_runs WHERE tenant_id = $1 AND application_id = $2 AND run_id = ANY($3::text[])`,
+                [tenantId, applicationId, missingReportRunIds]
+              )
+            ).rows
+          : [];
+      const testCasesRes = await client.query<Record<string, unknown>>(
+        `SELECT tc.*, f.inputs_json, f.erased_at
+         FROM application_test_cases tc
+         LEFT JOIN application_test_fixtures f
+           ON f.tenant_id = tc.tenant_id AND f.application_id = tc.application_id AND f.fixture_id = tc.fixture_id
+         WHERE tc.tenant_id = $1 AND tc.application_id = $2
+         ORDER BY CASE WHEN tc.status = 'active' THEN 0 ELSE 1 END, tc.created_at DESC LIMIT 200`,
+        [tenantId, applicationId]
+      );
+      const testResultsRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM application_test_results
+         WHERE tenant_id = $1 AND application_id = $2
+         ORDER BY executed_at DESC LIMIT 200`,
+        [tenantId, applicationId]
+      );
 
       const isManagerViewer = !viewer || viewer.role === "owner" || viewer.role === "admin";
-      const allReleases = releasesRes.rows.map(mapRelease);
+      const allReleases = releasesRes.rows.map((r) => mapRelease(r, isManagerViewer));
       const currentOutput = outputRes.rowCount ? mapOutput(outputRes.rows[0]!) : null;
       const activeReleaseRaw = application.activeReleaseId
         ? allReleases.find((r) => r.releaseId === application.activeReleaseId) ?? null
@@ -441,7 +538,8 @@ export class ApplicationStore {
           : {
               ...rel,
               sqlQuery: "",
-              approvalNote: null
+              approvalNote: null,
+              astAnalysis: undefined
             };
       const releases = isManagerViewer
         ? allReleases
@@ -456,7 +554,7 @@ export class ApplicationStore {
       const errorReports = reportsRes.rows
         .map(mapErrorReport)
         .filter((rep) => isManagerViewer || rep.reportedByUserId === viewer.userId);
-      const recentRuns = runsRes.rows.map(mapRun).map((r) =>
+      const recentRuns = [...runsRes.rows, ...extraReportRunsRows].map(mapRun).map((r) =>
         isManagerViewer
           ? r
           : {
@@ -464,6 +562,62 @@ export class ApplicationStore {
               errorMessage: r.errorCode ? "Run failed; see status code for details." : null
             }
       );
+      const testCases = isManagerViewer
+        ? testCasesRes.rows.map(mapTestCase)
+        : [];
+      const testResults = isManagerViewer
+        ? testResultsRes.rows.map(mapTestResult)
+        : [];
+      let releaseTestSummaries: Record<string, ReleaseTestSummary> | undefined;
+      if (isManagerViewer) {
+        const sumRes = await client.query<{
+          release_id: string;
+          total_active: number;
+          passed_count: number;
+          failed_count: number;
+        }>(
+          `WITH active_cases AS (
+             SELECT test_case_id
+             FROM application_test_cases
+             WHERE tenant_id = $1 AND application_id = $2 AND status = 'active' AND fixture_id IS NOT NULL
+           )
+           SELECT
+             r.release_id,
+             (SELECT COUNT(*)::int FROM active_cases) AS total_active,
+             COUNT(tr.result_id) FILTER (WHERE tr.passed = true)::int AS passed_count,
+             COUNT(tr.result_id) FILTER (WHERE tr.passed = false)::int AS failed_count
+           FROM application_releases r
+           LEFT JOIN active_cases tc ON true
+           LEFT JOIN application_test_results tr
+             ON tr.tenant_id = r.tenant_id
+            AND tr.application_id = r.application_id
+            AND tr.release_id = r.release_id
+            AND tr.revision_hash = r.revision_hash
+            AND tr.test_case_id = tc.test_case_id
+           WHERE r.tenant_id = $1 AND r.application_id = $2
+           GROUP BY r.release_id`,
+          [tenantId, applicationId]
+        );
+        releaseTestSummaries = Object.fromEntries(
+          sumRes.rows.map((row) => {
+            const totalActiveCases = Number(row.total_active);
+            const passedCount = Number(row.passed_count);
+            const failedCount = Number(row.failed_count);
+            const unexecutedCount = Math.max(0, totalActiveCases - passedCount - failedCount);
+            return [
+              row.release_id,
+              {
+                totalActiveCases,
+                passedCount,
+                failedCount,
+                unexecutedCount,
+                allPassedForRevision:
+                  totalActiveCases > 0 && failedCount === 0 && passedCount === totalActiveCases
+              }
+            ];
+          })
+        );
+      }
 
       return {
         application,
@@ -471,8 +625,278 @@ export class ApplicationStore {
         releases,
         currentOutput,
         recentRuns,
-        errorReports
+        errorReports,
+        testCases,
+        testResults,
+        ...(releaseTestSummaries ? { releaseTestSummaries } : {})
       };
+    });
+  }
+
+  async slugExists(tenantId: string, slug: string): Promise<boolean> {
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const res = await client.query<{ application_id: string }>(
+        `SELECT application_id FROM applications WHERE tenant_id = $1 AND slug = $2`,
+        [tenantId, slug]
+      );
+      return (res.rowCount ?? 0) > 0;
+    });
+  }
+
+  private async insertApplicationInTx(
+    client: PoolClient,
+    tenantId: string,
+    input: {
+      slug: string;
+      name: string;
+      description?: string;
+      scheduleCron?: string | null;
+      scheduleTimezone?: string;
+      maxExecutorMsPerDay?: number | null;
+    },
+    actorUserId: string
+  ): Promise<ApplicationRecord> {
+    const applicationId = uuidv7();
+    const tz = input.scheduleTimezone ?? "UTC";
+    const nextRunAt = validateScheduleInputs(input.scheduleCron, tz);
+    const existing = await client.query<{ application_id: string }>(
+      `SELECT application_id FROM applications WHERE tenant_id = $1 AND slug = $2`,
+      [tenantId, input.slug]
+    );
+    if (existing.rowCount && existing.rowCount > 0) {
+      throw new ApplicationDomainError(409, "application_slug_conflict", "An application with this slug already exists.");
+    }
+    const res = await client.query<Record<string, unknown>>(
+      `INSERT INTO applications (
+         tenant_id, application_id, slug, name, description,
+         schedule_cron, schedule_timezone, next_run_at, max_executor_ms_per_day, created_by_user_id
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       RETURNING *`,
+      [
+        tenantId,
+        applicationId,
+        input.slug,
+        input.name,
+        input.description ?? "",
+        input.scheduleCron ?? null,
+        tz,
+        nextRunAt,
+        input.maxExecutorMsPerDay ?? null,
+        actorUserId
+      ]
+    );
+    await AuditEventStore.createInTransaction(client, {
+      tenantId,
+      sessionId: null,
+      userId: actorUserId,
+      type: "application.created",
+      payload: { applicationId, slug: input.slug, name: input.name }
+    });
+    return mapApplication(res.rows[0]!);
+  }
+
+  private async insertDraftReleaseInTx(
+    client: PoolClient,
+    tenantId: string,
+    app: ApplicationRecord,
+    input: { sqlQuery: string; manifest: ApplicationManifest; metricDefinition?: string },
+    actorUserId: string
+  ): Promise<ApplicationReleaseRecord> {
+    for (const dsInput of input.manifest.inputs) {
+      const dsRes = await client.query<{ dataset_id: string }>(
+        `SELECT dataset_id FROM datasets WHERE tenant_id = $1 AND dataset_id = $2`,
+        [tenantId, dsInput.datasetId]
+      );
+      if (dsRes.rowCount === 0) {
+        throw new ApplicationDomainError(400, "dataset_not_found", "Referenced dataset does not exist.");
+      }
+    }
+    const releaseId = uuidv7();
+    const verRes = await client.query<{ next_version: number }>(
+      `SELECT COALESCE(MAX(version), 0) + 1 AS next_version
+       FROM application_releases
+       WHERE tenant_id = $1 AND application_id = $2`,
+      [tenantId, app.applicationId]
+    );
+    const version = Number(verRes.rows[0]?.next_version ?? 1);
+    const revisionHash = computeReleaseHash({
+      sqlQuery: input.sqlQuery,
+      manifest: input.manifest,
+      metricDefinition: input.metricDefinition ?? "",
+      mandateVersion: app.mandateVersion,
+      engineVersion: this.engineVersion,
+      templateVersion: this.templateVersion
+    });
+    const ins = await client.query<Record<string, unknown>>(
+      `INSERT INTO application_releases (
+         tenant_id, application_id, release_id, version, status, revision_hash,
+         mandate_version, sql_query, manifest_json, metric_definition,
+         engine_version, template_version, created_by_user_id
+       )
+       VALUES ($1, $2, $3, $4, 'draft', $5, $6, $7, $8::jsonb, $9, $10, $11, $12)
+       RETURNING *`,
+      [
+        tenantId,
+        app.applicationId,
+        releaseId,
+        version,
+        revisionHash,
+        app.mandateVersion,
+        input.sqlQuery.trim(),
+        JSON.stringify(input.manifest),
+        input.metricDefinition ?? "",
+        this.engineVersion,
+        this.templateVersion,
+        actorUserId
+      ]
+    );
+    await AuditEventStore.createInTransaction(client, {
+      tenantId,
+      sessionId: null,
+      userId: actorUserId,
+      type: "application.release_draft_created",
+      payload: { applicationId: app.applicationId, releaseId, version, revisionHash }
+    });
+    return mapRelease(ins.rows[0]!);
+  }
+
+  private async submitReleaseInTx(
+    client: PoolClient,
+    tenantId: string,
+    applicationId: string,
+    releaseId: string,
+    actorUserId: string
+  ): Promise<ApplicationReleaseRecord> {
+    const relRes = await client.query<Record<string, unknown>>(
+      `SELECT * FROM application_releases
+       WHERE tenant_id = $1 AND application_id = $2 AND release_id = $3
+       FOR UPDATE`,
+      [tenantId, applicationId, releaseId]
+    );
+    if (relRes.rowCount === 0) {
+      throw new ApplicationDomainError(404, "release_not_found", "Release not found.");
+    }
+    const rel = mapRelease(relRes.rows[0]!);
+    if (rel.status !== "draft") {
+      throw new ApplicationDomainError(409, "invalid_release_state", "Only draft releases can be submitted for approval.");
+    }
+    const upd = await client.query<Record<string, unknown>>(
+      `UPDATE application_releases
+       SET status = 'pending_approval', submitted_by_user_id = $4, submitted_at = now()
+       WHERE tenant_id = $1 AND application_id = $2 AND release_id = $3
+       RETURNING *`,
+      [tenantId, applicationId, releaseId, actorUserId]
+    );
+    await AuditEventStore.createInTransaction(client, {
+      tenantId,
+      sessionId: null,
+      userId: actorUserId,
+      type: "application.release_submitted",
+      payload: { applicationId, releaseId, version: rel.version, revisionHash: rel.revisionHash }
+    });
+    return mapRelease(upd.rows[0]!);
+  }
+
+  private async insertTestCaseInTx(
+    client: PoolClient,
+    tenantId: string,
+    applicationId: string,
+    input: {
+      name: string;
+      description?: string;
+      referenceTime: Date;
+      timezone?: string;
+      fixtureInputs: ApplicationTestFixtureInput[];
+      expectedColumns: ApplicationTestCaseRecord["expectedColumns"];
+      expectedRows: Array<Record<string, unknown>>;
+    },
+    actorUserId: string
+  ): Promise<ApplicationTestCaseRecord> {
+    const fixtureId = uuidv7();
+    const testCaseId = uuidv7();
+    await client.query(
+      `INSERT INTO application_test_fixtures (tenant_id, fixture_id, application_id, inputs_json, created_by_user_id)
+       VALUES ($1, $2, $3, $4::jsonb, $5)`,
+      [tenantId, fixtureId, applicationId, JSON.stringify(input.fixtureInputs), actorUserId]
+    );
+    const ins = await client.query<Record<string, unknown>>(
+      `INSERT INTO application_test_cases (
+         tenant_id, test_case_id, application_id, name, description, status,
+         fixture_id, reference_time, timezone, expected_columns_json, expected_rows_json,
+         created_by_user_id, reviewed_by_user_id, reviewed_at
+       )
+       VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9::jsonb, $10::jsonb, $11, $11, now())
+       RETURNING *`,
+      [
+        tenantId,
+        testCaseId,
+        applicationId,
+        input.name,
+        input.description ?? "",
+        fixtureId,
+        input.referenceTime,
+        input.timezone ?? "UTC",
+        JSON.stringify(input.expectedColumns),
+        JSON.stringify(input.expectedRows),
+        actorUserId
+      ]
+    );
+    await AuditEventStore.createInTransaction(client, {
+      tenantId,
+      sessionId: null,
+      userId: actorUserId,
+      type: "application.test_case_created",
+      payload: { applicationId, testCaseId, fixtureId, name: input.name }
+    });
+    return mapTestCase({ ...ins.rows[0]!, inputs_json: input.fixtureInputs, erased_at: null });
+  }
+
+  /**
+   * Atomically creates an application, its initial draft release, all fixtures
+   * and test cases, and optionally submits the release for D-3 approval (M8).
+   */
+  async createAuthoredApplicationBundle(
+    tenantId: string,
+    input: {
+      application: {
+        slug: string;
+        name: string;
+        description?: string;
+        scheduleCron?: string | null;
+        scheduleTimezone?: string;
+        maxExecutorMsPerDay?: number | null;
+      };
+      release: { sqlQuery: string; manifest: ApplicationManifest; metricDefinition?: string };
+      testCases: Array<{
+        name: string;
+        description?: string;
+        referenceTime: Date;
+        timezone?: string;
+        fixtureInputs: ApplicationTestFixtureInput[];
+        expectedColumns: ApplicationTestCaseRecord["expectedColumns"];
+        expectedRows: Array<Record<string, unknown>>;
+      }>;
+      submitForApproval: boolean;
+    },
+    actorUserId: string
+  ): Promise<{
+    application: ApplicationRecord;
+    release: ApplicationReleaseRecord;
+    testCases: ApplicationTestCaseRecord[];
+  }> {
+    validateSqlForApplication(input.release.sqlQuery, input.release.manifest);
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const application = await this.insertApplicationInTx(client, tenantId, input.application, actorUserId);
+      let release = await this.insertDraftReleaseInTx(client, tenantId, application, input.release, actorUserId);
+      const testCases: ApplicationTestCaseRecord[] = [];
+      for (const tc of input.testCases) {
+        testCases.push(await this.insertTestCaseInTx(client, tenantId, application.applicationId, tc, actorUserId));
+      }
+      if (input.submitForApproval) {
+        release = await this.submitReleaseInTx(client, tenantId, application.applicationId, release.releaseId, actorUserId);
+      }
+      return { application, release, testCases };
     });
   }
 
@@ -488,47 +912,10 @@ export class ApplicationStore {
     },
     actorUserId: string
   ): Promise<ApplicationRecord> {
-    const applicationId = uuidv7();
-    const tz = input.scheduleTimezone ?? "UTC";
-    const nextRunAt = validateScheduleInputs(input.scheduleCron, tz);
-
-    return withTenantScope(this.db, tenantId, async (client) => {
-      const existing = await client.query<{ application_id: string }>(
-        `SELECT application_id FROM applications WHERE tenant_id = $1 AND slug = $2`,
-        [tenantId, input.slug]
-      );
-      if (existing.rowCount && existing.rowCount > 0) {
-        throw new ApplicationDomainError(409, "application_slug_conflict", "An application with this slug already exists.");
-      }
-      const res = await client.query<Record<string, unknown>>(
-        `INSERT INTO applications (
-           tenant_id, application_id, slug, name, description,
-           schedule_cron, schedule_timezone, next_run_at, max_executor_ms_per_day, created_by_user_id
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-         RETURNING *`,
-        [
-          tenantId,
-          applicationId,
-          input.slug,
-          input.name,
-          input.description ?? "",
-          input.scheduleCron ?? null,
-          tz,
-          nextRunAt,
-          input.maxExecutorMsPerDay ?? null,
-          actorUserId
-        ]
-      );
-      await AuditEventStore.createInTransaction(client, {
-        tenantId,
-        sessionId: null,
-        userId: actorUserId,
-        type: "application.created",
-        payload: { applicationId, slug: input.slug, name: input.name }
-      });
-      return mapApplication(res.rows[0]!);
-    });
+    validateScheduleInputs(input.scheduleCron, input.scheduleTimezone ?? "UTC");
+    return withTenantScope(this.db, tenantId, (client) =>
+      this.insertApplicationInTx(client, tenantId, input, actorUserId)
+    );
   }
 
   async createDraftRelease(
@@ -538,8 +925,6 @@ export class ApplicationStore {
     actorUserId: string
   ): Promise<ApplicationReleaseRecord> {
     validateSqlForApplication(input.sqlQuery, input.manifest);
-    const releaseId = uuidv7();
-
     return withTenantScope(this.db, tenantId, async (client) => {
       const appRes = await client.query<Record<string, unknown>>(
         `SELECT * FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR UPDATE`,
@@ -549,64 +934,7 @@ export class ApplicationStore {
         throw new ApplicationDomainError(404, "application_not_found", "Application not found.");
       }
       const app = mapApplication(appRes.rows[0]!);
-
-      for (const dsInput of input.manifest.inputs) {
-        const dsRes = await client.query<{ dataset_id: string }>(
-          `SELECT dataset_id FROM datasets WHERE tenant_id = $1 AND dataset_id = $2`,
-          [tenantId, dsInput.datasetId]
-        );
-        if (dsRes.rowCount === 0) {
-          throw new ApplicationDomainError(400, "dataset_not_found", "Referenced dataset does not exist.");
-        }
-      }
-
-      const verRes = await client.query<{ next_version: number }>(
-        `SELECT COALESCE(MAX(version), 0) + 1 AS next_version
-         FROM application_releases
-         WHERE tenant_id = $1 AND application_id = $2`,
-        [tenantId, applicationId]
-      );
-      const version = Number(verRes.rows[0]?.next_version ?? 1);
-      const revisionHash = computeReleaseHash({
-        sqlQuery: input.sqlQuery,
-        manifest: input.manifest,
-        metricDefinition: input.metricDefinition ?? "",
-        mandateVersion: app.mandateVersion,
-        engineVersion: this.engineVersion,
-        templateVersion: this.templateVersion
-      });
-
-      const ins = await client.query<Record<string, unknown>>(
-        `INSERT INTO application_releases (
-           tenant_id, application_id, release_id, version, status, revision_hash,
-           mandate_version, sql_query, manifest_json, metric_definition,
-           engine_version, template_version, created_by_user_id
-         )
-         VALUES ($1, $2, $3, $4, 'draft', $5, $6, $7, $8::jsonb, $9, $10, $11, $12)
-         RETURNING *`,
-        [
-          tenantId,
-          applicationId,
-          releaseId,
-          version,
-          revisionHash,
-          app.mandateVersion,
-          input.sqlQuery.trim(),
-          JSON.stringify(input.manifest),
-          input.metricDefinition ?? "",
-          this.engineVersion,
-          this.templateVersion,
-          actorUserId
-        ]
-      );
-      await AuditEventStore.createInTransaction(client, {
-        tenantId,
-        sessionId: null,
-        userId: actorUserId,
-        type: "application.release_draft_created",
-        payload: { applicationId, releaseId, version, revisionHash }
-      });
-      return mapRelease(ins.rows[0]!);
+      return this.insertDraftReleaseInTx(client, tenantId, app, input, actorUserId);
     });
   }
 
@@ -616,36 +944,9 @@ export class ApplicationStore {
     releaseId: string,
     actorUserId: string
   ): Promise<ApplicationReleaseRecord> {
-    return withTenantScope(this.db, tenantId, async (client) => {
-      const relRes = await client.query<Record<string, unknown>>(
-        `SELECT * FROM application_releases
-         WHERE tenant_id = $1 AND application_id = $2 AND release_id = $3
-         FOR UPDATE`,
-        [tenantId, applicationId, releaseId]
-      );
-      if (relRes.rowCount === 0) {
-        throw new ApplicationDomainError(404, "release_not_found", "Release not found.");
-      }
-      const rel = mapRelease(relRes.rows[0]!);
-      if (rel.status !== "draft") {
-        throw new ApplicationDomainError(409, "invalid_release_state", "Only draft releases can be submitted for approval.");
-      }
-      const upd = await client.query<Record<string, unknown>>(
-        `UPDATE application_releases
-         SET status = 'pending_approval', submitted_by_user_id = $4, submitted_at = now()
-         WHERE tenant_id = $1 AND application_id = $2 AND release_id = $3
-         RETURNING *`,
-        [tenantId, applicationId, releaseId, actorUserId]
-      );
-      await AuditEventStore.createInTransaction(client, {
-        tenantId,
-        sessionId: null,
-        userId: actorUserId,
-        type: "application.release_submitted",
-        payload: { applicationId, releaseId, version: rel.version, revisionHash: rel.revisionHash }
-      });
-      return mapRelease(upd.rows[0]!);
-    });
+    return withTenantScope(this.db, tenantId, (client) =>
+      this.submitReleaseInTx(client, tenantId, applicationId, releaseId, actorUserId)
+    );
   }
 
   async approveRelease(
@@ -783,6 +1084,65 @@ export class ApplicationStore {
          WHERE tenant_id = $1 AND application_id = $2`,
         [tenantId, applicationId, releaseId, nextRunAt]
       );
+
+      // Resolve triaged error reports only when at least one active regression case
+      // exists AND every active regression case for that report passes on this
+      // exact release + revision_hash (Principle 12, M1).
+      const resolvedReportsRes = await client.query<{ report_id: string; run_id: string }>(
+        `UPDATE application_error_reports er
+         SET status = 'resolved'
+         WHERE er.tenant_id = $1
+           AND er.application_id = $2
+           AND er.status = 'triaged'
+           AND EXISTS (
+             SELECT 1
+             FROM application_test_cases tc_any
+             WHERE tc_any.tenant_id = er.tenant_id
+               AND tc_any.application_id = er.application_id
+               AND tc_any.source_error_report_id = er.report_id
+               AND tc_any.status = 'active'
+           )
+           AND NOT EXISTS (
+             SELECT 1
+             FROM application_test_cases tc_miss
+             WHERE tc_miss.tenant_id = er.tenant_id
+               AND tc_miss.application_id = er.application_id
+               AND tc_miss.source_error_report_id = er.report_id
+               AND tc_miss.status = 'active'
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM application_test_results tr
+                 WHERE tr.tenant_id = tc_miss.tenant_id
+                   AND tr.application_id = tc_miss.application_id
+                   AND tr.test_case_id = tc_miss.test_case_id
+                   AND tr.release_id = $3
+                   AND tr.revision_hash = $4
+                   AND tr.passed = true
+               )
+           )
+         RETURNING er.report_id, er.run_id`,
+        [tenantId, applicationId, releaseId, rel.revisionHash]
+      );
+      for (const resolved of resolvedReportsRes.rows) {
+        await ApplicationStore.recordRunEventInTx(client, {
+          tenantId,
+          runId: resolved.run_id,
+          eventType: "error_report.resolved",
+          attributes: { reportId: resolved.report_id, releaseId, revisionHash: rel.revisionHash }
+        });
+        await AuditEventStore.createInTransaction(client, {
+          tenantId,
+          sessionId: null,
+          userId: actor.userId,
+          type: "application.error_report_resolved",
+          payload: {
+            applicationId,
+            reportId: resolved.report_id,
+            releaseId,
+            revisionHash: rel.revisionHash
+          }
+        });
+      }
 
       await AuditEventStore.createInTransaction(client, {
         tenantId,
@@ -952,9 +1312,24 @@ export class ApplicationStore {
         [tenantId, applicationId]
       );
 
-      const releasedSandboxes = cancelledAttempts.rows
-        .map((r) => r.sandbox_id)
-        .filter((s): s is string => typeof s === "string" && s.length > 0);
+      const cancelledTestExecutions = await client.query<{ sandbox_id: string | null }>(
+        `UPDATE application_test_executions
+         SET status = 'cancelled',
+             executor_duration_ms = COALESCE(
+               executor_duration_ms,
+               LEAST(reserved_ms, GREATEST(0, ROUND(EXTRACT(EPOCH FROM (now() - started_at)) * 1000)::integer))
+             ),
+             reserved_ms = 0,
+             finished_at = COALESCE(finished_at, now())
+         WHERE tenant_id = $1 AND application_id = $2 AND status = 'running'
+         RETURNING sandbox_id`,
+        [tenantId, applicationId]
+      );
+
+      const releasedSandboxes = [
+        ...cancelledAttempts.rows.map((r) => r.sandbox_id),
+        ...cancelledTestExecutions.rows.map((r) => r.sandbox_id)
+      ].filter((s): s is string => typeof s === "string" && s.length > 0);
 
       if (releasedSandboxes.length > 0) {
         await client.query(
@@ -1251,22 +1626,10 @@ export class ApplicationStore {
       if (relRes.rowCount === 0) return null;
       const release = mapRelease(relRes.rows[0]!);
 
-      // Reserve worst-case executor timeout against daily budget atomically (H9).
+      // Reserve worst-case executor timeout against unified daily budget atomically (H9, H2).
       const reserveMs = release.manifest.limits.timeoutMs;
       if (application.maxExecutorMsPerDay != null) {
-        const spentRes = await client.query<{ used_ms: string }>(
-          `SELECT (
-             COALESCE(SUM(a.executor_duration_ms), 0) +
-             COALESCE(SUM(CASE WHEN a.status IN ('claimed', 'running') THEN a.reserved_ms ELSE 0 END), 0)
-           )::text AS used_ms
-           FROM application_run_attempts a
-           JOIN application_runs r ON r.tenant_id = a.tenant_id AND r.run_id = a.run_id
-           WHERE a.tenant_id = $1
-             AND r.application_id = $2
-             AND a.started_at >= date_trunc('day', now())`,
-          [tenantId, application.applicationId]
-        );
-        const usedAndReservedMs = Number(spentRes.rows[0]?.used_ms ?? 0);
+        const usedAndReservedMs = await this.getDailyUsedAndReservedMsInTx(client, tenantId, application.applicationId);
         if (usedAndReservedMs + reserveMs > application.maxExecutorMsPerDay) {
           await client.query(
             `UPDATE application_runs
@@ -2058,6 +2421,637 @@ export class ApplicationStore {
         payload: { applicationId, runId: input.runId, reportId }
       });
       return mapErrorReport(ins.rows[0]!);
+    });
+  }
+
+  async getApplication(
+    tenantId: string,
+    applicationId: string
+  ): Promise<ApplicationRecord | null> {
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT * FROM applications WHERE tenant_id = $1 AND application_id = $2`,
+        [tenantId, applicationId]
+      );
+      return res.rowCount ? mapApplication(res.rows[0]!) : null;
+    });
+  }
+
+  private async getDailyUsedAndReservedMsInTx(
+    client: PoolClient,
+    tenantId: string,
+    applicationId: string
+  ): Promise<number> {
+    const spentRes = await client.query<{ used_ms: string }>(
+      `SELECT (
+         COALESCE((
+           SELECT COALESCE(SUM(a.executor_duration_ms), 0) +
+                  COALESCE(SUM(CASE WHEN a.status IN ('claimed', 'running') THEN a.reserved_ms ELSE 0 END), 0)
+           FROM application_run_attempts a
+           JOIN application_runs r ON r.tenant_id = a.tenant_id AND r.run_id = a.run_id
+           WHERE a.tenant_id = $1 AND r.application_id = $2 AND a.started_at >= date_trunc('day', now())
+         ), 0) +
+         COALESCE((
+           SELECT COALESCE(SUM(te.executor_duration_ms), 0) +
+                  COALESCE(SUM(CASE WHEN te.status = 'running' THEN te.reserved_ms ELSE 0 END), 0)
+           FROM application_test_executions te
+           WHERE te.tenant_id = $1 AND te.application_id = $2 AND te.started_at >= date_trunc('day', now())
+         ), 0)
+       )::text AS used_ms`,
+      [tenantId, applicationId]
+    );
+    return Number(spentRes.rows[0]?.used_ms ?? 0);
+  }
+
+  /**
+   * Atomically checks application active status, release state/mandate/hash,
+   * active test fixture availability, and unified daily executor budget before
+   * starting a sandboxed test case execution (H2, H3).
+   */
+  async reserveTestCaseExecution(
+    tenantId: string,
+    input: {
+      applicationId: string;
+      releaseId: string;
+      testCaseId: string;
+      expectedRevisionHash: string;
+      reserveMs: number;
+    }
+  ): Promise<{ executionId: string }> {
+    const executionId = uuidv7();
+    // Reclaim any stale abandoned test reservations in their own committed TX
+    // FIRST so a subsequent daily_budget_exceeded rollback never undoes cleanup (H2).
+    await withTenantScope(this.db, tenantId, async (client) => {
+      const abandonedRes = await client.query<{ sandbox_id: string | null }>(
+        `UPDATE application_test_executions
+         SET status = 'failed',
+             executor_duration_ms = COALESCE(executor_duration_ms, reserved_ms),
+             reserved_ms = 0,
+             finished_at = COALESCE(finished_at, now())
+         WHERE tenant_id = $1
+           AND application_id = $2
+           AND status = 'running'
+           AND started_at < now() - make_interval(secs => GREATEST(60.0, reserved_ms / 1000.0 + 120.0))
+         RETURNING sandbox_id`,
+        [tenantId, input.applicationId]
+      );
+      const abandonedSandboxes = abandonedRes.rows
+        .map((r) => r.sandbox_id)
+        .filter((s): s is string => typeof s === "string" && s.length > 0);
+      if (abandonedSandboxes.length > 0) {
+        await client.query(
+          `INSERT INTO application_sandbox_cleanup (tenant_id, sandbox_id, attempts, next_attempt_at, last_error)
+           SELECT $1, id, 0, now() + INTERVAL '5 seconds', 'test_execution_abandoned'
+           FROM unnest($2::text[]) AS id
+           ON CONFLICT DO NOTHING`,
+          [tenantId, abandonedSandboxes]
+        );
+      }
+    });
+
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const appRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR UPDATE`,
+        [tenantId, input.applicationId]
+      );
+      if (appRes.rowCount === 0) {
+        throw new ApplicationDomainError(404, "application_not_found", "Application not found.");
+      }
+      const app = mapApplication(appRes.rows[0]!);
+      if (app.status !== "active") {
+        throw new ApplicationDomainError(
+          409,
+          "application_not_active",
+          "Cannot run tests when the application is suspended or archived."
+        );
+      }
+
+      const relRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM application_releases
+         WHERE tenant_id = $1 AND application_id = $2 AND release_id = $3`,
+        [tenantId, input.applicationId, input.releaseId]
+      );
+      if (relRes.rowCount === 0) {
+        throw new ApplicationDomainError(404, "release_not_found", "Release not found.");
+      }
+      const rel = mapRelease(relRes.rows[0]!, true);
+      if (rel.status !== "draft" && rel.status !== "pending_approval" && rel.status !== "approved") {
+        throw new ApplicationDomainError(
+          409,
+          "invalid_release_state",
+          `Cannot execute test suite against a release in state "${rel.status}".`
+        );
+      }
+      if (rel.revisionHash !== input.expectedRevisionHash || rel.mandateVersion !== app.mandateVersion) {
+        throw new ApplicationDomainError(
+          409,
+          "mandate_or_release_changed",
+          "Release digest or mandate version is no longer current for this application."
+        );
+      }
+
+      const tcRes = await client.query<{ status: string; fixture_id: string | null }>(
+        `SELECT status, fixture_id
+         FROM application_test_cases
+         WHERE tenant_id = $1 AND application_id = $2 AND test_case_id = $3
+         FOR UPDATE`,
+        [tenantId, input.applicationId, input.testCaseId]
+      );
+      if (tcRes.rowCount === 0 || tcRes.rows[0]!.status !== "active" || !tcRes.rows[0]!.fixture_id) {
+        throw new ApplicationDomainError(
+          409,
+          "test_case_unavailable",
+          "Test case or fixture is no longer active."
+        );
+      }
+
+      if (app.maxExecutorMsPerDay != null) {
+        const usedAndReservedMs = await this.getDailyUsedAndReservedMsInTx(client, tenantId, input.applicationId);
+        if (usedAndReservedMs + input.reserveMs > app.maxExecutorMsPerDay) {
+          throw new ApplicationDomainError(
+            429,
+            "daily_budget_exceeded",
+            "Daily executor duration budget exceeded for running this test case."
+          );
+        }
+      }
+
+      await client.query(
+        `INSERT INTO application_test_executions (
+           tenant_id, execution_id, application_id, release_id, test_case_id,
+           status, reserved_ms, started_at
+         )
+         VALUES ($1, $2, $3, $4, $5, 'running', $6, now())`,
+        [tenantId, executionId, input.applicationId, input.releaseId, input.testCaseId, input.reserveMs]
+      );
+      return { executionId };
+    });
+  }
+
+  async attachTestSandbox(tenantId: string, executionId: string, sandboxId: string): Promise<void> {
+    await withTenantScope(this.db, tenantId, async (client) => {
+      const upd = await client.query<{ execution_id: string }>(
+        `UPDATE application_test_executions
+         SET sandbox_id = $3
+         WHERE tenant_id = $1 AND execution_id = $2 AND status = 'running'
+         RETURNING execution_id`,
+        [tenantId, executionId, sandboxId]
+      );
+      if (upd.rowCount === 0) {
+        throw new ApplicationDomainError(409, "mandate_revoked", "Test execution was cancelled before sandbox attachment.");
+      }
+    });
+  }
+
+  async completeTestExecution(
+    tenantId: string,
+    executionId: string,
+    status: "completed" | "failed",
+    durationMs: number
+  ): Promise<void> {
+    await withTenantScope(this.db, tenantId, async (client) => {
+      await client.query(
+        `UPDATE application_test_executions
+         SET status = $3,
+             reserved_ms = 0,
+             executor_duration_ms = COALESCE(executor_duration_ms, $4),
+             finished_at = COALESCE(finished_at, now())
+         WHERE tenant_id = $1 AND execution_id = $2 AND status = 'running'`,
+        [tenantId, executionId, status, Math.max(0, durationMs)]
+      );
+    });
+  }
+
+  async getRelease(
+    tenantId: string,
+    applicationId: string,
+    releaseId: string
+  ): Promise<ApplicationReleaseRecord | null> {
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT * FROM application_releases
+         WHERE tenant_id = $1 AND application_id = $2 AND release_id = $3`,
+        [tenantId, applicationId, releaseId]
+      );
+      return res.rowCount ? mapRelease(res.rows[0]!, true) : null;
+    });
+  }
+
+  async listTestCases(tenantId: string, applicationId: string): Promise<ApplicationTestCaseRecord[]> {
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT tc.*, f.inputs_json, f.erased_at
+         FROM application_test_cases tc
+         LEFT JOIN application_test_fixtures f
+           ON f.tenant_id = tc.tenant_id AND f.application_id = tc.application_id AND f.fixture_id = tc.fixture_id
+         WHERE tc.tenant_id = $1 AND tc.application_id = $2
+         ORDER BY tc.created_at DESC`,
+        [tenantId, applicationId]
+      );
+      return res.rows.map(mapTestCase);
+    });
+  }
+
+  async createTestCase(
+    tenantId: string,
+    applicationId: string,
+    input: {
+      name: string;
+      description?: string;
+      referenceTime: Date;
+      timezone?: string;
+      fixtureInputs: ApplicationTestFixtureInput[];
+      expectedColumns: ApplicationTestCaseRecord["expectedColumns"];
+      expectedRows: Array<Record<string, unknown>>;
+    },
+    actorUserId: string
+  ): Promise<ApplicationTestCaseRecord> {
+    const fixtureId = uuidv7();
+    const testCaseId = uuidv7();
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const appRes = await client.query<{ application_id: string }>(
+        `SELECT application_id FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR SHARE`,
+        [tenantId, applicationId]
+      );
+      if (appRes.rowCount === 0) {
+        throw new ApplicationDomainError(404, "application_not_found", "Application not found.");
+      }
+
+      await client.query(
+        `INSERT INTO application_test_fixtures (tenant_id, fixture_id, application_id, inputs_json, created_by_user_id)
+         VALUES ($1, $2, $3, $4::jsonb, $5)`,
+        [tenantId, fixtureId, applicationId, JSON.stringify(input.fixtureInputs), actorUserId]
+      );
+
+      const ins = await client.query<Record<string, unknown>>(
+        `INSERT INTO application_test_cases (
+           tenant_id, test_case_id, application_id, name, description, status,
+           fixture_id, reference_time, timezone, expected_columns_json, expected_rows_json,
+           created_by_user_id, reviewed_by_user_id, reviewed_at
+         )
+         VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9::jsonb, $10::jsonb, $11, $11, now())
+         RETURNING *`,
+        [
+          tenantId,
+          testCaseId,
+          applicationId,
+          input.name,
+          input.description ?? "",
+          fixtureId,
+          input.referenceTime,
+          input.timezone ?? "UTC",
+          JSON.stringify(input.expectedColumns),
+          JSON.stringify(input.expectedRows),
+          actorUserId
+        ]
+      );
+
+      await AuditEventStore.createInTransaction(client, {
+        tenantId,
+        sessionId: null,
+        userId: actorUserId,
+        type: "application.test_case_created",
+        payload: { applicationId, testCaseId, fixtureId, name: input.name }
+      });
+
+      return mapTestCase({ ...ins.rows[0]!, inputs_json: input.fixtureInputs, erased_at: null });
+    });
+  }
+
+  async convertErrorReportToTestCase(
+    tenantId: string,
+    applicationId: string,
+    reportId: string,
+    input: {
+      name: string;
+      description?: string;
+      referenceTime: Date;
+      timezone?: string;
+      fixtureInputs: ApplicationTestFixtureInput[];
+      expectedColumns: ApplicationTestCaseRecord["expectedColumns"];
+      expectedRows: Array<Record<string, unknown>>;
+    },
+    actorUserId: string
+  ): Promise<ApplicationTestCaseRecord> {
+    const fixtureId = uuidv7();
+    const testCaseId = uuidv7();
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const appRes = await client.query<{ application_id: string }>(
+        `SELECT application_id FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR SHARE`,
+        [tenantId, applicationId]
+      );
+      if (appRes.rowCount === 0) {
+        throw new ApplicationDomainError(404, "application_not_found", "Application not found.");
+      }
+
+      const repRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM application_error_reports
+         WHERE tenant_id = $1 AND application_id = $2 AND report_id = $3
+         FOR UPDATE`,
+        [tenantId, applicationId, reportId]
+      );
+      if (repRes.rowCount === 0) {
+        throw new ApplicationDomainError(404, "error_report_not_found", "Error report not found.");
+      }
+      const rep = mapErrorReport(repRes.rows[0]!);
+      if (rep.status === "resolved" || rep.status === "dismissed") {
+        throw new ApplicationDomainError(
+          409,
+          "invalid_error_report_state",
+          `Cannot convert an error report in state "${rep.status}".`
+        );
+      }
+
+      const existingCaseRes = await client.query<{ test_case_id: string }>(
+        `SELECT test_case_id
+         FROM application_test_cases
+         WHERE tenant_id = $1 AND application_id = $2 AND source_error_report_id = $3 AND status = 'active'
+         LIMIT 1`,
+        [tenantId, applicationId, reportId]
+      );
+      if (existingCaseRes.rowCount && existingCaseRes.rowCount > 0) {
+        throw new ApplicationDomainError(
+          409,
+          "duplicate_test_case_for_report",
+          "This error report already has an active regression test case."
+        );
+      }
+
+      await client.query(
+        `INSERT INTO application_test_fixtures (tenant_id, fixture_id, application_id, inputs_json, created_by_user_id)
+         VALUES ($1, $2, $3, $4::jsonb, $5)`,
+        [tenantId, fixtureId, applicationId, JSON.stringify(input.fixtureInputs), actorUserId]
+      );
+
+      const ins = await client.query<Record<string, unknown>>(
+        `INSERT INTO application_test_cases (
+           tenant_id, test_case_id, application_id, name, description, status,
+           source_error_report_id, fixture_id, reference_time, timezone,
+           expected_columns_json, expected_rows_json,
+           created_by_user_id, reviewed_by_user_id, reviewed_at
+         )
+         VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, $8, $9, $10::jsonb, $11::jsonb, $12, $12, now())
+         RETURNING *`,
+        [
+          tenantId,
+          testCaseId,
+          applicationId,
+          input.name,
+          input.description ?? "",
+          reportId,
+          fixtureId,
+          input.referenceTime,
+          input.timezone ?? "UTC",
+          JSON.stringify(input.expectedColumns),
+          JSON.stringify(input.expectedRows),
+          actorUserId
+        ]
+      );
+
+      await client.query(
+        `UPDATE application_error_reports
+         SET status = CASE WHEN status = 'open' THEN 'triaged' ELSE status END
+         WHERE tenant_id = $1 AND application_id = $2 AND report_id = $3`,
+        [tenantId, applicationId, reportId]
+      );
+
+      await ApplicationStore.recordRunEventInTx(client, {
+        tenantId,
+        runId: rep.runId,
+        eventType: "test_case.created_from_error_report",
+        attributes: { reportId, testCaseId }
+      });
+
+      await AuditEventStore.createInTransaction(client, {
+        tenantId,
+        sessionId: null,
+        userId: actorUserId,
+        type: "application.error_report_converted",
+        payload: { applicationId, reportId, testCaseId, fixtureId }
+      });
+
+      return mapTestCase({ ...ins.rows[0]!, inputs_json: input.fixtureInputs, erased_at: null });
+    });
+  }
+
+  async eraseTestFixture(
+    tenantId: string,
+    applicationId: string,
+    testCaseId: string,
+    actorUserId: string
+  ): Promise<ApplicationTestCaseRecord> {
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const tcRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM application_test_cases
+         WHERE tenant_id = $1 AND application_id = $2 AND test_case_id = $3
+         FOR UPDATE`,
+        [tenantId, applicationId, testCaseId]
+      );
+      if (tcRes.rowCount === 0) {
+        throw new ApplicationDomainError(404, "test_case_not_found", "Test case not found.");
+      }
+      const existingFixtureId = tcRes.rows[0]!.fixture_id ? String(tcRes.rows[0]!.fixture_id) : null;
+
+      // Principle 12: erasing a fixture removes all fixture-derived payloads
+      // (inputs, expected rows, actual rows, diff summaries, and error messages)
+      // and marks the test case 'unavailable' without modifying any release.
+      const upd = await client.query<Record<string, unknown>>(
+        `UPDATE application_test_cases
+         SET status = 'unavailable', fixture_id = NULL, expected_rows_json = '[]'::jsonb, updated_at = now()
+         WHERE tenant_id = $1 AND application_id = $2 AND test_case_id = $3
+         RETURNING *`,
+        [tenantId, applicationId, testCaseId]
+      );
+
+      if (existingFixtureId) {
+        await client.query(
+          `UPDATE application_test_fixtures
+           SET inputs_json = '[]'::jsonb, erased_at = now()
+           WHERE tenant_id = $1 AND application_id = $2 AND fixture_id = $3`,
+          [tenantId, applicationId, existingFixtureId]
+        );
+      }
+
+      await client.query(
+        `UPDATE application_test_results
+         SET actual_rows_json = '[]'::jsonb,
+             actual_row_count = 0,
+             diff_summary = 'Fixture erased',
+             error_message = NULL
+         WHERE tenant_id = $1 AND application_id = $2 AND test_case_id = $3`,
+        [tenantId, applicationId, testCaseId]
+      );
+
+      await AuditEventStore.createInTransaction(client, {
+        tenantId,
+        sessionId: null,
+        userId: actorUserId,
+        type: "application.test_fixture_erased",
+        payload: { applicationId, testCaseId, fixtureId: existingFixtureId }
+      });
+
+      return mapTestCase({ ...upd.rows[0]!, inputs_json: [], erased_at: new Date().toISOString() });
+    });
+  }
+
+  async recordTestResult(
+    tenantId: string,
+    input: {
+      executionId: string;
+      applicationId: string;
+      releaseId: string;
+      testCaseId: string;
+      revisionHash: string;
+      passed: boolean;
+      actualRowCount: number;
+      actualRows: Array<Record<string, unknown>>;
+      diffSummary: string;
+      durationMs: number;
+      errorMessage?: string | null;
+      actorUserId: string;
+    }
+  ): Promise<ApplicationTestResultRecord> {
+    const resultId = uuidv7();
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const appRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR SHARE`,
+        [tenantId, input.applicationId]
+      );
+      if (appRes.rowCount === 0) {
+        throw new ApplicationDomainError(404, "application_not_found", "Application not found.");
+      }
+      const app = mapApplication(appRes.rows[0]!);
+      if (app.status !== "active") {
+        throw new ApplicationDomainError(
+          409,
+          "application_not_active",
+          "Cannot record test result because application is suspended or archived."
+        );
+      }
+
+      const relRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM application_releases WHERE tenant_id = $1 AND application_id = $2 AND release_id = $3 FOR SHARE`,
+        [tenantId, input.applicationId, input.releaseId]
+      );
+      if (relRes.rowCount === 0) {
+        throw new ApplicationDomainError(404, "release_not_found", "Release not found.");
+      }
+      const rel = mapRelease(relRes.rows[0]!, true);
+      if (
+        (rel.status !== "draft" && rel.status !== "pending_approval" && rel.status !== "approved") ||
+        rel.revisionHash !== input.revisionHash ||
+        rel.mandateVersion !== app.mandateVersion
+      ) {
+        throw new ApplicationDomainError(
+          409,
+          "mandate_or_release_changed",
+          "Cannot record test result because release state, digest, or mandate changed."
+        );
+      }
+
+      const tcRes = await client.query<{ status: string; fixture_id: string | null }>(
+        `SELECT status, fixture_id
+         FROM application_test_cases
+         WHERE tenant_id = $1 AND application_id = $2 AND test_case_id = $3
+         FOR UPDATE`,
+        [tenantId, input.applicationId, input.testCaseId]
+      );
+      if (tcRes.rowCount === 0 || tcRes.rows[0]!.status !== "active" || !tcRes.rows[0]!.fixture_id) {
+        throw new ApplicationDomainError(
+          409,
+          "test_case_unavailable",
+          "Cannot record result because the test case or its fixture was erased."
+        );
+      }
+
+      const execRes = await client.query<{ status: string }>(
+        `SELECT status FROM application_test_executions
+         WHERE tenant_id = $1
+           AND application_id = $2
+           AND execution_id = $3
+           AND release_id = $4
+           AND test_case_id = $5
+         FOR UPDATE`,
+        [tenantId, input.applicationId, input.executionId, input.releaseId, input.testCaseId]
+      );
+      if (execRes.rowCount === 0 || execRes.rows[0]!.status !== "running") {
+        throw new ApplicationDomainError(
+          409,
+          "mandate_revoked",
+          "Test execution was cancelled or already settled before result persistence."
+        );
+      }
+      await client.query(
+        `UPDATE application_test_executions
+         SET status = $6,
+             reserved_ms = 0,
+             executor_duration_ms = COALESCE(executor_duration_ms, LEAST(reserved_ms, $7)),
+             finished_at = COALESCE(finished_at, now())
+         WHERE tenant_id = $1
+           AND application_id = $2
+           AND execution_id = $3
+           AND release_id = $4
+           AND test_case_id = $5
+           AND status = 'running'`,
+        [
+          tenantId,
+          input.applicationId,
+          input.executionId,
+          input.releaseId,
+          input.testCaseId,
+          input.errorMessage ? "failed" : "completed",
+          Math.max(0, input.durationMs)
+        ]
+      );
+
+      const res = await client.query<Record<string, unknown>>(
+        `INSERT INTO application_test_results (
+           tenant_id, result_id, application_id, release_id, test_case_id, revision_hash,
+           passed, actual_row_count, actual_rows_json, diff_summary, duration_ms, error_message, executed_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, now())
+         ON CONFLICT (tenant_id, release_id, test_case_id)
+         DO UPDATE SET
+           result_id = EXCLUDED.result_id,
+           revision_hash = EXCLUDED.revision_hash,
+           passed = EXCLUDED.passed,
+           actual_row_count = EXCLUDED.actual_row_count,
+           actual_rows_json = EXCLUDED.actual_rows_json,
+           diff_summary = EXCLUDED.diff_summary,
+           duration_ms = EXCLUDED.duration_ms,
+           error_message = EXCLUDED.error_message,
+           executed_at = now()
+         RETURNING *`,
+        [
+          tenantId,
+          resultId,
+          input.applicationId,
+          input.releaseId,
+          input.testCaseId,
+          input.revisionHash,
+          input.passed,
+          input.actualRowCount,
+          JSON.stringify(input.actualRows),
+          input.diffSummary,
+          input.durationMs,
+          input.errorMessage ?? null
+        ]
+      );
+
+      await AuditEventStore.createInTransaction(client, {
+        tenantId,
+        sessionId: null,
+        userId: input.actorUserId,
+        type: "application.test_case_executed",
+        payload: {
+          applicationId: input.applicationId,
+          releaseId: input.releaseId,
+          testCaseId: input.testCaseId,
+          passed: input.passed
+        }
+      });
+
+      return mapTestResult(res.rows[0]!);
     });
   }
 }

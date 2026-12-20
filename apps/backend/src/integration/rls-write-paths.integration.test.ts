@@ -1565,6 +1565,26 @@ const WRITE_PATHS: Record<string, WritePath> = {
     writer: "app",
     write: async () => ({ report_id: (await applicationFixtures()).reportId })
   },
+  application_test_fixtures: {
+    path: "ApplicationStore.createTestCase",
+    writer: "app",
+    write: async () => ({ fixture_id: (await applicationFixtures()).fixtureId })
+  },
+  application_test_cases: {
+    path: "ApplicationStore.createTestCase",
+    writer: "app",
+    write: async () => ({ test_case_id: (await applicationFixtures()).testCaseId })
+  },
+  application_test_results: {
+    path: "ApplicationStore.recordTestResult",
+    writer: "app",
+    write: async () => ({ result_id: (await applicationFixtures()).testResultId })
+  },
+  application_test_executions: {
+    path: "ApplicationStore.reserveTestCaseExecution",
+    writer: "app",
+    write: async () => ({ execution_id: (await applicationFixtures()).testExecutionId })
+  },
   application_storage_gc: {
     path: "StorageGc (application storage cleanup queue)",
     writer: "maintenance",
@@ -1678,6 +1698,39 @@ const applicationFixtures = once(async () => {
     { runId: run.runId, outputId: pub.output.outputId, summary: "Check threshold" },
     owner.userId
   );
+  const testCase = await appStore.createTestCase(
+    owner.tenantId,
+    app.applicationId,
+    {
+      name: "RLS test case",
+      referenceTime: new Date("2026-12-20T12:00:00Z"),
+      fixtureInputs: [{ alias: "tickets", format: "csv", csvText: "ticket_id,title,status,assignee,updated_at\nT1,Help,open,a@b.c,2026-12-01T00:00:00Z\n" }],
+      expectedColumns: [{ name: "ticket_id", type: "text" }],
+      expectedRows: [{ ticket_id: "T1" }]
+    },
+    owner.userId
+  );
+  const testExec = await appStore.reserveTestCaseExecution(owner.tenantId, {
+    applicationId: app.applicationId,
+    releaseId: rel.releaseId,
+    testCaseId: testCase.testCaseId,
+    expectedRevisionHash: rel.revisionHash,
+    reserveMs: 5_000
+  });
+  await appStore.attachTestSandbox(owner.tenantId, testExec.executionId, `sbx-test-${randomUUID()}`);
+  const testResult = await appStore.recordTestResult(owner.tenantId, {
+    executionId: testExec.executionId,
+    applicationId: app.applicationId,
+    releaseId: rel.releaseId,
+    testCaseId: testCase.testCaseId,
+    revisionHash: rel.revisionHash,
+    passed: true,
+    actualRowCount: 1,
+    actualRows: [{ ticket_id: "T1" }],
+    diffSummary: "Matched 1 expected row(s).",
+    durationMs: 12,
+    actorUserId: owner.userId
+  });
   const gcKey = `${owner.tenantId}/app-gc/${randomUUID()}`;
   const sandboxCleanupId = `sbx-gc-${randomUUID()}`;
   await appStore.queueSandboxCleanup(owner.tenantId, sandboxCleanupId, "test kill error");
@@ -1697,6 +1750,10 @@ const applicationFixtures = once(async () => {
     outputId: pub.output.outputId,
     eventId: events[0]!.eventId,
     reportId: report.reportId,
+    fixtureId: testCase.fixtureId!,
+    testCaseId: testCase.testCaseId,
+    testResultId: testResult.resultId,
+    testExecutionId: testExec.executionId,
     gcKey,
     sandboxCleanupId
   };

@@ -237,6 +237,9 @@ describe("ApplicationStore", () => {
       ],
       rowCount: 2
     }));
+    pool.onQuery("FROM application_test_cases tc", () => ({ rows: [], rowCount: 0 }));
+    pool.onQuery("FROM application_test_results", () => ({ rows: [], rowCount: 0 }));
+    pool.onQuery("WITH active_cases AS", () => ({ rows: [], rowCount: 0 }));
 
     const store = new ApplicationStore(pool.asPool());
     const list = await store.listApplications(TENANT_ID);
@@ -418,6 +421,7 @@ describe("ApplicationStore", () => {
         rowCount: 1
       }));
       p.onQuery("UPDATE applications", () => ({ rows: [], rowCount: 1 }));
+      p.onQuery("UPDATE application_error_reports", () => ({ rows: [], rowCount: 0 }));
       p.onQuery("INSERT INTO audit_events", () => ({ rows: [], rowCount: 1 }));
       return p;
     }
@@ -657,6 +661,7 @@ describe("ApplicationStore", () => {
       rows: [{ sandbox_id: "sbx-live-1" }, { sandbox_id: null }],
       rowCount: 2
     }));
+    revPool.onQuery("UPDATE application_test_executions", () => ({ rows: [], rowCount: 0 }));
     revPool.onQuery("INSERT INTO application_sandbox_cleanup", () => ({ rows: [], rowCount: 1 }));
     revPool.onQuery("SELECT run_id FROM application_runs", () => ({ rows: [{ run_id: RUN_ID }], rowCount: 1 }));
     revPool.onQuery("INSERT INTO application_run_events", () => ({ rows: [], rowCount: 1 }));
@@ -1015,5 +1020,193 @@ describe("ApplicationStore", () => {
     await expect(
       new ApplicationStore(missPool.asPool()).reportOutputError(TENANT_ID, APP_ID, { runId: RUN_ID, summary: "Bug" }, "u-1")
     ).rejects.toBeInstanceOf(ApplicationDomainError);
+  });
+
+  test("Phase 1B: manages test cases, error report conversion, fixture erasure, and test result persistence", async () => {
+    const pool = new FakePool();
+    pool.onQuery("FROM application_releases", () => ({ rows: [makeReleaseRow({ status: "approved" })], rowCount: 1 }));
+    pool.onQuery("FROM application_test_cases tc", () => ({
+      rows: [
+        {
+          test_case_id: "tc-1",
+          tenant_id: TENANT_ID,
+          application_id: APP_ID,
+          name: "Regression",
+          description: "Desc",
+          status: "active",
+          source_error_report_id: "rep-1",
+          fixture_id: "fix-1",
+          reference_time: NOW,
+          timezone: "UTC",
+          expected_columns_json: [{ name: "ticket_id", type: "text" }],
+          expected_rows_json: [{ ticket_id: "TCK-1" }],
+          inputs_json: [{ alias: "tickets", format: "csv", csvText: "ticket_id\nTCK-1\n" }],
+          erased_at: null,
+          created_by_user_id: "u-1",
+          reviewed_by_user_id: "u-1",
+          reviewed_at: NOW,
+          created_at: NOW,
+          updated_at: NOW
+        }
+      ],
+      rowCount: 1
+    }));
+    pool.onQuery("SELECT application_id FROM applications", () => ({ rows: [{ application_id: APP_ID }], rowCount: 1 }));
+    pool.onQuery("INSERT INTO application_test_fixtures", () => ({ rows: [], rowCount: 1 }));
+    pool.onQuery("INSERT INTO application_test_cases", () => ({
+      rows: [
+        {
+          test_case_id: "tc-new",
+          tenant_id: TENANT_ID,
+          application_id: APP_ID,
+          name: "Regression",
+          description: "Desc",
+          status: "active",
+          source_error_report_id: "rep-1",
+          fixture_id: "fix-new",
+          reference_time: NOW,
+          timezone: "UTC",
+          expected_columns_json: [{ name: "ticket_id", type: "text" }],
+          expected_rows_json: [{ ticket_id: "TCK-1" }],
+          created_by_user_id: "u-1",
+          reviewed_by_user_id: "u-1",
+          reviewed_at: NOW,
+          created_at: NOW,
+          updated_at: NOW
+        }
+      ],
+      rowCount: 1
+    }));
+    pool.onQuery("FROM application_error_reports", () => ({
+      rows: [
+        {
+          report_id: "rep-1",
+          tenant_id: TENANT_ID,
+          application_id: APP_ID,
+          release_id: REL_ID,
+          run_id: RUN_ID,
+          output_id: "out-1",
+          reported_by_user_id: "u-1",
+          summary: "Missing ticket",
+          expected_behavior: "Include TCK-1",
+          status: "open",
+          created_at: NOW
+        }
+      ],
+      rowCount: 1
+    }));
+    pool.onQuery("UPDATE application_error_reports", () => ({ rows: [], rowCount: 1 }));
+    pool.onQuery("INSERT INTO application_run_events", () => ({ rows: [], rowCount: 1 }));
+    pool.onQuery("INSERT INTO audit_events", () => ({ rows: [], rowCount: 1 }));
+    pool.onQuery("SELECT * FROM application_test_cases", () => ({
+      rows: [{ test_case_id: "tc-1", fixture_id: "fix-1", status: "active" }],
+      rowCount: 1
+    }));
+    pool.onQuery("UPDATE application_test_cases", () => ({
+      rows: [
+        {
+          test_case_id: "tc-1",
+          tenant_id: TENANT_ID,
+          application_id: APP_ID,
+          name: "Regression",
+          description: "Desc",
+          status: "unavailable",
+          source_error_report_id: "rep-1",
+          fixture_id: null,
+          reference_time: NOW,
+          timezone: "UTC",
+          expected_columns_json: [{ name: "ticket_id", type: "text" }],
+          expected_rows_json: [{ ticket_id: "TCK-1" }],
+          created_by_user_id: "u-1",
+          reviewed_by_user_id: "u-1",
+          reviewed_at: NOW,
+          created_at: NOW,
+          updated_at: NOW
+        }
+      ],
+      rowCount: 1
+    }));
+    pool.onQuery("UPDATE application_test_fixtures", () => ({ rows: [], rowCount: 1 }));
+    pool.onQuery("INSERT INTO application_test_results", () => ({
+      rows: [
+        {
+          result_id: "res-1",
+          tenant_id: TENANT_ID,
+          application_id: APP_ID,
+          release_id: REL_ID,
+          test_case_id: "tc-1",
+          revision_hash: "a".repeat(64),
+          passed: true,
+          actual_row_count: 1,
+          actual_rows_json: [{ ticket_id: "TCK-1" }],
+          diff_summary: "Matched 1 row",
+          duration_ms: 15,
+          error_message: null,
+          executed_at: NOW
+        }
+      ],
+      rowCount: 1
+    }));
+
+    pool.onQuery("SELECT * FROM applications", () => ({ rows: [makeAppRow()], rowCount: 1 }));
+    pool.onQuery("SELECT status FROM application_test_executions", () => ({ rows: [{ status: "running" }], rowCount: 1 }));
+    pool.onQuery("UPDATE application_test_executions", () => ({ rows: [], rowCount: 1 }));
+    pool.onQuery("SELECT test_case_id", () => ({ rows: [], rowCount: 0 }));
+    pool.onQuery("SELECT status, fixture_id", () => ({ rows: [{ status: "active", fixture_id: "fix-1" }], rowCount: 1 }));
+    pool.onQuery("UPDATE application_test_results", () => ({ rows: [], rowCount: 1 }));
+
+    const store = new ApplicationStore(pool.asPool());
+    const fetchedRel = await store.getRelease(TENANT_ID, APP_ID, REL_ID);
+    expect(fetchedRel?.astAnalysis?.readOnly).toBe(true);
+    expect(await store.listTestCases(TENANT_ID, APP_ID)).toHaveLength(1);
+
+    const created = await store.createTestCase(
+      TENANT_ID,
+      APP_ID,
+      {
+        name: "Manual TC",
+        referenceTime: NOW,
+        fixtureInputs: [{ alias: "tickets", format: "csv", csvText: "ticket_id\nTCK-1\n" }],
+        expectedColumns: [{ name: "ticket_id", type: "text" }],
+        expectedRows: [{ ticket_id: "TCK-1" }]
+      },
+      "u-1"
+    );
+    expect(created.fixtureStatus).toBe("present");
+
+    const converted = await store.convertErrorReportToTestCase(
+      TENANT_ID,
+      APP_ID,
+      "rep-1",
+      {
+        name: "Regression",
+        referenceTime: NOW,
+        fixtureInputs: [{ alias: "tickets", format: "csv", csvText: "ticket_id\nTCK-1\n" }],
+        expectedColumns: [{ name: "ticket_id", type: "text" }],
+        expectedRows: [{ ticket_id: "TCK-1" }]
+      },
+      "u-1"
+    );
+    expect(converted.sourceErrorReportId).toBe("rep-1");
+
+    const recorded = await store.recordTestResult(TENANT_ID, {
+      executionId: "exec-1",
+      applicationId: APP_ID,
+      releaseId: REL_ID,
+      testCaseId: "tc-1",
+      revisionHash: fetchedRel!.revisionHash,
+      passed: true,
+      actualRowCount: 1,
+      actualRows: [{ ticket_id: "TCK-1" }],
+      diffSummary: "Matched 1 row",
+      durationMs: 15,
+      actorUserId: "u-1"
+    });
+    expect(recorded.passed).toBe(true);
+
+    const erased = await store.eraseTestFixture(TENANT_ID, APP_ID, "tc-1", "u-1");
+    expect(erased.status).toBe("unavailable");
+    expect(erased.fixtureStatus).toBe("erased");
+    expect(erased.fixtureInputs).toEqual([]);
   });
 });

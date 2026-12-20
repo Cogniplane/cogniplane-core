@@ -32,7 +32,10 @@ const listState = vi.hoisted(() => ({
 vi.mock("next/dynamic", () => ({
   default: (loader: () => Promise<ComponentType>) => lazy(async () => ({ default: await loader() }))
 }));
-vi.mock("next/navigation", () => ({ useSearchParams: () => ({ get: () => null }) }));
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: vi.fn() }),
+  useSearchParams: () => ({ get: () => null })
+}));
 vi.mock("@tanstack/react-query", () => ({
   keepPreviousData: <T,>(previous: T) => previous,
   useQueryClient: () => ({ invalidateQueries: vi.fn() }),

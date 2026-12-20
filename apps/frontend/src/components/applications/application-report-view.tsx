@@ -4,16 +4,22 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import type {
   ApplicationDetailResponse,
+  ApplicationErrorReportRecord,
+  ApplicationReleaseRecord,
   ApplicationRunEventRecord
 } from "@cogniplane/shared-types";
 
 import {
   approveApplicationRelease,
+  convertErrorReportToTestCase,
+  createApplicationReleaseDraft,
+  eraseApplicationTestFixture,
   getApplicationDetail,
   listApplicationRunEvents,
   reportApplicationError,
   revokeApplicationMandate,
   rollbackApplicationRelease,
+  runApplicationReleaseTests,
   submitApplicationRelease,
   triggerApplicationRun
 } from "../../lib/applications-api";
@@ -25,6 +31,36 @@ function formatAge(iso: string): string {
   const hours = Math.floor(diffMs / 3_600_000);
   if (hours < 24) return `${hours}h ago`;
   return `${Math.floor(hours / 24)}d ${hours % 24}h ago`;
+}
+
+function buildDefaultFixtureInputs(
+  release: ApplicationReleaseRecord | null
+): Array<{ alias: string; csvText: string }> {
+  const inputs = release?.manifest.inputs ?? [];
+  if (inputs.length === 0) {
+    return [
+      {
+        alias: "tickets",
+        csvText: "ticket_id,title,status,assignee,updated_at\nTCK-999,sample,open,sample,2026-12-10T00:00:00.000Z\n"
+      }
+    ];
+  }
+  return inputs.map((inp) => {
+    const sampleRow = inp.requiredColumns.map((col) => {
+      const colType = inp.columnTypes?.[col];
+      if (col === "ticket_id") return "TCK-999";
+      if (col === "status") return "open";
+      if (col === "updated_at" || colType === "timestamp") return "2026-12-10T00:00:00.000Z";
+      if (colType === "integer") return "1";
+      if (colType === "number") return "1.5";
+      if (colType === "boolean") return "true";
+      return "sample";
+    });
+    return {
+      alias: inp.alias,
+      csvText: `${inp.requiredColumns.join(",")}\n${sampleRow.join(",")}\n`
+    };
+  });
 }
 
 export function ApplicationReportView({ applicationId }: { applicationId: string }) {
@@ -41,6 +77,23 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
 
   const [errSummary, setErrSummary] = useState("");
   const [errExpected, setErrExpected] = useState("");
+
+  // D-3 reviewer sign-off confirmation bound to release hash + test evidence key (M9)
+  const [reviewedReleaseKeys, setReviewedReleaseKeys] = useState<Record<string, boolean>>({});
+  const [approvalNotes, setApprovalNotes] = useState<Record<string, string>>({});
+
+  // Draft release authoring form
+  const [draftOpen, setDraftOpen] = useState(false);
+  const [draftSql, setDraftSql] = useState("");
+  const [draftMetric, setDraftMetric] = useState("");
+
+  // Error report -> reproducible test case conversion state (L2: multi-input + reported run ref/tz)
+  const [convertingReport, setConvertingReport] = useState<ApplicationErrorReportRecord | null>(null);
+  const [tcName, setTcName] = useState("");
+  const [tcRefTime, setTcRefTime] = useState("2026-12-20T12:00:00.000Z");
+  const [tcTimezone, setTcTimezone] = useState("UTC");
+  const [tcFixtureInputs, setTcFixtureInputs] = useState<Array<{ alias: string; csvText: string }>>([]);
+  const [tcExpectedRowsJson, setTcExpectedRowsJson] = useState("[]");
 
   const refresh = useCallback(async () => {
     try {
@@ -127,7 +180,71 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
       });
       setErrSummary("");
       setErrExpected("");
-    }, "Error report recorded for review.");
+    }, "Error report recorded for human review.");
+  }
+
+  function openConvertModal(report: ApplicationErrorReportRecord) {
+    const reportedRun = detail?.recentRuns.find((r) => r.runId === report.runId) ?? null;
+    const refRelease =
+      detail?.releases.find((r) => r.releaseId === report.releaseId) ?? detail?.activeRelease ?? detail?.releases[0] ?? null;
+    setConvertingReport(report);
+    setTcName(`Regression: ${report.summary.slice(0, 80)}`);
+    setTcRefTime(reportedRun?.referenceTime ?? new Date().toISOString());
+    setTcTimezone(reportedRun?.timezone ?? detail?.application.scheduleTimezone ?? "UTC");
+    setTcFixtureInputs(buildDefaultFixtureInputs(refRelease));
+    setTcExpectedRowsJson("[]");
+  }
+
+  async function handleConvertReport(event: React.FormEvent) {
+    event.preventDefault();
+    if (!detail || !convertingReport) return;
+    const refRelease =
+      detail.releases.find((r) => r.releaseId === convertingReport.releaseId) ?? detail.activeRelease ?? detail.releases[0];
+    if (!refRelease) return;
+
+    let parsedRows: Array<Record<string, unknown>>;
+    try {
+      const val = JSON.parse(tcExpectedRowsJson);
+      if (!Array.isArray(val)) throw new Error("Expected rows must be a JSON array.");
+      parsedRows = val as Array<Record<string, unknown>>;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Invalid expected rows JSON.");
+      return;
+    }
+
+    const descriptionText = (convertingReport.expectedBehavior || convertingReport.summary).slice(0, 1000);
+
+    await handleAction(async () => {
+      await convertErrorReportToTestCase(applicationId, convertingReport.reportId, {
+        name: tcName.trim(),
+        description: descriptionText,
+        referenceTime: new Date(tcRefTime).toISOString(),
+        timezone: tcTimezone.trim() || "UTC",
+        fixtureInputs: tcFixtureInputs.map((fi) => ({
+          alias: fi.alias.trim(),
+          format: "csv" as const,
+          csvText: fi.csvText
+        })),
+        expectedColumns: refRelease.manifest.outputColumns,
+        expectedRows: parsedRows
+      });
+      setConvertingReport(null);
+    }, "Error report reviewed and converted into a regression test case.");
+  }
+
+  async function handleCreateDraft(event: React.FormEvent) {
+    event.preventDefault();
+    if (!detail) return;
+    const baseRelease = detail.releases[0] ?? detail.activeRelease;
+    if (!baseRelease) return;
+    await handleAction(async () => {
+      await createApplicationReleaseDraft(applicationId, {
+        sqlQuery: draftSql.trim(),
+        manifest: baseRelease.manifest,
+        metricDefinition: draftMetric.trim()
+      });
+      setDraftOpen(false);
+    }, "Draft release created and AST-verified.");
   }
 
   if (loading) {
@@ -152,11 +269,14 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
   }
 
   const { application, activeRelease, releases, currentOutput, recentRuns, errorReports } = detail;
+  const testCases = detail.testCases ?? [];
+  const testResults = detail.testResults ?? [];
   const latestRun = recentRuns[0] ?? null;
   const latestRunFailed = latestRun && (latestRun.status === "failed" || latestRun.status === "refused");
   const producingRelease = currentOutput
     ? releases.find((r) => r.releaseId === currentOutput.releaseId) ?? activeRelease
     : activeRelease;
+  const baseForDraft = releases[0] ?? activeRelease;
 
   return (
     <div className="space-y-8">
@@ -171,7 +291,8 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
           <h2 className="text-2xl font-semibold text-on-surface">{application.name}</h2>
           <p className="text-sm text-on-surface-variant">{application.description}</p>
           <div className="text-xs text-on-surface-variant">
-            Status: <strong>{application.status}</strong> · Mandate v{application.mandateVersion}
+            Status: <strong>{application.status}</strong> · Scope: <strong>Enterprise (tenant-owned)</strong> · Mandate v
+            {application.mandateVersion}
             {activeRelease ? ` · Active release v${activeRelease.version} (${activeRelease.revisionHash.slice(0, 12)})` : " · No active release"}
           </div>
         </div>
@@ -277,113 +398,264 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
 
       <section className="grid gap-6 md:grid-cols-2">
         <div className="space-y-3 rounded-xl border border-outline-variant bg-surface-container-lowest p-5">
-          <h3 className="text-base font-semibold text-on-surface">Releases (D-3 governance)</h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-base font-semibold text-on-surface">Releases (D-3 governance)</h3>
+            {isAdminOrOwner && baseForDraft ? (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setDraftOpen((v) => !v);
+                  if (!draftOpen) {
+                    setDraftSql(baseForDraft.sqlQuery);
+                    setDraftMetric(baseForDraft.metricDefinition);
+                  }
+                }}
+              >
+                {draftOpen ? "Cancel draft" : "New release draft"}
+              </Button>
+            ) : null}
+          </div>
+
+          {draftOpen && baseForDraft ? (
+            <form onSubmit={handleCreateDraft} className="space-y-2 rounded-lg border border-outline-variant bg-surface-container p-3 text-xs">
+              <div className="font-medium text-on-surface">Author new release draft (inherits manifest v{baseForDraft.version})</div>
+              <label className="block space-y-1">
+                <span className="text-on-surface-variant">Metric definition</span>
+                <input
+                  type="text"
+                  value={draftMetric}
+                  onChange={(e) => setDraftMetric(e.target.value)}
+                  className="w-full rounded border border-input bg-surface-container-lowest px-2.5 py-1.5 text-on-surface"
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-on-surface-variant">Deterministic SQL (AST-checked on save)</span>
+                <textarea
+                  rows={5}
+                  value={draftSql}
+                  onChange={(e) => setDraftSql(e.target.value)}
+                  className="w-full rounded border border-input bg-surface-container-lowest p-2 font-mono text-[11px] text-on-surface"
+                />
+              </label>
+              <Button type="submit" size="sm" disabled={busy || !draftSql.trim()}>
+                Save AST-verified draft
+              </Button>
+            </form>
+          ) : null}
+
           <div className="space-y-3">
-            {releases.map((rel) => (
-              <div key={rel.releaseId} className="space-y-2 rounded-lg border border-outline-variant p-3 text-sm">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-medium text-on-surface">
-                    v{rel.version} · {rel.status}
-                    {application.activeReleaseId === rel.releaseId ? " (active)" : ""}
-                  </span>
-                  <span className="font-mono text-xs text-on-surface-faint">{rel.revisionHash.slice(0, 12)}</span>
-                </div>
-                <div className="text-xs text-on-surface-variant">
-                  Engine: {rel.engineVersion} · Template: {rel.templateVersion} · Mandate v{rel.mandateVersion}
-                  {rel.approvedByUserId ? ` · Approved by ${rel.approvedByUserId}` : ""}
-                </div>
-                {isAdminOrOwner && rel.sqlQuery ? (
-                  <details className="rounded border border-outline-variant/70 bg-surface-container p-2 text-xs">
-                    <summary className="cursor-pointer font-medium text-on-surface">
-                      Review SQL, manifest &amp; digest ({rel.revisionHash.slice(0, 16)}…)
-                    </summary>
-                    <div className="mt-2 space-y-2">
-                      <div className="break-all font-mono text-[11px] text-on-surface-variant">
-                        sha256: {rel.revisionHash}
-                      </div>
-                      <div className="space-y-1 rounded bg-surface-container-lowest p-2 text-[11px] text-on-surface-variant">
-                        <div>
-                          <span className="font-medium text-on-surface">Executor:</span> {rel.manifest.executor} · max output{" "}
-                          {rel.manifest.maxOutputRows} rows · limits {rel.manifest.limits.timeoutMs} ms / {rel.manifest.limits.memoryMb}{" "}
-                          MB / {rel.manifest.limits.threads} threads
-                        </div>
-                        <div>
-                          <span className="font-medium text-on-surface">Declared actions:</span>{" "}
-                          {rel.manifest.declaredActions.length > 0 ? rel.manifest.declaredActions.join(", ") : "none (read-only report)"}
-                        </div>
-                        <div>
-                          <span className="font-medium text-on-surface">Inputs:</span>{" "}
-                          {rel.manifest.inputs
-                            .map((inp) => {
-                              const parts = [
-                                `columns: ${inp.requiredColumns.join(", ")}`,
-                                ...(inp.requiredNonNullColumns?.length
-                                  ? [`non-null: ${inp.requiredNonNullColumns.join(", ")}`]
-                                  : []),
-                                ...(inp.columnTypes && Object.keys(inp.columnTypes).length > 0
-                                  ? [
-                                      `types: ${Object.entries(inp.columnTypes)
-                                        .map(([col, typ]) => `${col}:${typ}`)
-                                        .join(", ")}`
-                                    ]
-                                  : []),
-                                ...(inp.maxAgeSeconds ? [`maxAge ${inp.maxAgeSeconds}s`] : [])
-                              ];
-                              return `${inp.alias} (${inp.datasetId} · ${parts.join(" · ")})`;
-                            })
-                            .join(" | ")}
-                        </div>
-                        <div>
-                          <span className="font-medium text-on-surface">Output columns:</span>{" "}
-                          {rel.manifest.outputColumns.map((col) => `${col.name}: ${col.type}`).join(", ")}
-                        </div>
-                      </div>
-                      <pre className="overflow-x-auto whitespace-pre-wrap rounded bg-surface-container-lowest p-2 font-mono text-[11px] text-on-surface">
-                        {rel.sqlQuery}
-                      </pre>
-                    </div>
-                  </details>
-                ) : null}
-                {isAdminOrOwner ? (
-                  <div className="flex flex-wrap gap-2 pt-1">
-                    {rel.status === "draft" ? (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busy}
-                        onClick={() => handleAction(() => submitApplicationRelease(applicationId, rel.releaseId), "Release submitted for approval.")}
-                      >
-                        Submit for approval
-                      </Button>
-                    ) : null}
-                    {rel.status === "pending_approval" ? (
-                      <Button
-                        size="sm"
-                        disabled={busy}
-                        onClick={() =>
-                          handleAction(
-                            () => approveApplicationRelease(applicationId, rel.releaseId, undefined, rel.revisionHash),
-                            "Release approved and activated."
-                          )
-                        }
-                      >
-                        Approve &amp; activate
-                      </Button>
-                    ) : null}
-                    {rel.status === "approved" && application.activeReleaseId !== rel.releaseId ? (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busy}
-                        onClick={() => handleAction(() => rollbackApplicationRelease(applicationId, rel.releaseId), `Rolled back to v${rel.version}.`)}
-                      >
-                        Roll back to v{rel.version}
-                      </Button>
-                    ) : null}
+            {releases.map((rel) => {
+              const activeTestCaseIds = new Set(
+                testCases.filter((tc) => tc.status === "active" && tc.fixtureStatus === "present").map((tc) => tc.testCaseId)
+              );
+              const releaseResults = testResults.filter(
+                (tr) =>
+                  tr.releaseId === rel.releaseId &&
+                  tr.revisionHash === rel.revisionHash &&
+                  (activeTestCaseIds.size === 0 || activeTestCaseIds.has(tr.testCaseId))
+              );
+              const summary = detail.releaseTestSummaries?.[rel.releaseId];
+              const totalActiveCount = summary?.totalActiveCases ?? activeTestCaseIds.size;
+              const passedCount = summary?.passedCount ?? releaseResults.filter((r) => r.passed).length;
+              const failedCount = summary?.failedCount ?? releaseResults.filter((r) => !r.passed).length;
+              const reviewKey = `${rel.releaseId}:${rel.revisionHash}:${passedCount}:${failedCount}:${totalActiveCount}`;
+              const isReviewed = Boolean(reviewedReleaseKeys[reviewKey]);
+
+              return (
+                <div key={rel.releaseId} className="space-y-2 rounded-lg border border-outline-variant p-3 text-sm">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-on-surface">
+                      v{rel.version} · {rel.status}
+                      {application.activeReleaseId === rel.releaseId ? " (active)" : ""}
+                    </span>
+                    <span className="font-mono text-xs text-on-surface-faint">{rel.revisionHash.slice(0, 12)}</span>
                   </div>
-                ) : null}
-              </div>
-            ))}
+                  <div className="text-xs text-on-surface-variant">
+                    Engine: {rel.engineVersion} · Template: {rel.templateVersion} · Mandate v{rel.mandateVersion}
+                    {rel.approvedByUserId ? ` · Approved by ${rel.approvedByUserId}` : ""}
+                  </div>
+                  {isAdminOrOwner && rel.sqlQuery ? (
+                    <details
+                      open={rel.status === "pending_approval"}
+                      className="rounded border border-outline-variant/70 bg-surface-container p-2 text-xs"
+                    >
+                      <summary className="cursor-pointer font-medium text-on-surface">
+                        Review SQL, AST lineage, manifest, limits &amp; tests ({rel.revisionHash.slice(0, 16)}…)
+                      </summary>
+                      <div className="mt-2 space-y-2">
+                        <div className="break-all font-mono text-[11px] text-on-surface-variant">
+                          sha256: {rel.revisionHash}
+                        </div>
+                        {rel.astAnalysis ? (
+                          <div className="space-y-1 rounded bg-surface-container-lowest p-2 text-[11px] text-on-surface-variant">
+                            <div>
+                              <span className="font-medium text-on-surface">AST Checks:</span>{" "}
+                              {rel.astAnalysis.readOnly ? "read-only" : "invalid"} ·{" "}
+                              {rel.astAnalysis.deterministic ? "deterministic" : "non-deterministic"} ·{" "}
+                              {rel.astAnalysis.ordered ? "top-level ORDER BY" : "unordered"}
+                              {rel.astAnalysis.hasCtes ? " · CTEs" : ""}
+                              {rel.astAnalysis.hasJoins ? " · Joins" : ""}
+                              {rel.astAnalysis.hasSubqueries ? " · Subqueries" : ""}
+                            </div>
+                            <div>
+                              <span className="font-medium text-on-surface">AST Column Lineage:</span>{" "}
+                              {Object.entries(rel.astAnalysis.columnsByInput)
+                                .map(([alias, cols]) => `${alias} [${cols.join(", ")}]`)
+                                .join(" · ")}
+                            </div>
+                          </div>
+                        ) : null}
+                        <div className="space-y-1 rounded bg-surface-container-lowest p-2 text-[11px] text-on-surface-variant">
+                          <div>
+                            <span className="font-medium text-on-surface">Enterprise scope:</span> Single tenant scope (
+                            {application.tenantId}), no personal connections
+                          </div>
+                          <div>
+                            <span className="font-medium text-on-surface">Executor &amp; limits:</span> {rel.manifest.executor} · max output{" "}
+                            {rel.manifest.maxOutputRows} rows · {rel.manifest.limits.timeoutMs} ms / {rel.manifest.limits.memoryMb}{" "}
+                            MB / {rel.manifest.limits.threads} threads
+                          </div>
+                          <div>
+                            <span className="font-medium text-on-surface">Declared actions:</span>{" "}
+                            {rel.manifest.declaredActions.length > 0 ? rel.manifest.declaredActions.join(", ") : "none (read-only report)"}
+                          </div>
+                          <div>
+                            <span className="font-medium text-on-surface">Inputs:</span>{" "}
+                            {rel.manifest.inputs
+                              .map((inp) => {
+                                const parts = [
+                                  `columns: ${inp.requiredColumns.join(", ")}`,
+                                  ...(inp.requiredNonNullColumns?.length
+                                    ? [`non-null: ${inp.requiredNonNullColumns.join(", ")}`]
+                                    : []),
+                                  ...(inp.columnTypes && Object.keys(inp.columnTypes).length > 0
+                                    ? [
+                                        `types: ${Object.entries(inp.columnTypes)
+                                          .map(([col, typ]) => `${col}:${typ}`)
+                                          .join(", ")}`
+                                      ]
+                                    : []),
+                                  ...(inp.maxAgeSeconds ? [`maxAge ${inp.maxAgeSeconds}s`] : [])
+                                ];
+                                return `${inp.alias} (${inp.datasetId} · ${parts.join(" · ")})`;
+                              })
+                              .join(" | ")}
+                          </div>
+                          <div>
+                            <span className="font-medium text-on-surface">Output columns:</span>{" "}
+                            {rel.manifest.outputColumns.map((col) => `${col.name}: ${col.type}`).join(", ")}
+                          </div>
+                        </div>
+                        <div className="space-y-1 rounded bg-surface-container-lowest p-2 text-[11px]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-on-surface">
+                              Release test suite: {passedCount} passed, {failedCount} failed (of {totalActiveCount} active)
+                            </span>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={busy || totalActiveCount === 0}
+                              onClick={() =>
+                                handleAction(
+                                  () => runApplicationReleaseTests(applicationId, rel.releaseId),
+                                  `Test suite executed for v${rel.version}.`
+                                )
+                              }
+                            >
+                              Run test suite
+                            </Button>
+                          </div>
+                          {releaseResults.map((tr) => {
+                            const tc = testCases.find((t) => t.testCaseId === tr.testCaseId);
+                            return (
+                              <div key={tr.resultId} className={tr.passed ? "text-on-surface-variant" : "text-danger"}>
+                                {tr.passed ? "PASS" : "FAIL"} · {tc?.name ?? tr.testCaseId}: {tr.diffSummary}
+                              </div>
+                            );
+                          })}
+                        </div>
+                        <pre className="overflow-x-auto whitespace-pre-wrap rounded bg-surface-container-lowest p-2 font-mono text-[11px] text-on-surface">
+                          {rel.sqlQuery}
+                        </pre>
+                      </div>
+                    </details>
+                  ) : null}
+                  {isAdminOrOwner ? (
+                    <div className="space-y-2 pt-1">
+                      {rel.status === "pending_approval" ? (
+                        <div className="space-y-2 rounded border border-outline-variant/60 bg-surface-container p-2 text-xs">
+                          <label className="flex items-start gap-2 text-on-surface">
+                            <input
+                              type="checkbox"
+                              checked={isReviewed}
+                              onChange={(e) =>
+                                setReviewedReleaseKeys((cur) => ({ ...cur, [reviewKey]: e.target.checked }))
+                              }
+                            />
+                            <span>
+                              I inspected the SQL, AST lineage, enterprise scope, resource limits, and test suite for SHA-256{" "}
+                              <code className="font-mono">{rel.revisionHash.slice(0, 12)}</code>.
+                            </span>
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="Approval note (optional)"
+                            value={approvalNotes[rel.releaseId] ?? ""}
+                            onChange={(e) =>
+                              setApprovalNotes((cur) => ({ ...cur, [rel.releaseId]: e.target.value }))
+                            }
+                            className="w-full rounded border border-input bg-surface-container-lowest px-2.5 py-1 text-xs text-on-surface"
+                          />
+                        </div>
+                      ) : null}
+                      <div className="flex flex-wrap gap-2">
+                        {rel.status === "draft" ? (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busy}
+                            onClick={() => handleAction(() => submitApplicationRelease(applicationId, rel.releaseId), "Release submitted for approval.")}
+                          >
+                            Submit for approval
+                          </Button>
+                        ) : null}
+                        {rel.status === "pending_approval" ? (
+                          <Button
+                            size="sm"
+                            disabled={busy || !isReviewed}
+                            onClick={() =>
+                              handleAction(
+                                () =>
+                                  approveApplicationRelease(
+                                    applicationId,
+                                    rel.releaseId,
+                                    approvalNotes[rel.releaseId]?.trim() || undefined,
+                                    rel.revisionHash
+                                  ),
+                                "Release approved and activated."
+                              )
+                            }
+                          >
+                            Approve &amp; activate
+                          </Button>
+                        ) : null}
+                        {rel.status === "approved" && application.activeReleaseId !== rel.releaseId ? (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busy}
+                            onClick={() => handleAction(() => rollbackApplicationRelease(applicationId, rel.releaseId), `Rolled back to v${rel.version}.`)}
+                          >
+                            Roll back to v{rel.version}
+                          </Button>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
           </div>
         </div>
 
@@ -428,16 +700,171 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
           {errorReports.length > 0 ? (
             <div className="space-y-2 pt-3">
               <div className="text-xs font-medium text-on-surface-variant">Recent error reports</div>
-              {errorReports.map((rep) => (
-                <div key={rep.reportId} className="rounded-md border border-outline-variant p-2 text-xs">
-                  <div className="font-medium text-on-surface">{rep.summary}</div>
-                  <div className="text-on-surface-faint">{rep.status} · {new Date(rep.createdAt).toLocaleString()}</div>
+              {errorReports.map((rep) => {
+                const hasActiveCase = testCases.some(
+                  (tc) => tc.sourceErrorReportId === rep.reportId && tc.status === "active"
+                );
+                const canConvert =
+                  isAdminOrOwner && (rep.status === "open" || (rep.status === "triaged" && !hasActiveCase));
+                return (
+                  <div key={rep.reportId} className="space-y-1.5 rounded-md border border-outline-variant p-2.5 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="font-medium text-on-surface">{rep.summary}</div>
+                      {canConvert ? (
+                        <Button size="sm" variant="outline" onClick={() => openConvertModal(rep)}>
+                          Convert to test case
+                        </Button>
+                      ) : null}
+                    </div>
+                    {rep.expectedBehavior ? <div className="text-on-surface-variant">{rep.expectedBehavior}</div> : null}
+                    <div className="text-on-surface-faint">{rep.status} · {new Date(rep.createdAt).toLocaleString()}</div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+
+          {convertingReport && isAdminOrOwner ? (
+            <form onSubmit={handleConvertReport} className="space-y-2 rounded-lg border border-outline-variant bg-surface-container p-3 text-xs">
+              <div className="font-medium text-on-surface">
+                Review &amp; convert report into synthetic test case (Principle 12)
+              </div>
+              <label className="block space-y-1">
+                <span className="text-on-surface-variant">Test case name</span>
+                <input
+                  type="text"
+                  required
+                  value={tcName}
+                  onChange={(e) => setTcName(e.target.value)}
+                  className="w-full rounded border border-input bg-surface-container-lowest px-2.5 py-1 text-on-surface"
+                />
+              </label>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <label className="block space-y-1">
+                  <span className="text-on-surface-variant">Reference time (ISO)</span>
+                  <input
+                    type="text"
+                    required
+                    value={tcRefTime}
+                    onChange={(e) => setTcRefTime(e.target.value)}
+                    className="w-full rounded border border-input bg-surface-container-lowest px-2.5 py-1 font-mono text-on-surface"
+                  />
+                </label>
+                <label className="block space-y-1">
+                  <span className="text-on-surface-variant">Timezone</span>
+                  <input
+                    type="text"
+                    required
+                    value={tcTimezone}
+                    onChange={(e) => setTcTimezone(e.target.value)}
+                    className="w-full rounded border border-input bg-surface-container-lowest px-2.5 py-1 font-mono text-on-surface"
+                  />
+                </label>
+              </div>
+              {tcFixtureInputs.map((fixture, idx) => (
+                <div key={fixture.alias || idx} className="space-y-1">
+                  <label className="block space-y-1">
+                    <span className="text-on-surface-variant">Input alias</span>
+                    <input
+                      type="text"
+                      required
+                      value={fixture.alias}
+                      onChange={(e) =>
+                        setTcFixtureInputs((cur) =>
+                          cur.map((item, i) => (i === idx ? { ...item, alias: e.target.value } : item))
+                        )
+                      }
+                      className="w-full rounded border border-input bg-surface-container-lowest px-2.5 py-1 font-mono text-on-surface"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-on-surface-variant">Minimal / synthetic CSV fixture ({fixture.alias || "input"})</span>
+                    <textarea
+                      rows={3}
+                      required
+                      value={fixture.csvText}
+                      onChange={(e) =>
+                        setTcFixtureInputs((cur) =>
+                          cur.map((item, i) => (i === idx ? { ...item, csvText: e.target.value } : item))
+                        )
+                      }
+                      className="w-full rounded border border-input bg-surface-container-lowest p-2 font-mono text-[11px] text-on-surface"
+                    />
+                  </label>
                 </div>
               ))}
-            </div>
+              <label className="block space-y-1">
+                <span className="text-on-surface-variant">Expected output rows (JSON array)</span>
+                <textarea
+                  rows={2}
+                  required
+                  value={tcExpectedRowsJson}
+                  onChange={(e) => setTcExpectedRowsJson(e.target.value)}
+                  className="w-full rounded border border-input bg-surface-container-lowest p-2 font-mono text-[11px] text-on-surface"
+                />
+              </label>
+              <div className="flex justify-end gap-2">
+                <Button type="button" size="sm" variant="outline" onClick={() => setConvertingReport(null)}>
+                  Cancel
+                </Button>
+                <Button type="submit" size="sm" disabled={busy}>
+                  Save test case
+                </Button>
+              </div>
+            </form>
           ) : null}
         </div>
       </section>
+
+      {isAdminOrOwner ? (
+        <section className="space-y-3 rounded-xl border border-outline-variant bg-surface-container-lowest p-5">
+          <h3 className="text-base font-semibold text-on-surface">Regression test suite (Principle 12)</h3>
+          {testCases.length === 0 ? (
+            <p className="text-sm text-on-surface-variant">
+              No test cases registered yet. Author from chat or convert a reviewed error report above.
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {testCases.map((tc) => {
+                const latestRes = testResults.find((tr) => tr.testCaseId === tc.testCaseId) ?? null;
+                return (
+                  <div key={tc.testCaseId} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-outline-variant p-3 text-xs">
+                    <div className="space-y-1">
+                      <div className="font-medium text-on-surface">
+                        {tc.name} · <span className="uppercase">{tc.status}</span>
+                        {tc.sourceErrorReportId ? ` · from report ${tc.sourceErrorReportId.slice(0, 8)}` : ""}
+                      </div>
+                      <div className="text-on-surface-variant">
+                        Fixture: {tc.fixtureStatus} · ref {new Date(tc.referenceTime).toISOString()} · expected {tc.expectedRows.length} row(s)
+                      </div>
+                      {latestRes ? (
+                        <div className={latestRes.passed ? "text-on-surface-variant" : "text-danger"}>
+                          Latest result ({latestRes.revisionHash.slice(0, 8)}): {latestRes.passed ? "PASS" : "FAIL"} — {latestRes.diffSummary}
+                        </div>
+                      ) : null}
+                    </div>
+                    {tc.fixtureStatus === "present" ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busy}
+                        onClick={() =>
+                          handleAction(
+                            () => eraseApplicationTestFixture(applicationId, tc.testCaseId),
+                            "Test fixture erased and case marked unavailable without changing any release."
+                          )
+                        }
+                      >
+                        Erase fixture
+                      </Button>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      ) : null}
 
       <section className="space-y-3 rounded-xl border border-outline-variant bg-surface-container-lowest p-5">
         <h3 className="text-base font-semibold text-on-surface">Recent runs &amp; event ledger</h3>

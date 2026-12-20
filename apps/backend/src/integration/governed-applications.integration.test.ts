@@ -18,7 +18,11 @@ import {
   PILOT_STALE_TICKETS_SQL,
   resolveExecutorTemplateVersion
 } from "../services/applications/application-sql.js";
-import { DatasetStore } from "../services/applications/dataset-store.js";
+import { DatasetStore, parseCsvRecords } from "../services/applications/dataset-store.js";
+import { ApplicationAuthoringService } from "../services/applications/application-authoring.js";
+import { ApplicationTestRunner } from "../services/applications/application-test-runner.js";
+import { MessageStore } from "../services/message-store.js";
+import { SessionStore } from "../services/session-store.js";
 import { provisionTenantIdentity } from "../services/auth/workos-tenant-provisioning.js";
 import { MailOutbox } from "../services/mail/mail-outbox.js";
 import { PolicyDecisionStore } from "../services/policy/policy-decision-store.js";
@@ -1070,5 +1074,229 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
     const archivedJson = JSON.parse(Buffer.concat(archivedChunks).toString("utf8")) as { rows: unknown[]; totalRowCount: number };
     expect(archivedJson.rows).toHaveLength(2);
     expect(archivedJson.totalRowCount).toBe(2);
+  });
+
+  test("Phase 1B: authors pilot app from chat, reproduces error report as failing test, passes on fix release, and erases fixture cleanly", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "cogniplane-app-1b-"));
+    tempDirs.push(dir);
+    const storage = new LocalArtifactStorage(dir);
+    const { tenantId, owner1, owner2 } = await seedTenantWithTwoOwners();
+
+    const sessions = new SessionStore(appPool());
+    const messages = new MessageStore(appPool());
+    const session = await sessions.create(tenantId, owner1, "Stale open tickets 168h analysis");
+    await messages.create({
+      tenantId,
+      sessionId: session.sessionId,
+      userId: owner1,
+      role: "user",
+      status: "completed",
+      content: "Find open tickets with no update for 168 hours."
+    });
+
+    const datasets = new DatasetStore(appPool(), storage);
+    const applications = new ApplicationStore(appPool());
+    const authoring = new ApplicationAuthoringService({
+      sessions,
+      messages,
+      artifacts: { listBySession: async () => [] },
+      artifactStorage: storage,
+      datasets,
+      applications
+    });
+
+    const authored = await authoring.authorFromSession(tenantId, owner1, {
+      sessionId: session.sessionId,
+      slug: `chat-pilot-${randomUUID().slice(0, 8)}`,
+      scheduleTimezone: "UTC",
+      submitForApproval: true,
+      previewOnly: false
+    });
+    expect(authored.previewOnly).toBe(false);
+    if (authored.previewOnly) throw new Error("unreachable");
+    expect(authored.astAnalysis.readOnly).toBe(true);
+    expect(authored.astAnalysis.columnsByInput.tickets).toContain("ticket_id");
+    expect(authored.testCases).toHaveLength(3);
+
+    // Approve v1 under D-3 two-person governance
+    const v1Approved = await applications.approveRelease(
+      tenantId,
+      authored.application.applicationId,
+      authored.release.releaseId,
+      { userId: owner2, role: "owner", coolingOffMs: 0, verifyLocalOrWorkOsStepUp: async () => "ok" },
+      { expectedRevisionHash: authored.release.revisionHash }
+    );
+
+    // Seed a failing buggy v2 draft (e.g. filters out status = 'open' by mistake) to test Principle 12 loop
+    const buggyDraft = await applications.createDraftRelease(
+      tenantId,
+      authored.application.applicationId,
+      {
+        sqlQuery: PILOT_STALE_TICKETS_SQL.replace("LOWER(TRIM(status)) = 'open'", "LOWER(TRIM(status)) = 'never_match'"),
+        manifest: v1Approved.manifest,
+        metricDefinition: PILOT_METRIC_DEFINITION
+      },
+      owner1
+    );
+    await applications.submitReleaseForApproval(tenantId, authored.application.applicationId, buggyDraft.releaseId, owner1);
+    await applications.approveRelease(
+      tenantId,
+      authored.application.applicationId,
+      buggyDraft.releaseId,
+      { userId: owner2, role: "owner", coolingOffMs: 0, verifyLocalOrWorkOsStepUp: async () => "ok" },
+      { expectedRevisionHash: buggyDraft.revisionHash }
+    );
+
+    // Run buggy v2 so there is a run + error report
+    const run = await applications.enqueueRun(tenantId, authored.application.applicationId, {
+      triggerKind: "manual",
+      humanPresence: true,
+      initiatedByUserId: owner1,
+      referenceTime: new Date("2026-12-20T12:00:00Z")
+    });
+    const report = await applications.reportOutputError(
+      tenantId,
+      authored.application.applicationId,
+      { runId: run.runId, summary: "Missing stale open ticket TCK-500", expectedBehavior: "Include TCK-500" },
+      owner1
+    );
+
+    const convertedTc = await applications.convertErrorReportToTestCase(
+      tenantId,
+      authored.application.applicationId,
+      report.reportId,
+      {
+        name: "Regression TCK-500",
+        referenceTime: new Date("2026-12-20T12:00:00Z"),
+        fixtureInputs: [
+          {
+            alias: "tickets",
+            format: "csv",
+            csvText: "ticket_id,title,status,assignee,updated_at\nTCK-500,Buggy exclusion,open,a@b.c,2026-12-10T12:00:00Z\n"
+          }
+        ],
+        expectedColumns: PILOT_COLUMNS,
+        expectedRows: [
+          {
+            ticket_id: "TCK-500",
+            title: "Buggy exclusion",
+            status: "open",
+            assignee: "a@b.c",
+            updated_at: "2026-12-10T12:00:00.000Z",
+            hours_since_update: 240
+          }
+        ]
+      },
+      owner2
+    );
+    expect(convertedTc.sourceErrorReportId).toBe(report.reportId);
+
+    // Duplicate conversion on same triaged report is rejected (M1)
+    await expect(
+      applications.convertErrorReportToTestCase(
+        tenantId,
+        authored.application.applicationId,
+        report.reportId,
+        {
+          name: "Duplicate",
+          referenceTime: new Date("2026-12-20T12:00:00Z"),
+          fixtureInputs: [{ alias: "tickets", format: "csv", csvText: "ticket_id\nTCK-500\n" }],
+          expectedColumns: PILOT_COLUMNS,
+          expectedRows: []
+        },
+        owner2
+      )
+    ).rejects.toMatchObject({ statusCode: 409, code: "duplicate_test_case_for_report" });
+
+    // Simulated deterministic executor: returns empty rows on buggy SQL, expected row on PILOT_STALE_TICKETS_SQL
+    const testExecutor: ApplicationExecutor = {
+      engineVersion: APPLICATION_ENGINE_VERSION,
+      templateVersion: v1Approved.templateVersion,
+      executeDuckDb: async (req) => {
+        const isFixed = req.sqlQuery.includes("LOWER(TRIM(status)) = 'open'");
+        const parsed = parseCsvRecords(req.inputs[0]!.bytes.toString("utf8"));
+        const rows = isFixed
+          ? parsed.rows
+              .filter((r) => r[2] === "open" && (new Date(req.referenceTime).getTime() - new Date(r[4]!).getTime()) / 3_600_000 >= 168)
+              .map((r) => ({
+                ticket_id: r[0]!,
+                title: r[1]!,
+                status: r[2]!,
+                assignee: r[3]!,
+                updated_at: r[4]!,
+                hours_since_update: Math.floor((new Date(req.referenceTime).getTime() - new Date(r[4]!).getTime()) / 3_600_000)
+              }))
+          : [];
+        return {
+          sandboxId: null,
+          columns: PILOT_COLUMNS,
+          rows,
+          fullRows: rows,
+          totalRowCount: rows.length,
+          executorStartMs: 5,
+          executorDurationMs: 10,
+          inputBytes: 100,
+          outputBytes: 100,
+          estimatedCostMicrousd: 1
+        };
+      }
+    };
+
+    const runner = new ApplicationTestRunner({ applications, executor: testExecutor });
+
+    // 1. Fails against buggy release
+    const buggyRun = await runner.runReleaseTests(tenantId, authored.application.applicationId, buggyDraft.releaseId, owner2);
+    const buggyRegResult = buggyRun.results.find((r) => r.testCaseId === convertedTc.testCaseId);
+    expect(buggyRegResult?.passed).toBe(false);
+
+    // 2. Passes against fixed v3 release and auto-resolves triaged error report on D-3 approval
+    const fixDraft = await applications.createDraftRelease(
+      tenantId,
+      authored.application.applicationId,
+      { sqlQuery: PILOT_STALE_TICKETS_SQL, manifest: v1Approved.manifest, metricDefinition: PILOT_METRIC_DEFINITION },
+      owner1
+    );
+    await applications.submitReleaseForApproval(tenantId, authored.application.applicationId, fixDraft.releaseId, owner1);
+    const fixRun = await runner.runReleaseTests(tenantId, authored.application.applicationId, fixDraft.releaseId, owner2);
+    expect(fixRun.results.every((r) => r.passed)).toBe(true);
+
+    await applications.approveRelease(
+      tenantId,
+      authored.application.applicationId,
+      fixDraft.releaseId,
+      { userId: owner2, role: "owner", coolingOffMs: 0, verifyLocalOrWorkOsStepUp: async () => "ok" },
+      { expectedRevisionHash: fixDraft.revisionHash }
+    );
+
+    const afterApprove = await applications.getApplicationDetail(tenantId, authored.application.applicationId);
+    expect(afterApprove?.errorReports.find((r) => r.reportId === report.reportId)?.status).toBe("resolved");
+
+    // 3. Principle 12 + H3: Erasing a fixture redacts all fixture-derived rows/diffs and marks test 'unavailable' without changing release revision
+    const erased = await applications.eraseTestFixture(tenantId, authored.application.applicationId, convertedTc.testCaseId, owner2);
+    expect(erased.status).toBe("unavailable");
+    expect(erased.fixtureStatus).toBe("erased");
+    expect(erased.expectedRows).toEqual([]);
+    const afterErase = await applications.getApplicationDetail(tenantId, authored.application.applicationId);
+    expect(afterErase?.activeRelease?.revisionHash).toBe(fixDraft.revisionHash);
+    const erasedResultRow = afterErase?.testResults.find((tr) => tr.testCaseId === convertedTc.testCaseId);
+    expect(erasedResultRow?.actualRows).toEqual([]);
+    expect(erasedResultRow?.diffSummary).toBe("Fixture erased");
+
+    // In-flight runner cannot write back rows after fixture erasure (H3)
+    await expect(
+      applications.recordTestResult(tenantId, {
+        executionId: "exec-erased",
+        applicationId: authored.application.applicationId,
+        releaseId: fixDraft.releaseId,
+        testCaseId: convertedTc.testCaseId,
+        revisionHash: fixDraft.revisionHash,
+        passed: true,
+        actualRowCount: 1,
+        actualRows: [{ ticket_id: "TCK-500" }],
+        diffSummary: "Should fail",
+        durationMs: 5,
+        actorUserId: owner2
+      })
+    ).rejects.toMatchObject({ statusCode: 409, code: "test_case_unavailable" });
   });
 });

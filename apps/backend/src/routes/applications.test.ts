@@ -448,6 +448,167 @@ describe("Application HTTP routes", () => {
     ).toBe(404);
   });
 
+  test("Phase 1B routes: from-session, test cases, erase-fixture, convert-to-test-case, and run-tests", async () => {
+    const app = Fastify();
+    app.decorateRequest("auth", null as never);
+    app.addHook("onRequest", async (request) => {
+      request.auth = {
+        tenantId: "t-1",
+        userId: "u-1",
+        role: "owner",
+        email: "owner@example.test",
+        displayName: "Owner",
+        session: { authSource: "local", familyId: "fam-1", securityVersion: 1 }
+      } as never;
+    });
+
+    const tcRecord = {
+      testCaseId: "tc-1",
+      tenantId: "t-1",
+      applicationId: "app-1",
+      name: "Regression 1",
+      description: "",
+      status: "active" as const,
+      sourceErrorReportId: "rep-1",
+      fixtureId: "fix-1",
+      fixtureStatus: "present" as const,
+      referenceTime: "2026-12-20T12:00:00.000Z",
+      timezone: "UTC",
+      fixtureInputs: [{ alias: "tickets", format: "csv" as const, csvText: "ticket_id\nTCK-1\n" }],
+      expectedColumns: [{ name: "ticket_id", type: "text" as const }],
+      expectedRows: [{ ticket_id: "TCK-1" }],
+      createdByUserId: "u-1",
+      reviewedByUserId: "u-1",
+      reviewedAt: "2026-12-20T12:00:00.000Z",
+      createdAt: "2026-12-20T12:00:00.000Z",
+      updatedAt: "2026-12-20T12:00:00.000Z"
+    };
+
+    const ast = {
+      readOnly: true,
+      ordered: true,
+      deterministic: true,
+      hasJoins: false,
+      hasCtes: false,
+      hasSubqueries: false,
+      inputsUsed: ["tickets"],
+      columnsByInput: { tickets: ["ticket_id"] },
+      cteNames: [],
+      projectedColumns: ["ticket_id"]
+    };
+
+    const applications = {
+      createTestCase: vi.fn().mockResolvedValue(tcRecord),
+      eraseTestFixture: vi.fn().mockResolvedValue({ ...tcRecord, status: "unavailable", fixtureStatus: "erased", fixtureInputs: [] }),
+      convertErrorReportToTestCase: vi.fn().mockResolvedValue(tcRecord)
+    } as unknown as ApplicationStore;
+
+    const authoring = {
+      authorFromSession: vi.fn().mockResolvedValue({
+        previewOnly: true,
+        sessionId: "sess-1",
+        slug: "stale-open-tickets-168h",
+        name: "Stale Open Tickets (168h)",
+        description: "Authored",
+        datasetId: null,
+        datasetName: "Tickets",
+        scheduleCron: "0 8 * * *",
+        scheduleTimezone: "UTC",
+        sqlQuery: sampleReleaseRecord().sqlQuery,
+        manifest: sampleReleaseRecord().manifest,
+        metricDefinition: "Stale",
+        astAnalysis: ast,
+        testCases: [],
+        synthesisSource: "deterministic"
+      })
+    };
+
+    const testRunner = {
+      runReleaseTests: vi.fn().mockResolvedValue({
+        release: sampleReleaseRecord(),
+        results: [
+          {
+            resultId: "res-1",
+            tenantId: "t-1",
+            applicationId: "app-1",
+            releaseId: "rel-1",
+            testCaseId: "tc-1",
+            revisionHash: "a".repeat(64),
+            passed: true,
+            actualRowCount: 1,
+            actualRows: [{ ticket_id: "TCK-1" }],
+            diffSummary: "Matched 1 expected row(s).",
+            durationMs: 12,
+            errorMessage: null,
+            executedAt: "2026-12-20T12:00:00.000Z"
+          }
+        ]
+      })
+    };
+
+    void app.register((instance) =>
+      registerApplicationRoutes(instance, {
+        db: { query: vi.fn().mockResolvedValue({ rows: [] }), connect: vi.fn() } as never,
+        datasets: {} as DatasetStore,
+        applications,
+        authoring,
+        testRunner,
+        dataRoutes: new DataRouteControl({ authMode: "jwt", loginTypes: ["local"], ownerNotices: null }),
+        config: createTestConfig()
+      })
+    );
+
+    const previewRes = await app.inject({
+      method: "POST",
+      url: "/applications/from-session",
+      payload: { sessionId: "sess-1", previewOnly: true }
+    });
+    expect(previewRes.statusCode).toBe(200);
+    expect(previewRes.json().astAnalysis.readOnly).toBe(true);
+
+    const tcRes = await app.inject({
+      method: "POST",
+      url: "/applications/app-1/test-cases",
+      payload: {
+        name: "Regression 1",
+        referenceTime: "2026-12-20T12:00:00.000Z",
+        fixtureInputs: [{ alias: "tickets", format: "csv", csvText: "ticket_id\nTCK-1\n" }],
+        expectedColumns: [{ name: "ticket_id", type: "text" }],
+        expectedRows: [{ ticket_id: "TCK-1" }]
+      }
+    });
+    expect(tcRes.statusCode).toBe(201);
+
+    const convRes = await app.inject({
+      method: "POST",
+      url: "/applications/app-1/error-reports/rep-1/convert-to-test-case",
+      payload: {
+        name: "Regression 1",
+        referenceTime: "2026-12-20T12:00:00.000Z",
+        fixtureInputs: [{ alias: "tickets", format: "csv", csvText: "ticket_id\nTCK-1\n" }],
+        expectedColumns: [{ name: "ticket_id", type: "text" }],
+        expectedRows: [{ ticket_id: "TCK-1" }]
+      }
+    });
+    expect(convRes.statusCode).toBe(201);
+
+    const runTestsRes = await app.inject({
+      method: "POST",
+      url: "/applications/app-1/releases/rel-1/run-tests",
+      payload: {}
+    });
+    expect(runTestsRes.statusCode).toBe(200);
+    expect(runTestsRes.json().results[0].passed).toBe(true);
+
+    const eraseRes = await app.inject({
+      method: "POST",
+      url: "/applications/app-1/test-cases/tc-1/erase-fixture",
+      payload: {}
+    });
+    expect(eraseRes.statusCode).toBe(200);
+    expect(eraseRes.json().status).toBe("unavailable");
+  });
+
   test("member cannot override manual run referenceTime or timezone (H8) and nested run mismatch returns 404 (M6)", async () => {
     const { app } = buildTestApp("member");
     const overrideRef = await app.inject({

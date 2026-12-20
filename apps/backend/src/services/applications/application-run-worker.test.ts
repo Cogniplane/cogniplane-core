@@ -435,6 +435,7 @@ describe("ApplicationRunWorker", () => {
       rows: [{ tenant_id: TENANT_ID, run_id: RUN_ID, attempt_id: ATT_ID }],
       rowCount: 1
     }));
+    maintenanceDb.onQuery("UPDATE application_test_executions", () => ({ rows: [], rowCount: 0 }));
     maintenanceDb.onQuery("FROM application_sandbox_cleanup", () => ({
       rows: [{ tenant_id: TENANT_ID, sandbox_id: "sbx-orphan" }],
       rowCount: 1
@@ -555,6 +556,7 @@ describe("ApplicationRunWorker", () => {
     }) {
       const mDb = new FakePool();
       mDb.onQuery("FROM application_runs r", () => ({ rows: [], rowCount: 0 }));
+      mDb.onQuery("UPDATE application_test_executions", () => ({ rows: [], rowCount: 0 }));
       mDb.onQuery("FROM application_sandbox_cleanup", () => ({ rows: [], rowCount: 0 }));
       mDb.onQuery("FROM applications", () => ({ rows: [], rowCount: 0 }));
       mDb.onQuery("FROM application_runs", () => ({ rows: [{ tenant_id: TENANT_ID, run_id: RUN_ID }], rowCount: 1 }));

@@ -23,10 +23,13 @@ import { PolicyService } from "./services/policy/policy-service.js";
 import { buildRuntimeAdapter } from "./services/runtime/build-runtime-adapters.js";
 import { TurnCoordinationBus } from "./services/turn-coordination-bus.js";
 import { ApplicationPolicyGuard } from "./services/applications/application-policy.js";
+import { ApplicationAuthoringService } from "./services/applications/application-authoring.js";
 import { E2bApplicationExecutor } from "./services/applications/application-executor.js";
 import { APPLICATION_ENGINE_VERSION, resolveExecutorTemplateVersion } from "./services/applications/application-sql.js";
 import { ApplicationStore } from "./services/applications/application-store.js";
+import { ApplicationTestRunner } from "./services/applications/application-test-runner.js";
 import { DatasetStore } from "./services/applications/dataset-store.js";
+import { UtilityLlmClient } from "./services/utility-llm-client.js";
 
 export { buildSchedulerWorker } from "./services/build-scheduler-worker.js";
 
@@ -127,6 +130,34 @@ export function buildAppDependencies(input: {
     networkConfirmTimeoutMs: config.E2B_NETWORK_CONFIRM_TIMEOUT_MS,
     networkRequestTimeoutMs: config.E2B_NETWORK_REQUEST_TIMEOUT_MS,
     maxReadBytes: config.ARTIFACT_MAX_UPLOAD_BYTES
+  });
+  const applicationTestRunner = new ApplicationTestRunner({
+    applications,
+    executor: applicationExecutor,
+    policyGuard: applicationPolicyGuard
+  });
+  const applicationUtilityClient =
+    config.UTILITY_LLM_ENABLED && config.UTILITY_LLM_BASE_URL && config.UTILITY_LLM_MODEL
+      ? new UtilityLlmClient({
+          baseUrl: config.UTILITY_LLM_BASE_URL,
+          apiKey: config.UTILITY_LLM_API_KEY,
+          model: config.UTILITY_LLM_MODEL,
+          timeoutMs: config.UTILITY_LLM_TIMEOUT_MS,
+          wireFormat: config.UTILITY_LLM_WIRE_FORMAT,
+          disableThinking: config.UTILITY_LLM_DISABLE_THINKING
+        })
+      : null;
+  const applicationAuthoring = new ApplicationAuthoringService({
+    sessions: stores.sessions,
+    messages: stores.messages,
+    artifacts: stores.artifacts,
+    artifactStorage: bootstrap.artifactStorage,
+    datasets,
+    applications,
+    piiProtection: pii.piiProtection,
+    modelSpending: stores.modelSpending,
+    utilityClient: applicationUtilityClient,
+    getTenantAnthropicApiKey: bootstrap.getTenantAnthropicApiKey
   });
 
   // Built-in connector modules and optional overlays get the same input. Only
@@ -255,6 +286,8 @@ export function buildAppDependencies(input: {
     applications,
     applicationPolicyGuard,
     applicationExecutor,
+    applicationTestRunner,
+    applicationAuthoring,
     builtinConnectors,
     overlays
   };

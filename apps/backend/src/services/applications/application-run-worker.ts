@@ -8,8 +8,8 @@ import { ApplicationExecutorError } from "./application-executor.js";
 import type { ApplicationPolicyGuard } from "./application-policy.js";
 import {
   ApplicationOutputContractError,
-  computeReleaseHash,
-  validateExecutionOutputAgainstManifest
+  validateExecutionOutputAgainstManifest,
+  verifyReleaseRuntimeAndHash
 } from "./application-sql.js";
 import type { ApplicationStore } from "./application-store.js";
 import { CsvValidationError, type DatasetStore, validateInputCsvContent } from "./dataset-store.js";
@@ -106,6 +106,34 @@ export class ApplicationRunWorker {
         this.deps.logger.warn({ err: error, runId: row.run_id }, "failed to reclaim expired application run attempt");
       }
     }
+
+    // Reclaim stale abandoned test executions so crashed/killed runner processes
+    // release daily budget reservations and enqueue sandbox cleanup (H2).
+    await withTransaction(this.deps.maintenanceDb, async (client) => {
+      const abandonedTests = await client.query<{ tenant_id: string; sandbox_id: string | null }>(
+        `UPDATE application_test_executions
+         SET status = 'failed',
+             executor_duration_ms = COALESCE(executor_duration_ms, reserved_ms),
+             reserved_ms = 0,
+             finished_at = COALESCE(finished_at, now())
+         WHERE status = 'running'
+           AND started_at < NOW() - make_interval(secs => GREATEST(60.0, reserved_ms / 1000.0 + 120.0))
+         RETURNING tenant_id, sandbox_id`
+      );
+      for (const row of abandonedTests.rows) {
+        if (row.sandbox_id) {
+          await client.query(
+            `INSERT INTO application_sandbox_cleanup (tenant_id, sandbox_id, attempts, next_attempt_at, last_error)
+             VALUES ($1, $2, 0, now() + INTERVAL '5 seconds', 'test_execution_abandoned')
+             ON CONFLICT DO NOTHING`,
+            [row.tenant_id, row.sandbox_id]
+          );
+        }
+      }
+    }).catch((error) => {
+      this.deps.logger.warn({ err: error }, "failed to reclaim abandoned application test executions");
+    });
+
     return count;
   }
 
@@ -223,19 +251,8 @@ export class ApplicationRunWorker {
       }, renewMs);
       heartbeat.unref?.();
 
-      const recomputedHash = computeReleaseHash({
-        sqlQuery: release.sqlQuery,
-        manifest: release.manifest,
-        metricDefinition: release.metricDefinition,
-        mandateVersion: release.mandateVersion,
-        engineVersion: release.engineVersion,
-        templateVersion: release.templateVersion
-      });
-      if (
-        recomputedHash !== release.revisionHash ||
-        release.engineVersion !== this.deps.executor.engineVersion ||
-        release.templateVersion !== this.deps.executor.templateVersion
-      ) {
+      const integrity = verifyReleaseRuntimeAndHash(release, this.deps.executor);
+      if (!integrity.ok) {
         await this.deps.applications.failAttempt({
           tenantId: run.tenantId,
           runId: run.runId,
@@ -243,7 +260,7 @@ export class ApplicationRunWorker {
           fencingToken: attempt.fencingToken,
           status: "refused",
           errorCode: "runtime_version_mismatch",
-          errorMessage: "Approved release digest or runtime version does not match the deployed executor."
+          errorMessage: integrity.reason
         });
         return;
       }

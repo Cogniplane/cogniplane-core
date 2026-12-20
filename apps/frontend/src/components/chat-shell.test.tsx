@@ -97,6 +97,7 @@ vi.mock("next/dynamic", () => ({
     lazy(async () => ({ default: await loader() }))
 }));
 vi.mock("next/navigation", () => ({
+  useRouter: () => ({ push: vi.fn() }),
   useSearchParams: () => ({
     get: (key: string) => key === "resolveDraft" ? navigationState.resolveDraftId : key === "session" ? navigationState.sessionId : null
   })

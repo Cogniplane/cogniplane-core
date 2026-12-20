@@ -152,6 +152,11 @@ Other auth rules are in the subsystem documents.
 - GET `/applications/:applicationId/runs/:runId/events`
 - GET `/applications/:applicationId/runs/:runId/output`
 - POST `/applications/:applicationId/error-reports`
+- POST `/applications/from-session`
+- POST `/applications/:applicationId/test-cases`
+- POST `/applications/:applicationId/test-cases/:testCaseId/erase-fixture`
+- POST `/applications/:applicationId/error-reports/:reportId/convert-to-test-case`
+- POST `/applications/:applicationId/releases/:releaseId/run-tests`
 
 ## [routes/approvals.ts](../apps/backend/src/routes/approvals.ts)
 
