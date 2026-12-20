@@ -19,7 +19,7 @@ the startup checks. Deployment steps are in
   or REPLICATION. Never use the migration role as a runtime role.
 - The migration runner (`apps/backend/src/scripts/migrate.ts`) creates or
   updates both runtime roles and their passwords, applies the
-  numbered migrations and checkpoint setup, then replaces both runtime grant
+  numbered migrations, then replaces both runtime grant
   lists on each run. It refuses to reuse an existing owner, administrator or
   group member as `maintenance_user`.
 - The `app_user` password comes from `APP_USER_PASSWORD`, else from the

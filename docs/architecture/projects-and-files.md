@@ -114,11 +114,12 @@ The rule follows the session's `project_id` now, not the member's role:
   owner moved the chat into the project.
 - The runtime does not read saved memories for a project turn, and it refuses a
   `memory_save` approval card there.
-- A project turn has no checkpoint. Each turn rebuilds the history from saved
-  messages in a new runtime ([runtime](runtime.md#session-types)), so no
-  earlier turn's personal data or tool state carries over. A personal chat that
-  its owner moves into a project keeps its old checkpoint thread, but project
-  turns do not read it, and a session cannot leave a project.
+- A project turn has no durable runtime state: it runs on in-memory storage
+  (`isProjectSession` in `services/pi-durable/pi-durable-runtime-adapter.ts`).
+  Each turn rebuilds the history from saved messages in a new runtime
+  ([runtime](runtime.md#session-types)), so no earlier turn's personal data or
+  tool state carries over. A personal chat that its owner moves into a project
+  keeps its old `pi_durable_*` rows, but project turns do not read them, and a session cannot leave a project.
 
 A [project schedule](runtime.md#project-schedules) runs in a project chat of
 this kind, as the member who created the job. Its turns get no personal
@@ -478,7 +479,7 @@ copy](#the-workspace-copy-of-an-image).
   `createPromptExtension` (`services/pi-durable/pi-extensions.ts`) adds them
   beside the prompt in the turn's initial model request without persisting them
   to durable storage.
-- Not saved: this path writes the images to no checkpoint, message row, turn
+- Not saved: this path writes the images to no durable runtime row, message row, turn
   event or log. The saved prompt text names the images that the model got for
   that turn. So a later turn sends an image again only while it is selected. In
   a project chat, the rebuilt history has no image of an earlier turn.

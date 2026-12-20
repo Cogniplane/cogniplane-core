@@ -166,7 +166,7 @@ Fields that agents change most often (the full list is `TenantSettingsSchema` in
 - Deleted sessions go to trash for `SESSION_TRASH_RETENTION_DAYS`
   (`SESSION_TRASH_RETENTION_ENABLED`). The delete kills the session sandbox
   ([sandbox](sandbox.md#e2b-sandbox)). Purge removes messages, storage objects
-  and the checkpoint thread, and kills a sandbox that the row still names (a row
+  and the durable runtime state (`pi_durable_*` rows), and kills a sandbox that the row still names (a row
   that an earlier version moved to trash).
 - Each scheduled run creates a session with `purpose = 'scheduled'`. When
   `SCHEDULED_SESSION_RETENTION_ENABLED` is on, the worker deletes such a
@@ -176,10 +176,10 @@ Fields that agents change most often (the full list is `TenantSettingsSchema` in
     [project schedule](runtime.md#project-schedules) run is project content:
     retention keeps it (`scheduledSessionExpiredSql` requires no project),
     and an editor of the project moves it to Trash.
-  - The run does not delete its checkpoint thread
-    ([scheduler](runtime.md#scheduler)), so each run keeps one thread until
-    this purge. With `SCHEDULED_SESSION_RETENTION_ENABLED` off, the thread
-    stays until the session is deleted.
+  - The run does not delete its durable runtime state
+    ([scheduler](runtime.md#scheduler)), so each run keeps its `pi_durable_*`
+    rows until this purge. With `SCHEDULED_SESSION_RETENTION_ENABLED` off, the
+    rows stay until the session is deleted.
   - Last activity is the latest of: the creation or rename of the session, a
     write to one of its messages, and the end of one of its runs. A follow-up
     turn of the owner starts the window again. A session without a run row

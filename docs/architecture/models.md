@@ -10,13 +10,12 @@ spending](model-spending.md).
   (`packages/shared-types/src/primitives.ts`) names each provider and its
   platform key variable: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
   `GOOGLE_API_KEY`, `OPENROUTER_API_KEY`, `ZAI_API_KEY`.
-- `provider-credentials.ts` resolves the key for the selected model when the
-  session builds its graph: the tenant's stored key for that provider first,
-  then the platform variable.
-- A replaced key reaches a session only when its graph is rebuilt. Rebuild
-  causes: another model, effort or metering state; a capability refresh; a new
-  runtime (after idle teardown, on another replica, or after a restart). Tenant
-  keys are set in Admin > Models and encrypted with `DATA_ENCRYPTION_SECRET`.
+- `provider-credentials.ts` resolves the key for the selected model before
+  each turn, interactive or wake (`resolveProviderApiKey` in
+  `services/pi-durable/pi-durable-runtime-adapter.ts`): the tenant's stored key
+  for that provider first, then the platform variable.
+- So a replaced key applies from the next turn of each session. Tenant keys are
+  set in Admin > Models and encrypted with `DATA_ENCRYPTION_SECRET`.
 - `/models` lists only models whose provider has a key and that the tenant
   enables (Admin > Models). It is empty when no provider has a key or when an
   admin turned off every provider or model.

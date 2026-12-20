@@ -161,8 +161,9 @@ error, because SDK errors keep request headers and client objects there.
    `catalog.register(asCatalogEntries(CATALOG, true, "<domain>"))` and
    `factoryRegistry.register("<domain>", factory)`, in the place that keeps the
    `tools/list` order in its header comment. The catalog category must equal the
-   factory domain key: Policy Center checks the category in the graph and the
-   domain key at the gateway (`catalog.ts`). If they differ, a
+   factory domain key: Policy Center checks the category in the runtime
+   (`services/pi-durable/approval-gate.ts`) and the domain key at the gateway
+   (`catalog.ts`). If they differ, a
    `require_approval` rule on that category never prompts and the gateway
    rejects the call. Do not change a domain key after release.
 3. `tenantConfigurable` is `true` only for tools that Admin > Agent behavior

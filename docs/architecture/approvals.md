@@ -38,7 +38,7 @@ event and one decision route.
   audit event `approval.expired` is written in the same transaction
   (`ApprovalStore.expire`), a `runtime_notice` event
   (`approval-expired:<approvalId>`, `APPROVAL_EXPIRED_NOTICE_PREFIX` in
-  shared-types) goes to the turn, and the graph resumes with a reject. The
+  shared-types) goes to the turn, and the turn resumes with a reject. The
   browser also reads the legacy prefix `policy-approval-expired:` in saved
   notices; the current backend does not send it. `stale-approval-sweeper.ts`
   expires rows after a process stops: each batch and its audit events commit

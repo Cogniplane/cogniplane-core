@@ -58,7 +58,7 @@ cited file.
 | Task | Read |
 |---|---|
 | Find code; system shape; turn flow; terms | [architecture overview](docs/architecture/overview.md) |
-| Agent graph, session types, turns, reconnect and stop, streaming contract, scheduled jobs and workers | [runtime](docs/architecture/runtime.md) |
+| Agent loop, session types, turns, reconnect and stop, streaming contract, scheduled jobs and workers | [runtime](docs/architecture/runtime.md) |
 | Model providers and keys, custom models, [add a model](docs/architecture/models.md#add-a-model-or-provider), utility model | [models](docs/architecture/models.md) |
 | Model cost limits | [model spending](docs/architecture/model-spending.md) |
 | E2B sandbox, workspace, template, sandbox network | [sandbox](docs/architecture/sandbox.md) |

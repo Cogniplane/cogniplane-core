@@ -360,8 +360,9 @@ retention policy.
 
 `tenant:delete` (`services/tenant-deletion-service.ts`) first deletes the
 tenant's rows and writes a receipt (`tenant_deletion_receipts`) in one
-transaction, then removes storage objects and checkpoint threads, which are
-queued in `tenant_deletion_cleanup`. It does not change Redis unless you add
+transaction, then removes storage objects and the durable runtime state of
+each session (`pi_durable_*` rows, kind `runtime_thread`), which are queued in
+`tenant_deletion_cleanup`. It does not change Redis unless you add
 `--flush-redis` ([Redis](#redis-and-tenant-deletion)). It kills no E2B
 sandbox: a sandbox of the tenant runs until E2B expires it
 (`E2B_SANDBOX_TIMEOUT_MS` after its last turn start). It calls no other
@@ -394,9 +395,9 @@ the same flags. Stop the backends first; `--maintenance-confirmed` states that
 writes stopped.
 
 The command prints the receipt. Status `completed` means the command's cleanup
-queue is empty: the tenant's rows, storage objects and checkpoint threads are
-deleted. Older versions in a versioned bucket stay until its lifecycle rule
-removes them. Any other status exits 1 and means some objects or threads are
+queue is empty: the tenant's rows, storage objects and durable runtime state
+are deleted. Older versions in a versioned bucket stay until its lifecycle rule
+removes them. Any other status exits 1 and means some objects or runtime states are
 still queued: run the command again with the same `--request-id`. A new request
 id fails after the rows are gone, because the tenant no longer exists. A run
 for a completed request does nothing and prints the same receipt.
