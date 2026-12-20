@@ -239,7 +239,7 @@ from build arguments). Frontend variables are in `apps/frontend/.env.example`
 | `JWT_KEY_ID` | string, minimum 1, maximum 128, matches /^[A-Za-z0-9._-]+$/ | `"default"` | [startup rules](#startup-rules), [auth](architecture/auth.md) |
 | `JWT_VERIFICATION_KEYS` | JSON object of key IDs to secrets of at least 32 characters | `{}` | [startup rules](#startup-rules), [auth](architecture/auth.md) |
 | `REDIS_URL` | string, URL | `unset` | [startup rules](#startup-rules), [data](architecture/data.md) |
-| `E2B_API_KEY` | string, minimum 1 | `unset` | [startup rules](#startup-rules), [sandbox](architecture/sandbox.md) |
+| `E2B_API_KEY` | string, minimum 1 | `unset` | [startup rules](#startup-rules), [applications](architecture/applications.md) |
 | `E2B_TEMPLATE_ID` | string, minimum 1 | `"replace-with-your-template-id"` | [startup rules](#startup-rules), [sandbox](architecture/sandbox.md) |
 | `E2B_SANDBOX_TIMEOUT_MS` | number, integer, > 0 | `1800000` | [startup rules](#startup-rules), [sandbox](architecture/sandbox.md) |
 | `DEEP_AGENTS_EXECUTE_TIMEOUT_MS` | number, integer, > 0 | `120000` | [sandbox](architecture/sandbox.md) |
