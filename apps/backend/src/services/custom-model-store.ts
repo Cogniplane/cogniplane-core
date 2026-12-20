@@ -10,7 +10,7 @@ import type { AvailableModel } from "../domain/models.js";
 /**
  * Admin-added models that extend the built-in catalog for each tenant
  * (tenant_custom_models). The catalog id is "<provider>/<vendorModelId>". The
- * provider is the namespace, so the Deep Agents graph can resolve construction
+ * provider is the namespace, so the runtime can resolve construction
  * facts for a custom id without a DB lookup (see resolveModelConstruction).
  */
 export type CustomModelRecord = {

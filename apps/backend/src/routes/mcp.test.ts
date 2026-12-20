@@ -1288,8 +1288,8 @@ test.each([
   ["export API_KEY='opaque\nmultiline'", "export API_KEY=[REDACTED]"]
 ])("redacts proxy tool credential %s before returning to the runtime", async (secret, expected) => {
   // A proxy upstream that echoes an OpenAI-shaped key back in its result body.
-  // The gateway must strip it at the boundary so it never lands in the durable
-  // LangGraph checkpoint (restored into model context on later turns).
+  // The gateway must strip it at the boundary so it never lands in the runtime's
+  // durable storage (restored into model context on later turns).
   const { upstream, upstreamUrl } = await createProxyMcpUpstream();
   const { app, toolContexts } = await createTestApp({
     proxyUpstreamUrl: `${upstreamUrl}/`
@@ -1677,7 +1677,7 @@ test("redacts a managed tool result in content[0].text, not only structuredConte
   // object KEYS, and once a value is inside a JSON string there are no keys left
   // to match. A `{"password": "..."}` with no recognisable prefix would then be
   // blanked in structuredContent but stay live in the text channel. The model
-  // reads that channel, and the LangGraph checkpointer persists it.
+  // reads that channel, and the runtime persists it.
   const leaked = "hunter2-not-a-recognisable-prefix";
   const { app, toolContexts } = await createTestApp({
     extraManagedTools: [

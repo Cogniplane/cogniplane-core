@@ -7,7 +7,7 @@ export const AVAILABLE_MODELS: readonly {
   displayName: string;
   description: string;
   isDefault: boolean;
-  // The LLM provider behind the model id (initChatModel "<provider>:<model>").
+  // The LLM provider behind the model id.
   provider: ModelProvider;
   supportedEfforts: RuntimeReasoningEffort[];
   defaultEffort: RuntimeReasoningEffort | null;
@@ -17,16 +17,17 @@ export const AVAILABLE_MODELS: readonly {
   // (services/turn-images.ts). Set it from the provider's documentation.
   supportsImageInput: boolean;
 }[] = [
-  // Deep Agents: the agent loop runs in-process via
-  // deepagentsjs + initChatModel. Ids are namespaced "<catalog>/<vendorModel>";
-  // the graph maps each id to its provider via the `provider` field here (NOT
-  // the namespace) and builds the initChatModel string from
-  // MODEL_PROVIDER_META. See resolveModelConstruction in deep-agents-graph.ts.
+  // The agent loop runs in-process on Pi Durable (docs/decisions.md, D9). Ids
+  // are namespaced "<catalog>/<vendorModel>"; the runtime maps each id to its
+  // provider via the `provider` field here (NOT the namespace). See
+  // resolveModelConstruction in services/pi-durable/model-registry.ts. The
+  // "deepagents/" namespace of the Anthropic ids is a legacy name: tenant
+  // settings store these ids, so they keep it.
   //
-  // supportedEfforts drives the composer's Effort dropdown AND is applied to
-  // model construction per-provider: Anthropic extended thinking, OpenAI
-  // reasoning.effort, Gemini thinking budget. See applyReasoningEffort in
-  // deep-agents-graph.ts for how each level maps to the client config.
+  // supportedEfforts drives the composer's Effort dropdown AND sets the
+  // thinking level of the model call: mapEffortToThinkingLevel in
+  // services/pi-durable/metered-models.ts maps each level to a pi-ai thinking
+  // level, and pi-ai builds the provider request.
   //
   // isDefault marks at most one default per provider. Callers take the first
   // default whose provider has a key, so catalog order sets the priority:
@@ -36,8 +37,7 @@ export const AVAILABLE_MODELS: readonly {
   // catalog (https://openrouter.ai/api/v1/models) listed for each model on
   // 2026-12-06. It lists the Anthropic, OpenAI and Google models too.
 
-  // Anthropic (initChatModel prefix "anthropic"). Extended thinking maps to
-  // none/low/medium/high → a thinking token budget (0 = off). Vendor ids use
+  // Anthropic. Vendor ids use
   // Anthropic's dashed API form ("claude-opus-4-8"), NOT the dotted form the
   // OpenRouter catalog shows — these call the Anthropic API directly.
   // Fable 5.2 thinking is always on: the API refuses thinking "disabled", so
@@ -57,7 +57,7 @@ export const AVAILABLE_MODELS: readonly {
   // `none` (the Effort dropdown then hides, since it needs >1 option).
   { id: "deepagents/claude-haiku-4-5",           displayName: "Claude Haiku 4.5", description: "Prior-generation fast Anthropic model.",               isDefault: false, provider: "anthropic",  supportedEfforts: ["none"], defaultEffort: "none",   contextWindow: 200_000, supportsImageInput: true },
 
-  // OpenAI (initChatModel prefix "openai"). Each model lists its supported
+  // OpenAI. Each model lists its supported
   // reasoning efforts. GPT-6.2 Astra, GPT-6.2 Sol and GPT-6.1 Sol start at low
   // and do not accept none (OpenAI model pages, 2026-11-19). GPT-6.1 Terra
   // accepts none through max (OpenAI model page, 2026-10-27). The GPT-6.2 "Pro"
@@ -77,14 +77,13 @@ export const AVAILABLE_MODELS: readonly {
   { id: "openai/gpt-5.5",                        displayName: "GPT-5.5",                        description: "Older GPT-5 frontier reasoning model.",                isDefault: false, provider: "openai",     supportedEfforts: ["minimal", "low", "medium", "high"], defaultEffort: "medium", contextWindow: 1_050_000, supportsImageInput: true },
   { id: "openai/gpt-5.4-mini",                   displayName: "GPT-5.4 mini",                   description: "Faster, lower-cost OpenAI model.",                     isDefault: false, provider: "openai",     supportedEfforts: ["minimal", "low", "medium", "high"], defaultEffort: "low",    contextWindow: 400_000, supportsImageInput: true },
 
-  // Google (initChatModel prefix "google-genai" — the key-based Gemini client,
-  // NOT Vertex; see MODEL_PROVIDER_META). Thinking level maps to
-  // none/low/medium/high. Gemini 4 models document only low/medium/high (Neon
-  // and Hydrogen also xhigh) and no way to turn thinking off, so they do not
-  // advertise none. Neon and Hydrogen do not advertise xhigh: the installed
-  // @langchain/google-genai thinkingLevel type stops at HIGH, so
-  // applyReasoningEffort would send HIGH for it. Ids, levels and defaults:
-  // Google models and thinking pages, 2026-11-19.
+  // Google (the key-based Gemini API, NOT Vertex). Gemini 4 models document
+  // only low/medium/high (Neon and Hydrogen also xhigh) and no way to turn
+  // thinking off, so they do not advertise none. Neon and Hydrogen do not
+  // advertise xhigh. The reason was the LangChain Google client of the old
+  // runtime, which stopped at HIGH. pi-ai has an xhigh level, but no one has
+  // checked that its Google client sends xhigh to Gemini. Ids, levels and
+  // defaults: Google models and thinking pages, 2026-11-19.
   { id: "google/gemini-4-carbon",                displayName: "Gemini 4 Carbon",               description: "Google's strongest reasoning model for the hardest, long-horizon work.", isDefault: false, provider: "google", supportedEfforts: ["low", "medium", "high"], defaultEffort: "medium", contextWindow: 1_048_576, supportsImageInput: true },
   { id: "google/gemini-4-argon",                 displayName: "Gemini 4 Argon",                description: "Efficient Gemini 4 frontier reasoning model.",         isDefault: false, provider: "google",     supportedEfforts: ["low", "medium", "high"], defaultEffort: "medium", contextWindow: 1_048_576, supportsImageInput: true },
   { id: "google/gemini-4-neon",                  displayName: "Gemini 4 Neon",                 description: "Mid-tier Gemini 4 model for complex coding and agentic work.", isDefault: false, provider: "google", supportedEfforts: ["low", "medium", "high"], defaultEffort: "high",   contextWindow: 1_048_576, supportsImageInput: true },
@@ -138,8 +137,8 @@ export const AVAILABLE_MODELS: readonly {
   { id: "openrouter/nvidia/nemotron-3.5-super-vl:free",   displayName: "Nemotron 3.5 Super VL (free)", description: "Free NVIDIA Nemotron 3.5 Super VL for testing.",     isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 1_000_000, supportsImageInput: true },
   { id: "openrouter/google/gemma-4-31b-it:free",            displayName: "Gemma 4 31B (free)",         description: "Free Google Gemma 4 31B for testing.",                isDefault: false, provider: "openrouter", supportedEfforts: [], defaultEffort: null, contextWindow: 262_144, supportsImageInput: true },
 
-  // Z.AI (Zhipu / GLM) DIRECT — rides the OpenAI client + Z.AI base URL (see
-  // MODEL_PROVIDER_META.zai), NOT OpenRouter. Vendor ids are the bare Z.AI ids
+  // Z.AI (Zhipu / GLM) DIRECT — the OpenAI-compatible API at the Z.AI base URL
+  // (see MODEL_PROVIDER_META.zai), NOT OpenRouter. Vendor ids are the bare Z.AI ids
   // ("glm-5.3"), no namespace slash inside. GLM supports a reasoning_effort
   // knob, but it's a non-native extra-body param on the OpenAI client, so
   // effort stays off (supportedEfforts: []) until it's wired + smoke-tested.

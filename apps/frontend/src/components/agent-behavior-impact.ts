@@ -8,9 +8,9 @@ import {
   type GranularFlags
 } from "./tenant-settings-form.logic";
 
-// Effect copy in this file describes the current Deep Agents runtime:
-// resolveTurnApprovalSettings (runtime-contracts.ts) and buildInterruptOn
-// (deep-agents-graph.ts). Recheck both before you change a sentence.
+// Effect copy in this file describes the current Pi Durable runtime:
+// resolveTurnApprovalSettings (runtime-contracts.ts) and evaluateToolApprovalGate
+// (services/pi-durable/approval-gate.ts). Recheck both before you change a sentence.
 
 export const APPROVAL_POLICY_LABELS: Record<ApprovalPolicyKind, string> = {
   never: "Never require approval",

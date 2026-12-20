@@ -6,7 +6,7 @@ import { redactSecrets } from "./redact-secrets.js";
  *
  * Same contract as `AdminConfigError`, at a different boundary with a harsher
  * audience. The model reads a JSON-RPC error from `/mcp/:serverId`. The tool
- * card shows it, and the transcript and the LangGraph checkpointer store it.
+ * card shows it, and the transcript and the Pi Durable entries store it.
  * Do not relay `error.message` unconditionally. It can contain E2B sandbox ids,
  * S3 bucket names, or Postgres relation names.
  *
@@ -22,7 +22,7 @@ export class ToolCallError extends Error {
 }
 
 /**
- * Mirrors `clientSafeTurnFailureMessage` in the Deep Agents adapter.
+ * Mirrors `clientSafeTurnFailureMessage` in pi-durable-runtime-adapter.ts.
  * Deliberately user-facing errors pass through. Everything else collapses.
  *
  * Passed through:

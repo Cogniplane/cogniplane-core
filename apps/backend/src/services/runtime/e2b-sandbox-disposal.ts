@@ -8,7 +8,7 @@
 //
 // It kills by id and sends no connect: a connect sends a new lifetime for the sandbox.
 // It makes up to four tries inside one deadline, as the kill of a replaced sandbox does
-// (deep-agents-e2b-backend.ts), and it never throws. A kill that still fails is logged
+// (killWithRetries in pi-durable/workspace/e2b-workspace.ts), and it never throws. A kill that still fails is logged
 // as an error with the sandbox id. The sandbox then runs until its provider lifetime cap
 // (E2B_SANDBOX_TIMEOUT_MS after the last turn start). Nothing tries again later: the
 // session row no longer names the sandbox.
@@ -21,7 +21,7 @@ import { loadE2bSandboxClass, type E2bSandboxClassLike } from "./e2b-sandbox.js"
  * - killed: the provider ended the sandbox.
  * - not_found: the provider did not have it. It expired, or an earlier kill ended it.
  * - failed: every try failed. The sandbox runs until its lifetime cap.
- * - skipped: E2B is not configured, so nothing was sent (DeepAgentsRuntimeAdapter).
+ * - skipped: E2B is not configured, so nothing was sent (PiDurableRuntimeAdapter).
  */
 export type SandboxDisposalOutcome = "killed" | "not_found" | "failed" | "skipped";
 

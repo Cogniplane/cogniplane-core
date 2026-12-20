@@ -3239,7 +3239,7 @@ describe("E2bWorkspace read limits", () => {
   });
 
   it("fails a download of a larger file with the size error, not a file_not_found code", async () => {
-    // deepagents reports every error code as "not found"; the thrown error gives the model the cause.
+    // The thrown error gives the model the cause, not a generic "not found".
     const { backend, pulled } = backendWithFile(10_000);
     await expect(backend.readFileBytes("/big.bin")).rejects.toThrow("larger than the 100 byte limit");
     expect(pulled.bytes).toBeLessThanOrEqual(130); // the limit and the read-ahead of the stream, not the whole file

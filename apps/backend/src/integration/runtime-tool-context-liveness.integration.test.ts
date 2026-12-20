@@ -4,7 +4,7 @@
 // each native tool or model call. The turn must therefore still stop before
 // its next such call, and the user must see the reason.
 //
-// Real Postgres, the production message route, Deep Agents adapter and graph,
+// Real Postgres, the production message route, the Pi Durable runtime adapter,
 // ToolExecutionContextStore and LocalAccountService. Only the model is fake.
 
 import { randomUUID } from "node:crypto";

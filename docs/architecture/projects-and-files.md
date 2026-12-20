@@ -506,9 +506,10 @@ copy](#the-workspace-copy-of-an-image).
 #### The workspace copy of an image
 
 The rules of image input do not apply to the workspace copy
-(`./artifacts/<name>`). The deepagents `read_file` tool returns an image file
-of up to 10 MiB as image content in a tool result (`deepagents` 1.17.1; it
-finds the type from the file extension). So:
+(`./artifacts/<name>`). The `read_file` tool (`services/pi-durable/tools.ts`)
+returns an image file of up to 10 MiB as image content in a tool result. The
+E2B workspace finds the type from the file extension (`BINARY_EXTS` in
+`services/pi-durable/workspace/e2b-workspace.ts`). So:
 
 - The model can get a selected image that image input refused (a GIF, or an
   image over a limit) when it reads the file. The prompt text tells a model

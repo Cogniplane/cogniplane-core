@@ -3,7 +3,7 @@
 Scope: rules and the documentation map for coding agents in this repository.
 
 Cogniplane Core is a multi-tenant browser workspace for governed AI agents:
-Fastify backend, Next.js frontend, shared Zod contracts. Deep Agents runs the
+Fastify backend, Next.js frontend, shared Zod contracts. Pi Durable runs the
 agent loop in the backend; E2B runs shell and file tools.
 
 ## Delivery

@@ -1,6 +1,7 @@
 // Thin structural interface over the E2B SDK's Sandbox. Every consumer that talks to
-// an E2B sandbox uses it (today: the Deep Agents execution backend, and the kill of a
-// sandbox that a session gave up in e2b-sandbox-disposal.ts).
+// an E2B sandbox uses it (today: the Pi Durable E2B workspace in
+// pi-durable/workspace/e2b-workspace.ts, and the kill of a sandbox that a session
+// gave up in e2b-sandbox-disposal.ts).
 
 /** Session workspaces are rooted here inside every sandbox template. */
 export const E2B_WORKSPACE_BASE = "/home/user/workspace";
@@ -53,7 +54,7 @@ export type E2bSandboxInfoLike = {
 };
 
 // Structural subset of the E2B SDK's Sandbox class, narrowed to
-// exactly what the Deep Agents execution backend (the sole consumer) touches.
+// exactly what the Pi Durable E2B workspace (the sole consumer) touches.
 // Kept in sync manually — verify against the SDK when upgrading e2b.
 export type E2bSandboxLike = {
   sandboxId: string;
@@ -83,7 +84,7 @@ export type E2bSandboxLike = {
   // changes the egress rules of a running sandbox, and it is left out of this
   // interface on purpose: code that cannot call it cannot race it, and a sandbox
   // that does not match its policy is replaced instead (see
-  // deep-agents-e2b-backend.ts). Do not add it back.
+  // pi-durable/workspace/e2b-workspace.ts). Do not add it back.
   kill: (limits?: E2bRequestLimits) => Promise<void>;
 };
 

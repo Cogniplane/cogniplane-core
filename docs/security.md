@@ -182,7 +182,9 @@ redirect and hide. Every rule is enforced in the backend.
 
 ## Supply chain
 
-- `pnpm-lock.yaml` locks all dependencies; `deepagents` has an exact version.
+- `pnpm-lock.yaml` locks all dependencies; the agent runtime packages
+  (`@earendil-works/pi-durable`, `@earendil-works/pi-ai`,
+  `@earendil-works/chord`) have exact versions.
 - License gate: [contributing](../CONTRIBUTING.md#dependency-licenses).
   Dependency audit and secret scan: the `dependency-audit` and `gitleaks` CI
   jobs ([development](development.md#ci-gates)).

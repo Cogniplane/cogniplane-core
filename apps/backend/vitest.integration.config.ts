@@ -34,7 +34,7 @@ export default defineConfig({
     // would be silently ignored.
     fileParallelism: false,
     maxWorkers: 1,
-    // Migrating a cold database plus the checkpointer DDL runs in globalSetup.
+    // Migrating a cold database runs in globalSetup.
     hookTimeout: 120_000,
     testTimeout: 30_000,
     // Coverage here is OFF unless `--coverage` is passed, so the points above

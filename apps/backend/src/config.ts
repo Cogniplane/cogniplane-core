@@ -411,13 +411,14 @@ export const envSchema = z.object({
   JWT_VERIFICATION_KEYS: jwtVerificationKeysSchema,
   REDIS_URL: z.string().url().optional(),
   E2B_API_KEY: z.string().trim().min(1).optional(),
-  // Deep Agents code-execution template (docker/template.ts), built by
+  // Agent code-execution template (docker/template.ts), built by
   // `make e2b-build`. The default is a placeholder so boot can produce a
   // clear error instead of an opaque Sandbox.create() failure.
   E2B_TEMPLATE_ID: z.string().trim().min(1).default("replace-with-your-template-id"),
   E2B_SANDBOX_TIMEOUT_MS: z.coerce.number().int().positive().default(30 * 60 * 1000),
-  // Per-execute() wall-clock budget for Deep Agents sandbox commands. The agent
-  // loop runs in the backend, so the backend must stop a runaway command (for
+  // Per-command wall-clock budget for sandbox commands (the E2B workspace of the
+  // Pi Durable runtime). The name keeps its legacy prefix so that existing
+  // deployments keep their value. The agent loop runs in the backend, so the backend must stop a runaway command (for
   // example, an infinite loop or a fork bomb). E2B_SANDBOX_TIMEOUT_MS is a
   // lifetime cap, not a per-command cap.
   DEEP_AGENTS_EXECUTE_TIMEOUT_MS: z.coerce.number().int().positive().default(2 * 60 * 1000),
@@ -764,9 +765,10 @@ export function loadConfig(
     // wait through one more approval TTL. The context TTL does not pause, so the
     // watchdog alone is not a safe bound.
     //
-    // The approval round loop in DeepAgentsAGUIAgent has no fixed limit, so no
-    // fixed value can cover N approvals. The resume path extends the context on
-    // each approval round (ToolExecutionContextStore.extend). The TTL then acts as
+    // A turn can wait for any number of approval rounds, so no fixed value can
+    // cover N approvals. The runtime extends the context on each approval round
+    // (extendAcrossApprovalRound in pi-durable-runtime-adapter.ts, which calls
+    // ToolExecutionContextStore.extend). The TTL then acts as
     // an idle timeout between rounds. The sum below ensures that each round fits
     // inside the TTL.
     const maxTurnWallClockMs = parsed.RUNTIME_TURN_TIMEOUT_MS + parsed.APPROVAL_REQUEST_TTL_MS;
@@ -968,8 +970,8 @@ export function loadConfig(
   }
 
   // The placeholder E2B_TEMPLATE_ID would fail opaquely in `Sandbox.create()`, so
-  // this check gives a clearer error at boot. The Deep Agents runtime runs shell
-  // and file tools only inside E2B sandboxes, and it has no local execution mode.
+  // this check gives a clearer error at boot. The agent runtime runs shell and
+  // file tools only inside E2B sandboxes, and it has no local execution mode.
   // E2B is therefore required at boot unless skipRuntimeChecks is set.
   const e2bTemplateIdLooksUnset =
     !parsed.E2B_TEMPLATE_ID || parsed.E2B_TEMPLATE_ID === "replace-with-your-template-id";
@@ -978,7 +980,7 @@ export function loadConfig(
   if (!opts.skipRuntimeChecks) {
     if (!parsed.E2B_API_KEY) {
       throw new Error(
-        "E2B_API_KEY is required: the Deep Agents runtime executes shell/file tools inside E2B sandboxes."
+        "E2B_API_KEY is required: the agent runtime executes shell/file tools inside E2B sandboxes."
       );
     }
     if (e2bTemplateIdLooksUnset) {

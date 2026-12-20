@@ -34,7 +34,7 @@ export function scheduleIdleTeardown(
     isBusy: () => boolean;
     /** A next turn that prepares to use the runtime. Read when the timer fires. */
     deferWhile?: () => boolean;
-    /** Teardown action (deep-agents: abortSession). */
+    /** Teardown action (PiDurableRuntimeAdapter: abortSession). */
     onIdle: () => Promise<void>;
     logger: Pick<FastifyBaseLogger, "error">;
     logContext: Record<string, unknown>;

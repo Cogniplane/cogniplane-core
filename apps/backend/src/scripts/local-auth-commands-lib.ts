@@ -76,7 +76,7 @@ const OPERATOR_LOGGER = {
 
 /**
  * The kill of the sandboxes that a security change took, with the limits that the
- * servers use (DeepAgentsRuntimeAdapter). Null when E2B is not configured.
+ * servers use (PiDurableRuntimeAdapter). Null when E2B is not configured.
  */
 export function operatorSandboxes(
   config: Pick<AppConfig, "E2B_API_KEY" | "E2B_NETWORK_REQUEST_TIMEOUT_MS" | "E2B_NETWORK_CONFIRM_TIMEOUT_MS">

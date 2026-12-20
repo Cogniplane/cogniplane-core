@@ -11,7 +11,7 @@ Current behavior is in the [architecture](architecture/overview.md) documents.
 
 The backend owns auth, persistence, tool routing, policy and audit. The agent
 loop (planning, subagents, interrupts, checkpoints) comes from an agent runtime
-library instead of app code. Since D9 that runtime is Deep Agents in-process.
+library instead of app code. Since D9 that runtime is Pi Durable in-process.
 
 ### D2. MCP gateway inside the backend
 

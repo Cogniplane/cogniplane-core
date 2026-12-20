@@ -4,7 +4,7 @@
 // The bytes go to the model as stored. This module does not resize, convert or
 // strip metadata. It reads only the header of each image (lib/image-info.ts).
 // An image is sent for the turn that selects it and is not saved with the
-// conversation (deep-agents/turn-images-middleware.ts).
+// conversation (the `beforeRequest` hook in pi-durable/pi-extensions.ts).
 
 import type { FastifyBaseLogger } from "fastify";
 

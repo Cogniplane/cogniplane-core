@@ -104,9 +104,8 @@ async function pickDefaultForConfiguredProvider(
   return preferredDefault;
 }
 
-// Resolves the selected model for a turn on the Deep Agents runtime. Validates
-// the selected model's provider-key presence (models resolve through
-// initChatModel "<provider>:*") and model/effort capability — returning a
+// Resolves the selected model for a turn. Validates the presence of a key for
+// the selected model's provider and the model/effort capability — returning a
 // discriminated result so the caller just maps to HTTP response codes.
 export async function resolveRuntimeModel(
   input: RuntimeResolutionInput
