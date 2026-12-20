@@ -16,29 +16,24 @@ export type ApprovalPolicy = "never" | "on-request" | GranularApprovalPolicy;
 
 export type ApprovalReviewer = "user" | "guardian_subagent";
 
-// Deep Agents is the only runtime provider.
+// The runtime provider value stored on each runtime session row. Pi Durable is
+// the only runtime (docs/decisions.md, D9). The stored value keeps its legacy
+// name "deep-agents": the column default and existing rows use it.
 export type RuntimeProvider = "deep-agents";
 
-// The LLM provider that a model id resolves through in the Deep Agents
-// runtime. It differs from RuntimeProvider: one runtime can use many model
-// providers. This is the public provider identity, used for tenant keys and
-// the model catalog. It is NOT necessarily the LangChain initChatModel prefix.
+// The LLM provider that a model id resolves through in the runtime. It differs
+// from RuntimeProvider: one runtime can use many model providers. This is the
+// public provider identity, used for tenant keys and the model catalog.
 // See MODEL_PROVIDER_META. Widen this union when a new provider ships.
 export const MODEL_PROVIDERS = ["anthropic", "openai", "google", "openrouter", "zai"] as const;
 export type ModelProvider = (typeof MODEL_PROVIDERS)[number];
 
 /**
- * Per-provider construction facts consumed by the Deep Agents graph when it
- * calls LangChain `initChatModel`.
+ * Per-provider facts for model construction, keys and redaction.
  *
- * - `initPrefix` — the LangChain provider prefix. NOT always the same as the
- *   public provider id: OpenRouter and Z.AI have no native initChatModel
- *   provider, so they ride the "openai" client with a custom base URL; Google's
- *   key-based (non-Vertex) client is registered under "google-genai", not
- *   "google".
- * - `baseUrl` — when set, passed to the OpenAI client as
- *   `configuration.baseURL` (a top-level baseUrl is silently ignored by
- *   @langchain/openai and would call api.openai.com instead — verified).
+ * - `baseUrl` — when set, the base URL of the provider API that the runtime
+ *   calls (`buildPiModel` in apps/backend/src/services/pi-durable/
+ *   metered-models.ts). When null, the runtime uses the provider's default URL.
  * - `envKey` — the platform-level env var that provides a fallback key for all
  *   tenants when no tenant key is stored.
  * - `keyField` — the camelCase field used in the tenant key request/response
@@ -50,68 +45,52 @@ export type ModelProvider = (typeof MODEL_PROVIDERS)[number];
  *   (docs/security.md, "Secrets and encryption"). The patterns run in
  *   MODEL_PROVIDERS order, so a pattern whose prefix extends another's (Anthropic
  *   `sk-ant-` over OpenAI `sk-`) must come first.
- * - `reasoningEffort` — which mapping `applyReasoningEffort` uses for the
- *   turn's effort: the request shape of the provider's client, or
- *   `"unsupported"` to send no effort.
  */
-export type ReasoningEffortMapping = "anthropic" | "openai" | "google" | "unsupported";
 
 export type ModelProviderMeta = {
   label: string;
-  initPrefix: "anthropic" | "openai" | "google-genai";
   baseUrl: string | null;
   envKey: "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" | "GOOGLE_API_KEY" | "OPENROUTER_API_KEY" | "ZAI_API_KEY";
   keyField: "anthropicApiKey" | "openaiApiKey" | "googleApiKey" | "openrouterApiKey" | "zaiApiKey";
   keyPattern: RegExp | null;
-  reasoningEffort: ReasoningEffortMapping;
 };
 
 export const MODEL_PROVIDER_META: Record<ModelProvider, ModelProviderMeta> = {
   anthropic: {
     label: "Anthropic",
-    initPrefix: "anthropic",
     baseUrl: null,
     envKey: "ANTHROPIC_API_KEY",
     keyField: "anthropicApiKey",
-    keyPattern: /\bsk-ant-[A-Za-z0-9_-]{20,}/,
-    reasoningEffort: "anthropic"
+    keyPattern: /\bsk-ant-[A-Za-z0-9_-]{20,}/
   },
   openai: {
     label: "OpenAI",
-    initPrefix: "openai",
     baseUrl: null,
     envKey: "OPENAI_API_KEY",
     keyField: "openaiApiKey",
-    keyPattern: /\bsk-[A-Za-z0-9_-]{20,}/,
-    reasoningEffort: "openai"
+    keyPattern: /\bsk-[A-Za-z0-9_-]{20,}/
   },
   google: {
     label: "Google",
-    initPrefix: "google-genai",
     baseUrl: null,
     envKey: "GOOGLE_API_KEY",
     keyField: "googleApiKey",
-    keyPattern: /\bAIza[0-9A-Za-z_-]{35}\b/,
-    reasoningEffort: "google"
+    keyPattern: /\bAIza[0-9A-Za-z_-]{35}\b/
   },
   openrouter: {
-    // No native initChatModel provider: ride the OpenAI client with the
-    // OpenRouter base URL. One OpenRouter key unlocks many open models.
+    // The runtime calls OpenRouter through its OpenAI-compatible chat
+    // completions API (`apiForProvider` in metered-models.ts). One OpenRouter
+    // key unlocks many open models.
     label: "OpenRouter",
-    initPrefix: "openai",
     baseUrl: "https://openrouter.ai/api/v1",
     envKey: "OPENROUTER_API_KEY",
     keyField: "openrouterApiKey",
     // OpenRouter keys start with `sk-or-`, which the OpenAI pattern matches.
-    keyPattern: null,
-    // The OpenAI client sends `reasoning.effort`. OpenRouter models advertise
-    // no efforts today, so no turn sends one.
-    reasoningEffort: "openai"
+    keyPattern: null
   },
   zai: {
-    // Z.AI (Zhipu, the GLM models). Like OpenRouter, no native initChatModel
-    // provider: rides the OpenAI client with Z.AI's OpenAI-compatible base URL
-    // (Bearer auth, standard chat/completions).
+    // Z.AI (Zhipu, the GLM models). Like OpenRouter, the runtime calls Z.AI
+    // through its OpenAI-compatible chat completions API (Bearer auth).
     //
     // Base URL is the GLM CODING PLAN endpoint (/api/coding/paas/v4), which
     // bills against a GLM Coding Plan subscription. This is deliberately NOT the
@@ -121,21 +100,20 @@ export const MODEL_PROVIDER_META: Record<ModelProvider, ModelProviderMeta> = {
     // endpoints are OpenAI-compatible and accept the same model ids (glm-5.2,
     // glm-4.7, ...). Switch back to /api/paas/v4 for a pay-per-token key.
     label: "Z.AI",
-    initPrefix: "openai",
     baseUrl: "https://api.z.ai/api/coding/paas/v4",
     envKey: "ZAI_API_KEY",
     keyField: "zaiApiKey",
     // A hex key id, a dot, then an alphanumeric secret
     // (`1a2b...def.AbCd1234EfGh5678`). No distinctive prefix, so the pattern
     // needs a long id to stay off ordinary text.
-    keyPattern: /\b[0-9a-f]{20,}\.[A-Za-z0-9]{12,}\b/,
-    reasoningEffort: "openai"
+    keyPattern: /\b[0-9a-f]{20,}\.[A-Za-z0-9]{12,}\b/
   }
 };
 
-// Web-search posture setting. A tenant setting consumed by the Deep Agents
-// runtime. "disabled" turns the tool off; "cached" lets the model search a
-// cached index; "live" hits the network.
+// Web-search posture setting, stored per tenant. "disabled" turns the tool off;
+// "cached" lets the model search a cached index; "live" hits the network.
+// The Pi Durable runtime has no web search tool: it only copies this value into
+// the runtime manifest (buildRuntimeManifest in pi-durable-runtime-adapter.ts).
 export const WEB_SEARCH_MODES = ["disabled", "cached", "live"] as const;
 export type WebSearchMode = (typeof WEB_SEARCH_MODES)[number];
 

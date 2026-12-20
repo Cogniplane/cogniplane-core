@@ -14,7 +14,6 @@ import type {
   DocumentCreate,
   DocumentId,
   DocumentRecord,
-  JsonObject,
   Seq,
   StorageWrite
 } from "@earendil-works/pi-durable";
@@ -682,8 +681,4 @@ export class PostgresPendingWrites {
     this.cleared.clear();
     this.revisions.clear();
   }
-}
-
-export function copyValueObject(value: JsonObject): JsonObject {
-  return parseJson<JsonObject>(encodeJson(value));
 }

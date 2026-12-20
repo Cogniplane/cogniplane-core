@@ -74,19 +74,20 @@ model gets no image input: its row does not record that capability
 - New provider: also add it to `MODEL_PROVIDERS` and `MODEL_PROVIDER_META`
   (`packages/shared-types/src/primitives.ts`). The entry needs `keyPattern`
   (how `redactSecrets()` finds its key, or `null` with a comment that names the
-  pattern that matches it) and `reasoningEffort` (the `applyReasoningEffort`
-  mapping, or `"unsupported"`); the build fails without them. A new pattern
+  pattern that matches it); the build fails without it. A new pattern
   needs a sample key in `redact-secrets.test.ts` and a large-input case
   ([security](../security.md#secrets-and-encryption)). Add its key variable to
   `apps/backend/src/config.ts`, an encrypted key column in `tenant_org_settings`
   (new migration) with its mapping in `services/tenant-org-settings-store.ts`.
-  `resolveModelConstruction` reads `initPrefix` and `baseUrl` from the
-  `MODEL_PROVIDER_META` entry. An OpenAI-compatible API needs only `initPrefix:
-  "openai"` and its `baseUrl` (as OpenRouter and Z.AI). Another API needs a
-  corresponding `@earendil-works/pi-ai` provider wiring in
-  `services/pi-durable/metered-models.ts` and its prefix added to the
-  `initPrefix` type. A new effort mapping needs its branch in
-  `services/pi-durable/model-registry.ts`.
+  `resolveModelConstruction` reads `baseUrl` from the `MODEL_PROVIDER_META`
+  entry. The provider also needs its case in `apiForProvider`,
+  `defaultBaseUrlForProvider` and `streamsForProvider`
+  (`services/pi-durable/metered-models.ts`); the build fails without them. An
+  OpenAI-compatible API uses the `openai-completions` streams and its `baseUrl`
+  (as OpenRouter and Z.AI). Another API needs a matching
+  `@earendil-works/pi-ai` provider. `mapEffortToThinkingLevel` maps the effort
+  for every provider; `buildPiModel` turns thinking on only for Anthropic,
+  OpenAI and Google.
   Then update every file that `git grep
   MODEL_PROVIDER_META` lists (admin model and runtime routes, settings schemas,
   frontend provider rows).

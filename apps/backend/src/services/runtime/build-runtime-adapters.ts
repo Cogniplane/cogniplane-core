@@ -15,8 +15,6 @@ import { resolveRuntimeModel } from "./runtime-model-resolver.js";
 
 import type { Stores } from "../build-stores.js";
 
-export type BuiltRuntimeAdapter = PiDurableRuntimeAdapter;
-
 export function buildRuntimeAdapter(input: {
   config: AppConfig;
   logger: FastifyBaseLogger;

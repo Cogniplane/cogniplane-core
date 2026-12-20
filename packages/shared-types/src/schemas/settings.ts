@@ -4,8 +4,8 @@ import { IsoDateSchema } from "./_helpers.js";
 
 import { EFFORT_LEVELS, MODEL_PROVIDERS } from "../primitives.js";
 
-// The public LLM provider behind a model id. See MODEL_PROVIDER_META for how
-// each maps to a LangChain initChatModel prefix / base URL.
+// The public LLM provider behind a model id. MODEL_PROVIDER_META holds its key
+// and base URL facts.
 const ModelProviderSchema = z.enum(MODEL_PROVIDERS);
 const EffortLevelSchema = z.enum(EFFORT_LEVELS);
 
