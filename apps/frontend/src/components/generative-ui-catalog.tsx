@@ -62,7 +62,7 @@ import {
   STATUS_SUMMARY_STATUSES,
   StatusSummaryPropsSchema
 } from "@cogniplane/shared-types";
-import { createGenerativeUI, standardUI } from "@copilotkit/react-core/v2/generative-ui";
+import { createGenerativeUI, type GenerativeUI, standardUI } from "@copilotkit/react-core/v2/generative-ui";
 import { createContext, useContext, useId, type ComponentType, type ReactNode } from "react";
 
 import { GenerativeArtifactCard } from "./artifact-card";
@@ -439,7 +439,7 @@ const OVERRIDES = Object.fromEntries(
   })
 );
 
-export const COGNIPLANE_GENERATIVE_UI = createGenerativeUI({
+const catalog = createGenerativeUI({
   id: GENERATIVE_UI_CATALOG_ID,
   extends: [standardUI],
   overrides: OVERRIDES,
@@ -520,9 +520,12 @@ export const COGNIPLANE_GENERATIVE_UI = createGenerativeUI({
 // SDK 1.85 overrides replace only the renderer. Update the new app catalog's
 // description records too, without changing standardUI or any saved schema.
 for (const [name, description] of Object.entries(SAFE_DESCRIPTIONS)) {
-  COGNIPLANE_GENERATIVE_UI.components.get(name)!.description = description;
-  COGNIPLANE_GENERATIVE_UI.manifestComponents[name]!.description = description;
+  catalog.components.get(name)!.description = description;
+  catalog.manifestComponents[name]!.description = description;
 }
+
+// Keep schema inference local so the exported type does not depend on the path to Zod in shared-types.
+export const COGNIPLANE_GENERATIVE_UI: GenerativeUI = catalog;
 
 // Activity surfaces render in either mode. Keep markdown for saved fences;
 // the browser agent builds the tool guide from the envelope instead of context entries.
