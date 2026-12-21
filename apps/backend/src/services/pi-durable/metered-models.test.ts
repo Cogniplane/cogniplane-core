@@ -124,7 +124,7 @@ describe("metered-models", () => {
     expect(mapEffortToThinkingLevel("medium")).toBe("medium");
     expect(mapEffortToThinkingLevel("high")).toBe("high");
     expect(mapEffortToThinkingLevel("xhigh")).toBe("xhigh");
-    expect(mapEffortToThinkingLevel("max")).toBe("xhigh");
+    expect(mapEffortToThinkingLevel("max")).toBe("max");
   });
 
   test("normalizePiUsage sums input + cacheRead + cacheWrite into inputTokens", () => {
@@ -450,6 +450,185 @@ describe("metered-models", () => {
     expect(metered.getModel("openrouter", "v/m")).toBeDefined();
     custom.vendorModel = "v/other";
     expect(metered.getModel("openrouter", "v/other")).toMatchObject({ id: "v/other" });
+  });
+
+  test("preserves pi-ai thinkingLevelMap, compat, and maxTokens while keeping Cogniplane overrides", () => {
+    const anthropicCtx: ActiveTurnModelContext = {
+      cogniplaneModelId: "deepagents/claude-opus-5-5",
+      provider: "anthropic",
+      vendorModel: "claude-opus-5-5",
+      apiKey: "k",
+      baseUrl: "https://anthropic-proxy.example",
+      contextWindow: 1_000_000,
+      supportsImageInput: false
+    };
+    const anthropicMetered = createMeteredModels({ getTurnContext: () => anthropicCtx });
+    expect(anthropicMetered.getModel("anthropic", "claude-opus-5-5")).toMatchObject({
+      baseUrl: "https://anthropic-proxy.example",
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 1_000_000,
+      maxTokens: 128_000,
+      thinkingLevelMap: expect.objectContaining({ xhigh: "xhigh", max: "max", off: null }),
+      compat: expect.objectContaining({ forceAdaptiveThinking: true, supportsTemperature: false })
+    });
+
+    // Catalog models absent from pi-ai's built-ins (like gpt-6-astra-pro) and custom models
+    // derive thinkingLevelMap from supportedEfforts.
+    const astraProCtx: ActiveTurnModelContext = {
+      cogniplaneModelId: "openai/gpt-6-astra-pro",
+      provider: "openai",
+      vendorModel: "gpt-6-astra-pro",
+      apiKey: "k",
+      baseUrl: null,
+      contextWindow: 1_050_000,
+      supportsImageInput: true
+    };
+    const astraProMetered = createMeteredModels({ getTurnContext: () => astraProCtx });
+    expect(astraProMetered.getModel("openai", "gpt-6-astra-pro")).toMatchObject({
+      thinkingLevelMap: { minimal: null, xhigh: "xhigh", max: "max" },
+      maxTokens: 32_768
+    });
+
+    const customReasoningCtx: ActiveTurnModelContext = {
+      cogniplaneModelId: "openai/custom-reasoner",
+      provider: "openai",
+      vendorModel: "custom-reasoner",
+      apiKey: "k",
+      baseUrl: null,
+      contextWindow: 200_000,
+      supportsImageInput: false,
+      supportedEfforts: ["low", "medium", "high", "xhigh"]
+    };
+    const customMetered = createMeteredModels({ getTurnContext: () => customReasoningCtx });
+    expect(customMetered.getModel("openai", "custom-reasoner")).toMatchObject({
+      thinkingLevelMap: { off: null, minimal: null, xhigh: "xhigh" }
+    });
+  });
+
+  test("emits provider-native xhigh and max thinking parameters in pi-ai request payloads", async () => {
+    const capturePayload = async (
+      ctx: ActiveTurnModelContext,
+      effort: Parameters<typeof mapEffortToThinkingLevel>[0],
+      extraOptions: Record<string, unknown> = {}
+    ): Promise<Record<string, unknown>> => {
+      const metered = createMeteredModels({ getTurnContext: () => ctx });
+      const model = metered.getModel(ctx.provider, ctx.vendorModel)!;
+      const thinkingLevel = mapEffortToThinkingLevel(effort);
+      let captured: Record<string, unknown> | undefined;
+      const sentinel = new Error("stop_after_payload");
+      const result = await metered
+        .streamSimple(
+          model,
+          { messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+          {
+            ...extraOptions,
+            ...(thinkingLevel === "off" ? {} : { reasoning: thinkingLevel }),
+            onPayload: (payload) => {
+              captured = payload as Record<string, unknown>;
+              throw sentinel;
+            }
+          }
+        )
+        .result();
+      expect(result.stopReason).toBe("error");
+      expect(captured).toBeDefined();
+      return captured!;
+    };
+
+    const anthropicCtx: ActiveTurnModelContext = {
+      cogniplaneModelId: "deepagents/claude-opus-5-5",
+      provider: "anthropic",
+      vendorModel: "claude-opus-5-5",
+      apiKey: "test-key",
+      baseUrl: null,
+      contextWindow: 1_000_000,
+      supportsImageInput: true
+    };
+    // Claude Opus 5.5 uses mid-conversation effort markers (`supportsMidConvoEffort: true`),
+    // so pi-ai puts the turn effort in the trailing system marker message while fixing
+    // top-level `output_config.effort` to `"low"` for prompt caching.
+    expect(await capturePayload(anthropicCtx, "xhigh", { temperature: 0.4 })).toMatchObject({
+      max_tokens: 128_000,
+      thinking: { type: "adaptive" },
+      messages: expect.arrayContaining([
+        expect.objectContaining({ role: "system", output_config: { effort: "xhigh" } })
+      ])
+    });
+    const anthropicMax = await capturePayload(anthropicCtx, "max", { temperature: 0.4 });
+    expect(anthropicMax).toMatchObject({
+      max_tokens: 128_000,
+      thinking: { type: "adaptive" },
+      messages: expect.arrayContaining([
+        expect.objectContaining({ role: "system", output_config: { effort: "max" } })
+      ])
+    });
+    expect(anthropicMax.temperature).toBeUndefined();
+
+    // Adaptive-thinking Claude models without mid-conversation effort emit `output_config.effort`
+    // directly at the top level.
+    const anthropicTopLevelCtx: ActiveTurnModelContext = {
+      cogniplaneModelId: "deepagents/claude-sonnet-5",
+      provider: "anthropic",
+      vendorModel: "claude-sonnet-5",
+      apiKey: "test-key",
+      baseUrl: null,
+      contextWindow: 1_000_000,
+      supportsImageInput: true
+    };
+    expect(await capturePayload(anthropicTopLevelCtx, "xhigh")).toMatchObject({
+      max_tokens: 128_000,
+      thinking: { type: "adaptive" },
+      output_config: { effort: "xhigh" }
+    });
+
+    const openaiBuiltInCtx: ActiveTurnModelContext = {
+      cogniplaneModelId: "openai/gpt-6.2-astra",
+      provider: "openai",
+      vendorModel: "gpt-6.2-astra",
+      apiKey: "test-key",
+      baseUrl: null,
+      contextWindow: 1_050_000,
+      supportsImageInput: true
+    };
+    expect(await capturePayload(openaiBuiltInCtx, "xhigh")).toMatchObject({
+      reasoning: { effort: "xhigh" }
+    });
+    expect(await capturePayload(openaiBuiltInCtx, "max")).toMatchObject({
+      reasoning: { effort: "max" }
+    });
+
+    const openaiFallbackCtx: ActiveTurnModelContext = {
+      cogniplaneModelId: "openai/gpt-6-astra-pro",
+      provider: "openai",
+      vendorModel: "gpt-6-astra-pro",
+      apiKey: "test-key",
+      baseUrl: null,
+      contextWindow: 1_050_000,
+      supportsImageInput: true
+    };
+    expect(await capturePayload(openaiFallbackCtx, "max")).toMatchObject({
+      reasoning: { effort: "max" }
+    });
+
+    const googleCtx: ActiveTurnModelContext = {
+      cogniplaneModelId: "google/gemini-4-neon",
+      provider: "google",
+      vendorModel: "gemini-4-neon",
+      apiKey: "test-key",
+      baseUrl: null,
+      contextWindow: 1_048_576,
+      supportsImageInput: true
+    };
+    expect(await capturePayload(googleCtx, "xhigh")).toMatchObject({
+      config: {
+        maxOutputTokens: 65_536,
+        thinkingConfig: expect.objectContaining({
+          includeThoughts: true,
+          thinkingLevel: "XHIGH"
+        })
+      }
+    });
   });
 
   test("has no provider model when no turn is active", () => {

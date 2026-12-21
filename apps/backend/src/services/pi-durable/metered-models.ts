@@ -23,6 +23,7 @@ import {
   type ModelsApiStreamOptions,
   type ModelsSimpleStreamOptions,
   type Provider,
+  type ThinkingLevelMap,
   type Usage
 } from "@earendil-works/pi-ai";
 import { streamSimple as anthropicStreamSimple, stream as anthropicStream } from "@earendil-works/pi-ai/api/anthropic-messages";
@@ -30,8 +31,12 @@ import { streamSimple as googleStreamSimple, stream as googleStream } from "@ear
 import { streamSimple as openaiCompletionsStreamSimple, stream as openaiCompletionsStream } from "@earendil-works/pi-ai/api/openai-completions";
 import { streamSimple as openaiResponsesStreamSimple, stream as openaiResponsesStream } from "@earendil-works/pi-ai/api/openai-responses";
 import { createModels, createProvider, type MutableModels } from "@earendil-works/pi-ai/models";
+import { ANTHROPIC_MODELS } from "@earendil-works/pi-ai/providers/anthropic.models";
+import { GOOGLE_MODELS } from "@earendil-works/pi-ai/providers/google.models";
+import { OPENAI_MODELS } from "@earendil-works/pi-ai/providers/openai.models";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 
+import { AVAILABLE_MODELS } from "../../domain/models.js";
 import type { RuntimeReasoningEffort } from "../../runtime-contracts.js";
 import { ModelSpendingError } from "../model-spending-store.js";
 import { calculateCostUsd } from "../token-cost-calculator.js";
@@ -51,6 +56,7 @@ export type ActiveTurnModelContext = {
   baseUrl: string | null;
   contextWindow: number;
   supportsImageInput: boolean;
+  supportedEfforts?: readonly RuntimeReasoningEffort[];
   rootProviderSessionId?: string;
   requireExecution?: () => Promise<void>;
   requireLiveToolContext?: () => Promise<void>;
@@ -80,8 +86,9 @@ export function mapEffortToThinkingLevel(
     case "high":
       return "high";
     case "xhigh":
-    case "max":
       return "xhigh";
+    case "max":
+      return "max";
   }
 }
 
@@ -168,17 +175,67 @@ function streamsForProvider(provider: ModelProvider) {
   }
 }
 
+const BUILTIN_MODELS_BY_PROVIDER: Partial<Record<ModelProvider, Record<string, Model<Api>>>> = {
+  anthropic: ANTHROPIC_MODELS as Record<string, Model<Api>>,
+  openai: OPENAI_MODELS as Record<string, Model<Api>>,
+  google: GOOGLE_MODELS as Record<string, Model<Api>>
+};
+
+function thinkingLevelMapFromEfforts(
+  supportedEfforts: readonly RuntimeReasoningEffort[] | undefined
+): ThinkingLevelMap | undefined {
+  if (!supportedEfforts || supportedEfforts.length === 0) return undefined;
+  const supported = new Set(supportedEfforts);
+  const map: ThinkingLevelMap = {};
+  if (!supported.has("none")) map.off = null;
+  if (!supported.has("minimal")) map.minimal = null;
+  if (!supported.has("low")) map.low = null;
+  if (!supported.has("medium")) map.medium = null;
+  if (!supported.has("high")) map.high = null;
+  if (supported.has("xhigh")) map.xhigh = "xhigh";
+  if (supported.has("max")) map.max = "max";
+  return map;
+}
+
 function buildPiModel(ctx: ActiveTurnModelContext): Model<Api> {
   const api = apiForProvider(ctx.provider);
+  const baseUrl = ctx.baseUrl ?? defaultBaseUrlForProvider(ctx.provider);
+  const input: Model<Api>["input"] = ctx.supportsImageInput ? ["text", "image"] : ["text"];
+  const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  const builtin = BUILTIN_MODELS_BY_PROVIDER[ctx.provider]?.[ctx.vendorModel];
+  if (builtin) {
+    return {
+      ...builtin,
+      id: ctx.vendorModel,
+      name: ctx.vendorModel,
+      api,
+      provider: ctx.provider,
+      baseUrl,
+      input,
+      cost,
+      contextWindow: ctx.contextWindow,
+      maxTokens: Math.min(builtin.maxTokens, ctx.contextWindow)
+    };
+  }
+  const supportedEfforts =
+    ctx.supportedEfforts ??
+    AVAILABLE_MODELS.find((m) => m.id === ctx.cogniplaneModelId)?.supportedEfforts;
+  const thinkingLevelMap = thinkingLevelMapFromEfforts(supportedEfforts);
+  const hasEnabledEffort = Boolean(supportedEfforts?.some((effort) => effort !== "none"));
   return {
     id: ctx.vendorModel,
     name: ctx.vendorModel,
     api,
     provider: ctx.provider,
-    baseUrl: ctx.baseUrl ?? defaultBaseUrlForProvider(ctx.provider),
-    reasoning: ctx.provider === "anthropic" || ctx.provider === "openai" || ctx.provider === "google",
-    input: ctx.supportsImageInput ? ["text", "image"] : ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    baseUrl,
+    reasoning:
+      ctx.provider === "anthropic" ||
+      ctx.provider === "openai" ||
+      ctx.provider === "google" ||
+      hasEnabledEffort,
+    ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+    input,
+    cost,
     contextWindow: ctx.contextWindow,
     maxTokens: Math.min(32_768, Math.max(4_096, Math.floor(ctx.contextWindow / 8)))
   };
@@ -293,7 +350,7 @@ export function createMeteredModels(options: {
   const ensureDynamicProvider = (ctx: ActiveTurnModelContext | null): Models => {
     if (options.baseModels) return options.baseModels;
     if (!ctx) return dynamicModels;
-    const key = `${ctx.provider}:${ctx.vendorModel}:${ctx.baseUrl ?? ""}:${ctx.contextWindow}:${ctx.supportsImageInput}`;
+    const key = `${ctx.cogniplaneModelId}:${ctx.provider}:${ctx.vendorModel}:${ctx.baseUrl ?? ""}:${ctx.contextWindow}:${ctx.supportsImageInput}:${ctx.supportedEfforts?.join(",") ?? ""}`;
     if (key !== lastRegisteredKey) {
       const piModel = buildPiModel(ctx);
       const provider: Provider<Api> = createProvider({

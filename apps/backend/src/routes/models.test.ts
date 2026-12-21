@@ -158,7 +158,7 @@ test("/models lists a provider's models when only that provider is configured", 
 
 test("/models exposes the new provider models with valid effort choices", async () => {
   const app = await makeModelsApp(makeStores({
-    configuredProviders: configured("anthropic", "openai")
+    configuredProviders: configured("anthropic", "openai", "google")
   }));
   try {
     const response = await app.inject({ method: "GET", url: "/models" });
@@ -186,6 +186,13 @@ test("/models exposes the new provider models with valid effort choices", async 
         supportedEfforts: ["none", "low", "medium", "high", "xhigh", "max"],
         defaultEffort: "medium",
         contextWindow: 1_050_000
+      });
+    }
+    for (const id of ["google/gemini-4-neon", "google/gemini-4-hydrogen"]) {
+      expect(models.find((model) => model.id === id)).toMatchObject({
+        supportedEfforts: ["low", "medium", "high", "xhigh"],
+        defaultEffort: "high",
+        contextWindow: 1_048_576
       });
     }
   } finally {

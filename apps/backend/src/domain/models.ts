@@ -25,10 +25,9 @@ export const AVAILABLE_MODELS: readonly {
   // settings store these ids, so they keep it.
   //
   // supportedEfforts drives the composer's Effort dropdown AND sets the
-  // thinking level of the model call: mapEffortToThinkingLevel in
-  // services/pi-durable/metered-models.ts maps each level to a pi-ai thinking
-  // level, and pi-ai builds the provider request. Until issue #213 is fixed,
-  // pi-ai sends xhigh and max as high.
+  // thinking level of the model call: mapEffortToThinkingLevel maps each effort
+  // to a pi-ai thinking level, and buildPiModel preserves pi-ai's per-model
+  // thinkingLevelMap/compat (or derives thinkingLevelMap from supportedEfforts).
   //
   // isDefault marks at most one default per provider. Callers take the first
   // default whose provider has a key, so catalog order sets the priority:
@@ -79,15 +78,13 @@ export const AVAILABLE_MODELS: readonly {
   { id: "openai/gpt-5.4-mini",                   displayName: "GPT-5.4 mini",                   description: "Faster, lower-cost OpenAI model.",                     isDefault: false, provider: "openai",     supportedEfforts: ["minimal", "low", "medium", "high"], defaultEffort: "low",    contextWindow: 400_000, supportsImageInput: true },
 
   // Google (the key-based Gemini API, NOT Vertex). Gemini 4 models document
-  // only low/medium/high (Neon and Hydrogen also xhigh) and no way to turn
-  // thinking off, so they do not advertise none. Neon and Hydrogen do not
-  // advertise xhigh: buildPiModel sets no thinkingLevelMap, so pi-ai changes
-  // xhigh to high (clampThinkingLevel). Issue #213 tracks the fix. Ids,
-  // levels and defaults: Google models and thinking pages, 2026-11-19.
+  // low/medium/high (Neon and Hydrogen also xhigh) and no way to turn
+  // thinking off, so they do not advertise none. Ids, levels and defaults:
+  // Google models and thinking pages, 2026-11-19.
   { id: "google/gemini-4-carbon",                displayName: "Gemini 4 Carbon",               description: "Google's strongest reasoning model for the hardest, long-horizon work.", isDefault: false, provider: "google", supportedEfforts: ["low", "medium", "high"], defaultEffort: "medium", contextWindow: 1_048_576, supportsImageInput: true },
   { id: "google/gemini-4-argon",                 displayName: "Gemini 4 Argon",                description: "Efficient Gemini 4 frontier reasoning model.",         isDefault: false, provider: "google",     supportedEfforts: ["low", "medium", "high"], defaultEffort: "medium", contextWindow: 1_048_576, supportsImageInput: true },
-  { id: "google/gemini-4-neon",                  displayName: "Gemini 4 Neon",                 description: "Mid-tier Gemini 4 model for complex coding and agentic work.", isDefault: false, provider: "google", supportedEfforts: ["low", "medium", "high"], defaultEffort: "high",   contextWindow: 1_048_576, supportsImageInput: true },
-  { id: "google/gemini-4-hydrogen",              displayName: "Gemini 4 Hydrogen",             description: "Fast, low-cost Gemini 4 model for everyday coding and agentic work.", isDefault: false, provider: "google", supportedEfforts: ["low", "medium", "high"], defaultEffort: "high",   contextWindow: 1_048_576, supportsImageInput: true },
+  { id: "google/gemini-4-neon",                  displayName: "Gemini 4 Neon",                 description: "Mid-tier Gemini 4 model for complex coding and agentic work.", isDefault: false, provider: "google", supportedEfforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high",   contextWindow: 1_048_576, supportsImageInput: true },
+  { id: "google/gemini-4-hydrogen",              displayName: "Gemini 4 Hydrogen",             description: "Fast, low-cost Gemini 4 model for everyday coding and agentic work.", isDefault: false, provider: "google", supportedEfforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high",   contextWindow: 1_048_576, supportsImageInput: true },
   { id: "google/gemini-3.8-flash",               displayName: "Gemini 3.8 Flash",              description: "Google's most intelligent Flash model for agentic work.", isDefault: false, provider: "google",     supportedEfforts: ["none", "low", "medium", "high"], defaultEffort: "medium", contextWindow: 1_048_576, supportsImageInput: true },
   { id: "google/gemini-3.1-pro-preview",         displayName: "Gemini 3.1 Pro (preview)",      description: "Prior-generation Gemini Pro reasoning model (preview).", isDefault: false, provider: "google",     supportedEfforts: ["none", "low", "medium", "high"], defaultEffort: "medium", contextWindow: 1_048_576, supportsImageInput: true },
 
