@@ -1,13 +1,23 @@
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import type {
+  DatasetAccessGrantRecord,
   DatasetColumn,
+  DatasetDetailResponse,
+  DatasetPiiSummary,
+  DatasetProxyMcpSourceConfig,
+  DatasetQualityTier,
   DatasetRecord,
-  DatasetSnapshotRecord
+  DatasetSensitivity,
+  DatasetSnapshotRecord,
+  DatasetSourceKind,
+  DatasetSyncRunRecord,
+  DatasetSyncStatus
 } from "@cogniplane/shared-types";
 
 import { isoTimestamp } from "../../lib/db-mappers.js";
 import { type Pool, withTenantScope } from "../../lib/db.js";
+import type { PoolClient } from "pg";
 import { uuidv7 } from "../../lib/uuid.js";
 import type { ArtifactStorage } from "../artifacts/artifact-storage.js";
 import { AuditEventStore } from "../audit-event-store.js";
@@ -25,8 +35,21 @@ export class DatasetNotFoundError extends Error {
   readonly code = "dataset_not_found" as const;
 }
 
+export class DatasetAccessDeniedError extends Error {
+  readonly code = "restricted_dataset_access_denied" as const;
+  readonly statusCode = 403 as const;
+}
+
+export class DatasetValidationError extends Error {
+  readonly code = "invalid_dataset_configuration" as const;
+  readonly statusCode = 400 as const;
+}
+
 /** Parses RFC-4180 CSV text into header + data rows without external deps. */
-export function parseCsvRecords(csvText: string): { headers: string[]; rows: string[][] } {
+export function parseCsvRecords(
+  csvText: string,
+  options?: { allowEmpty?: boolean }
+): { headers: string[]; rows: string[][] } {
   const input = csvText.replace(/^\uFEFF/, "");
   const records: string[][] = [];
   let row: string[] = [];
@@ -87,7 +110,7 @@ export function parseCsvRecords(csvText: string): { headers: string[]; rows: str
     throw new CsvValidationError("CSV header row contains duplicate column names.");
   }
   const dataRows = nonEmpty.slice(1);
-  if (dataRows.length === 0) {
+  if (dataRows.length === 0 && !options?.allowEmpty) {
     throw new CsvValidationError("CSV dataset must contain at least one data row.");
   }
   for (let i = 0; i < dataRows.length; i += 1) {
@@ -117,9 +140,10 @@ export function validateInputCsvContent(
   contract: {
     requiredNonNullColumns?: string[];
     columnTypes?: Record<string, DatasetColumn["type"]>;
+    allowEmpty?: boolean;
   }
 ): void {
-  const { headers, rows } = parseCsvRecords(csvBuffer.toString("utf8"));
+  const { headers, rows } = parseCsvRecords(csvBuffer.toString("utf8"), { allowEmpty: contract.allowEmpty });
   const headerIdx = new Map(headers.map((h, i) => [h, i]));
   const nonNullCols = contract.requiredNonNullColumns ?? [];
   for (const col of nonNullCols) {
@@ -160,16 +184,49 @@ export function validateInputCsvContent(
   }
 }
 
-export function inspectCsvBuffer(buffer: Buffer): {
+export function inspectCsvBuffer(
+  buffer: Buffer,
+  options?: { allowEmpty?: boolean }
+): {
   schema: DatasetColumn[];
   rowCount: number;
 } {
-  const { headers, rows } = parseCsvRecords(buffer.toString("utf8"));
+  const { headers, rows } = parseCsvRecords(buffer.toString("utf8"), options);
   const schema: DatasetColumn[] = headers.map((name, idx) => ({
     name,
-    type: inferColumnType(rows.map((r) => r[idx] ?? ""))
+    type: rows.length > 0 ? inferColumnType(rows.map((r) => r[idx] ?? "")) : "text"
   }));
   return { schema, rowCount: rows.length };
+}
+
+function mapQualityTier(value: unknown): DatasetQualityTier {
+  if (value === "bronze" || value === "silver" || value === "gold") return value;
+  return "unclassified";
+}
+
+function mapSourceKind(value: unknown): DatasetSourceKind {
+  return value === "proxy_mcp" ? "proxy_mcp" : "csv_upload";
+}
+
+function mapSensitivity(value: unknown): DatasetSensitivity {
+  return value === "restricted" ? "restricted" : "standard";
+}
+
+function mapSyncStatus(value: unknown): DatasetSyncStatus {
+  if (value === "running" || value === "succeeded" || value === "failed" || value === "revoked") {
+    return value;
+  }
+  return "idle";
+}
+
+function mapPiiSummary(value: unknown): DatasetPiiSummary | null {
+  if (!value || typeof value !== "object") return null;
+  return value as DatasetPiiSummary;
+}
+
+function mapSourceConfig(value: unknown): DatasetProxyMcpSourceConfig | null {
+  if (!value || typeof value !== "object") return null;
+  return value as DatasetProxyMcpSourceConfig;
 }
 
 function mapSnapshot(row: Record<string, unknown>): DatasetSnapshotRecord {
@@ -181,6 +238,9 @@ function mapSnapshot(row: Record<string, unknown>): DatasetSnapshotRecord {
     storageBackend: row.storage_backend === "bucket" ? "bucket" : "local",
     storageKey: String(row.storage_key),
     sourceFormat: row.source_format === "parquet" ? "parquet" : "csv",
+    qualityTier: mapQualityTier(row.quality_tier),
+    piiSummary: mapPiiSummary(row.pii_summary_json),
+    syncRunId: row.sync_run_id ? String(row.sync_run_id) : null,
     checksumSha256: String(row.checksum_sha256),
     rowCount: Number(row.row_count),
     fileSizeBytes: Number(row.file_size_bytes),
@@ -191,19 +251,164 @@ function mapSnapshot(row: Record<string, unknown>): DatasetSnapshotRecord {
   };
 }
 
+function mapDataset(row: Record<string, unknown>): DatasetRecord {
+  return {
+    datasetId: String(row.dataset_id),
+    tenantId: String(row.tenant_id),
+    name: String(row.name),
+    description: String(row.description ?? ""),
+    sourceKind: mapSourceKind(row.source_kind),
+    sensitivity: mapSensitivity(row.sensitivity),
+    sourceConfig: mapSourceConfig(row.source_config_json),
+    syncEnabled: Boolean(row.sync_enabled),
+    syncIntervalSeconds:
+      row.sync_interval_seconds === null || row.sync_interval_seconds === undefined
+        ? null
+        : Number(row.sync_interval_seconds),
+    nextSyncAt: row.next_sync_at ? isoTimestamp(row.next_sync_at) : null,
+    lastCursor: row.last_cursor ? String(row.last_cursor) : null,
+    lastSyncedAt: row.last_synced_at ? isoTimestamp(row.last_synced_at) : null,
+    lastSyncStatus: mapSyncStatus(row.last_sync_status),
+    lastSyncError: row.last_sync_error ? String(row.last_sync_error) : null,
+    syncConsecutiveFailures: Number(row.sync_consecutive_failures ?? 0),
+    maxFreshnessSeconds: row.max_freshness_seconds === null ? null : Number(row.max_freshness_seconds),
+    createdByUserId: row.created_by_user_id ? String(row.created_by_user_id) : null,
+    createdAt: isoTimestamp(row.created_at),
+    updatedAt: isoTimestamp(row.updated_at),
+    latestSnapshot: row.snapshot_id
+      ? {
+          snapshotId: String(row.snapshot_id),
+          version: Number(row.s_version),
+          sourceFormat: row.source_format === "parquet" ? "parquet" : "csv",
+          qualityTier: mapQualityTier(row.s_quality_tier),
+          piiSummary: mapPiiSummary(row.s_pii_summary_json),
+          rowCount: Number(row.row_count),
+          fileSizeBytes: Number(row.file_size_bytes),
+          checksumSha256: String(row.checksum_sha256),
+          schema: Array.isArray(row.schema_json) ? (row.schema_json as DatasetColumn[]) : [],
+          sourceSnapshotAt: isoTimestamp(row.source_snapshot_at),
+          createdAt: isoTimestamp(row.s_created_at)
+        }
+      : null
+  };
+}
+
+function mapGrant(row: Record<string, unknown>): DatasetAccessGrantRecord {
+  return {
+    tenantId: String(row.tenant_id),
+    datasetId: String(row.dataset_id),
+    userId: String(row.user_id),
+    role: row.role === "data_owner" ? "data_owner" : "reader",
+    grantedByUserId: row.granted_by_user_id ? String(row.granted_by_user_id) : null,
+    createdAt: isoTimestamp(row.created_at),
+    updatedAt: isoTimestamp(row.updated_at)
+  };
+}
+
+function mapSyncRun(row: Record<string, unknown>): DatasetSyncRunRecord {
+  return {
+    syncRunId: String(row.sync_run_id),
+    tenantId: String(row.tenant_id),
+    datasetId: String(row.dataset_id),
+    sourceKind: "proxy_mcp",
+    status:
+      row.status === "succeeded" || row.status === "failed" || row.status === "revoked"
+        ? row.status
+        : "running",
+    fencingToken: row.fencing_token === undefined || row.fencing_token === null ? undefined : Number(row.fencing_token),
+    leaseExpiresAt: row.lease_expires_at ? isoTimestamp(row.lease_expires_at) : null,
+    cursorBefore: row.cursor_before ? String(row.cursor_before) : null,
+    cursorAfter: row.cursor_after ? String(row.cursor_after) : null,
+    rowsUpserted: Number(row.rows_upserted ?? 0),
+    rowsDeleted: Number(row.rows_deleted ?? 0),
+    snapshotId: row.snapshot_id ? String(row.snapshot_id) : null,
+    piiSummary: mapPiiSummary(row.pii_summary_json),
+    errorCode: row.error_code ? String(row.error_code) : null,
+    errorMessage: row.error_message ? String(row.error_message) : null,
+    startedAt: isoTimestamp(row.started_at),
+    finishedAt: row.finished_at ? isoTimestamp(row.finished_at) : null
+  };
+}
+
+export type DatasetViewer = {
+  userId: string;
+  role: string;
+};
+
+/**
+ * In-transaction check verifying that `viewer` can read/use every referenced
+ * dataset (`dataset_access_grants` joined to live `tenant_memberships` for any
+ * `restricted` dataset, even for tenant owners/admins) and writing an
+ * `application.restricted_dataset_accessed` audit event.
+ */
+export async function assertReadableDatasetsInTx(
+  client: PoolClient,
+  tenantId: string,
+  datasetIds: readonly string[],
+  viewer: DatasetViewer | undefined,
+  auditContext?: { action: string; applicationId?: string; releaseId?: string; runId?: string }
+): Promise<void> {
+  const uniqueIds = [...new Set(datasetIds.filter(Boolean))];
+  if (uniqueIds.length === 0) return;
+
+  const dsRes = await client.query<{ dataset_id: string; sensitivity: string }>(
+    `SELECT dataset_id, sensitivity
+     FROM datasets
+     WHERE tenant_id = $1 AND dataset_id = ANY($2::text[])`,
+    [tenantId, uniqueIds]
+  );
+  const restrictedIds = dsRes.rows
+    .filter((row) => row.sensitivity === "restricted")
+    .map((row) => row.dataset_id);
+  if (restrictedIds.length === 0) return;
+  if (!viewer) {
+    throw new DatasetAccessDeniedError("Restricted dataset access requires an authenticated dataset grant.");
+  }
+
+  const grantRes = await client.query<{ dataset_id: string }>(
+    `SELECT g.dataset_id
+     FROM dataset_access_grants g
+     JOIN tenant_memberships tm
+       ON tm.tenant_id = g.tenant_id AND tm.user_id = g.user_id
+     WHERE g.tenant_id = $1
+       AND g.user_id = $2
+       AND g.dataset_id = ANY($3::text[])
+     FOR SHARE OF g`,
+    [tenantId, viewer.userId, restrictedIds]
+  );
+  if (grantRes.rowCount !== restrictedIds.length) {
+    throw new DatasetAccessDeniedError("Restricted dataset access requires an explicit dataset grant.");
+  }
+
+  await AuditEventStore.createInTransaction(client, {
+    tenantId,
+    sessionId: null,
+    userId: viewer.userId,
+    type: "application.restricted_dataset_accessed",
+    payload: {
+      datasetIds: restrictedIds,
+      action: auditContext?.action ?? "read",
+      ...(auditContext?.applicationId ? { applicationId: auditContext.applicationId } : {}),
+      ...(auditContext?.releaseId ? { releaseId: auditContext.releaseId } : {}),
+      ...(auditContext?.runId ? { runId: auditContext.runId } : {})
+    }
+  });
+}
+
 export class DatasetStore {
   constructor(
     private readonly db: Pool,
     private readonly storage: Pick<ArtifactStorage, "put" | "openReadStream" | "delete">
   ) {}
 
-  async listDatasets(tenantId: string): Promise<DatasetRecord[]> {
+  async listDatasets(tenantId: string, viewer?: DatasetViewer): Promise<DatasetRecord[]> {
     return withTenantScope(this.db, tenantId, async (client) => {
       const dsRes = await client.query<Record<string, unknown>>(
         `SELECT d.*,
-                s.snapshot_id, s.version AS s_version, s.source_format, s.row_count,
-                s.file_size_bytes, s.checksum_sha256, s.schema_json, s.source_snapshot_at,
-                s.created_at AS s_created_at
+                s.snapshot_id, s.version AS s_version, s.source_format,
+                s.quality_tier AS s_quality_tier, s.pii_summary_json AS s_pii_summary_json,
+                s.row_count, s.file_size_bytes, s.checksum_sha256, s.schema_json,
+                s.source_snapshot_at, s.created_at AS s_created_at
          FROM datasets d
          LEFT JOIN LATERAL (
            SELECT *
@@ -213,33 +418,39 @@ export class DatasetStore {
            LIMIT 1
          ) s ON true
          WHERE d.tenant_id = $1
+           AND (
+             d.sensitivity <> 'restricted'
+             OR $2::text IS NULL
+             OR EXISTS (
+               SELECT 1
+               FROM dataset_access_grants g
+               JOIN tenant_memberships tm
+                 ON tm.tenant_id = g.tenant_id AND tm.user_id = g.user_id
+               WHERE g.tenant_id = d.tenant_id
+                 AND g.dataset_id = d.dataset_id
+                 AND g.user_id = $2
+             )
+           )
          ORDER BY d.created_at DESC`,
-        [tenantId]
+        [tenantId, viewer?.userId ?? null]
       );
-      return dsRes.rows.map((row) => ({
-        datasetId: String(row.dataset_id),
-        tenantId: String(row.tenant_id),
-        name: String(row.name),
-        description: String(row.description ?? ""),
-        sourceKind: "csv_upload" as const,
-        maxFreshnessSeconds: row.max_freshness_seconds === null ? null : Number(row.max_freshness_seconds),
-        createdByUserId: row.created_by_user_id ? String(row.created_by_user_id) : null,
-        createdAt: isoTimestamp(row.created_at),
-        updatedAt: isoTimestamp(row.updated_at),
-        latestSnapshot: row.snapshot_id
-          ? {
-              snapshotId: String(row.snapshot_id),
-              version: Number(row.s_version),
-              sourceFormat: row.source_format === "parquet" ? "parquet" : "csv",
-              rowCount: Number(row.row_count),
-              fileSizeBytes: Number(row.file_size_bytes),
-              checksumSha256: String(row.checksum_sha256),
-              schema: Array.isArray(row.schema_json) ? (row.schema_json as DatasetColumn[]) : [],
-              sourceSnapshotAt: isoTimestamp(row.source_snapshot_at),
-              createdAt: isoTimestamp(row.s_created_at)
+      const records = dsRes.rows.map(mapDataset);
+      if (viewer) {
+        const restrictedIds = records.filter((d) => d.sensitivity === "restricted").map((d) => d.datasetId);
+        if (restrictedIds.length > 0) {
+          await AuditEventStore.createInTransaction(client, {
+            tenantId,
+            sessionId: null,
+            userId: viewer.userId,
+            type: "application.restricted_dataset_accessed",
+            payload: {
+              datasetIds: restrictedIds,
+              action: "dataset_list"
             }
-          : null
-      }));
+          });
+        }
+      }
+      return records;
     });
   }
 
@@ -248,39 +459,138 @@ export class DatasetStore {
     return all.find((d) => d.datasetId === datasetId) ?? null;
   }
 
+  /**
+   * Verifies that `viewer` can access every dataset in `datasetIds`.
+   * For `standard` datasets, tenant membership (`D-7` / `D17`) suffices; for
+   * `restricted` datasets, an explicit `dataset_access_grants` row joined to
+   * live `tenant_memberships` is required even for tenant owners/admins (fact 22),
+   * and every authorized restricted read is recorded in `audit_events`.
+   */
+  async assertReadableDatasets(
+    tenantId: string,
+    datasetIds: readonly string[],
+    viewer?: DatasetViewer,
+    auditContext?: { action: string; applicationId?: string; releaseId?: string; runId?: string }
+  ): Promise<void> {
+    const uniqueIds = [...new Set(datasetIds.filter(Boolean))];
+    if (uniqueIds.length === 0) return;
+
+    await withTenantScope(this.db, tenantId, async (client) => {
+      await assertReadableDatasetsInTx(client, tenantId, uniqueIds, viewer, auditContext);
+    });
+  }
+
+  private async lockAndCheckSyncLease(
+    client: PoolClient,
+    tenantId: string,
+    datasetId: string,
+    syncRunId: string,
+    fencingToken: number
+  ): Promise<{ active: boolean; existingStatus: string | null }> {
+    const locked = await client.query<{ status: string; fencing_token: string | number }>(
+      `SELECT status, fencing_token
+       FROM dataset_sync_runs
+       WHERE tenant_id = $1 AND dataset_id = $2 AND sync_run_id = $3
+       FOR UPDATE`,
+      [tenantId, datasetId, syncRunId]
+    );
+    if (locked.rowCount !== 1) {
+      return { active: false, existingStatus: null };
+    }
+    const row = locked.rows[0]!;
+    const existingStatus = String(row.status);
+    if (existingStatus !== "running" || Number(row.fencing_token) !== fencingToken) {
+      return { active: false, existingStatus };
+    }
+    // Check lease expiry only AFTER holding the row lock so lock wait time is accounted for (H4/H6).
+    const validity = await client.query<{ lease_valid: boolean }>(
+      `SELECT (lease_expires_at IS NULL OR lease_expires_at > clock_timestamp()) AS lease_valid
+       FROM dataset_sync_runs
+       WHERE tenant_id = $1 AND dataset_id = $2 AND sync_run_id = $3`,
+      [tenantId, datasetId, syncRunId]
+    );
+    return { active: Boolean(validity.rows[0]?.lease_valid), existingStatus };
+  }
+
   async createDataset(
     tenantId: string,
-    input: { name: string; description?: string; maxFreshnessSeconds?: number | null },
-    actorUserId: string
+    input: {
+      name: string;
+      description?: string;
+      sourceKind?: DatasetSourceKind;
+      sensitivity?: DatasetSensitivity;
+      sourceConfig?: DatasetProxyMcpSourceConfig | null;
+      syncEnabled?: boolean;
+      maxFreshnessSeconds?: number | null;
+    },
+    actorUserId: string,
+    options?: { alsoInTransaction?: (client: PoolClient, datasetId: string) => Promise<void> }
   ): Promise<DatasetRecord> {
     const datasetId = uuidv7();
+    const sourceKind = input.sourceKind ?? "csv_upload";
+    const sensitivity = input.sensitivity ?? "standard";
+    const sourceConfig = sourceKind === "proxy_mcp" ? (input.sourceConfig ?? null) : null;
+    if (sourceKind === "proxy_mcp" && !sourceConfig) {
+      throw new DatasetValidationError("proxy_mcp datasets require sourceConfig.");
+    }
+    if (sourceKind === "csv_upload" && input.sourceConfig) {
+      throw new DatasetValidationError("csv_upload datasets do not accept sourceConfig.");
+    }
+    const syncEnabled = sourceKind === "proxy_mcp" ? Boolean(input.syncEnabled) : false;
+    const syncIntervalSeconds = sourceConfig ? sourceConfig.syncIntervalSeconds : null;
+
     return withTenantScope(this.db, tenantId, async (client) => {
       const res = await client.query<Record<string, unknown>>(
-        `INSERT INTO datasets (tenant_id, dataset_id, name, description, source_kind, max_freshness_seconds, created_by_user_id)
-         VALUES ($1, $2, $3, $4, 'csv_upload', $5, $6)
+        `INSERT INTO datasets (
+           tenant_id, dataset_id, name, description, source_kind, sensitivity,
+           source_config_json, sync_enabled, sync_interval_seconds, next_sync_at,
+           max_freshness_seconds, created_by_user_id
+         )
+         VALUES (
+           $1, $2, $3, $4, $5, $6,
+           $7::jsonb, $8, $9, CASE WHEN $8 THEN now() ELSE NULL END,
+           $10, $11
+         )
          RETURNING *`,
-        [tenantId, datasetId, input.name, input.description ?? "", input.maxFreshnessSeconds ?? null, actorUserId]
+        [
+          tenantId,
+          datasetId,
+          input.name,
+          input.description ?? "",
+          sourceKind,
+          sensitivity,
+          sourceConfig ? JSON.stringify(sourceConfig) : null,
+          syncEnabled,
+          syncIntervalSeconds,
+          input.maxFreshnessSeconds ?? null,
+          actorUserId
+        ]
       );
       const row = res.rows[0]!;
+      if (sensitivity === "restricted" && actorUserId) {
+        const grantSeed = await client.query(
+          `INSERT INTO dataset_access_grants (tenant_id, dataset_id, user_id, role, granted_by_user_id)
+           SELECT $1, $2, $3, 'data_owner', $3
+           FROM tenant_memberships
+           WHERE tenant_id = $1 AND user_id = $3
+           ON CONFLICT (tenant_id, dataset_id, user_id) DO NOTHING`,
+          [tenantId, datasetId, actorUserId]
+        );
+        if ((grantSeed.rowCount ?? 0) === 0) {
+          throw new DatasetValidationError(
+            "Actor must have an active tenant membership to create a restricted dataset."
+          );
+        }
+      }
       await AuditEventStore.createInTransaction(client, {
         tenantId,
         sessionId: null,
         userId: actorUserId,
         type: "application.dataset_created",
-        payload: { datasetId, name: input.name }
+        payload: { datasetId, name: input.name, sourceKind, sensitivity }
       });
-      return {
-        datasetId: String(row.dataset_id),
-        tenantId: String(row.tenant_id),
-        name: String(row.name),
-        description: String(row.description ?? ""),
-        sourceKind: "csv_upload",
-        maxFreshnessSeconds: row.max_freshness_seconds === null ? null : Number(row.max_freshness_seconds),
-        createdByUserId: row.created_by_user_id ? String(row.created_by_user_id) : null,
-        createdAt: isoTimestamp(row.created_at),
-        updatedAt: isoTimestamp(row.updated_at),
-        latestSnapshot: null
-      };
+      await options?.alsoInTransaction?.(client, datasetId);
+      return mapDataset(row);
     });
   }
 
@@ -288,21 +598,46 @@ export class DatasetStore {
     tenantId: string,
     datasetId: string,
     csvBuffer: Buffer,
-    options: { sourceSnapshotAt?: Date; uploadedByUserId: string }
+    options: {
+      sourceSnapshotAt?: Date;
+      uploadedByUserId: string | null;
+      viewer?: DatasetViewer;
+      qualityTier?: DatasetQualityTier;
+      piiSummary?: DatasetPiiSummary | null;
+      syncRunId?: string | null;
+      fencingToken?: number;
+      cursorAfter?: string | null;
+      rowsUpserted?: number;
+      rowsDeleted?: number;
+      allowEmptyRows?: boolean;
+      preserveSchema?: DatasetColumn[];
+    }
   ): Promise<DatasetSnapshotRecord> {
-    const { schema, rowCount } = inspectCsvBuffer(csvBuffer);
+    if (options.allowEmptyRows && !options.syncRunId) {
+      throw new DatasetValidationError("Empty row snapshots are only allowed for proxy_mcp tombstone reconciliation.");
+    }
+    const { schema, rowCount } = inspectCsvBuffer(csvBuffer, { allowEmpty: Boolean(options.allowEmptyRows && options.syncRunId) });
     const snapshotId = uuidv7();
     const storageKey = `tenants/${tenantId}/datasets/${datasetId}/${snapshotId}.csv`;
     const sourceSnapshotAt = options.sourceSnapshotAt ?? new Date();
+    const qualityTier = options.qualityTier ?? "unclassified";
+    const piiSummary = options.piiSummary ?? null;
 
-    // Verify dataset existence and register leased GC intent before writing to object storage (M5).
+    // Verify dataset existence, source_kind eligibility (H4), and leased GC intent before writing to object storage (M5).
     await withTenantScope(this.db, tenantId, async (client) => {
-      const dsCheck = await client.query<{ dataset_id: string }>(
-        `SELECT dataset_id FROM datasets WHERE tenant_id = $1 AND dataset_id = $2`,
+      const dsCheck = await client.query<{ dataset_id: string; source_kind: string }>(
+        `SELECT dataset_id, source_kind FROM datasets WHERE tenant_id = $1 AND dataset_id = $2`,
         [tenantId, datasetId]
       );
       if (dsCheck.rowCount === 0) {
         throw new DatasetNotFoundError("Dataset not found.");
+      }
+      const sourceKind = String(dsCheck.rows[0]!.source_kind);
+      if (options.syncRunId && sourceKind !== "proxy_mcp") {
+        throw new DatasetValidationError("Only proxy_mcp datasets accept syncRunId snapshots.");
+      }
+      if (!options.syncRunId && sourceKind === "proxy_mcp") {
+        throw new DatasetValidationError("Manual CSV uploads are not allowed on proxy_mcp datasets.");
       }
       await enqueueApplicationStorageGc(client, {
         tenantId,
@@ -316,12 +651,54 @@ export class DatasetStore {
 
     try {
       return await withStoredFileTransaction(this.db, tenantId, async (client) => {
-        const dsCheck = await client.query<{ dataset_id: string }>(
-          `SELECT dataset_id FROM datasets WHERE tenant_id = $1 AND dataset_id = $2 FOR UPDATE`,
+        const dsCheck = await client.query<Record<string, unknown>>(
+          `SELECT * FROM datasets WHERE tenant_id = $1 AND dataset_id = $2 FOR UPDATE`,
           [tenantId, datasetId]
         );
         if (dsCheck.rowCount === 0) {
           throw new DatasetNotFoundError("Dataset not found.");
+        }
+        const dsRow = dsCheck.rows[0]!;
+        const sourceKind = String(dsRow.source_kind ?? "csv_upload");
+        if (options.syncRunId && sourceKind !== "proxy_mcp") {
+          throw new DatasetValidationError("Only proxy_mcp datasets accept syncRunId snapshots.");
+        }
+        if (!options.syncRunId && sourceKind === "proxy_mcp") {
+          throw new DatasetValidationError("Manual CSV uploads are not allowed on proxy_mcp datasets.");
+        }
+        if (!options.syncRunId && String(dsRow.sensitivity ?? "standard") === "restricted") {
+          const uploadViewer =
+            options.viewer ??
+            (options.uploadedByUserId ? { userId: options.uploadedByUserId, role: "member" } : undefined);
+          await assertReadableDatasetsInTx(client, tenantId, [datasetId], uploadViewer, {
+            action: "dataset_upload"
+          });
+        }
+        if (options.syncRunId) {
+          const fencingToken = options.fencingToken ?? 1;
+          const lease = await this.lockAndCheckSyncLease(client, tenantId, datasetId, options.syncRunId, fencingToken);
+          if (!lease.active) {
+            throw new DatasetValidationError("Active sync lease is no longer valid for snapshot publication.");
+          }
+        }
+        let finalSchema = schema;
+        if (rowCount === 0) {
+          let fallbackCols = options.preserveSchema;
+          if (!fallbackCols) {
+            const priorRes = await client.query<{ schema_json: DatasetColumn[] | null }>(
+              `SELECT schema_json FROM dataset_snapshots
+               WHERE tenant_id = $1 AND dataset_id = $2
+               ORDER BY version DESC LIMIT 1`,
+              [tenantId, datasetId]
+            );
+            if (priorRes.rowCount && Array.isArray(priorRes.rows[0]?.schema_json)) {
+              fallbackCols = priorRes.rows[0]!.schema_json;
+            }
+          }
+          if (fallbackCols && fallbackCols.length > 0) {
+            const typeByCol = new Map(fallbackCols.map((c) => [c.name, c.type]));
+            finalSchema = schema.map((c) => ({ name: c.name, type: typeByCol.get(c.name) ?? c.type }));
+          }
         }
         const verRes = await client.query<{ next_version: number }>(
           `SELECT COALESCE(MAX(version), 0) + 1 AS next_version
@@ -333,10 +710,16 @@ export class DatasetStore {
         const ins = await client.query<Record<string, unknown>>(
           `INSERT INTO dataset_snapshots (
              tenant_id, dataset_id, snapshot_id, version, storage_backend, storage_key,
-             source_format, checksum_sha256, row_count, file_size_bytes, schema_json,
+             source_format, quality_tier, pii_summary_json, sync_run_id,
+             checksum_sha256, row_count, file_size_bytes, schema_json,
              source_snapshot_at, uploaded_by_user_id
            )
-           VALUES ($1, $2, $3, $4, $5, $6, 'csv', $7, $8, $9, $10::jsonb, $11, $12)
+           VALUES (
+             $1, $2, $3, $4, $5, $6,
+             'csv', $7, $8::jsonb, $9,
+             $10, $11, $12, $13::jsonb,
+             $14, $15
+           )
            RETURNING *`,
           [
             tenantId,
@@ -345,24 +728,85 @@ export class DatasetStore {
             version,
             stored.storageBackend,
             stored.storageKey,
+            qualityTier,
+            piiSummary ? JSON.stringify(piiSummary) : null,
+            options.syncRunId ?? null,
             stored.checksumSha256,
             rowCount,
             stored.fileSizeBytes,
-            JSON.stringify(schema),
+            JSON.stringify(finalSchema),
             sourceSnapshotAt,
             options.uploadedByUserId
           ]
         );
-        await client.query(
-          `UPDATE datasets SET updated_at = now() WHERE tenant_id = $1 AND dataset_id = $2`,
-          [tenantId, datasetId]
-        );
+
+        if (options.syncRunId) {
+          const syncInterval =
+            dsRow.sync_interval_seconds === null || dsRow.sync_interval_seconds === undefined
+              ? 300
+              : Number(dsRow.sync_interval_seconds);
+          const nextCursor = options.cursorAfter === undefined ? dsRow.last_cursor : options.cursorAfter;
+          await client.query(
+            `UPDATE datasets
+             SET last_cursor = $3,
+                 last_synced_at = now(),
+                 last_sync_status = 'succeeded',
+                 last_sync_error = NULL,
+                 sync_consecutive_failures = 0,
+                 next_sync_at = CASE WHEN sync_enabled THEN now() + make_interval(secs => $4) ELSE NULL END,
+                 updated_at = now()
+             WHERE tenant_id = $1 AND dataset_id = $2`,
+            [tenantId, datasetId, nextCursor ?? null, syncInterval]
+          );
+          const syncUpd = await client.query(
+            `UPDATE dataset_sync_runs
+             SET status = 'succeeded',
+                 cursor_after = $4,
+                 rows_upserted = $5,
+                 rows_deleted = $6,
+                 snapshot_id = $7,
+                 pii_summary_json = $8::jsonb,
+                 lease_expires_at = NULL,
+                 finished_at = now()
+             WHERE tenant_id = $1 AND dataset_id = $2 AND sync_run_id = $3
+               AND status = 'running' AND fencing_token = $9
+               AND (lease_expires_at IS NULL OR lease_expires_at > clock_timestamp())`,
+            [
+              tenantId,
+              datasetId,
+              options.syncRunId,
+              nextCursor ?? null,
+              options.rowsUpserted ?? rowCount,
+              options.rowsDeleted ?? 0,
+              snapshotId,
+              piiSummary ? JSON.stringify(piiSummary) : null,
+              options.fencingToken ?? 1
+            ]
+          );
+          if (syncUpd.rowCount !== 1) {
+            throw new DatasetValidationError("Sync run state changed concurrently during snapshot commit.");
+          }
+        } else {
+          await client.query(
+            `UPDATE datasets SET updated_at = now() WHERE tenant_id = $1 AND dataset_id = $2`,
+            [tenantId, datasetId]
+          );
+        }
+
         await AuditEventStore.createInTransaction(client, {
           tenantId,
           sessionId: null,
           userId: options.uploadedByUserId,
-          type: "application.dataset_uploaded",
-          payload: { datasetId, snapshotId, version, rowCount, checksumSha256: stored.checksumSha256 }
+          type: options.syncRunId ? "application.dataset_synced" : "application.dataset_uploaded",
+          payload: {
+            datasetId,
+            snapshotId,
+            version,
+            rowCount,
+            qualityTier,
+            piiDetected: piiSummary?.piiDetected ?? false,
+            checksumSha256: stored.checksumSha256
+          }
         });
         return mapSnapshot(ins.rows[0]!);
       });
@@ -371,6 +815,500 @@ export class DatasetStore {
       await this.storage.delete(stored.storageKey).catch(() => undefined);
       throw error;
     }
+  }
+
+  async getDatasetDetail(
+    tenantId: string,
+    datasetId: string,
+    viewer?: DatasetViewer
+  ): Promise<DatasetDetailResponse | null> {
+    const dataset = await this.getDataset(tenantId, datasetId);
+    if (!dataset) return null;
+    if (dataset.sensitivity === "restricted") {
+      await this.assertReadableDatasets(tenantId, [datasetId], viewer, { action: "dataset_detail" });
+    }
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const [snapsRes, grantsRes, syncsRes] = await Promise.all([
+        client.query<Record<string, unknown>>(
+          `SELECT * FROM dataset_snapshots
+           WHERE tenant_id = $1 AND dataset_id = $2
+           ORDER BY version DESC LIMIT 50`,
+          [tenantId, datasetId]
+        ),
+        client.query<Record<string, unknown>>(
+          `SELECT g.*
+           FROM dataset_access_grants g
+           JOIN tenant_memberships tm
+             ON tm.tenant_id = g.tenant_id AND tm.user_id = g.user_id
+           WHERE g.tenant_id = $1 AND g.dataset_id = $2
+           ORDER BY g.created_at ASC`,
+          [tenantId, datasetId]
+        ),
+        client.query<Record<string, unknown>>(
+          `SELECT * FROM dataset_sync_runs
+           WHERE tenant_id = $1 AND dataset_id = $2
+           ORDER BY started_at DESC LIMIT 30`,
+          [tenantId, datasetId]
+        )
+      ]);
+      return {
+        dataset,
+        snapshots: snapsRes.rows.map(mapSnapshot),
+        grants: grantsRes.rows.map(mapGrant),
+        syncRuns: syncsRes.rows.map(mapSyncRun)
+      };
+    });
+  }
+
+  async listDatasetGrants(tenantId: string, datasetId: string): Promise<DatasetAccessGrantRecord[]> {
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const dsCheck = await client.query<{ dataset_id: string }>(
+        `SELECT dataset_id FROM datasets WHERE tenant_id = $1 AND dataset_id = $2`,
+        [tenantId, datasetId]
+      );
+      if (dsCheck.rowCount === 0) throw new DatasetNotFoundError("Dataset not found.");
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT g.*
+         FROM dataset_access_grants g
+         JOIN tenant_memberships tm
+           ON tm.tenant_id = g.tenant_id AND tm.user_id = g.user_id
+         WHERE g.tenant_id = $1 AND g.dataset_id = $2
+         ORDER BY g.created_at ASC`,
+        [tenantId, datasetId]
+      );
+      return res.rows.map(mapGrant);
+    });
+  }
+
+  async isDatasetOwner(tenantId: string, datasetId: string, userId: string): Promise<boolean> {
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const res = await client.query<{ role: string }>(
+        `SELECT g.role
+         FROM dataset_access_grants g
+         JOIN tenant_memberships tm
+           ON tm.tenant_id = g.tenant_id AND tm.user_id = g.user_id
+         WHERE g.tenant_id = $1 AND g.dataset_id = $2 AND g.user_id = $3 AND g.role = 'data_owner'`,
+        [tenantId, datasetId, userId]
+      );
+      return (res.rowCount ?? 0) > 0;
+    });
+  }
+
+  async upsertDatasetGrant(
+    tenantId: string,
+    datasetId: string,
+    input: { userId: string; role: "data_owner" | "reader" },
+    actor: string | DatasetViewer
+  ): Promise<DatasetAccessGrantRecord> {
+    const actorUserId = typeof actor === "string" ? actor : actor.userId;
+    const actorRole = typeof actor === "string" ? "owner" : actor.role;
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const dsCheck = await client.query<{ dataset_id: string; sensitivity: string }>(
+        `SELECT dataset_id, sensitivity FROM datasets WHERE tenant_id = $1 AND dataset_id = $2 FOR UPDATE`,
+        [tenantId, datasetId]
+      );
+      if (dsCheck.rowCount === 0) throw new DatasetNotFoundError("Dataset not found.");
+      const sensitivity = String(dsCheck.rows[0]!.sensitivity ?? "standard");
+
+      const ownersRes = await client.query<{ user_id: string }>(
+        `SELECT g.user_id
+         FROM dataset_access_grants g
+         JOIN tenant_memberships tm
+           ON tm.tenant_id = g.tenant_id AND tm.user_id = g.user_id
+         WHERE g.tenant_id = $1 AND g.dataset_id = $2 AND g.role = 'data_owner'
+         FOR UPDATE OF g`,
+        [tenantId, datasetId]
+      );
+      const ownerIds = ownersRes.rows.map((r) => r.user_id);
+      const isDataOwner = ownerIds.includes(actorUserId);
+      const isTenantManager = actorRole === "owner" || actorRole === "admin";
+      const isOrphanedRestrictedOwnerRecovery =
+        sensitivity === "restricted" &&
+        ownerIds.length === 0 &&
+        actorRole === "owner" &&
+        input.role === "data_owner";
+      if (sensitivity === "restricted" ? !isDataOwner && !isOrphanedRestrictedOwnerRecovery : !isDataOwner && !isTenantManager) {
+        throw new DatasetAccessDeniedError(
+          sensitivity === "restricted"
+            ? "Restricted dataset grants can only be managed by a designated dataset owner."
+            : "Insufficient permissions to manage dataset grants."
+        );
+      }
+
+      if (
+        sensitivity === "restricted" &&
+        input.role !== "data_owner" &&
+        ownerIds.includes(input.userId) &&
+        ownerIds.length <= 1
+      ) {
+        throw new DatasetValidationError("Cannot demote the last data_owner of a restricted dataset.");
+      }
+
+      const memberCheck = await client.query<{ user_id: string }>(
+        `SELECT user_id FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2`,
+        [tenantId, input.userId]
+      );
+      if (memberCheck.rowCount === 0) {
+        throw new DatasetValidationError("Target user must be an active member of the tenant.");
+      }
+
+      const res = await client.query<Record<string, unknown>>(
+        `INSERT INTO dataset_access_grants (tenant_id, dataset_id, user_id, role, granted_by_user_id)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (tenant_id, dataset_id, user_id)
+         DO UPDATE SET role = EXCLUDED.role,
+                       granted_by_user_id = EXCLUDED.granted_by_user_id,
+                       updated_at = now()
+         RETURNING *`,
+        [tenantId, datasetId, input.userId, input.role, actorUserId]
+      );
+      await AuditEventStore.createInTransaction(client, {
+        tenantId,
+        sessionId: null,
+        userId: actorUserId,
+        type: isOrphanedRestrictedOwnerRecovery
+          ? "application.restricted_dataset_owner_recovered"
+          : "application.dataset_grant_updated",
+        payload: { datasetId, targetUserId: input.userId, role: input.role, ownerRecovery: isOrphanedRestrictedOwnerRecovery }
+      });
+      return mapGrant(res.rows[0]!);
+    });
+  }
+
+  async deleteDatasetGrant(
+    tenantId: string,
+    datasetId: string,
+    targetUserId: string,
+    actor: string | DatasetViewer
+  ): Promise<boolean> {
+    const actorUserId = typeof actor === "string" ? actor : actor.userId;
+    const actorRole = typeof actor === "string" ? "owner" : actor.role;
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const dsCheck = await client.query<{ dataset_id: string; sensitivity: string }>(
+        `SELECT dataset_id, sensitivity FROM datasets WHERE tenant_id = $1 AND dataset_id = $2 FOR UPDATE`,
+        [tenantId, datasetId]
+      );
+      if (dsCheck.rowCount === 0) throw new DatasetNotFoundError("Dataset not found.");
+      const sensitivity = String(dsCheck.rows[0]!.sensitivity ?? "standard");
+
+      const ownersRes = await client.query<{ user_id: string }>(
+        `SELECT g.user_id
+         FROM dataset_access_grants g
+         JOIN tenant_memberships tm
+           ON tm.tenant_id = g.tenant_id AND tm.user_id = g.user_id
+         WHERE g.tenant_id = $1 AND g.dataset_id = $2 AND g.role = 'data_owner'
+         FOR UPDATE OF g`,
+        [tenantId, datasetId]
+      );
+      const ownerIds = ownersRes.rows.map((r) => r.user_id);
+      const isDataOwner = ownerIds.includes(actorUserId);
+      const isTenantManager = actorRole === "owner" || actorRole === "admin";
+      if (sensitivity === "restricted" ? !isDataOwner : !isDataOwner && !isTenantManager) {
+        throw new DatasetAccessDeniedError(
+          sensitivity === "restricted"
+            ? "Restricted dataset grants can only be managed by a designated dataset owner."
+            : "Insufficient permissions to manage dataset grants."
+        );
+      }
+
+      if (sensitivity === "restricted" && ownerIds.includes(targetUserId) && ownerIds.length <= 1) {
+        throw new DatasetValidationError("Cannot remove the last data_owner of a restricted dataset.");
+      }
+
+      const del = await client.query(
+        `DELETE FROM dataset_access_grants
+         WHERE tenant_id = $1 AND dataset_id = $2 AND user_id = $3`,
+        [tenantId, datasetId, targetUserId]
+      );
+      if ((del.rowCount ?? 0) > 0) {
+        await AuditEventStore.createInTransaction(client, {
+          tenantId,
+          sessionId: null,
+          userId: actorUserId,
+          type: "application.dataset_grant_removed",
+          payload: { datasetId, targetUserId }
+        });
+        return true;
+      }
+      return false;
+    });
+  }
+
+  async startSyncRun(
+    tenantId: string,
+    datasetId: string,
+    options?: { onlyIfDue?: boolean; leaseOwner?: string; leaseDurationMs?: number }
+  ): Promise<{ dataset: DatasetRecord; syncRun: DatasetSyncRunRecord; skipped?: false } | { skipped: true } | null> {
+    const syncRunId = uuidv7();
+    const leaseSecs = Math.max(30, Math.ceil((options?.leaseDurationMs ?? 300_000) / 1000));
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const dsRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM datasets
+         WHERE tenant_id = $1 AND dataset_id = $2 AND source_kind = 'proxy_mcp'
+         FOR UPDATE`,
+        [tenantId, datasetId]
+      );
+      if (dsRes.rowCount === 0) return null;
+      const ds = dsRes.rows[0]!;
+
+      const activeRunRes = await client.query<{ sync_run_id: string }>(
+        `SELECT sync_run_id
+         FROM dataset_sync_runs
+         WHERE tenant_id = $1 AND dataset_id = $2 AND status = 'running'
+         FOR UPDATE`,
+        [tenantId, datasetId]
+      );
+      if ((activeRunRes.rowCount ?? 0) > 0) {
+        const active = activeRunRes.rows[0]!;
+        const expiredRes = await client.query<{ is_expired: boolean }>(
+          `SELECT (lease_expires_at IS NOT NULL AND lease_expires_at <= clock_timestamp()) AS is_expired
+           FROM dataset_sync_runs
+           WHERE tenant_id = $1 AND dataset_id = $2 AND sync_run_id = $3`,
+          [tenantId, datasetId, active.sync_run_id]
+        );
+        if (!expiredRes.rows[0]?.is_expired) {
+          if (options?.onlyIfDue) return { skipped: true as const };
+          throw new DatasetValidationError("Dataset sync is already in progress.");
+        }
+        // Reclaim abandoned/expired running lease cleanly before issuing a higher fencing token (H6).
+        await client.query(
+          `UPDATE dataset_sync_runs
+           SET status = 'failed',
+               error_code = 'sync_lease_expired',
+               error_message = 'Dataset sync lease expired before completion.',
+               finished_at = now()
+           WHERE tenant_id = $1 AND dataset_id = $2 AND sync_run_id = $3 AND status = 'running'`,
+          [tenantId, datasetId, active.sync_run_id]
+        );
+      }
+
+      if (options?.onlyIfDue) {
+        const dueRes = await client.query<{ is_due: boolean }>(
+          `SELECT (sync_enabled AND (next_sync_at IS NULL OR next_sync_at <= clock_timestamp())) AS is_due
+           FROM datasets
+           WHERE tenant_id = $1 AND dataset_id = $2`,
+          [tenantId, datasetId]
+        );
+        if (!dueRes.rows[0]?.is_due) {
+          return { skipped: true as const };
+        }
+      }
+
+      const tokenRes = await client.query<{ next_token: string }>(
+        `SELECT (COALESCE(MAX(fencing_token), 0) + 1)::text AS next_token
+         FROM dataset_sync_runs
+         WHERE tenant_id = $1 AND dataset_id = $2`,
+        [tenantId, datasetId]
+      );
+      const fencingToken = Number(tokenRes.rows[0]?.next_token ?? 1);
+      const cursorBefore = ds.last_cursor ? String(ds.last_cursor) : null;
+      await client.query(
+        `UPDATE datasets
+         SET last_sync_status = 'running',
+             updated_at = now()
+         WHERE tenant_id = $1 AND dataset_id = $2`,
+        [tenantId, datasetId]
+      );
+      const runRes = await client.query<Record<string, unknown>>(
+        `INSERT INTO dataset_sync_runs (
+           tenant_id, sync_run_id, dataset_id, source_kind, status,
+           fencing_token, lease_owner, lease_expires_at, cursor_before
+         )
+         VALUES ($1, $2, $3, 'proxy_mcp', 'running', $4, $5, clock_timestamp() + make_interval(secs => $6), $7)
+         RETURNING *`,
+        [tenantId, syncRunId, datasetId, fencingToken, options?.leaseOwner ?? "worker", leaseSecs, cursorBefore]
+      );
+      return {
+        dataset: mapDataset(ds),
+        syncRun: mapSyncRun(runRes.rows[0]!)
+      };
+    });
+  }
+
+  async renewSyncLease(
+    tenantId: string,
+    datasetId: string,
+    syncRunId: string,
+    fencingToken: number,
+    leaseDurationMs = 300_000
+  ): Promise<boolean> {
+    const leaseSecs = Math.max(30, Math.ceil(leaseDurationMs / 1000));
+    return withTenantScope(this.db, tenantId, async (client) => {
+      // Lock datasets row before dataset_sync_runs to preserve canonical lock ordering (M2/H6).
+      await client.query(
+        `SELECT dataset_id FROM datasets WHERE tenant_id = $1 AND dataset_id = $2 FOR UPDATE`,
+        [tenantId, datasetId]
+      );
+      const lease = await this.lockAndCheckSyncLease(client, tenantId, datasetId, syncRunId, fencingToken);
+      if (!lease.active) return false;
+      const res = await client.query(
+        `UPDATE dataset_sync_runs
+         SET lease_expires_at = clock_timestamp() + make_interval(secs => $5)
+         WHERE tenant_id = $1 AND dataset_id = $2 AND sync_run_id = $3
+           AND status = 'running' AND fencing_token = $4`,
+        [tenantId, datasetId, syncRunId, fencingToken, leaseSecs]
+      );
+      return (res.rowCount ?? 0) === 1;
+    });
+  }
+
+  async finishSyncNoChanges(
+    tenantId: string,
+    datasetId: string,
+    syncRunId: string,
+    cursorAfter: string | null,
+    syncIntervalSeconds: number,
+    actorUserId: string | null,
+    fencingToken = 1
+  ): Promise<DatasetSyncRunRecord> {
+    return withTenantScope(this.db, tenantId, async (client) => {
+      // Lock datasets row before dataset_sync_runs to preserve canonical lock ordering (M2/H6).
+      await client.query(
+        `SELECT dataset_id FROM datasets WHERE tenant_id = $1 AND dataset_id = $2 FOR UPDATE`,
+        [tenantId, datasetId]
+      );
+      const lease = await this.lockAndCheckSyncLease(client, tenantId, datasetId, syncRunId, fencingToken);
+      if (!lease.active) {
+        throw new DatasetValidationError("Sync lease lost before no-change completion.");
+      }
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE dataset_sync_runs
+         SET status = 'succeeded',
+             cursor_after = $4,
+             rows_upserted = 0,
+             rows_deleted = 0,
+             lease_expires_at = NULL,
+             finished_at = now()
+         WHERE tenant_id = $1 AND dataset_id = $2 AND sync_run_id = $3
+           AND status = 'running' AND fencing_token = $5
+         RETURNING *`,
+        [tenantId, datasetId, syncRunId, cursorAfter, fencingToken]
+      );
+      if (res.rowCount !== 1) {
+        throw new DatasetValidationError("Sync lease lost before no-change completion.");
+      }
+      await client.query(
+        `UPDATE datasets
+         SET last_cursor = $3,
+             last_synced_at = now(),
+             last_sync_status = 'succeeded',
+             last_sync_error = NULL,
+             sync_consecutive_failures = 0,
+             next_sync_at = CASE WHEN sync_enabled THEN now() + make_interval(secs => $4) ELSE NULL END,
+             updated_at = now()
+         WHERE tenant_id = $1 AND dataset_id = $2`,
+        [tenantId, datasetId, cursorAfter, syncIntervalSeconds]
+      );
+      await AuditEventStore.createInTransaction(client, {
+        tenantId,
+        sessionId: null,
+        userId: actorUserId,
+        type: "application.dataset_synced",
+        payload: { datasetId, syncRunId, noChanges: true, cursorAfter }
+      });
+      return mapSyncRun(res.rows[0]!);
+    });
+  }
+
+  async failSyncRun(
+    tenantId: string,
+    datasetId: string,
+    syncRunId: string,
+    input: {
+      status: "failed" | "revoked";
+      fencingToken?: number;
+      errorCode: string;
+      errorMessage: string;
+      piiSummary?: DatasetPiiSummary | null;
+      syncIntervalSeconds?: number;
+      actorUserId?: string | null;
+    }
+  ): Promise<DatasetSyncRunRecord> {
+    const interval = input.syncIntervalSeconds ?? 300;
+    const fencingToken = input.fencingToken ?? 1;
+    return withTenantScope(this.db, tenantId, async (client) => {
+      // Lock datasets row before dataset_sync_runs to preserve canonical lock ordering (M2/H6).
+      await client.query(
+        `SELECT dataset_id FROM datasets WHERE tenant_id = $1 AND dataset_id = $2 FOR UPDATE`,
+        [tenantId, datasetId]
+      );
+      const lease = await this.lockAndCheckSyncLease(client, tenantId, datasetId, syncRunId, fencingToken);
+      if (!lease.active) {
+        if (lease.existingStatus && lease.existingStatus !== "running") {
+          const existing = await client.query<Record<string, unknown>>(
+            `SELECT * FROM dataset_sync_runs WHERE tenant_id = $1 AND dataset_id = $2 AND sync_run_id = $3`,
+            [tenantId, datasetId, syncRunId]
+          );
+          if (existing.rowCount === 1) return mapSyncRun(existing.rows[0]!);
+        }
+        throw new DatasetValidationError("Sync run not found or lease already expired/preempted.");
+      }
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE dataset_sync_runs
+         SET status = $4,
+             error_code = $5,
+             error_message = $6,
+             pii_summary_json = $7::jsonb,
+             lease_expires_at = NULL,
+             finished_at = now()
+         WHERE tenant_id = $1 AND dataset_id = $2 AND sync_run_id = $3
+           AND status = 'running' AND fencing_token = $8
+         RETURNING *`,
+        [
+          tenantId,
+          datasetId,
+          syncRunId,
+          input.status,
+          input.errorCode,
+          input.errorMessage,
+          input.piiSummary ? JSON.stringify(input.piiSummary) : null,
+          fencingToken
+        ]
+      );
+      if (res.rowCount !== 1) {
+        throw new DatasetValidationError("Sync run not found or lease already expired/preempted.");
+      }
+      await client.query(
+        `UPDATE datasets
+         SET last_sync_status = $3,
+             last_sync_error = $4,
+             sync_consecutive_failures = sync_consecutive_failures + 1,
+             sync_enabled = CASE WHEN $3 = 'revoked' THEN false ELSE sync_enabled END,
+             next_sync_at = CASE
+               WHEN $3 = 'revoked' OR NOT sync_enabled THEN NULL
+               ELSE now() + make_interval(secs => LEAST(3600, GREATEST($5, (sync_consecutive_failures + 1) * 60)))
+             END,
+             updated_at = now()
+         WHERE tenant_id = $1 AND dataset_id = $2`,
+        [tenantId, datasetId, input.status, input.errorMessage, interval]
+      );
+      await AuditEventStore.createInTransaction(client, {
+        tenantId,
+        sessionId: null,
+        userId: input.actorUserId ?? null,
+        type:
+          input.status === "revoked"
+            ? "application.dataset_sync_revoked"
+            : "application.dataset_sync_failed",
+        payload: { datasetId, syncRunId, errorCode: input.errorCode }
+      });
+      return mapSyncRun(res.rows[0]!);
+    });
+  }
+
+  async getSyncRun(
+    tenantId: string,
+    datasetId: string,
+    syncRunId: string
+  ): Promise<DatasetSyncRunRecord | null> {
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT * FROM dataset_sync_runs
+         WHERE tenant_id = $1 AND dataset_id = $2 AND sync_run_id = $3`,
+        [tenantId, datasetId, syncRunId]
+      );
+      return res.rowCount ? mapSyncRun(res.rows[0]!) : null;
+    });
   }
 
   async getSnapshotById(tenantId: string, snapshotId: string): Promise<DatasetSnapshotRecord | null> {

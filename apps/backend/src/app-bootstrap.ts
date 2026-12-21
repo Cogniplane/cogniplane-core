@@ -145,6 +145,9 @@ export async function registerAppRoutes(
   await registerApplicationRoutes(app, {
     db: deps.db,
     datasets: deps.datasets,
+    datasetIngestion: deps.datasetIngestion,
+    mcpServers: deps.mcpServers,
+    proxyToolMetadataCache: deps.proxyToolMetadataCache,
     applications: deps.applications,
     authoring: deps.applicationAuthoring,
     testRunner: deps.applicationTestRunner,

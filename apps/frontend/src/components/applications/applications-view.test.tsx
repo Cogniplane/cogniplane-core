@@ -15,6 +15,11 @@ vi.mock("../../lib/auth-context", () => ({
 }));
 
 const apiMocks = vi.hoisted(() => ({
+  listApplications: vi.fn(),
+  listDatasets: vi.fn(),
+  seedPilotApplication: vi.fn(),
+  uploadDatasetCsvSnapshot: vi.fn(),
+  syncProxyMcpDataset: vi.fn(),
   getApplicationDetail: vi.fn(),
   triggerApplicationRun: vi.fn(),
   approveApplicationRelease: vi.fn(),
@@ -32,6 +37,7 @@ const apiMocks = vi.hoisted(() => ({
 
 vi.mock("../../lib/applications-api", () => apiMocks);
 
+import { ApplicationsConsole } from "./applications-console";
 import { ApplicationReportView } from "./application-report-view";
 import { TurnIntoApplicationModal } from "./turn-into-application-modal";
 
@@ -291,5 +297,74 @@ describe("ApplicationReportView", () => {
     await waitFor(() => expect(screen.getByDisplayValue("Stale Open Tickets (168h)")).toBeTruthy());
     expect(screen.getByText(/AST verification \(read-only · deterministic · top-level ORDER BY\)/)).toBeTruthy();
     expect(screen.getByText(/1 proposed test case/)).toBeTruthy();
+  });
+
+  test("ApplicationsConsole displays proxy MCP restricted datasets and triggers sync", async () => {
+    apiMocks.listApplications.mockResolvedValue([]);
+    apiMocks.listDatasets.mockResolvedValue([
+      {
+        datasetId: "ds-proxy-1",
+        tenantId: "t-1",
+        name: "CRM Tickets",
+        description: "Synced from org MCP",
+        sourceKind: "proxy_mcp",
+        sensitivity: "restricted",
+        syncEnabled: true,
+        syncIntervalSeconds: 300,
+        lastSyncStatus: "succeeded",
+        maxFreshnessSeconds: 86400,
+        createdByUserId: "u-1",
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+        latestSnapshot: {
+          snapshotId: "snap-1",
+          version: 2,
+          sourceFormat: "csv",
+          qualityTier: "silver",
+          piiSummary: {
+            piiDetected: true,
+            entityTypes: ["email"],
+            action: "transform",
+            flaggedColumns: ["assignee"],
+            findingCount: 3,
+            previewStrategy: "head_tail_sampled"
+          },
+          rowCount: 15,
+          fileSizeBytes: 512,
+          checksumSha256: "abc",
+          schema: [{ name: "ticket_id", type: "text" }],
+          sourceSnapshotAt: "2026-12-20T08:00:00.000Z",
+          createdAt: "2026-12-20T08:00:00.000Z"
+        }
+      }
+    ]);
+    apiMocks.syncProxyMcpDataset.mockResolvedValue({
+      syncRun: {
+        syncRunId: "sr-1",
+        tenantId: "t-1",
+        datasetId: "ds-proxy-1",
+        sourceKind: "proxy_mcp",
+        status: "succeeded",
+        cursorBefore: "c1",
+        cursorAfter: "c2",
+        rowsUpserted: 2,
+        rowsDeleted: 0,
+        snapshotId: "snap-2",
+        piiSummary: null,
+        errorCode: null,
+        errorMessage: null,
+        startedAt: "2026-12-20T09:00:00.000Z",
+        finishedAt: "2026-12-20T09:00:01.000Z"
+      },
+      snapshot: null
+    });
+
+    render(<ApplicationsConsole />);
+    await waitFor(() => expect(screen.getByText("CRM Tickets")).toBeTruthy());
+    expect(screen.getByText(/restricted \(grant required\)/)).toBeTruthy();
+    expect(screen.getByText(/silver · PII tagged/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /Sync now/i }));
+    await waitFor(() => expect(apiMocks.syncProxyMcpDataset).toHaveBeenCalledWith("ds-proxy-1"));
   });
 });

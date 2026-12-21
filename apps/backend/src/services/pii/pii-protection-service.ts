@@ -14,6 +14,12 @@ import type {
   PiiScanArtifactInput
 } from "./pii-provider.js";
 import type { RuleBasedPiiDetector } from "./rule-based-pii-detector.js";
+import {
+  buildMultiPatternAutomaton,
+  containsAnyPattern,
+  hasOverlappingPatternMatches,
+  replacePatternsLinear
+} from "./multi-pattern.js";
 import { isPdfContentType } from "./pdf-ocr.js";
 
 export interface PiiPolicyReader {
@@ -387,6 +393,207 @@ export class PiiProtectionService {
     }, ocrBudgetMs, () => (input.artifact.storageReadInProgress?.() ? piiStorageUnavailableError() : undefined));
   }
 
+  /**
+   * Evaluates a dataset CSV snapshot (Phase 2 H7 / M6):
+   * runs full-file deterministic rule detection locally and sends AT MOST ONE
+   * bounded multi-window `sampled` preview to the provider (never the full CSV).
+   */
+  async evaluateDatasetCsv(input: {
+    tenantId: string;
+    csvText: string;
+    signal?: AbortSignal;
+  }): Promise<PiiDecision> {
+    return this.withTimeout("dataset csv evaluation", async (signal) => {
+      const policyRead = await this.readPolicy(input.tenantId);
+      assertReadForTenant(policyRead, input.tenantId);
+      const gated = this.gate(policyRead, { kind: "upload" });
+      if (gated) return gated;
+
+      const settings = policyRead.policy.settings;
+      const mode = settings.mode;
+      const maxBytes = this.options.artifactMaxBytes ?? 5 * 1024 * 1024;
+      if (Buffer.byteLength(input.csvText, "utf8") > maxBytes) {
+        throw new PiiProtectionServiceError(
+          "file_too_large",
+          `Artifact exceeds the ${maxBytes}-byte PII scan cap`
+        );
+      }
+
+      const ruleFindings = this.options.ruleDetector.detectCsv(input.csvText, {
+        entityTypes: settings.detectors.entityTypes
+      }).findings;
+      // Separate literal content detections from header-level hints so transform
+      // mode never scrubs column header names (e.g. "email", "name") (M6/L12).
+      const valueRuleFindings =
+        mode === "transform"
+          ? this.options.ruleDetector.detect(input.csvText, {
+              entityTypes: settings.detectors.entityTypes
+            }).findings
+          : ruleFindings;
+      const valueRuleKeys = new Set(valueRuleFindings.map((rf) => `${rf.entityType}\0${rf.value}`));
+
+      const previewMaxRows = this.options.csvPreviewRows ?? 10;
+      const previewMaxBytes = this.options.csvPreviewMaxBytes ?? 4096;
+      const rawCsvRecords = splitCsvPhysicalRecords(input.csvText);
+      const dataLines = rawCsvRecords.slice(1).filter((line) => line.length > 0);
+      const withinSample =
+        Buffer.byteLength(input.csvText, "utf8") <= previewMaxBytes &&
+        dataLines.length <= previewMaxRows;
+      const sampledPreview = buildCsvPreview(input.csvText, {
+        maxRows: previewMaxRows,
+        maxBytes: previewMaxBytes,
+        strategy: "sampled"
+      });
+
+      let combinedFindings = mode === "transform" ? valueRuleFindings : ruleFindings;
+      let providerType: string | null = null;
+      let providerModel: string | null = null;
+      let preTransformedText: string | null = null;
+
+      if (this.options.provider && policyRead.policy.providerUsable) {
+        try {
+          if (mode === "transform" && withinSample) {
+            // Single bounded transform call when the entire CSV fits inside both row & byte budgets (H7).
+            const tr = await this.callProvider(() =>
+              this.options.provider!.transformText(
+                {
+                  text: input.csvText,
+                  entityTypes: settings.detectors.entityTypes,
+                  model: resolveProviderModel(settings)
+                },
+                signal ?? input.signal
+              )
+            );
+            combinedFindings = mergeFindings(valueRuleFindings, tr.findings);
+            providerType = tr.providerType;
+            providerModel = tr.providerModel;
+            preTransformedText = tr.transformedText;
+          } else {
+            const scan = await this.callProvider(async () => {
+              if (this.options.provider!.scanCsvPreview) {
+                return this.options.provider!.scanCsvPreview(
+                  {
+                    artifactId: `dataset-${Date.now()}`,
+                    preview: sampledPreview,
+                    entityTypes: settings.detectors.entityTypes,
+                    model: resolveProviderModel(settings)
+                  },
+                  signal ?? input.signal
+                );
+              }
+              return this.options.provider!.detectText(
+                {
+                  text: sampledPreview,
+                  entityTypes: settings.detectors.entityTypes,
+                  model: resolveProviderModel(settings)
+                },
+                signal ?? input.signal
+              );
+            });
+            combinedFindings = mergeFindings(combinedFindings, scan.findings);
+            providerType = scan.providerType;
+            providerModel = scan.providerModel;
+          }
+        } catch (error) {
+          if (mode !== "detect" || !isBreakerOpenError(error)) {
+            throw error;
+          }
+        }
+      } else if (mode === "block" || mode === "transform") {
+        throw new PiiProtectionServiceError(
+          "pii_provider_unavailable",
+          `${mode} mode requires a configured PII provider`
+        );
+      }
+
+      if (combinedFindings.length === 0) {
+        return { action: "allow", reason: "no_findings" };
+      }
+
+      if (mode === "block") {
+        return {
+          action: "block",
+          findings: this.applyRetentionPolicy(combinedFindings, settings.rawRetention, input.tenantId),
+          blockReason: combinedFindings[0]?.entityType ?? "unknown",
+          providerType,
+          providerModel
+        };
+      }
+
+      if (mode === "transform") {
+        // Fail closed when any finding lacks a literal value (e.g. empty preview finding)
+        // or was only identified by the provider outside bounded sample rules (H7/M6).
+        const unresolvedEmptyOrUnsampled = combinedFindings.some(
+          (f) => !f.value || (!withinSample && !valueRuleKeys.has(`${f.entityType}\0${f.value}`))
+        );
+        if (unresolvedEmptyOrUnsampled) {
+          throw new PiiProtectionServiceError(
+            "pii_transform_incomplete",
+            "CSV contains PII that cannot be completely redacted within bounded preview transform limits."
+          );
+        }
+
+        const findingValues = combinedFindings.map((f) => f.value).filter((v) => v.length > 0);
+        const combinedAutomaton = buildMultiPatternAutomaton(findingValues);
+        const origHeaderLine = rawCsvRecords[0] ?? "";
+        const origDataText = rawCsvRecords.slice(1).join("\n");
+
+        // Reject literal PII in the CSV header row rather than silently preserving it (H7).
+        const headerRuleHits = this.options.ruleDetector.detect(origHeaderLine, {
+          entityTypes: settings.detectors.entityTypes
+        }).findings;
+        if (headerRuleHits.length > 0 || containsAnyPattern(combinedAutomaton, origHeaderLine)) {
+          throw new PiiProtectionServiceError(
+            "pii_transform_incomplete",
+            "CSV header row contains literal PII that cannot be redacted safely."
+          );
+        }
+
+        const rawLines = preTransformedText ? splitCsvPhysicalRecords(preTransformedText) : rawCsvRecords;
+        const headerLine = rawLines[0] ?? "";
+        const candidateDataText = rawLines.slice(1).join("\n");
+        let scrubbedBody = enforceRedactions(candidateDataText, combinedFindings);
+
+        // If the provider left an overlapping tail or literal PII unredacted, re-scrub
+        // deterministically from original data spans so overlapping findings merge cleanly.
+        const needsDeterministicOverlapScrub =
+          preTransformedText !== null &&
+          (hasOverlappingPatternMatches(origDataText, findingValues) ||
+            this.options.ruleDetector.detect(scrubbedBody, { entityTypes: settings.detectors.entityTypes }).findings.length > 0);
+        if (needsDeterministicOverlapScrub) {
+          scrubbedBody = enforceRedactions(origDataText, combinedFindings);
+        }
+        const transformedText = rawCsvRecords.length > 1 ? `${origHeaderLine}\n${scrubbedBody}` : headerLine;
+
+        const residualRuleHits = this.options.ruleDetector.detect(scrubbedBody, {
+          entityTypes: settings.detectors.entityTypes
+        }).findings;
+        const leaked = containsAnyPattern(combinedAutomaton, scrubbedBody) || residualRuleHits.length > 0;
+        if (leaked) {
+          throw new PiiProtectionServiceError(
+            "pii_transform_incomplete",
+            "CSV contains PII that cannot be completely redacted within bounded preview transform limits."
+          );
+        }
+
+        return {
+          action: "transform",
+          transformedText,
+          findings: this.applyRetentionPolicy(combinedFindings, settings.rawRetention, input.tenantId),
+          providerType,
+          providerModel
+        };
+      }
+
+      return {
+        action: "report",
+        findings: this.applyRetentionPolicy(combinedFindings, settings.rawRetention, input.tenantId),
+        providerType,
+        providerModel
+      };
+    });
+  }
+
   private async decideArtifact(
     read: PiiPolicyRead,
     input: PiiServiceEvaluateArtifactInput,
@@ -693,21 +900,86 @@ function isBreakerOpenError(error: unknown): boolean {
  * preview has slightly different content than expected, never more bytes
  * than the budget.
  */
+function splitCsvPhysicalRecords(csvText: string): string[] {
+  const input = csvText.replace(/^\uFEFF/, "");
+  const records: string[] = [];
+  let start = 0;
+  let inQuotes = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (input[i + 1] === '"') {
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === "\r" || ch === "\n") {
+      records.push(input.slice(start, i));
+      if (ch === "\r" && input[i + 1] === "\n") i += 1;
+      start = i + 1;
+    }
+  }
+  if (start < input.length || records.length === 0) {
+    records.push(input.slice(start));
+  }
+  return records;
+}
+
 export function buildCsvPreview(
   content: string,
-  options: { maxRows: number; maxBytes: number }
+  options: { maxRows: number; maxBytes: number; strategy?: "head" | "sampled" }
 ): string {
-  const lines = content.split("\n");
+  const lines = splitCsvPhysicalRecords(content);
   if (lines.length === 0) return "";
   const out: string[] = [];
   // The budget is UTF-8 bytes, so non-ASCII text cannot exceed it.
   let bytes = 0;
   // Always include the header. If even the header is over budget, truncate it.
-  const header = truncateUtf8((lines[0] ?? "").replace(/\r$/, ""), options.maxBytes);
+  const header = truncateUtf8(lines[0] ?? "", options.maxBytes);
   out.push(header);
   bytes += Buffer.byteLength(header, "utf8") + 1; // +1 for the newline join
-  for (let i = 1; i < lines.length && out.length <= options.maxRows; i += 1) {
-    const row = (lines[i] ?? "").replace(/\r$/, "");
+  const dataLines = lines.slice(1).filter((line) => line.length > 0);
+  if (options.strategy === "sampled" && options.maxRows > 0 && dataLines.length > 0) {
+    const indices: number[] = [];
+    if (dataLines.length <= options.maxRows) {
+      for (let i = 0; i < dataLines.length; i += 1) indices.push(i);
+    } else if (options.maxRows === 1) {
+      indices.push(0);
+    } else {
+      for (let slot = 0; slot < options.maxRows; slot += 1) {
+        const idx = Math.round((slot * (dataLines.length - 1)) / (options.maxRows - 1));
+        if (indices[indices.length - 1] !== idx) indices.push(idx);
+      }
+    }
+    const selectedRows = indices.map((idx) => dataLines[idx] ?? "");
+    const fullSelected = [header, ...selectedRows].join("\n");
+    if (Buffer.byteLength(fullSelected, "utf8") <= options.maxBytes) {
+      return fullSelected;
+    }
+    for (let pos = 0; pos < selectedRows.length; pos += 1) {
+      const rawRow = selectedRows[pos]!;
+      const remainingSlots = selectedRows.length - pos;
+      const remainingBudget = options.maxBytes - bytes;
+      if (remainingBudget <= 1) break;
+      const perSlotBudget = Math.max(16, Math.floor(remainingBudget / remainingSlots));
+      const row = Buffer.byteLength(rawRow, "utf8") + 1 <= perSlotBudget
+        ? rawRow
+        : truncateUtf8(rawRow, Math.max(1, perSlotBudget - 1));
+      const rowBytes = Buffer.byteLength(row, "utf8");
+      if (row.length === 0 || bytes + rowBytes + 1 > options.maxBytes) continue;
+      out.push(row);
+      bytes += rowBytes + 1;
+    }
+    return out.join("\n");
+  }
+  for (let i = 0; i < dataLines.length && out.length <= options.maxRows; i += 1) {
+    const row = dataLines[i] ?? "";
     const rowBytes = Buffer.byteLength(row, "utf8");
     if (bytes + rowBytes + 1 > options.maxBytes) break;
     out.push(row);
@@ -787,17 +1059,7 @@ function resolveProviderModel(settings: PiiProtectionSettings): string | undefin
 }
 
 function enforceRedactions(transformedText: string, findings: PiiFinding[]): string {
-  // Replace longer values first so that a value which is a substring of another
-  // finding's value doesn't leave a partial match behind (e.g. a name embedded
-  // in an address).
-  const ordered = [...findings].sort((a, b) => b.value.length - a.value.length);
-  let scrubbed = transformedText;
-  for (const finding of ordered) {
-    if (!finding.value) continue;
-    if (!scrubbed.includes(finding.value)) continue;
-    scrubbed = scrubbed.split(finding.value).join(`[REDACTED:${finding.entityType}]`);
-  }
-  return scrubbed;
+  return replacePatternsLinear(transformedText, findings);
 }
 
 function mergeFindings(a: PiiFinding[], b: PiiFinding[]): PiiFinding[] {

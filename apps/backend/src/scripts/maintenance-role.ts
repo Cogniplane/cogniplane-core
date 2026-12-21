@@ -21,7 +21,7 @@ export const MAINTENANCE_GRANTS = {
     "tenant_org_settings", "artifacts", "pii_scan_runs", "projects", "project_memberships",
     "local_identities", "auth_action_tokens", "user_passkeys", "tenant_member_removals",
     "admin_skill_revisions", "pi_durable_sessions",
-    "dataset_snapshots", "application_run_outputs", "applications", "application_runs", "application_run_attempts"
+    "datasets", "dataset_snapshots", "dataset_sync_runs", "application_run_outputs", "applications", "application_runs", "application_run_attempts"
   ],
   "SELECT, UPDATE": [
     "scheduled_jobs", "scheduled_job_runs", "pii_scan_jobs", "approvals",

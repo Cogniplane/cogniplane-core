@@ -115,7 +115,7 @@ export class RuleBasedPiiDetector {
   detectCsv(csvText: string, options: RuleBasedDetectOptions): RuleBasedDetectionResult {
     const result = this.detect(csvText, options);
     const allowed = new Set<PiiEntityType>(options.entityTypes);
-    const headerLine = csvText.split(/\r?\n/, 1)[0] ?? "";
+    const headerLine = firstCsvRecord(csvText);
     const headers = splitCsvRow(headerLine);
     const headerHints = headers.map((h) => classifyHeader(h));
 
@@ -150,6 +150,26 @@ function luhnCheck(digits: string): boolean {
     double = !double;
   }
   return sum % 10 === 0;
+}
+
+function firstCsvRecord(csvText: string): string {
+  const input = csvText.replace(/^\uFEFF/, "");
+  let inQuotes = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i]!;
+    if (inQuotes) {
+      if (ch === '"' && input[i + 1] === '"') {
+        i += 1;
+      } else if (ch === '"') {
+        inQuotes = false;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === "\r" || ch === "\n") {
+      return input.slice(0, i);
+    }
+  }
+  return input;
 }
 
 function splitCsvRow(row: string): string[] {

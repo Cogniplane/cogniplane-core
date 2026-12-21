@@ -99,6 +99,109 @@ export class ApplicationPolicyGuard {
 
     return { allowed: true, matchedRuleId: evaluation.matchedRuleId, mode };
   }
+
+  async checkDatasetSyncPolicy(input: {
+    tenantId: string;
+    datasetId: string;
+    serverId: string;
+    toolName: string;
+  }): Promise<ApplicationPolicyCheckResult> {
+    const [rules, settings] = await Promise.all([
+      this.deps.rules.list(input.tenantId),
+      this.deps.tenantSettings.get(input.tenantId)
+    ]);
+    const mode: PolicyEnforcementMode = settings?.policyEnforcementMode ?? "monitor";
+
+    // Evaluate both per-server category (matching proxy policy-gate) and "mcp",
+    // failing closed on either "block" or "require_approval" in enforce mode (H1).
+    let matchedCategory = input.serverId;
+    let evaluation = evaluateApplicationKillSwitch(
+      rules,
+      {
+        toolName: input.toolName,
+        category: input.serverId,
+        severity: "read_only",
+        serverId: input.serverId,
+        turnContext: "application"
+      },
+      { blockRequireApproval: true }
+    );
+    if (!evaluation.matchedRuleId) {
+      const mcpEval = evaluateApplicationKillSwitch(
+        rules,
+        {
+          toolName: input.toolName,
+          category: "mcp",
+          severity: "read_only",
+          serverId: input.serverId,
+          turnContext: "application"
+        },
+        { blockRequireApproval: true }
+      );
+      if (mcpEval.matchedRuleId) {
+        evaluation = mcpEval;
+        matchedCategory = "mcp";
+      }
+    }
+
+    const blocksInEnforce =
+      mode === "enforce" && (evaluation.outcome === "block" || evaluation.outcome === "require_approval");
+
+    if (evaluation.matchedRuleId) {
+      await this.deps.decisions
+        .record(
+          input.tenantId,
+          {
+            sessionId: null,
+            userId: null,
+            runtimeId: `dataset:${input.datasetId}`,
+            toolName: input.toolName,
+            toolCategory: matchedCategory,
+            severity: "read_only",
+            serverId: input.serverId,
+            matchedRuleId: evaluation.matchedRuleId,
+            outcome: evaluation.outcome,
+            enforced: blocksInEnforce,
+            explanation: evaluation.explanation,
+            actionSnapshot: {
+              turnContext: "application",
+              datasetId: input.datasetId,
+              serverId: input.serverId,
+              toolName: input.toolName
+            }
+          },
+          (decision) => ({
+            tenantId: input.tenantId,
+            sessionId: null,
+            type: blocksInEnforce ? "policy.decision.enforced" : "policy.decision.recorded",
+            payload: {
+              decisionId: decision.decisionId,
+              datasetId: input.datasetId,
+              toolName: input.toolName,
+              serverId: input.serverId,
+              matchedRuleId: evaluation.matchedRuleId,
+              outcome: evaluation.outcome,
+              enforced: blocksInEnforce
+            }
+          })
+        )
+        .catch(() => undefined);
+    }
+
+    if (blocksInEnforce) {
+      return {
+        allowed: false,
+        matchedRuleId: evaluation.matchedRuleId,
+        reason:
+          evaluation.outcome === "require_approval"
+            ? "Blocked: background dataset ingestion cannot proceed under a require_approval policy rule."
+            : evaluation.explanation ?? "Blocked by Policy Center rule.",
+        mode
+      };
+    }
+
+    return { allowed: true, matchedRuleId: evaluation.matchedRuleId, mode };
+  }
 }
 
 /**

@@ -18,7 +18,10 @@ import {
   PILOT_STALE_TICKETS_SQL,
   resolveExecutorTemplateVersion
 } from "../services/applications/application-sql.js";
-import { DatasetStore, parseCsvRecords } from "../services/applications/dataset-store.js";
+import { DatasetAccessDeniedError, DatasetStore, parseCsvRecords, validateInputCsvContent } from "../services/applications/dataset-store.js";
+import { DatasetIngestionService } from "../services/applications/dataset-ingestion.js";
+import { ProxyToolMetadataCache } from "../services/mcp/proxy-tool-metadata-cache.js";
+import { endTenantMembership } from "../services/tenant-member-removal.js";
 import { ApplicationAuthoringService } from "../services/applications/application-authoring.js";
 import { ApplicationTestRunner } from "../services/applications/application-test-runner.js";
 import { MessageStore } from "../services/message-store.js";
@@ -1298,5 +1301,460 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
         actorUserId: owner2
       })
     ).rejects.toMatchObject({ statusCode: 409, code: "test_case_unavailable" });
+  });
+
+  test("Phase 2: restricted dataset grants + audit log + proxy MCP incremental worker sync", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "cogniplane-app-p2-"));
+    tempDirs.push(dir);
+    const storage = new LocalArtifactStorage(dir);
+    const datasets = new DatasetStore(appPool(), storage);
+    const templateVersion = resolveExecutorTemplateVersion("tpl-v1");
+    const applications = new ApplicationStore(appPool(), {
+      engineVersion: APPLICATION_ENGINE_VERSION,
+      templateVersion
+    });
+    const policyGuard = new ApplicationPolicyGuard({
+      rules: new PolicyRuleStore(appPool()),
+      decisions: new PolicyDecisionStore(appPool()),
+      tenantSettings: new TenantSettingsStore(appPool())
+    });
+
+    const { tenantId, owner1, owner2 } = await seedTenantWithTwoOwners();
+
+    const restrictedDs = await datasets.createDataset(
+      tenantId,
+      {
+        name: "Restricted CRM Tickets",
+        sourceKind: "proxy_mcp",
+        sensitivity: "restricted",
+        syncEnabled: true,
+        sourceConfig: {
+          serverId: "mcp-org-1",
+          toolName: "tickets.list",
+          cursorParam: "cursor",
+          limitParam: "limit",
+          pageSize: 2,
+          idColumn: "ticket_id",
+          deletedColumn: "deleted",
+          staticArguments: {},
+          syncIntervalSeconds: 60
+        }
+      },
+      owner1
+    );
+
+    // Fact 22: ungranted admin/owner (owner2) is hidden from listDatasets and blocked from assertReadableDatasets.
+    const visibleToOwner1 = await datasets.listDatasets(tenantId, { userId: owner1, role: "owner" });
+    const visibleToOwner2Before = await datasets.listDatasets(tenantId, { userId: owner2, role: "admin" });
+    expect(visibleToOwner1.some((d) => d.datasetId === restrictedDs.datasetId)).toBe(true);
+    expect(visibleToOwner2Before.some((d) => d.datasetId === restrictedDs.datasetId)).toBe(false);
+    await expect(
+      datasets.assertReadableDatasets(tenantId, [restrictedDs.datasetId], { userId: owner2, role: "admin" })
+    ).rejects.toBeInstanceOf(DatasetAccessDeniedError);
+
+    // Grant owner2 reader access -> readable + audit event written; delete grant -> blocked again.
+    await datasets.upsertDatasetGrant(tenantId, restrictedDs.datasetId, { userId: owner2, role: "reader" }, owner1);
+    await datasets.assertReadableDatasets(
+      tenantId,
+      [restrictedDs.datasetId],
+      { userId: owner2, role: "admin" },
+      { action: "dataset_detail" }
+    );
+    const auditCheck = await withTenantScope(appPool(), tenantId, async (client) =>
+      client.query<{ event_type: string }>(
+        `SELECT event_type FROM audit_events
+         WHERE tenant_id = $1 AND user_id = $2 AND event_type = 'application.restricted_dataset_accessed'`,
+        [tenantId, owner2]
+      )
+    );
+    expect(auditCheck.rowCount).toBeGreaterThanOrEqual(1);
+
+    await datasets.deleteDatasetGrant(tenantId, restrictedDs.datasetId, owner2, owner1);
+    await expect(
+      datasets.assertReadableDatasets(tenantId, [restrictedDs.datasetId], { userId: owner2, role: "admin" })
+    ).rejects.toBeInstanceOf(DatasetAccessDeniedError);
+
+    // Incremental proxy MCP sync driven through ApplicationRunWorker.tick()
+    let callNum = 0;
+    let tombstoningLastRecord = false;
+    const dispatchRpc = vi.fn().mockImplementation(async (req: { rpc: { id: string; method: string } }) => {
+      if (req.rpc.method === "tools/list") {
+        return {
+          jsonrpc: "2.0",
+          id: req.rpc.id,
+          result: {
+            tools: [{ name: "tickets.list", annotations: { readOnlyHint: true } }]
+          }
+        };
+      }
+      if (tombstoningLastRecord) {
+        return {
+          jsonrpc: "2.0",
+          id: req.rpc.id,
+          result: {
+            structuredContent: {
+              records: [{ ticket_id: "TCK-1", deleted: true }],
+              nextCursor: "cursor-3",
+              hasMore: false
+            }
+          }
+        };
+      }
+      callNum += 1;
+      if (callNum === 1) {
+        return {
+          jsonrpc: "2.0",
+          id: "1",
+          result: {
+            structuredContent: {
+              records: [
+                { ticket_id: "TCK-1", status: "open", assignee: "alice@acme.test", priority: 1 },
+                { ticket_id: "TCK-2", status: "open", assignee: "bob-handle", priority: 2 }
+              ],
+              nextCursor: "cursor-1",
+              hasMore: true
+            }
+          }
+        };
+      }
+      return {
+        jsonrpc: "2.0",
+        id: "2",
+        result: {
+          structuredContent: {
+            records: [{ ticket_id: "TCK-2", deleted: true }],
+            nextCursor: "cursor-2",
+            hasMore: false
+          }
+        }
+      };
+    });
+
+    const metadataCache = new ProxyToolMetadataCache();
+    const ingestion = new DatasetIngestionService({
+      datasets,
+      mcpServers: {
+        getMcpServer: vi.fn().mockResolvedValue({
+          serverId: "mcp-org-1",
+          tenantId,
+          name: "Org CRM",
+          transport: "streamable_http",
+          mode: "proxy",
+          credentialScope: "organization",
+          enabled: true,
+          isPublished: true,
+          version: 1,
+          configHash: "cfg-int-1",
+          upstreamUrl: "https://crm.example.test/mcp",
+          upstreamAuth: null,
+          toolCount: 1,
+          tools: [],
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        })
+      },
+      proxyToolMetadataCache: metadataCache,
+      checkSyncAllowed: ({ tenantId: tId, datasetId: dsId, serverId, toolName }) =>
+        policyGuard.checkDatasetSyncPolicy({ tenantId: tId, datasetId: dsId, serverId, toolName }),
+      signingSecret: "b".repeat(64),
+      rpcLimits: { allowPrivateAddresses: false, timeoutMs: 5_000, maxResponseBytes: 1024 * 1024 },
+      maxUploadBytes: 1024 * 1024,
+      dispatchRpc
+    });
+
+    const executor: ApplicationExecutor = {
+      engineVersion: APPLICATION_ENGINE_VERSION,
+      templateVersion,
+      executeDuckDb: vi.fn().mockResolvedValue({
+        sandboxId: null,
+        columns: [{ name: "ticket_id", type: "text" }],
+        rows: [],
+        fullRows: [],
+        totalRowCount: 0,
+        executorStartMs: 1,
+        executorDurationMs: 5,
+        outputBytes: 2,
+        estimatedCostMicrousd: 1
+      })
+    };
+
+    const worker = new ApplicationRunWorker({
+      db: appPool(),
+      maintenanceDb: maintenancePool(),
+      applications,
+      datasets,
+      ingestion,
+      executor,
+      policyGuard,
+      logger: createSilentLogger()
+    });
+    await worker.tick();
+
+    const detail = await datasets.getDatasetDetail(tenantId, restrictedDs.datasetId, { userId: owner1, role: "owner" });
+    expect(detail?.dataset.lastCursor).toBe("cursor-2");
+    expect(detail?.dataset.lastSyncStatus).toBe("succeeded");
+    expect(detail?.syncRuns[0]?.rowsUpserted).toBe(2);
+    expect(detail?.syncRuns[0]?.rowsDeleted).toBe(1);
+    expect(detail?.dataset.latestSnapshot?.qualityTier).toBe("silver");
+    expect(detail?.dataset.latestSnapshot?.piiSummary?.piiDetected).toBe(true);
+    expect(detail?.dataset.latestSnapshot?.piiSummary?.flaggedColumns).toContain("assignee");
+
+    const bytes = await datasets.readSnapshotBytes(detail!.snapshots[0]!);
+    const parsed = parseCsvRecords(bytes.toString("utf8"));
+    expect(parsed.rows.map((r) => r[0])).toEqual(["TCK-1"]);
+
+    // Verify dataset_list restricted audit (M1) and last data_owner protection (M2)
+    await datasets.upsertDatasetGrant(tenantId, restrictedDs.datasetId, { userId: owner2, role: "reader" }, owner1);
+    await datasets.listDatasets(tenantId, { userId: owner2, role: "admin" });
+    const listAudit = await withTenantScope(appPool(), tenantId, async (client) =>
+      client.query<{ event_type: string }>(
+        `SELECT event_type FROM audit_events
+         WHERE tenant_id = $1 AND user_id = $2 AND event_type = 'application.restricted_dataset_accessed'
+           AND payload->>'action' = 'dataset_list'`,
+        [tenantId, owner2]
+      )
+    );
+    expect(listAudit.rowCount).toBeGreaterThanOrEqual(1);
+    await expect(
+      datasets.upsertDatasetGrant(tenantId, restrictedDs.datasetId, { userId: owner1, role: "reader" }, owner1)
+    ).rejects.toThrow(/last data_owner/i);
+    await expect(datasets.deleteDatasetGrant(tenantId, restrictedDs.datasetId, owner1, owner1)).rejects.toThrow(
+      /last data_owner/i
+    );
+
+    // Verify sync lease reclamation & fencing token enforcement (H6)
+    const syncRun1 = detail!.syncRuns[0]!;
+    const secondStart = await datasets.startSyncRun(tenantId, restrictedDs.datasetId, {
+      onlyIfDue: false,
+      leaseOwner: "worker-a",
+      leaseDurationMs: 60_000
+    });
+    expect(secondStart && "syncRun" in secondStart && secondStart.syncRun.fencingToken).toBe(2);
+    // Simulate expired lease so worker-b can reclaim it with fencing_token = 3
+    await withTenantScope(appPool(), tenantId, async (client) =>
+      client.query(
+        `UPDATE dataset_sync_runs SET lease_expires_at = NOW() - INTERVAL '1 minute'
+         WHERE tenant_id = $1 AND sync_run_id = $2`,
+        [tenantId, (secondStart as { syncRun: { syncRunId: string } }).syncRun.syncRunId]
+      )
+    );
+    const reclaimed = await datasets.startSyncRun(tenantId, restrictedDs.datasetId, {
+      onlyIfDue: false,
+      leaseOwner: "worker-b",
+      leaseDurationMs: 60_000
+    });
+    expect(reclaimed && "syncRun" in reclaimed && reclaimed.syncRun.fencingToken).toBe(3);
+    // Stale worker finishing run with fencing_token 1 cannot mutate the reclaimed run
+    await expect(
+      datasets.finishSyncNoChanges(
+        tenantId,
+        restrictedDs.datasetId,
+        (reclaimed as { syncRun: { syncRunId: string } }).syncRun.syncRunId,
+        "cursor-stale",
+        60,
+        owner1,
+        1
+      )
+    ).rejects.toThrow(/fencing|lease/i);
+    expect(syncRun1.syncRunId).toBeTruthy();
+
+    // Production scheduler (worker.tick()) reclaims an expired 'running' lease AND reconciles deleting the last remaining row (H6 + tombstone regression)
+    await withTenantScope(appPool(), tenantId, async (client) => {
+      await client.query(
+        `UPDATE dataset_sync_runs SET lease_expires_at = NOW() - INTERVAL '1 minute'
+         WHERE tenant_id = $1 AND sync_run_id = $2`,
+        [tenantId, (reclaimed as { syncRun: { syncRunId: string } }).syncRun.syncRunId]
+      );
+      await client.query(
+        `UPDATE datasets SET last_sync_status = 'running', next_sync_at = NOW() - INTERVAL '1 minute'
+         WHERE tenant_id = $1 AND dataset_id = $2`,
+        [tenantId, restrictedDs.datasetId]
+      );
+    });
+    tombstoningLastRecord = true;
+    await worker.tick();
+    const afterWorkerReclaim = await datasets.getDatasetDetail(tenantId, restrictedDs.datasetId, { userId: owner1, role: "owner" });
+    expect(afterWorkerReclaim?.dataset.lastSyncStatus).toBe("succeeded");
+    expect(afterWorkerReclaim?.dataset.lastCursor).toBe("cursor-3");
+    expect(afterWorkerReclaim?.dataset.latestSnapshot?.rowCount).toBe(0);
+    expect(
+      afterWorkerReclaim?.dataset.latestSnapshot?.schema.find((c) => c.name === "priority")?.type
+    ).toBe("integer");
+    expect(afterWorkerReclaim?.syncRuns[0]?.rowsDeleted).toBe(1);
+
+    // An approved application can consume the empty 0-row proxy_mcp snapshot without failing invalid_dataset_values
+    const emptySnapshotBytes = await datasets.readSnapshotBytes(afterWorkerReclaim!.snapshots[0]!);
+    expect(() =>
+      validateInputCsvContent(emptySnapshotBytes, { requiredNonNullColumns: ["ticket_id"] })
+    ).toThrow(/at least one data row/i);
+    expect(() =>
+      validateInputCsvContent(emptySnapshotBytes, { requiredNonNullColumns: ["ticket_id"], allowEmpty: true })
+    ).not.toThrow();
+
+    const proxyApp = await applications.createApplication(
+      tenantId,
+      { slug: "proxy-consumer-app", name: "Proxy Consumer", scheduleCron: "0 8 * * *", scheduleTimezone: "UTC" },
+      owner1
+    );
+    const proxyManifest = {
+      inputs: [{ alias: "tickets", datasetId: restrictedDs.datasetId, requiredColumns: ["ticket_id"], requiredNonNullColumns: ["ticket_id"] }],
+      outputColumns: [{ name: "ticket_id", type: "text" as const }],
+      maxOutputRows: 100,
+      declaredActions: [],
+      limits: { timeoutMs: 30_000, memoryMb: 256, threads: 1 },
+      executor: "e2b_duckdb" as const
+    };
+    const proxyDraft = await applications.createDraftRelease(
+      tenantId,
+      proxyApp.applicationId,
+      { sqlQuery: "SELECT ticket_id FROM tickets ORDER BY ticket_id", manifest: proxyManifest, metricDefinition: "Proxy tickets" },
+      owner1,
+      { userId: owner1, role: "owner" }
+    );
+    await applications.submitReleaseForApproval(tenantId, proxyApp.applicationId, proxyDraft.releaseId, owner1, {
+      userId: owner1,
+      role: "owner"
+    });
+    await applications.approveRelease(
+      tenantId,
+      proxyApp.applicationId,
+      proxyDraft.releaseId,
+      { userId: owner2, role: "owner", coolingOffMs: 0, verifyLocalOrWorkOsStepUp: async () => "ok", authorizeDatasets: true },
+      { expectedRevisionHash: proxyDraft.revisionHash }
+    );
+    const proxyRun = await applications.enqueueRun(tenantId, proxyApp.applicationId, {
+      triggerKind: "manual",
+      humanPresence: true,
+      initiatedByUserId: owner1,
+      timezone: "UTC",
+      viewer: { userId: owner1, role: "owner" }
+    });
+    await worker.tick();
+    const afterEmptyConsumer = await applications.getApplicationDetail(tenantId, proxyApp.applicationId, {
+      userId: owner1,
+      role: "owner"
+    });
+    expect(afterEmptyConsumer?.recentRuns.find((r) => r.runId === proxyRun.runId)?.status).toBe("succeeded");
+    expect(afterEmptyConsumer?.currentOutput?.rowCount).toBe(0);
+
+    // Verify local_duckdb executor runtime descriptor selects independent localTemplateVersion (M9)
+    const localApps = new ApplicationStore(appPool(), {
+      engineVersion: APPLICATION_ENGINE_VERSION,
+      templateVersion,
+      localTemplateVersion: "local-tpl-v2"
+    });
+    const localDs = await datasets.createDataset(tenantId, { name: "Local CSV", sourceKind: "csv_upload" }, owner1);
+    const localSnap = await datasets.uploadCsvSnapshot(
+      tenantId,
+      localDs.datasetId,
+      Buffer.from("ticket_id,hours_since_update\nTCK-L1,200\n", "utf8"),
+      { uploadedByUserId: owner1, sourceSnapshotAt: new Date("2026-12-20T00:00:00Z") }
+    );
+    const localManifest = {
+      inputs: [{ alias: "tickets", datasetId: localDs.datasetId, requiredColumns: ["ticket_id", "hours_since_update"] }],
+      outputColumns: [
+        { name: "ticket_id", type: "text" as const },
+        { name: "hours_since_update", type: "integer" as const }
+      ],
+      maxOutputRows: 100,
+      declaredActions: [],
+      limits: { timeoutMs: 30_000, memoryMb: 256, threads: 1 },
+      executor: "local_duckdb" as const
+    };
+    const localCreatedApp = await localApps.createApplication(
+      tenantId,
+      {
+        slug: "local-executor-app",
+        name: "Local Executor App",
+        scheduleCron: "0 8 * * *",
+        scheduleTimezone: "UTC",
+        maxExecutorMsPerDay: 60_000
+      },
+      owner1
+    );
+    const localDraft = await localApps.createDraftRelease(
+      tenantId,
+      localCreatedApp.applicationId,
+      {
+        sqlQuery: "SELECT ticket_id, hours_since_update FROM tickets ORDER BY ticket_id",
+        manifest: localManifest,
+        metricDefinition: "Local tickets"
+      },
+      owner1
+    );
+    expect(localDraft.templateVersion).toBe("local-tpl-v2");
+    expect(localSnap.version).toBe(1);
+
+    // Verify TestRunner authorizes fixture datasets referenced across the application even when executing a standard release (H3)
+    await localApps.createDraftRelease(
+      tenantId,
+      localCreatedApp.applicationId,
+      {
+        sqlQuery: "SELECT ticket_id FROM tickets ORDER BY ticket_id",
+        manifest: {
+          ...localManifest,
+          inputs: [{ alias: "tickets", datasetId: restrictedDs.datasetId, requiredColumns: ["ticket_id"] }],
+          outputColumns: [{ name: "ticket_id", type: "text" as const }]
+        },
+        metricDefinition: "Restricted sibling release"
+      },
+      owner1
+    );
+    await applications.createTestCase(
+      tenantId,
+      localCreatedApp.applicationId,
+      {
+        name: "Restricted fixture case",
+        referenceTime: new Date("2026-12-20T08:00:00Z"),
+        timezone: "UTC",
+        fixtureInputs: [
+          {
+            alias: "tickets",
+            format: "csv",
+            csvText: "ticket_id,hours_since_update\nTCK-R1,200\n"
+          }
+        ],
+        expectedColumns: localManifest.outputColumns,
+        expectedRows: [{ ticket_id: "TCK-R1", hours_since_update: 200 }]
+      },
+      owner1
+    );
+    await datasets.deleteDatasetGrant(tenantId, restrictedDs.datasetId, owner2, owner1);
+    const restrictedRunner = new ApplicationTestRunner({
+      applications: localApps,
+      executor: {
+        ...executor,
+        getRuntimeDescriptor: (kind) => ({
+          engineVersion: APPLICATION_ENGINE_VERSION,
+          templateVersion: kind === "local_duckdb" ? "local-tpl-v2" : templateVersion
+        })
+      },
+      assertReadableDatasets: (tId, ids, viewer, ctx) => datasets.assertReadableDatasets(tId, ids, viewer, ctx)
+    });
+    await expect(
+      restrictedRunner.runReleaseTests(tenantId, localCreatedApp.applicationId, localDraft.releaseId, owner2, {
+        userId: owner2,
+        role: "admin"
+      })
+    ).rejects.toBeInstanceOf(DatasetAccessDeniedError);
+
+    // Verify member removal + controlled ownerless restricted dataset recovery (M2)
+    await superuserPool().query(
+      `UPDATE tenant_memberships SET role = 'owner' WHERE tenant_id = $1 AND user_id = $2`,
+      [tenantId, owner2]
+    );
+    await withTenantScope(superuserPool(), tenantId, async (client) => {
+      await endTenantMembership(client, { tenantId, userId: owner1, removedBy: owner2 });
+    });
+    const recoveredGrant = await datasets.upsertDatasetGrant(
+      tenantId,
+      restrictedDs.datasetId,
+      { userId: owner2, role: "data_owner" },
+      { userId: owner2, role: "owner" }
+    );
+    expect(recoveredGrant.role).toBe("data_owner");
+
+    // Verify DEFERRABLE INITIALLY DEFERRED bidirectional FKs allow clean tenant cascade delete (M7)
+    await expect(superuserPool().query(`DELETE FROM tenants WHERE tenant_id = $1`, [tenantId])).resolves.toBeDefined();
   });
 });

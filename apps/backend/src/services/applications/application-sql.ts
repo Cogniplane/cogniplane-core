@@ -899,8 +899,18 @@ export function verifyReleaseRuntimeAndHash(
     templateVersion: string;
     revisionHash: string;
   },
-  executor: { engineVersion: string; templateVersion: string }
+  executor: {
+    engineVersion: string;
+    templateVersion: string;
+    getRuntimeDescriptor?: (executorKind?: ApplicationManifest["executor"]) => {
+      engineVersion: string;
+      templateVersion: string;
+    };
+  }
 ): { ok: true } | { ok: false; reason: string } {
+  const runtime = executor.getRuntimeDescriptor
+    ? executor.getRuntimeDescriptor(release.manifest.executor)
+    : executor;
   const recomputedHash = computeReleaseHash({
     sqlQuery: release.sqlQuery,
     manifest: release.manifest,
@@ -911,8 +921,8 @@ export function verifyReleaseRuntimeAndHash(
   });
   if (
     recomputedHash !== release.revisionHash ||
-    release.engineVersion !== executor.engineVersion ||
-    release.templateVersion !== executor.templateVersion
+    release.engineVersion !== runtime.engineVersion ||
+    release.templateVersion !== runtime.templateVersion
   ) {
     return {
       ok: false,

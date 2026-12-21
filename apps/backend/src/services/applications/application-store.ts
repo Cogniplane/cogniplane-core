@@ -36,9 +36,11 @@ import {
   ApplicationOutputContractError,
   computeReleaseHash,
   isReleaseWider,
+  resolveExecutorTemplateVersion,
   validateExecutionOutputAgainstManifest,
   validateSqlForApplication
 } from "./application-sql.js";
+import { assertReadableDatasetsInTx, type DatasetViewer } from "./dataset-store.js";
 
 export class ApplicationDomainError extends Error {
   constructor(
@@ -60,24 +62,56 @@ export type ReleaseApprovalActor = {
   role: string;
   securityVersion?: number;
   coolingOffMs: number;
+  authorizeDatasets?: boolean;
   verifyLocalOrWorkOsStepUp: () => Promise<"ok" | "workos_blocked" | "step_up_required">;
   ownerNotice?: OwnerNoticeBuilder;
 };
 
+async function assertApplicationReleasesReadableInTx(
+  client: PoolClient,
+  tenantId: string,
+  applicationId: string,
+  viewer: DatasetViewer | undefined,
+  auditContext: { action: string }
+): Promise<void> {
+  if (!viewer) return;
+  const relRes = await client.query<{ manifest_json: ApplicationManifest | null }>(
+    `SELECT manifest_json FROM application_releases
+     WHERE tenant_id = $1 AND application_id = $2`,
+    [tenantId, applicationId]
+  );
+  const datasetIds = relRes.rows.flatMap((row) =>
+    Array.isArray(row.manifest_json?.inputs) ? row.manifest_json.inputs.map((i) => i.datasetId) : []
+  );
+  await assertReadableDatasetsInTx(client, tenantId, datasetIds, viewer, {
+    ...auditContext,
+    applicationId
+  });
+}
+
 async function resolveLatestPinnedInputsInTx(
   client: PoolClient,
   tenantId: string,
-  inputs: ApplicationManifest["inputs"]
+  inputs: ApplicationManifest["inputs"],
+  maxSnapshotAt?: Date
 ): Promise<Record<string, PinnedInputSnapshot> | null> {
   const pinned: Record<string, PinnedInputSnapshot> = {};
   for (const dsSpec of inputs) {
-    const snapRes = await client.query<Record<string, unknown>>(
-      `SELECT * FROM dataset_snapshots
-       WHERE tenant_id = $1 AND dataset_id = $2
-       ORDER BY version DESC
-       LIMIT 1`,
-      [tenantId, dsSpec.datasetId]
-    );
+    const snapRes = maxSnapshotAt
+      ? await client.query<Record<string, unknown>>(
+          `SELECT * FROM dataset_snapshots
+           WHERE tenant_id = $1 AND dataset_id = $2 AND source_snapshot_at <= $3
+           ORDER BY source_snapshot_at DESC, version DESC
+           LIMIT 1`,
+          [tenantId, dsSpec.datasetId, maxSnapshotAt]
+        )
+      : await client.query<Record<string, unknown>>(
+          `SELECT * FROM dataset_snapshots
+           WHERE tenant_id = $1 AND dataset_id = $2
+           ORDER BY version DESC
+           LIMIT 1`,
+          [tenantId, dsSpec.datasetId]
+        );
     if (snapRes.rowCount === 0) {
       return null;
     }
@@ -330,12 +364,14 @@ function mapErrorReport(row: Record<string, unknown>): ApplicationErrorReportRec
 export type ApplicationStoreOptions = {
   engineVersion?: string;
   templateVersion?: string;
+  localTemplateVersion?: string;
   storage?: Pick<ArtifactStorage, "put" | "delete">;
 };
 
 export class ApplicationStore {
   readonly engineVersion: string;
   readonly templateVersion: string;
+  readonly localTemplateVersion: string;
   private readonly storage: Pick<ArtifactStorage, "put" | "delete"> | null;
 
   constructor(
@@ -344,7 +380,24 @@ export class ApplicationStore {
   ) {
     this.engineVersion = options.engineVersion ?? APPLICATION_ENGINE_VERSION;
     this.templateVersion = options.templateVersion ?? APPLICATION_TEMPLATE_VERSION;
+    this.localTemplateVersion = options.localTemplateVersion ?? resolveExecutorTemplateVersion("local-duckdb");
     this.storage = options.storage ?? null;
+  }
+
+  getRuntimeDescriptor(executorKind?: ApplicationManifest["executor"]): {
+    engineVersion: string;
+    templateVersion: string;
+  } {
+    if (executorKind === "local_duckdb") {
+      return {
+        engineVersion: this.engineVersion,
+        templateVersion: this.localTemplateVersion
+      };
+    }
+    return {
+      engineVersion: this.engineVersion,
+      templateVersion: this.templateVersion
+    };
   }
 
   private async assertActorIdentityCurrentInTx(
@@ -551,6 +604,29 @@ export class ApplicationStore {
             )
             .map(sanitizeRelease);
       const activeRelease = activeReleaseRaw ? sanitizeRelease(activeReleaseRaw) : null;
+
+      // Atomically authorize every dataset referenced by visible releases & outputs in this same transaction (H3).
+      if (viewer) {
+        const visibleReleasesForAuth = isManagerViewer ? allReleases : releases;
+        const outputSnapshotIds = currentOutput ? Object.values(currentOutput.inputSnapshotIds).filter(Boolean) : [];
+        let outputDatasetIds: string[] = [];
+        if (outputSnapshotIds.length > 0) {
+          const snapDsRes = await client.query<{ dataset_id: string }>(
+            `SELECT DISTINCT dataset_id FROM dataset_snapshots
+             WHERE tenant_id = $1 AND snapshot_id = ANY($2::text[])`,
+            [tenantId, outputSnapshotIds]
+          );
+          outputDatasetIds = snapDsRes.rows.map((r) => r.dataset_id);
+        }
+        const referencedDatasetIds = [
+          ...visibleReleasesForAuth.flatMap((rel) => rel.manifest.inputs.map((inp) => inp.datasetId)),
+          ...outputDatasetIds
+        ];
+        await assertReadableDatasetsInTx(client, tenantId, referencedDatasetIds, viewer, {
+          action: "application_detail",
+          applicationId
+        });
+      }
       const errorReports = reportsRes.rows
         .map(mapErrorReport)
         .filter((rep) => isManagerViewer || rep.reportedByUserId === viewer.userId);
@@ -701,7 +777,8 @@ export class ApplicationStore {
     tenantId: string,
     app: ApplicationRecord,
     input: { sqlQuery: string; manifest: ApplicationManifest; metricDefinition?: string },
-    actorUserId: string
+    actorUserId: string,
+    viewer?: DatasetViewer
   ): Promise<ApplicationReleaseRecord> {
     for (const dsInput of input.manifest.inputs) {
       const dsRes = await client.query<{ dataset_id: string }>(
@@ -712,6 +789,15 @@ export class ApplicationStore {
         throw new ApplicationDomainError(400, "dataset_not_found", "Referenced dataset does not exist.");
       }
     }
+    if (viewer) {
+      await assertReadableDatasetsInTx(
+        client,
+        tenantId,
+        input.manifest.inputs.map((i) => i.datasetId),
+        viewer,
+        { action: "release_create", applicationId: app.applicationId }
+      );
+    }
     const releaseId = uuidv7();
     const verRes = await client.query<{ next_version: number }>(
       `SELECT COALESCE(MAX(version), 0) + 1 AS next_version
@@ -720,13 +806,14 @@ export class ApplicationStore {
       [tenantId, app.applicationId]
     );
     const version = Number(verRes.rows[0]?.next_version ?? 1);
+    const runtime = this.getRuntimeDescriptor(input.manifest.executor);
     const revisionHash = computeReleaseHash({
       sqlQuery: input.sqlQuery,
       manifest: input.manifest,
       metricDefinition: input.metricDefinition ?? "",
       mandateVersion: app.mandateVersion,
-      engineVersion: this.engineVersion,
-      templateVersion: this.templateVersion
+      engineVersion: runtime.engineVersion,
+      templateVersion: runtime.templateVersion
     });
     const ins = await client.query<Record<string, unknown>>(
       `INSERT INTO application_releases (
@@ -746,8 +833,8 @@ export class ApplicationStore {
         input.sqlQuery.trim(),
         JSON.stringify(input.manifest),
         input.metricDefinition ?? "",
-        this.engineVersion,
-        this.templateVersion,
+        runtime.engineVersion,
+        runtime.templateVersion,
         actorUserId
       ]
     );
@@ -766,7 +853,8 @@ export class ApplicationStore {
     tenantId: string,
     applicationId: string,
     releaseId: string,
-    actorUserId: string
+    actorUserId: string,
+    viewer?: DatasetViewer
   ): Promise<ApplicationReleaseRecord> {
     const relRes = await client.query<Record<string, unknown>>(
       `SELECT * FROM application_releases
@@ -778,6 +866,15 @@ export class ApplicationStore {
       throw new ApplicationDomainError(404, "release_not_found", "Release not found.");
     }
     const rel = mapRelease(relRes.rows[0]!);
+    if (viewer) {
+      await assertReadableDatasetsInTx(
+        client,
+        tenantId,
+        rel.manifest.inputs.map((i) => i.datasetId),
+        viewer,
+        { action: "release_submit", applicationId, releaseId }
+      );
+    }
     if (rel.status !== "draft") {
       throw new ApplicationDomainError(409, "invalid_release_state", "Only draft releases can be submitted for approval.");
     }
@@ -879,7 +976,8 @@ export class ApplicationStore {
       }>;
       submitForApproval: boolean;
     },
-    actorUserId: string
+    actorUserId: string,
+    viewer?: DatasetViewer
   ): Promise<{
     application: ApplicationRecord;
     release: ApplicationReleaseRecord;
@@ -887,6 +985,12 @@ export class ApplicationStore {
   }> {
     validateSqlForApplication(input.release.sqlQuery, input.release.manifest);
     return withTenantScope(this.db, tenantId, async (client) => {
+      if (viewer) {
+        const datasetIds = input.release.manifest.inputs.map((i) => i.datasetId);
+        await assertReadableDatasetsInTx(client, tenantId, datasetIds, viewer, {
+          action: "author_from_session"
+        });
+      }
       const application = await this.insertApplicationInTx(client, tenantId, input.application, actorUserId);
       let release = await this.insertDraftReleaseInTx(client, tenantId, application, input.release, actorUserId);
       const testCases: ApplicationTestCaseRecord[] = [];
@@ -922,7 +1026,8 @@ export class ApplicationStore {
     tenantId: string,
     applicationId: string,
     input: { sqlQuery: string; manifest: ApplicationManifest; metricDefinition?: string },
-    actorUserId: string
+    actorUserId: string,
+    viewer?: DatasetViewer
   ): Promise<ApplicationReleaseRecord> {
     validateSqlForApplication(input.sqlQuery, input.manifest);
     return withTenantScope(this.db, tenantId, async (client) => {
@@ -934,7 +1039,7 @@ export class ApplicationStore {
         throw new ApplicationDomainError(404, "application_not_found", "Application not found.");
       }
       const app = mapApplication(appRes.rows[0]!);
-      return this.insertDraftReleaseInTx(client, tenantId, app, input, actorUserId);
+      return this.insertDraftReleaseInTx(client, tenantId, app, input, actorUserId, viewer);
     });
   }
 
@@ -942,10 +1047,11 @@ export class ApplicationStore {
     tenantId: string,
     applicationId: string,
     releaseId: string,
-    actorUserId: string
+    actorUserId: string,
+    viewer?: DatasetViewer
   ): Promise<ApplicationReleaseRecord> {
     return withTenantScope(this.db, tenantId, (client) =>
-      this.submitReleaseInTx(client, tenantId, applicationId, releaseId, actorUserId)
+      this.submitReleaseInTx(client, tenantId, applicationId, releaseId, actorUserId, viewer)
     );
   }
 
@@ -986,12 +1092,22 @@ export class ApplicationStore {
         throw new ApplicationDomainError(404, "release_not_found", "Release not found.");
       }
       const rel = mapRelease(relRes.rows[0]!);
+      if (actor.authorizeDatasets) {
+        await assertReadableDatasetsInTx(
+          client,
+          tenantId,
+          rel.manifest.inputs.map((i) => i.datasetId),
+          { userId: actor.userId, role: actor.role },
+          { action: "release_approve", applicationId, releaseId }
+        );
+      }
       if (rel.status !== "pending_approval") {
         throw new ApplicationDomainError(409, "invalid_release_state", "Release is not waiting for approval.");
       }
       if (rel.mandateVersion !== app.mandateVersion) {
         throw new ApplicationDomainError(409, "mandate_version_mismatch", "Release mandate version is stale; create a new draft.");
       }
+      const expectedRuntime = this.getRuntimeDescriptor(rel.manifest.executor);
       const recomputedHash = computeReleaseHash({
         sqlQuery: rel.sqlQuery,
         manifest: rel.manifest,
@@ -1003,7 +1119,7 @@ export class ApplicationStore {
       if (recomputedHash !== rel.revisionHash || (expectedRevisionHash && expectedRevisionHash !== rel.revisionHash)) {
         throw new ApplicationDomainError(409, "revision_hash_mismatch", "Release digest does not match the reviewed revision.");
       }
-      if (rel.engineVersion !== this.engineVersion || rel.templateVersion !== this.templateVersion) {
+      if (rel.engineVersion !== expectedRuntime.engineVersion || rel.templateVersion !== expectedRuntime.templateVersion) {
         throw new ApplicationDomainError(
           409,
           "runtime_version_mismatch",
@@ -1209,13 +1325,23 @@ export class ApplicationStore {
         throw new ApplicationDomainError(404, "release_not_found", "Target release not found.");
       }
       const target = mapRelease(targetRes.rows[0]!);
+      if (actor.authorizeDatasets) {
+        await assertReadableDatasetsInTx(
+          client,
+          tenantId,
+          target.manifest.inputs.map((i) => i.datasetId),
+          { userId: actor.userId, role: actor.role },
+          { action: "release_rollback", applicationId, releaseId: targetReleaseId }
+        );
+      }
       if (target.status !== "approved") {
         throw new ApplicationDomainError(409, "invalid_release_state", "Rollback target must be an approved release.");
       }
       if (target.mandateVersion !== app.mandateVersion) {
         throw new ApplicationDomainError(409, "mandate_version_mismatch", "Target release belongs to a revoked mandate.");
       }
-      if (target.engineVersion !== this.engineVersion || target.templateVersion !== this.templateVersion) {
+      const expectedRuntime = this.getRuntimeDescriptor(target.manifest.executor);
+      if (target.engineVersion !== expectedRuntime.engineVersion || target.templateVersion !== expectedRuntime.templateVersion) {
         throw new ApplicationDomainError(
           409,
           "rollback_requires_approval",
@@ -1395,6 +1521,7 @@ export class ApplicationStore {
       initiatedByUserId: string | null;
       referenceTime?: Date;
       timezone?: string;
+      viewer?: DatasetViewer;
     }
   ): Promise<ApplicationRunRecord> {
     const runId = uuidv7();
@@ -1430,6 +1557,15 @@ export class ApplicationStore {
         throw new ApplicationDomainError(409, "no_active_release", "Active release was not found.");
       }
       const rel = mapRelease(relRes.rows[0]!);
+      if (input.viewer) {
+        await assertReadableDatasetsInTx(
+          client,
+          tenantId,
+          rel.manifest.inputs.map((i) => i.datasetId),
+          input.viewer,
+          { action: "run_enqueue", applicationId, releaseId: rel.releaseId }
+        );
+      }
       if (rel.status !== "approved" || rel.mandateVersion !== app.mandateVersion) {
         throw new ApplicationDomainError(409, "release_not_valid", "Active release is no longer valid for the current mandate.");
       }
@@ -1444,7 +1580,7 @@ export class ApplicationStore {
         throw new ApplicationDomainError(429, "application_run_queue_full", "Too many queued or running executions for this application.");
       }
 
-      const prePinned = await resolveLatestPinnedInputsInTx(client, tenantId, rel.manifest.inputs);
+      const prePinned = await resolveLatestPinnedInputsInTx(client, tenantId, rel.manifest.inputs, referenceTime);
       const ins = await client.query<Record<string, unknown>>(
         `INSERT INTO application_runs (
            tenant_id, run_id, application_id, release_id, mandate_version,
@@ -1525,6 +1661,7 @@ export class ApplicationStore {
 
       const slotAt = new Date(app.nextRunAt);
       const now = new Date();
+      const referenceAt = now.getTime() > slotAt.getTime() ? now : slotAt;
       const nextAt = computeNextCronRunAt(app.scheduleCron, app.scheduleTimezone, now);
 
       await client.query(
@@ -1534,7 +1671,7 @@ export class ApplicationStore {
       );
 
       const runId = uuidv7();
-      const prePinned = await resolveLatestPinnedInputsInTx(client, tenantId, rel.manifest.inputs);
+      const prePinned = await resolveLatestPinnedInputsInTx(client, tenantId, rel.manifest.inputs, referenceAt);
       const ins = await client.query<Record<string, unknown>>(
         `INSERT INTO application_runs (
            tenant_id, run_id, application_id, release_id, mandate_version,
@@ -1550,7 +1687,7 @@ export class ApplicationStore {
           applicationId,
           rel.releaseId,
           app.mandateVersion,
-          slotAt,
+          referenceAt,
           app.scheduleTimezone,
           slotAt,
           prePinned ? JSON.stringify(prePinned) : null
@@ -1568,7 +1705,7 @@ export class ApplicationStore {
           mandateVersion: app.mandateVersion,
           triggerKind: "schedule",
           scheduleSlotAt: slotAt.toISOString(),
-          referenceTime: slotAt.toISOString()
+          referenceTime: referenceAt.toISOString()
         }
       });
       await AuditEventStore.createInTransaction(client, {
@@ -2041,10 +2178,11 @@ export class ApplicationStore {
         engineVersion: release.engineVersion,
         templateVersion: release.templateVersion
       });
+      const runtime = this.getRuntimeDescriptor(release.manifest.executor);
       if (
         recomputedHash !== release.revisionHash ||
-        release.engineVersion !== (input.engineVersion ?? this.engineVersion) ||
-        release.templateVersion !== (input.templateVersion ?? this.templateVersion)
+        release.engineVersion !== (input.engineVersion ?? runtime.engineVersion) ||
+        release.templateVersion !== (input.templateVersion ?? runtime.templateVersion)
       ) {
         await client.query(
           `UPDATE application_run_attempts SET status = 'refused', finished_at = now(), error_code = 'runtime_version_mismatch', ${settleMetricsSql}
@@ -2332,6 +2470,16 @@ export class ApplicationStore {
     });
   }
 
+  async getRun(tenantId: string, applicationId: string, runId: string): Promise<ApplicationRunRecord | null> {
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT * FROM application_runs WHERE tenant_id = $1 AND application_id = $2 AND run_id = $3`,
+        [tenantId, applicationId, runId]
+      );
+      return res.rowCount ? mapRun(res.rows[0]!) : null;
+    });
+  }
+
   async listRunEvents(tenantId: string, applicationId: string, runId: string): Promise<ApplicationRunEventRecord[] | null> {
     return withTenantScope(this.db, tenantId, async (client) => {
       const runCheck = await client.query<{ run_id: string }>(
@@ -2364,7 +2512,8 @@ export class ApplicationStore {
     tenantId: string,
     applicationId: string,
     input: { runId: string; outputId?: string | null; summary: string; expectedBehavior?: string },
-    actorUserId: string
+    actorUserId: string,
+    viewer?: DatasetViewer
   ): Promise<ApplicationErrorReportRecord> {
     const reportId = uuidv7();
     return withTenantScope(this.db, tenantId, async (client) => {
@@ -2377,6 +2526,20 @@ export class ApplicationStore {
         throw new ApplicationDomainError(404, "run_not_found", "Application run not found.");
       }
       const run = mapRun(runRes.rows[0]!);
+      if (viewer) {
+        const relRes = await client.query<{ manifest_json: ApplicationManifest | null }>(
+          `SELECT manifest_json FROM application_releases
+           WHERE tenant_id = $1 AND application_id = $2 AND release_id = $3`,
+          [tenantId, applicationId, run.releaseId]
+        );
+        const datasetIds = relRes.rows.flatMap((r) => r.manifest_json?.inputs.map((i) => i.datasetId) ?? []);
+        await assertReadableDatasetsInTx(client, tenantId, datasetIds, viewer, {
+          action: "error_report",
+          applicationId,
+          releaseId: run.releaseId,
+          runId: run.runId
+        });
+      }
       if (input.outputId) {
         const outCheck = await client.query<{ output_id: string }>(
           `SELECT output_id FROM application_run_outputs
@@ -2664,7 +2827,8 @@ export class ApplicationStore {
       expectedColumns: ApplicationTestCaseRecord["expectedColumns"];
       expectedRows: Array<Record<string, unknown>>;
     },
-    actorUserId: string
+    actorUserId: string,
+    viewer?: DatasetViewer
   ): Promise<ApplicationTestCaseRecord> {
     const fixtureId = uuidv7();
     const testCaseId = uuidv7();
@@ -2676,6 +2840,9 @@ export class ApplicationStore {
       if (appRes.rowCount === 0) {
         throw new ApplicationDomainError(404, "application_not_found", "Application not found.");
       }
+      await assertApplicationReleasesReadableInTx(client, tenantId, applicationId, viewer, {
+        action: "test_case_create"
+      });
 
       await client.query(
         `INSERT INTO application_test_fixtures (tenant_id, fixture_id, application_id, inputs_json, created_by_user_id)
@@ -2731,7 +2898,8 @@ export class ApplicationStore {
       expectedColumns: ApplicationTestCaseRecord["expectedColumns"];
       expectedRows: Array<Record<string, unknown>>;
     },
-    actorUserId: string
+    actorUserId: string,
+    viewer?: DatasetViewer
   ): Promise<ApplicationTestCaseRecord> {
     const fixtureId = uuidv7();
     const testCaseId = uuidv7();
@@ -2743,6 +2911,9 @@ export class ApplicationStore {
       if (appRes.rowCount === 0) {
         throw new ApplicationDomainError(404, "application_not_found", "Application not found.");
       }
+      await assertApplicationReleasesReadableInTx(client, tenantId, applicationId, viewer, {
+        action: "error_report_convert"
+      });
 
       const repRes = await client.query<Record<string, unknown>>(
         `SELECT * FROM application_error_reports
@@ -2838,9 +3009,13 @@ export class ApplicationStore {
     tenantId: string,
     applicationId: string,
     testCaseId: string,
-    actorUserId: string
+    actorUserId: string,
+    viewer?: DatasetViewer
   ): Promise<ApplicationTestCaseRecord> {
     return withTenantScope(this.db, tenantId, async (client) => {
+      await assertApplicationReleasesReadableInTx(client, tenantId, applicationId, viewer, {
+        action: "test_fixture_erase"
+      });
       const tcRes = await client.query<Record<string, unknown>>(
         `SELECT * FROM application_test_cases
          WHERE tenant_id = $1 AND application_id = $2 AND test_case_id = $3

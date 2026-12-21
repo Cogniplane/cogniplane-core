@@ -8,6 +8,7 @@ import {
   listApplications,
   listDatasets,
   seedPilotApplication,
+  syncProxyMcpDataset,
   uploadDatasetCsvSnapshot
 } from "../../lib/applications-api";
 import { useAuth } from "../../lib/auth-context";
@@ -68,6 +69,19 @@ export function ApplicationsConsole() {
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to seed pilot application.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSyncDataset(datasetId: string) {
+    setBusy(true);
+    setError(null);
+    try {
+      await syncProxyMcpDataset(datasetId);
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to sync proxy MCP dataset.");
     } finally {
       setBusy(false);
     }
@@ -175,21 +189,53 @@ export function ApplicationsConsole() {
                 className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-outline-variant bg-surface-container-lowest p-4"
               >
                 <div className="space-y-1">
-                  <div className="font-medium text-on-surface">{ds.name}</div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-on-surface">{ds.name}</span>
+                    <span className="rounded-full bg-surface-container px-2 py-0.5 text-[11px] font-medium text-on-surface-variant">
+                      {ds.sourceKind === "proxy_mcp" ? "proxy MCP" : "CSV upload"}
+                    </span>
+                    {ds.sensitivity === "restricted" ? (
+                      <span className="rounded-full bg-warning/15 px-2 py-0.5 text-[11px] font-medium text-warning">
+                        restricted (grant required)
+                      </span>
+                    ) : null}
+                    {ds.latestSnapshot?.qualityTier ? (
+                      <span className="rounded-full bg-surface-container px-2 py-0.5 text-[11px] text-on-surface-variant">
+                        {ds.latestSnapshot.qualityTier}
+                        {ds.latestSnapshot.piiSummary?.piiDetected ? " · PII tagged" : ""}
+                      </span>
+                    ) : null}
+                  </div>
                   <div className="text-xs text-on-surface-variant">
                     {ds.latestSnapshot
                       ? `Snapshot v${ds.latestSnapshot.version} · ${ds.latestSnapshot.rowCount} rows · source time ${new Date(ds.latestSnapshot.sourceSnapshotAt).toLocaleString()}`
                       : "No snapshots uploaded yet"}
+                    {ds.sourceKind === "proxy_mcp"
+                      ? ` · Sync: ${ds.lastSyncStatus ?? "idle"}${ds.lastSyncError ? ` (${ds.lastSyncError})` : ""}`
+                      : ""}
                   </div>
                 </div>
                 {isAdminOrOwner ? (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setCsvTargetId(csvTargetId === ds.datasetId ? null : ds.datasetId)}
-                  >
-                    {csvTargetId === ds.datasetId ? "Cancel" : "Upload new CSV snapshot"}
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {ds.sourceKind === "proxy_mcp" ? (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void handleSyncDataset(ds.datasetId)}
+                      >
+                        Sync now
+                      </Button>
+                    ) : (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setCsvTargetId(csvTargetId === ds.datasetId ? null : ds.datasetId)}
+                      >
+                        {csvTargetId === ds.datasetId ? "Cancel" : "Upload new CSV snapshot"}
+                      </Button>
+                    )}
+                  </div>
                 ) : null}
               </div>
             ))}

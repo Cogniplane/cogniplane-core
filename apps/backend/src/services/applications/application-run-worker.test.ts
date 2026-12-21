@@ -710,4 +710,43 @@ describe("ApplicationRunWorker", () => {
       (await runWithOverrides({ executeError: new ApplicationExecutorError("e2b_timeout", "Timed out") })).mock.calls[0]?.[0]
     ).toMatchObject({ status: "failed", errorCode: "e2b_timeout" });
   });
+
+  test("enqueueDueDatasetSyncs triggers DatasetIngestionService with onlyIfDue and handles errors gracefully", async () => {
+    const mDb = new FakePool();
+    mDb
+      .onQuery("FROM datasets", () => ({
+        rows: [{ tenant_id: "t-1", dataset_id: "ds-1" }, { tenant_id: "t-1", dataset_id: "ds-2" }],
+        rowCount: 2
+      }))
+      .onQuery(/.*/, () => ({ rows: [], rowCount: 0 }));
+
+    const syncProxyMcpDataset = vi
+      .fn()
+      .mockResolvedValueOnce(null)
+      .mockRejectedValueOnce(new Error("transient network error"));
+
+    const warn = vi.fn();
+    const worker = new ApplicationRunWorker({
+      db: new FakePool().asPool(),
+      maintenanceDb: mDb.asPool(),
+      applications: {
+        listPendingSandboxCleanups: vi.fn().mockResolvedValue([])
+      } as unknown as ApplicationStore,
+      datasets: {} as DatasetStore,
+      ingestion: { syncProxyMcpDataset } as never,
+      executor: {
+        engineVersion: APPLICATION_ENGINE_VERSION,
+        templateVersion: APPLICATION_TEMPLATE_VERSION,
+        executeDuckDb: vi.fn()
+      },
+      policyGuard: {} as ApplicationPolicyGuard,
+      logger: { ...silentLogger, warn } as never
+    });
+
+    await worker.tick();
+    expect(syncProxyMcpDataset).toHaveBeenCalledTimes(2);
+    expect(syncProxyMcpDataset).toHaveBeenCalledWith("t-1", "ds-1", { onlyIfDue: true });
+    expect(syncProxyMcpDataset).toHaveBeenCalledWith("t-1", "ds-2", { onlyIfDue: true });
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
 });

@@ -1470,3 +1470,351 @@ test("the OCR budget extends the evaluation timeout of a PDF only", async () => 
     .catch((e: unknown) => e);
   expect((text as PiiProtectionServiceError).code).toBe("pii_timeout");
 });
+
+test("buildCsvPreview sampled strategy includes head, middle, and tail rows", async () => {
+  const { buildCsvPreview } = await import("./pii-protection-service.js");
+  const lines = ["ticket_id,email"];
+  for (let i = 1; i <= 50; i += 1) {
+    lines.push(`TCK-${i},user-${i}`);
+  }
+  lines[26] = "TCK-26,mid.leak@acme.test";
+  lines[50] = "TCK-50,tail.leak@acme.test";
+  const csv = lines.join("\n");
+
+  const headPreview = buildCsvPreview(csv, { maxRows: 5, maxBytes: 4096, strategy: "head" });
+  expect(headPreview).not.toContain("tail.leak@acme.test");
+
+  const sampledPreview = buildCsvPreview(csv, { maxRows: 9, maxBytes: 4096, strategy: "sampled" });
+  expect(sampledPreview).toContain("TCK-1,user-1");
+  expect(sampledPreview).toContain("tail.leak@acme.test");
+  expect(sampledPreview).toContain("mid.leak@acme.test");
+});
+
+test("evaluateDatasetCsv scans full CSV with rule detector while sending bounded preview to provider (H7/M6)", async () => {
+  const providerPreviews: string[] = [];
+  const providerTransformCalls: string[] = [];
+  const provider = stubProvider({
+    scanCsvPreview: async ({ preview }) => {
+      providerPreviews.push(preview);
+      return { findings: [], summaryText: null, providerType: "stub", providerModel: "m" };
+    },
+    transformText: async ({ text }) => {
+      providerTransformCalls.push(text);
+      return { transformedText: text, findings: [], providerType: "stub", providerModel: "m" };
+    }
+  });
+
+  const rows = ["ticket_id,notes"];
+  for (let i = 1; i <= 250; i += 1) {
+    rows.push(`TCK-${i},clean-padding-value-${String(i).padStart(4, "0")}-text`);
+  }
+  // Place PII in middle-unsampled band so full-file rule detector catches it even outside provider sample
+  rows[113] = "TCK-113,secret-late@acme.test";
+  const largeCsv = rows.join("\n") + "\n";
+  expect(Buffer.byteLength(largeCsv, "utf8")).toBeGreaterThan(4096);
+
+  const detectService = new PiiProtectionService({
+    policyReader: stubReader(buildSettings({ enabled: true, mode: "detect" })),
+    provider,
+    ruleDetector: new RuleBasedPiiDetector(),
+    csvPreviewMaxBytes: 4096,
+    timeoutMs: 5000
+  });
+  const reported = await detectService.evaluateDatasetCsv({ tenantId: "t1", csvText: largeCsv });
+  expect(reported.action).toBe("report");
+  if (reported.action === "report") {
+    expect(reported.findings.some((f) => f.entityType === "email")).toBe(true);
+  }
+  expect(providerPreviews.length).toBe(1);
+  expect(Buffer.byteLength(providerPreviews[0]!, "utf8")).toBeLessThanOrEqual(4096);
+
+  const transformService = new PiiProtectionService({
+    policyReader: stubReader(buildSettings({ enabled: true, mode: "transform" })),
+    provider,
+    ruleDetector: new RuleBasedPiiDetector(),
+    csvPreviewMaxBytes: 4096,
+    timeoutMs: 5000
+  });
+  const transformed = await transformService.evaluateDatasetCsv({ tenantId: "t1", csvText: largeCsv });
+  expect(transformed.action).toBe("transform");
+  if (transformed.action === "transform") {
+    expect(transformed.transformedText).not.toContain("secret-late@acme.test");
+  }
+  // Large CSV never forwards full content to provider.transformText; only bounded scanCsvPreview is sent.
+  expect(providerTransformCalls.length).toBe(0);
+  expect(providerPreviews.length).toBe(2);
+  expect(Buffer.byteLength(providerPreviews[1]!, "utf8")).toBeLessThanOrEqual(4096);
+
+  const blockService = new PiiProtectionService({
+    policyReader: stubReader(buildSettings({ enabled: true, mode: "block" })),
+    provider,
+    ruleDetector: new RuleBasedPiiDetector(),
+    csvPreviewMaxBytes: 4096,
+    timeoutMs: 5000
+  });
+  const blocked = await blockService.evaluateDatasetCsv({ tenantId: "t1", csvText: largeCsv });
+  expect(blocked.action).toBe("block");
+});
+
+test("evaluateDatasetCsv enforces row budget on transform, fails closed on empty preview findings, keeps sampled tails, and preserves headers (H7/M6)", async () => {
+  // 1. Small byte count (< 4096B) but > csvPreviewRows (10) still makes only 1 scanCsvPreview call and never calls transformText
+  const calls: string[] = [];
+  const multiRowCsv = ["id,note", ...Array.from({ length: 21 }, (_, i) => `${i + 1},alice@acme.test`)].join("\n") + "\n";
+  expect(Buffer.byteLength(multiRowCsv, "utf8")).toBeLessThan(4096);
+  const rowCapService = new PiiProtectionService({
+    policyReader: stubReader(buildSettings({ enabled: true, mode: "transform" })),
+    provider: stubProvider({
+      scanCsvPreview: async ({ preview }) => {
+        calls.push(`scan:${preview.length}`);
+        return { findings: [], summaryText: null, providerType: "stub", providerModel: "m" };
+      },
+      transformText: async ({ text }) => {
+        calls.push(`transform:${text.length}`);
+        return { transformedText: text, findings: [], providerType: "stub", providerModel: "m" };
+      }
+    }),
+    ruleDetector: new RuleBasedPiiDetector(),
+    csvPreviewRows: 10,
+    csvPreviewMaxBytes: 4096,
+    timeoutMs: 5000
+  });
+  const resMulti = await rowCapService.evaluateDatasetCsv({ tenantId: "t1", csvText: multiRowCsv });
+  expect(resMulti.action).toBe("transform");
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatch(/^scan:/);
+
+  // 2. Preview finding with empty literal value fails closed with pii_transform_incomplete instead of leaking unredacted PII
+  const emptyValService = new PiiProtectionService({
+    policyReader: stubReader(buildSettings({ enabled: true, mode: "transform" })),
+    provider: stubProvider({
+      transformText: async ({ text }) => ({
+        transformedText: text,
+        findings: [{ entityType: "person_name", value: "", start: 0, end: 0, confidence: "medium" }],
+        providerType: "stub",
+        providerModel: "m"
+      })
+    }),
+    ruleDetector: new RuleBasedPiiDetector(),
+    csvPreviewRows: 10,
+    csvPreviewMaxBytes: 4096,
+    timeoutMs: 5000
+  });
+  await expect(
+    emptyValService.evaluateDatasetCsv({ tenantId: "t1", csvText: "id,person\n1,Jane Doe\n" })
+  ).rejects.toMatchObject({ code: "pii_transform_incomplete" });
+
+  // 3. Oversized first data row (4,500 chars) does not crowd out middle or tail rows in sampled preview
+  const longRowCsv = [
+    "id,body",
+    `1,${"x".repeat(4500)}`,
+    "2,mid-short-row",
+    "3,mid2-short-row",
+    "4,tail.leak@acme.test"
+  ].join("\n");
+  const boundedSample = buildCsvPreview(longRowCsv, { maxRows: 3, maxBytes: 4096, strategy: "sampled" });
+  expect(Buffer.byteLength(boundedSample, "utf8")).toBeLessThanOrEqual(4096);
+  expect(boundedSample).toContain("tail.leak@acme.test");
+
+  // 4. Headers like "email" / "name" are never corrupted or turned into false pii_transform_incomplete errors
+  const headerService = new PiiProtectionService({
+    policyReader: stubReader(buildSettings({ enabled: true, mode: "transform" })),
+    provider: stubProvider(),
+    ruleDetector: new RuleBasedPiiDetector(),
+    timeoutMs: 5000
+  });
+  const headerOk = await headerService.evaluateDatasetCsv({
+    tenantId: "t1",
+    csvText: "id,email\n1,alice@acme.test\n"
+  });
+  expect(headerOk.action).toBe("transform");
+  if (headerOk.action === "transform") {
+    expect(headerOk.transformedText.startsWith("id,email\n")).toBe(true);
+    expect(headerOk.transformedText).not.toContain("alice@acme.test");
+  }
+
+  // 5. CR-only (\r) 12-row CSV respects row limit (> 10), never calls transformText, and redacts CR rows cleanly
+  const crCalls: string[] = [];
+  const crCsv = ["id,email", ...Array.from({ length: 12 }, (_, i) => `${i + 1},u${i}@acme.test`)].join("\r");
+  const crService = new PiiProtectionService({
+    policyReader: stubReader(buildSettings({ enabled: true, mode: "transform" })),
+    provider: stubProvider({
+      scanCsvPreview: async ({ preview }) => {
+        crCalls.push(`scan:${preview.split("\n").length}`);
+        return { findings: [], summaryText: null, providerType: "stub", providerModel: "m" };
+      },
+      transformText: async ({ text }) => {
+        crCalls.push(`transform:${text.length}`);
+        return { transformedText: text, findings: [], providerType: "stub", providerModel: "m" };
+      }
+    }),
+    ruleDetector: new RuleBasedPiiDetector(),
+    csvPreviewRows: 10,
+    csvPreviewMaxBytes: 4096,
+    timeoutMs: 5000
+  });
+  const crRes = await crService.evaluateDatasetCsv({ tenantId: "t1", csvText: crCsv });
+  expect(crRes.action).toBe("transform");
+  expect(crCalls).toHaveLength(1);
+  expect(crCalls[0]).toMatch(/^scan:/);
+  if (crRes.action === "transform") {
+    expect(crRes.transformedText).not.toContain("@acme.test");
+  }
+
+  // 6. Real OpenAiCompatiblePiiProvider retains empty-value findings so transform fails closed
+  const { OpenAiCompatiblePiiProvider } = await import("./openai-compatible-pii-provider.js");
+  const realProvider = new OpenAiCompatiblePiiProvider({
+    baseUrl: "https://pii.example.test/v1",
+    apiKey: "k",
+    model: "m",
+    timeoutMs: 5000,
+    fetch: (async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  transformedText: "id,name\n1,Jane Doe\n",
+                  findings: [{ entityType: "person_name", value: "", confidence: "medium" }]
+                })
+              }
+            }
+          ]
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      )) as typeof fetch
+  });
+  const realSvc = new PiiProtectionService({
+    policyReader: stubReader(buildSettings({ enabled: true, mode: "transform" })),
+    provider: realProvider,
+    ruleDetector: new RuleBasedPiiDetector(),
+    timeoutMs: 5000
+  });
+  await expect(
+    realSvc.evaluateDatasetCsv({ tenantId: "t1", csvText: "id,name\n1,Jane Doe\n" })
+  ).rejects.toMatchObject({ code: "pii_transform_incomplete" });
+
+  // 7. Default maxRows: 10 with 4 rows and 4,500-byte row 1 preserves tail row under byte budget
+  const defaultBudgetSample = buildCsvPreview(longRowCsv, { maxRows: 10, maxBytes: 4096, strategy: "sampled" });
+  expect(Buffer.byteLength(defaultBudgetSample, "utf8")).toBeLessThanOrEqual(4096);
+  expect(defaultBudgetSample).toContain("tail.leak@acme.test");
+
+  // 8. Linear multi-pattern replacement handles 2,000+ distinct patterns & longest match first cleanly
+  const { replacePatternsLinear } = await import("./multi-pattern.js");
+  const manyFindings = Array.from({ length: 2000 }, (_, i) => ({
+    entityType: "email",
+    value: `user-${i}@acme.test`
+  }));
+  manyFindings.push({ entityType: "address", value: "123 user-0@acme.test Street" });
+  const bigReplaced = replacePatternsLinear("row: 123 user-0@acme.test Street and user-1999@acme.test", manyFindings);
+  expect(bigReplaced).toBe("row: [REDACTED:address] and [REDACTED:email]");
+
+  // 9. Overlapping PII findings (e.g. phone + email sharing middle substring) merge spans cleanly without leaking tail
+  const overlapText = "+1 415 555 1234-jane.doe@example.org";
+  const overlapRedacted = replacePatternsLinear(overlapText, [
+    { entityType: "phone", value: "+1 415 555 1234-" },
+    { entityType: "email", value: "1234-jane.doe@example.org" }
+  ]);
+  expect(overlapRedacted).not.toContain("jane.doe");
+  expect(overlapRedacted).not.toContain("1234");
+  expect(overlapRedacted).toBe("[REDACTED:phone]");
+
+  // 10. 2,425-byte 2-row CSV that fits inside maxBytes (4096) and maxRows (10) is NEVER truncated in sampled preview
+  const longPad = "p".repeat(2350);
+  const twoRowCsv = `id,bio\n1,${longPad} Jane Doe\n2,ok\n`;
+  expect(Buffer.byteLength(twoRowCsv, "utf8")).toBeLessThan(4096);
+  const untrimmedSample = buildCsvPreview(twoRowCsv, { maxRows: 10, maxBytes: 4096, strategy: "sampled" });
+  expect(untrimmedSample).toContain("Jane Doe");
+
+  // 11. Quoted multiline header before "email" still triggers CSV header detection hint
+  const multiHeaderDetector = new RuleBasedPiiDetector();
+  const multiHeaderRes = multiHeaderDetector.detectCsv('"Col\nLine",email\n1,benign\n', {
+    entityTypes: ["email"]
+  });
+  expect(multiHeaderRes.findings.some((f) => f.entityType === "email" && f.value === "email")).toBe(true);
+
+  // 12. Overlapping PII partial provider redaction does not leak surviving overlapping tokens
+  const overlapService = new PiiProtectionService({
+    policyReader: stubReader(buildSettings({ enabled: true, mode: "transform" })),
+    provider: stubProvider({
+      transformText: async ({ text }) => ({
+        transformedText: text.replace("+1 415 555 1234", "[REDACTED:phone]"),
+        findings: [
+          {
+            entityType: "phone",
+            value: "+1 415 555 1234",
+            start: 0,
+            end: 0,
+            confidence: "high"
+          },
+          {
+            entityType: "email",
+            value: "1234-jane.doe@example.org",
+            start: 0,
+            end: 0,
+            confidence: "high"
+          }
+        ],
+        providerType: "stub",
+        providerModel: "m"
+      })
+    }),
+    ruleDetector: new RuleBasedPiiDetector(),
+    csvPreviewRows: 10,
+    csvPreviewMaxBytes: 4096,
+    timeoutMs: 5000
+  });
+  const overlapRes = await overlapService.evaluateDatasetCsv({
+    tenantId: "t1",
+    csvText: "id,note\n1,+1 415 555 1234-jane.doe@example.org\n"
+  });
+  expect(overlapRes.action).toBe("transform");
+  if (overlapRes.action === "transform") {
+    expect(overlapRes.transformedText).not.toContain("jane.doe@example.org");
+    expect(overlapRes.transformedText).not.toContain("1234");
+  }
+
+  // 13. Literal PII inside CSV header row fails closed with pii_transform_incomplete
+  const headerLeakService = new PiiProtectionService({
+    policyReader: stubReader(buildSettings({ enabled: true, mode: "transform" })),
+    provider: stubProvider(),
+    ruleDetector: new RuleBasedPiiDetector(),
+    csvPreviewRows: 10,
+    csvPreviewMaxBytes: 4096,
+    timeoutMs: 5000
+  });
+  await expect(
+    headerLeakService.evaluateDatasetCsv({
+      tenantId: "t1",
+      csvText: "id,jane.doe@example.org\n1,ok\n"
+    })
+  ).rejects.toMatchObject({ code: "pii_transform_incomplete" });
+
+  // 14. Identical overlapping PII values ("Lee Lee" in "Lee Lee Lee") merge cleanly without trailing leak
+  const identicalOverlapService = new PiiProtectionService({
+    policyReader: stubReader(buildSettings({ enabled: true, mode: "transform" })),
+    provider: stubProvider({
+      transformText: async ({ text }) => ({
+        transformedText: text.replace("Lee Lee", "[REDACTED:person_name]"),
+        findings: [
+          { entityType: "person_name", value: "Lee Lee", start: 0, end: 7, confidence: "high" },
+          { entityType: "person_name", value: "Lee Lee", start: 4, end: 11, confidence: "high" }
+        ],
+        providerType: "stub",
+        providerModel: "m"
+      })
+    }),
+    ruleDetector: new RuleBasedPiiDetector(),
+    csvPreviewRows: 10,
+    csvPreviewMaxBytes: 4096,
+    timeoutMs: 5000
+  });
+  const identicalOverlapRes = await identicalOverlapService.evaluateDatasetCsv({
+    tenantId: "t1",
+    csvText: "id,note\n1,Lee Lee Lee\n"
+  });
+  expect(identicalOverlapRes.action).toBe("transform");
+  if (identicalOverlapRes.action === "transform") {
+    expect(identicalOverlapRes.transformedText).toBe("id,note\n1,[REDACTED:person_name]");
+  }
+});

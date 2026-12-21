@@ -24,11 +24,17 @@ import { buildRuntimeAdapter } from "./services/runtime/build-runtime-adapters.j
 import { TurnCoordinationBus } from "./services/turn-coordination-bus.js";
 import { ApplicationPolicyGuard } from "./services/applications/application-policy.js";
 import { ApplicationAuthoringService } from "./services/applications/application-authoring.js";
-import { E2bApplicationExecutor } from "./services/applications/application-executor.js";
+import {
+  CompositeApplicationExecutor,
+  E2bApplicationExecutor,
+  LocalDuckDbApplicationExecutor
+} from "./services/applications/application-executor.js";
 import { APPLICATION_ENGINE_VERSION, resolveExecutorTemplateVersion } from "./services/applications/application-sql.js";
 import { ApplicationStore } from "./services/applications/application-store.js";
 import { ApplicationTestRunner } from "./services/applications/application-test-runner.js";
+import { DatasetIngestionService } from "./services/applications/dataset-ingestion.js";
 import { DatasetStore } from "./services/applications/dataset-store.js";
+import { proxySigningSecret, proxyUpstreamLimits } from "./services/mcp/proxy-forward.js";
 import { UtilityLlmClient } from "./services/utility-llm-client.js";
 
 export { buildSchedulerWorker } from "./services/build-scheduler-worker.js";
@@ -116,25 +122,48 @@ export function buildAppDependencies(input: {
   const datasets = new DatasetStore(db, bootstrap.artifactStorage);
   const applications = new ApplicationStore(db, {
     engineVersion: APPLICATION_ENGINE_VERSION,
-    templateVersion: resolveExecutorTemplateVersion(config.E2B_TEMPLATE_ID)
+    templateVersion: resolveExecutorTemplateVersion(config.E2B_TEMPLATE_ID),
+    localTemplateVersion: resolveExecutorTemplateVersion("local-duckdb")
   });
   const applicationPolicyGuard = new ApplicationPolicyGuard({
     rules: stores.policyRules,
     decisions: stores.policyDecisions,
     tenantSettings: stores.tenantSettings
   });
-  const applicationExecutor = new E2bApplicationExecutor({
-    apiKey: config.E2B_API_KEY,
-    templateId: config.E2B_TEMPLATE_ID,
-    sandboxTimeoutMs: config.E2B_SANDBOX_TIMEOUT_MS,
-    networkConfirmTimeoutMs: config.E2B_NETWORK_CONFIRM_TIMEOUT_MS,
-    networkRequestTimeoutMs: config.E2B_NETWORK_REQUEST_TIMEOUT_MS,
-    maxReadBytes: config.ARTIFACT_MAX_UPLOAD_BYTES
+  const applicationExecutor = new CompositeApplicationExecutor({
+    e2b: new E2bApplicationExecutor({
+      apiKey: config.E2B_API_KEY,
+      templateId: config.E2B_TEMPLATE_ID,
+      sandboxTimeoutMs: config.E2B_SANDBOX_TIMEOUT_MS,
+      networkConfirmTimeoutMs: config.E2B_NETWORK_CONFIRM_TIMEOUT_MS,
+      networkRequestTimeoutMs: config.E2B_NETWORK_REQUEST_TIMEOUT_MS,
+      maxReadBytes: config.ARTIFACT_MAX_UPLOAD_BYTES
+    }),
+    local: new LocalDuckDbApplicationExecutor({
+      enabled: config.APPLICATION_LOCAL_EXECUTOR_ENABLED,
+      pythonCommand: config.APPLICATION_LOCAL_EXECUTOR_PYTHON,
+      templateId: "local-duckdb",
+      maxReadBytes: config.ARTIFACT_MAX_UPLOAD_BYTES
+    })
+  });
+  const datasetIngestion = new DatasetIngestionService({
+    datasets,
+    mcpServers: stores.mcpServers,
+    proxyToolMetadataCache,
+    piiProtection: pii.piiProtection,
+    signingSecret: proxySigningSecret(config),
+    rpcLimits: proxyUpstreamLimits(config, logger),
+    maxUploadBytes: config.ARTIFACT_MAX_UPLOAD_BYTES,
+    checkSyncAllowed: ({ tenantId, datasetId, serverId, toolName }) =>
+      applicationPolicyGuard.checkDatasetSyncPolicy({ tenantId, datasetId, serverId, toolName }),
+    logger
   });
   const applicationTestRunner = new ApplicationTestRunner({
     applications,
     executor: applicationExecutor,
-    policyGuard: applicationPolicyGuard
+    policyGuard: applicationPolicyGuard,
+    assertReadableDatasets: (tenantId, datasetIds, viewer, auditContext) =>
+      datasets.assertReadableDatasets(tenantId, datasetIds, viewer, auditContext)
   });
   const applicationUtilityClient =
     config.UTILITY_LLM_ENABLED && config.UTILITY_LLM_BASE_URL && config.UTILITY_LLM_MODEL
@@ -283,6 +312,7 @@ export function buildAppDependencies(input: {
     policyDecisions: stores.policyDecisions,
     policyService,
     datasets,
+    datasetIngestion,
     applications,
     applicationPolicyGuard,
     applicationExecutor,

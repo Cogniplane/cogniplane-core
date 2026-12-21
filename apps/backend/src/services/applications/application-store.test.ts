@@ -240,6 +240,11 @@ describe("ApplicationStore", () => {
     pool.onQuery("FROM application_test_cases tc", () => ({ rows: [], rowCount: 0 }));
     pool.onQuery("FROM application_test_results", () => ({ rows: [], rowCount: 0 }));
     pool.onQuery("WITH active_cases AS", () => ({ rows: [], rowCount: 0 }));
+    pool.onQuery("FROM dataset_snapshots", () => ({ rows: [{ dataset_id: DS_ID }], rowCount: 1 }));
+    pool.onQuery("SELECT dataset_id, sensitivity", () => ({
+      rows: [{ dataset_id: DS_ID, sensitivity: "standard" }],
+      rowCount: 1
+    }));
 
     const store = new ApplicationStore(pool.asPool());
     const list = await store.listApplications(TENANT_ID);
@@ -743,10 +748,17 @@ describe("ApplicationStore", () => {
     schedPool.onQuery("UPDATE applications SET next_run_at", () => ({ rows: [], rowCount: 1 }));
     schedPool.onQuery("FROM dataset_snapshots", () => ({ rows: [], rowCount: 0 }));
     schedPool.onQuery("INSERT INTO application_runs", () => ({ rows: [makeRunRow({ status: "queued", trigger_kind: "schedule" })], rowCount: 1 }));
-    schedPool.onQuery("INSERT INTO application_run_events", () => ({ rows: [], rowCount: 1 }));
+    const eventPayloads: string[] = [];
+    schedPool.onQuery("INSERT INTO application_run_events", (_s, v) => {
+      const jsonArg = v?.find((x) => typeof x === "string" && x.startsWith("{")) ?? "{}";
+      eventPayloads.push(String(jsonArg));
+      return { rows: [], rowCount: 1 };
+    });
     schedPool.onQuery("INSERT INTO audit_events", () => ({ rows: [], rowCount: 1 }));
     const schedRun = await new ApplicationStore(schedPool.asPool()).enqueueDueScheduledRun(TENANT_ID, APP_ID);
     expect(schedRun?.triggerKind).toBe("schedule");
+    const queuedAttrs = JSON.parse(eventPayloads[0]!) as { referenceTime: string; scheduleSlotAt: string };
+    expect(Date.parse(queuedAttrs.referenceTime)).toBeGreaterThan(Date.parse(queuedAttrs.scheduleSlotAt));
   });
 
   test("claimRunAttempt, savePinnedInputs, renewRunLease, reclaimExpiredAttempt, attachAttemptSandbox, and failAttempt", async () => {

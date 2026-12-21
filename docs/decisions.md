@@ -123,7 +123,11 @@ To keep that cost visible, the access is read-only, it exists on the Admin
 routes only, and each read of a transcript and each file download writes an
 audit event that names the admin and the project. On every other route the
 project role decides. Rules for each action:
-[auth](architecture/auth.md#admin-access-to-session-content).
+[auth](architecture/auth.md#admin-access-to-session-content). By explicit Phase 2
+exception for Governed Applications (`datasets.sensitivity = 'restricted'`),
+ungranted tenant owners and admins do **not** bypass dataset access grants
+(`dataset_access_grants` joined to live `tenant_memberships`); every permitted
+restricted read emits `application.restricted_dataset_accessed`.
 
 ### D18. Application principal and run context
 
@@ -242,9 +246,13 @@ the operational pool would contend with chat turns:
   untracked blobs; error reports (`application_error_reports`) hold only
   structural descriptions and run/output references without duplicating raw
   dataset rows.
-- **Backend abstraction:** the `Dataset` catalog contract keeps room for
-  reading in place from a customer warehouse or Iceberg lake behind the same
-  interface in phase 2+.
+- **Backend abstraction:** the `Dataset` catalog contract now supports Phase 2
+  `source_kind = 'proxy_mcp'` incremental ingestion, Bronze -> Silver PII
+  tagging (`pii_summary_json` with multi-window CSV sampling), `restricted`
+  dataset access grants, an opt-in `local_duckdb` interim executor alongside
+  default `e2b_duckdb` (`APPLICATION_LOCAL_EXECUTOR_ENABLED=false`), and the
+  extension interface for in-place warehouse reads and Apache Iceberg / DuckLake
+  tables ([dataset-warehouse-and-lakehouse.md](architecture/dataset-warehouse-and-lakehouse.md)).
 
 ### D21. Autonomous application execution and Policy Center kill-switch
 

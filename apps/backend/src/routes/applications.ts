@@ -15,11 +15,15 @@ import {
   CreateApplicationRequestSchema,
   CreateApplicationTestCaseRequestSchema,
   CreateDatasetRequestSchema,
+  DatasetAccessGrantSchema,
+  DatasetDetailResponseSchema,
   DatasetSchema,
   DatasetSnapshotSchema,
+  DatasetSyncResponseSchema,
   ReportApplicationErrorRequestSchema,
   RunApplicationReleaseTestsResponseSchema,
-  TriggerApplicationRunRequestSchema
+  TriggerApplicationRunRequestSchema,
+  UpsertDatasetGrantRequestSchema
 } from "@cogniplane/shared-types";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
@@ -46,17 +50,28 @@ import {
   PILOT_METRIC_DEFINITION,
   PILOT_STALE_TICKETS_SQL
 } from "../services/applications/application-sql.js";
+import type { RuntimeMcpServerRecord } from "../services/admin-config-records.js";
 import type { ApplicationTestRunner } from "../services/applications/application-test-runner.js";
+import { DatasetIngestionError, type DatasetIngestionService } from "../services/applications/dataset-ingestion.js";
+import {
+  classifyAndNormalizeDatasetCsv,
+  DatasetPiiBlockedError,
+  type DatasetPiiProtectionDep
+} from "../services/applications/dataset-pii.js";
 import {
   CsvValidationError,
+  DatasetAccessDeniedError,
   DatasetNotFoundError,
+  DatasetValidationError,
   type DatasetStore
 } from "../services/applications/dataset-store.js";
 import type { DataRouteControl } from "../services/data-route-control.js";
-import type { PiiProtectionService } from "../services/pii/pii-protection-service.js";
+import type { ProxyToolMetadataCache } from "../services/mcp/proxy-tool-metadata-cache.js";
+import { PiiProtectionServiceError } from "../services/pii/pii-protection-service.js";
 import { loadE2bSandboxClass } from "../services/runtime/e2b-sandbox.js";
 
 const datasetIdParams = z.object({ datasetId: z.string().min(1) });
+const datasetGrantParams = z.object({ datasetId: z.string().min(1), userId: z.string().min(1) });
 const applicationIdParams = z.object({ applicationId: z.string().min(1) });
 const releaseParams = z.object({ applicationId: z.string().min(1), releaseId: z.string().min(1) });
 const runParams = z.object({ applicationId: z.string().min(1), runId: z.string().min(1) });
@@ -78,6 +93,42 @@ function handleDomainError(reply: FastifyReply, error: unknown): unknown {
   if (error instanceof CsvValidationError) {
     return reply.code(400).send(apiError(error.code, error.message));
   }
+  if (error instanceof DatasetValidationError) {
+    return reply.code(400).send(apiError(error.code, error.message));
+  }
+  if (error instanceof DatasetAccessDeniedError) {
+    return reply.code(403).send(apiError(error.code, error.message));
+  }
+  if (error instanceof DatasetPiiBlockedError) {
+    return reply.code(422).send(apiError(error.code, error.blockReason));
+  }
+  if (error instanceof PiiProtectionServiceError) {
+    const status =
+      error.code === "file_too_large"
+        ? 413
+        : error.code === "pii_transform_incomplete"
+          ? 422
+          : 503;
+    const publicMessage =
+      error.code === "file_too_large"
+        ? "Dataset CSV exceeds maximum PII scan size limit."
+        : error.code === "pii_transform_incomplete"
+          ? "Dataset CSV contains PII that cannot be completely redacted within bounded transform limits."
+          : "PII protection service is temporarily unavailable.";
+    return reply.code(status).send(apiError(error.code, publicMessage));
+  }
+  if (error instanceof DatasetIngestionError) {
+    const status =
+      error.code === "source_revoked" || error.code === "tool_not_read_only"
+        ? 403
+        : error.code === "invalid_source_config" ||
+            error.code === "invalid_source_server" ||
+            error.code === "invalid_sync_payload" ||
+            error.code === "invalid_sync_cursor"
+          ? 400
+          : 502;
+    return reply.code(status).send(apiError(error.code, error.message));
+  }
   if (error instanceof DatasetNotFoundError) {
     return reply.code(404).send(apiError(error.code, error.message));
   }
@@ -88,21 +139,26 @@ function buildSamplePilotCsv(now: Date): string {
   const isoMinusHours = (hours: number) => new Date(now.getTime() - hours * 3_600_000).toISOString();
   return [
     "ticket_id,title,status,assignee,updated_at",
-    `TCK-101,Cannot export quarterly CSV from billing portal,open,alice@acme.test,${isoMinusHours(260)}`,
-    `TCK-102,SSO callback fails after IdP certificate rotation,open,bob@acme.test,${isoMinusHours(190)}`,
-    `TCK-103,Dark mode contrast adjustment on settings header,open,carol@acme.test,${isoMinusHours(12)}`,
-    `TCK-104,Reset MFA link expired during onboarding,closed,alice@acme.test,${isoMinusHours(320)}`
+    `TCK-101,Cannot export quarterly CSV from billing portal,open,alice,${isoMinusHours(260)}`,
+    `TCK-102,SSO callback fails after IdP certificate rotation,open,bob,${isoMinusHours(190)}`,
+    `TCK-103,Dark mode contrast adjustment on settings header,open,carol,${isoMinusHours(12)}`,
+    `TCK-104,Reset MFA link expired during onboarding,closed,alice,${isoMinusHours(320)}`
   ].join("\n");
 }
 
 export type ApplicationRouteDeps = {
   db: Parameters<typeof ensureUser>[0];
   datasets: DatasetStore;
+  datasetIngestion?: Pick<DatasetIngestionService, "syncProxyMcpDataset">;
+  mcpServers?: {
+    getMcpServer(tenantId: string, serverId: string): Promise<RuntimeMcpServerRecord | null>;
+  };
+  proxyToolMetadataCache?: ProxyToolMetadataCache;
   applications: ApplicationStore;
   authoring?: Pick<ApplicationAuthoringService, "authorFromSession">;
   testRunner?: Pick<ApplicationTestRunner, "runReleaseTests">;
   dataRoutes: DataRouteControl;
-  piiProtection?: Pick<PiiProtectionService, "evaluateText">;
+  piiProtection?: DatasetPiiProtectionDep;
   config: Pick<
     AppConfig,
     "ARTIFACT_MAX_UPLOAD_BYTES" | "APPLICATION_APPROVER_COOLING_OFF_MS" | "E2B_API_KEY" | "E2B_NETWORK_REQUEST_TIMEOUT_MS"
@@ -113,6 +169,30 @@ export async function registerApplicationRoutes(
   app: FastifyInstance,
   deps: ApplicationRouteDeps
 ): Promise<void> {
+  const viewerOf = (request: FastifyRequest) => ({
+    userId: request.auth.userId,
+    role: request.auth.role
+  });
+
+  const assertApplicationDatasetsReadable = async (
+    request: FastifyRequest,
+    applicationId: string,
+    action: string,
+    explicitReleaseId?: string | null
+  ): Promise<void> => {
+    if (typeof deps.datasets.assertReadableDatasets !== "function") return;
+    const detail = await deps.applications.getApplicationDetail(request.auth.tenantId, applicationId);
+    if (!detail) return;
+    const releases = explicitReleaseId
+      ? detail.releases.filter((r) => r.releaseId === explicitReleaseId)
+      : detail.releases;
+    const datasetIds = releases.flatMap((r) => r.manifest.inputs.map((i) => i.datasetId));
+    await deps.datasets.assertReadableDatasets(request.auth.tenantId, datasetIds, viewerOf(request), {
+      action,
+      applicationId
+    });
+  };
+
   const buildApprovalActor = (request: FastifyRequest, reply: FastifyReply): ReleaseApprovalActor => {
     let stepUpChecked = false;
     let stepUpResult = false;
@@ -121,6 +201,7 @@ export async function registerApplicationRoutes(
       role: request.auth.role,
       securityVersion: request.auth.session?.securityVersion,
       coolingOffMs: deps.config.APPLICATION_APPROVER_COOLING_OFF_MS,
+      authorizeDatasets: true,
       ownerNotice: (change) => deps.dataRoutes.ownerNotice(request, change),
       verifyLocalOrWorkOsStepUp: async () => {
         if (request.auth.session?.authSource === "workos") return "workos_blocked";
@@ -134,8 +215,24 @@ export async function registerApplicationRoutes(
   };
 
   app.get("/datasets", async (request, reply) => {
-    const datasets = await deps.datasets.listDatasets(request.auth.tenantId);
+    const datasets = await deps.datasets.listDatasets(request.auth.tenantId, viewerOf(request));
     return reply.send({ datasets: datasets.map((d) => serialize(DatasetSchema, d)) });
+  });
+
+  app.get("/datasets/:datasetId", async (request, reply) => {
+    const params = parseRequestInput(reply, datasetIdParams, request.params);
+    if (!params.ok) return params.response;
+    try {
+      const detail = await deps.datasets.getDatasetDetail(
+        request.auth.tenantId,
+        params.value.datasetId,
+        viewerOf(request)
+      );
+      if (!detail) return reply.code(404).send(notFoundError("Dataset not found."));
+      return reply.send(serialize(DatasetDetailResponseSchema, detail));
+    } catch (error) {
+      return handleDomainError(reply, error);
+    }
   });
 
   app.post("/datasets", async (request, reply) => {
@@ -144,7 +241,51 @@ export async function registerApplicationRoutes(
     const body = parseRequestInput(reply, CreateDatasetRequestSchema, request.body);
     if (!body.ok) return body.response;
     try {
-      const dataset = await deps.datasets.createDataset(request.auth.tenantId, body.value, request.auth.userId);
+      if (body.value.sourceKind === "proxy_mcp") {
+        if (!(await deps.dataRoutes.requireStepUpForAction(request, reply, "dataset.proxy_create"))) {
+          return;
+        }
+        const cfg = body.value.sourceConfig!;
+        if (deps.mcpServers) {
+          const server = await deps.mcpServers.getMcpServer(request.auth.tenantId, cfg.serverId);
+          if (!server) {
+            return reply.code(400).send(apiError("invalid_source_server", "Configured proxy MCP server was not found."));
+          }
+          if (server.mode !== "proxy" || server.credentialScope !== "organization" || !server.enabled || !server.isPublished) {
+            return reply.code(403).send(
+              apiError("source_revoked", "Dataset ingestion requires an enabled, published organization-scoped proxy MCP server.")
+            );
+          }
+          if (deps.proxyToolMetadataCache) {
+            const cached = deps.proxyToolMetadataCache.isReadOnly(
+              request.auth.tenantId,
+              server.serverId,
+              cfg.toolName,
+              `org:${server.version}:${server.configHash}`
+            );
+            if (cached === false) {
+              return reply.code(403).send(
+                apiError("tool_not_read_only", "Proxy MCP ingestion requires a tool annotated with readOnlyHint=true.")
+              );
+            }
+          }
+        }
+      }
+
+      const dataset = await deps.datasets.createDataset(request.auth.tenantId, body.value, request.auth.userId, {
+        alsoInTransaction:
+          body.value.sourceKind === "proxy_mcp"
+            ? async (client, datasetId) => {
+                const notice = deps.dataRoutes.ownerNotice(request, {
+                  setting: "dataset_proxy",
+                  datasetId,
+                  serverId: body.value.sourceConfig!.serverId,
+                  toolName: body.value.sourceConfig!.toolName
+                });
+                if (notice) await notice(client);
+              }
+            : undefined
+      });
       return reply.code(201).send(serialize(DatasetSchema, dataset));
     } catch (error) {
       return handleDomainError(reply, error);
@@ -158,6 +299,11 @@ export async function registerApplicationRoutes(
     if (!params.ok) return params.response;
 
     try {
+      if (typeof deps.datasets.assertReadableDatasets === "function") {
+        await deps.datasets.assertReadableDatasets(request.auth.tenantId, [params.value.datasetId], viewerOf(request), {
+          action: "dataset_upload"
+        });
+      }
       let csvBuffer: Buffer;
       let sourceSnapshotAt: Date | undefined;
 
@@ -186,29 +332,92 @@ export async function registerApplicationRoutes(
         return reply.code(400).send(apiError("invalid_source_snapshot_at", "Source snapshot timestamp cannot be in the future."));
       }
 
-      if (deps.piiProtection) {
-        const piiEval = await deps.piiProtection.evaluateText({
-          tenantId: request.auth.tenantId,
-          text: csvBuffer.toString("utf8"),
-          subject: { kind: "upload" }
-        });
-        if (piiEval.action === "block") {
-          return reply.code(422).send(apiError("pii_upload_blocked", piiEval.blockReason));
-        }
-        if (piiEval.action === "transform") {
-          csvBuffer = Buffer.from(piiEval.transformedText, "utf8");
-        }
+      const classified = await classifyAndNormalizeDatasetCsv({
+        tenantId: request.auth.tenantId,
+        csvText: csvBuffer.toString("utf8"),
+        piiProtection: deps.piiProtection,
+        enforcePolicy: true
+      });
+      csvBuffer = Buffer.from(classified.silverCsvText, "utf8");
+      if (csvBuffer.byteLength > deps.config.ARTIFACT_MAX_UPLOAD_BYTES) {
+        return reply.code(413).send(apiError("artifact_too_large", "This file exceeds the upload size limit."));
       }
 
       const snapshot = await deps.datasets.uploadCsvSnapshot(request.auth.tenantId, params.value.datasetId, csvBuffer, {
         sourceSnapshotAt,
-        uploadedByUserId: request.auth.userId
+        uploadedByUserId: request.auth.userId,
+        viewer: viewerOf(request),
+        qualityTier: "silver",
+        piiSummary: classified.piiSummary
       });
       return reply.code(201).send(serialize(DatasetSnapshotSchema, snapshot));
     } catch (error) {
       if (isFileTooLargeError(error)) {
         return reply.code(413).send(apiError("artifact_too_large", "This file exceeds the upload size limit."));
       }
+      return handleDomainError(reply, error);
+    }
+  });
+
+  app.post("/datasets/:datasetId/sync", async (request, reply) => {
+    if (!requireRole(request, reply, "owner", "admin")) return;
+    await ensureUser(deps.db, request.auth.userId);
+    const params = parseRequestInput(reply, datasetIdParams, request.params);
+    if (!params.ok) return params.response;
+    if (!deps.datasetIngestion) {
+      return reply.code(503).send(apiError("ingestion_unavailable", "Dataset ingestion service is not configured."));
+    }
+    try {
+      if (typeof deps.datasets.assertReadableDatasets === "function") {
+        await deps.datasets.assertReadableDatasets(request.auth.tenantId, [params.value.datasetId], viewerOf(request), {
+          action: "dataset_sync"
+        });
+      }
+      const outcome = await deps.datasetIngestion.syncProxyMcpDataset(request.auth.tenantId, params.value.datasetId, {
+        actorUserId: request.auth.userId
+      });
+      if (!outcome) {
+        return reply.code(409).send(apiError("sync_skipped", "Dataset sync could not be started."));
+      }
+      return reply.send(serialize(DatasetSyncResponseSchema, outcome));
+    } catch (error) {
+      return handleDomainError(reply, error);
+    }
+  });
+
+  app.post("/datasets/:datasetId/grants", async (request, reply) => {
+    await ensureUser(deps.db, request.auth.userId);
+    const params = parseRequestInput(reply, datasetIdParams, request.params);
+    if (!params.ok) return params.response;
+    const body = parseRequestInput(reply, UpsertDatasetGrantRequestSchema, request.body);
+    if (!body.ok) return body.response;
+    try {
+      const grant = await deps.datasets.upsertDatasetGrant(
+        request.auth.tenantId,
+        params.value.datasetId,
+        body.value,
+        viewerOf(request)
+      );
+      return reply.send(serialize(DatasetAccessGrantSchema, grant));
+    } catch (error) {
+      return handleDomainError(reply, error);
+    }
+  });
+
+  app.delete("/datasets/:datasetId/grants/:userId", async (request, reply) => {
+    await ensureUser(deps.db, request.auth.userId);
+    const params = parseRequestInput(reply, datasetGrantParams, request.params);
+    if (!params.ok) return params.response;
+    try {
+      const deleted = await deps.datasets.deleteDatasetGrant(
+        request.auth.tenantId,
+        params.value.datasetId,
+        params.value.userId,
+        viewerOf(request)
+      );
+      if (!deleted) return reply.code(404).send(notFoundError("Dataset access grant not found."));
+      return reply.send({ deleted: true });
+    } catch (error) {
       return handleDomainError(reply, error);
     }
   });
@@ -237,89 +446,125 @@ export async function registerApplicationRoutes(
     const tenantId = request.auth.tenantId;
     const userId = request.auth.userId;
     const now = new Date();
+    const viewer = viewerOf(request);
 
-    const existingDatasets = await deps.datasets.listDatasets(tenantId);
-    let dataset = existingDatasets.find((d) => d.name === "Pilot Tickets (CSV)");
-    if (!dataset) {
-      dataset = await deps.datasets.createDataset(
-        tenantId,
-        {
-          name: "Pilot Tickets (CSV)",
-          description: "Organization support tickets imported by CSV for the 168h stale-ticket pilot.",
-          maxFreshnessSeconds: 7 * 24 * 3600
-        },
-        userId
-      );
+    try {
+      const existingDatasets = await deps.datasets.listDatasets(tenantId);
+      let dataset = existingDatasets.find((d) => d.name === "Pilot Tickets (CSV)");
+      if (dataset && typeof deps.datasets.assertReadableDatasets === "function") {
+        await deps.datasets.assertReadableDatasets(tenantId, [dataset.datasetId], viewer, {
+          action: "pilot_seed"
+        });
+      }
+      if (!dataset) {
+        dataset = await deps.datasets.createDataset(
+          tenantId,
+          {
+            name: "Pilot Tickets (CSV)",
+            description: "Organization support tickets imported by CSV for the 168h stale-ticket pilot.",
+            maxFreshnessSeconds: 7 * 24 * 3600
+          },
+          userId
+        );
+      }
+      if (!dataset.latestSnapshot) {
+        const pilotClassified = await classifyAndNormalizeDatasetCsv({
+          tenantId,
+          csvText: buildSamplePilotCsv(now),
+          piiProtection: deps.piiProtection,
+          enforcePolicy: true
+        });
+        await deps.datasets.uploadCsvSnapshot(
+          tenantId,
+          dataset.datasetId,
+          Buffer.from(pilotClassified.silverCsvText, "utf8"),
+          {
+            sourceSnapshotAt: new Date(now.getTime() - 3_600_000),
+            uploadedByUserId: userId,
+            viewer,
+            qualityTier: "silver",
+            piiSummary: pilotClassified.piiSummary
+          }
+        );
+      }
+
+      const existingApps = await deps.applications.listApplications(tenantId);
+      const existingPilot = existingApps.find((a) => a.slug === "stale-open-tickets-168h");
+      if (existingPilot) {
+        await assertApplicationDatasetsReadable(request, existingPilot.applicationId, "pilot_seed");
+      }
+      const appRecord =
+        existingPilot ??
+        (await deps.applications.createApplication(
+          tenantId,
+          {
+            slug: "stale-open-tickets-168h",
+            name: "Stale Open Tickets (168h)",
+            description: "Daily enterprise report of open tickets with no update for at least 168 hours.",
+            scheduleCron: "0 8 * * *",
+            scheduleTimezone: "UTC"
+          },
+          userId
+        ));
+
+      const currentDetail = await deps.applications.getApplicationDetail(tenantId, appRecord.applicationId, {
+        userId,
+        role: request.auth.role
+      });
+      if (!currentDetail || currentDetail.releases.length === 0) {
+        const draft = await deps.applications.createDraftRelease(
+          tenantId,
+          appRecord.applicationId,
+          {
+            sqlQuery: PILOT_STALE_TICKETS_SQL,
+            manifest: buildPilotManifest(dataset.datasetId),
+            metricDefinition: PILOT_METRIC_DEFINITION
+          },
+          userId,
+          viewer
+        );
+        await deps.applications.submitReleaseForApproval(tenantId, appRecord.applicationId, draft.releaseId, userId, viewer);
+      } else if (currentDetail.releases.every((r) => r.status === "draft")) {
+        await deps.applications.submitReleaseForApproval(
+          tenantId,
+          appRecord.applicationId,
+          currentDetail.releases[0]!.releaseId,
+          userId,
+          viewer
+        );
+      }
+
+      const detail = await deps.applications.getApplicationDetail(tenantId, appRecord.applicationId, {
+        userId,
+        role: request.auth.role
+      });
+      return reply.code(existingPilot ? 200 : 201).send(serialize(ApplicationDetailResponseSchema, detail!));
+    } catch (error) {
+      return handleDomainError(reply, error);
     }
-    if (!dataset.latestSnapshot) {
-      await deps.datasets.uploadCsvSnapshot(
-        tenantId,
-        dataset.datasetId,
-        Buffer.from(buildSamplePilotCsv(now), "utf8"),
-        {
-          sourceSnapshotAt: new Date(now.getTime() - 3_600_000),
-          uploadedByUserId: userId
-        }
-      );
-    }
-
-    const existingApps = await deps.applications.listApplications(tenantId);
-    const existingPilot = existingApps.find((a) => a.slug === "stale-open-tickets-168h");
-    const appRecord =
-      existingPilot ??
-      (await deps.applications.createApplication(
-        tenantId,
-        {
-          slug: "stale-open-tickets-168h",
-          name: "Stale Open Tickets (168h)",
-          description: "Daily enterprise report of open tickets with no update for at least 168 hours.",
-          scheduleCron: "0 8 * * *",
-          scheduleTimezone: "UTC"
-        },
-        userId
-      ));
-
-    const currentDetail = await deps.applications.getApplicationDetail(tenantId, appRecord.applicationId, {
-      userId,
-      role: request.auth.role
-    });
-    if (!currentDetail || currentDetail.releases.length === 0) {
-      const draft = await deps.applications.createDraftRelease(
-        tenantId,
-        appRecord.applicationId,
-        {
-          sqlQuery: PILOT_STALE_TICKETS_SQL,
-          manifest: buildPilotManifest(dataset.datasetId),
-          metricDefinition: PILOT_METRIC_DEFINITION
-        },
-        userId
-      );
-      await deps.applications.submitReleaseForApproval(tenantId, appRecord.applicationId, draft.releaseId, userId);
-    } else if (currentDetail.releases.every((r) => r.status === "draft")) {
-      await deps.applications.submitReleaseForApproval(
-        tenantId,
-        appRecord.applicationId,
-        currentDetail.releases[0]!.releaseId,
-        userId
-      );
-    }
-
-    const detail = await deps.applications.getApplicationDetail(tenantId, appRecord.applicationId, {
-      userId,
-      role: request.auth.role
-    });
-    return reply.code(existingPilot ? 200 : 201).send(serialize(ApplicationDetailResponseSchema, detail!));
   });
 
   app.get("/applications/:applicationId", async (request, reply) => {
     const params = parseRequestInput(reply, applicationIdParams, request.params);
     if (!params.ok) return params.response;
-    const detail = await deps.applications.getApplicationDetail(request.auth.tenantId, params.value.applicationId, {
-      userId: request.auth.userId,
-      role: request.auth.role
-    });
-    if (!detail) return reply.code(404).send(notFoundError("Application not found."));
-    return reply.send(serialize(ApplicationDetailResponseSchema, detail));
+    try {
+      const detail = await deps.applications.getApplicationDetail(
+        request.auth.tenantId,
+        params.value.applicationId,
+        viewerOf(request)
+      );
+      if (!detail) return reply.code(404).send(notFoundError("Application not found."));
+      if (typeof deps.datasets.assertReadableDatasets === "function") {
+        const datasetIds = detail.releases.flatMap((r) => r.manifest.inputs.map((i) => i.datasetId));
+        await deps.datasets.assertReadableDatasets(request.auth.tenantId, datasetIds, viewerOf(request), {
+          action: "application_detail",
+          applicationId: params.value.applicationId
+        });
+      }
+      return reply.send(serialize(ApplicationDetailResponseSchema, detail));
+    } catch (error) {
+      return handleDomainError(reply, error);
+    }
   });
 
   app.post("/applications/:applicationId/releases", async (request, reply) => {
@@ -330,11 +575,20 @@ export async function registerApplicationRoutes(
     const body = parseRequestInput(reply, CreateApplicationReleaseRequestSchema, request.body);
     if (!body.ok) return body.response;
     try {
+      if (typeof deps.datasets.assertReadableDatasets === "function") {
+        await deps.datasets.assertReadableDatasets(
+          request.auth.tenantId,
+          body.value.manifest.inputs.map((inp) => inp.datasetId),
+          viewerOf(request),
+          { action: "release_create", applicationId: params.value.applicationId }
+        );
+      }
       const release = await deps.applications.createDraftRelease(
         request.auth.tenantId,
         params.value.applicationId,
         body.value,
-        request.auth.userId
+        request.auth.userId,
+        viewerOf(request)
       );
       return reply.code(201).send(serialize(ApplicationReleaseSchema, release));
     } catch (error) {
@@ -348,11 +602,18 @@ export async function registerApplicationRoutes(
     const params = parseRequestInput(reply, releaseParams, request.params);
     if (!params.ok) return params.response;
     try {
+      await assertApplicationDatasetsReadable(
+        request,
+        params.value.applicationId,
+        "release_submit",
+        params.value.releaseId
+      );
       const release = await deps.applications.submitReleaseForApproval(
         request.auth.tenantId,
         params.value.applicationId,
         params.value.releaseId,
-        request.auth.userId
+        request.auth.userId,
+        viewerOf(request)
       );
       return reply.send(serialize(ApplicationReleaseSchema, release));
     } catch (error) {
@@ -465,12 +726,22 @@ export async function registerApplicationRoutes(
       return reply.code(400).send(apiError("invalid_reference_time", "Run reference time cannot be in the future."));
     }
     try {
+      const detail = await deps.applications.getApplicationDetail(request.auth.tenantId, params.value.applicationId);
+      if (detail?.activeRelease) {
+        await assertApplicationDatasetsReadable(
+          request,
+          params.value.applicationId,
+          "run_enqueue",
+          detail.activeRelease.releaseId
+        );
+      }
       const run = await deps.applications.enqueueRun(request.auth.tenantId, params.value.applicationId, {
         triggerKind: "manual",
         humanPresence: true,
         initiatedByUserId: request.auth.userId,
         referenceTime,
-        timezone: body.value.timezone
+        timezone: body.value.timezone,
+        viewer: viewerOf(request)
       });
       return reply.code(202).send(serialize(ApplicationRunSchema, run));
     } catch (error) {
@@ -481,32 +752,52 @@ export async function registerApplicationRoutes(
   app.get("/applications/:applicationId/runs/:runId/events", async (request, reply) => {
     const params = parseRequestInput(reply, runParams, request.params);
     if (!params.ok) return params.response;
-    const events = await deps.applications.listRunEvents(
-      request.auth.tenantId,
-      params.value.applicationId,
-      params.value.runId
-    );
-    if (!events) return reply.code(404).send(notFoundError("Application run not found."));
-    const isManager = request.auth.role === "owner" || request.auth.role === "admin";
-    const visibleEvents = isManager
-      ? events
-      : events.map((ev) => ({
-          ...ev,
-          attributes: {}
-        }));
-    return reply.send({ events: visibleEvents.map((e) => serialize(ApplicationRunEventSchema, e)) });
+    try {
+      const targetRun =
+        typeof deps.applications.getRun === "function"
+          ? await deps.applications.getRun(request.auth.tenantId, params.value.applicationId, params.value.runId)
+          : undefined;
+      if (targetRun === null) return reply.code(404).send(notFoundError("Application run not found."));
+      await assertApplicationDatasetsReadable(
+        request,
+        params.value.applicationId,
+        "run_events",
+        targetRun?.releaseId ?? undefined
+      );
+      const events = await deps.applications.listRunEvents(
+        request.auth.tenantId,
+        params.value.applicationId,
+        params.value.runId
+      );
+      if (!events) return reply.code(404).send(notFoundError("Application run not found."));
+      const isManager = request.auth.role === "owner" || request.auth.role === "admin";
+      const visibleEvents = isManager
+        ? events
+        : events.map((ev) => ({
+            ...ev,
+            attributes: {}
+          }));
+      return reply.send({ events: visibleEvents.map((e) => serialize(ApplicationRunEventSchema, e)) });
+    } catch (error) {
+      return handleDomainError(reply, error);
+    }
   });
 
   app.get("/applications/:applicationId/runs/:runId/output", async (request, reply) => {
     const params = parseRequestInput(reply, runParams, request.params);
     if (!params.ok) return params.response;
-    const output = await deps.applications.getRunOutput(
-      request.auth.tenantId,
-      params.value.applicationId,
-      params.value.runId
-    );
-    if (!output) return reply.code(404).send(notFoundError("Run output not found."));
-    return reply.send(serialize(ApplicationOutputSchema, output));
+    try {
+      const output = await deps.applications.getRunOutput(
+        request.auth.tenantId,
+        params.value.applicationId,
+        params.value.runId
+      );
+      if (!output) return reply.code(404).send(notFoundError("Run output not found."));
+      await assertApplicationDatasetsReadable(request, params.value.applicationId, "run_output", output.releaseId);
+      return reply.send(serialize(ApplicationOutputSchema, output));
+    } catch (error) {
+      return handleDomainError(reply, error);
+    }
   });
 
   app.post("/applications/:applicationId/error-reports", async (request, reply) => {
@@ -520,7 +811,8 @@ export async function registerApplicationRoutes(
         request.auth.tenantId,
         params.value.applicationId,
         body.value,
-        request.auth.userId
+        request.auth.userId,
+        viewerOf(request)
       );
       return reply.code(201).send(serialize(ApplicationErrorReportSchema, report));
     } catch (error) {
@@ -556,6 +848,7 @@ export async function registerApplicationRoutes(
     const body = parseRequestInput(reply, CreateApplicationTestCaseRequestSchema, request.body);
     if (!body.ok) return body.response;
     try {
+      await assertApplicationDatasetsReadable(request, params.value.applicationId, "test_case_create");
       await assertPiiSafeTestFixtures(deps.piiProtection, request.auth.tenantId, [
         { fixtureInputs: body.value.fixtureInputs, expectedRows: body.value.expectedRows }
       ]);
@@ -571,7 +864,8 @@ export async function registerApplicationRoutes(
           expectedColumns: body.value.expectedColumns,
           expectedRows: body.value.expectedRows
         },
-        request.auth.userId
+        request.auth.userId,
+        viewerOf(request)
       );
       return reply.code(201).send(serialize(ApplicationTestCaseSchema, created));
     } catch (error) {
@@ -585,11 +879,13 @@ export async function registerApplicationRoutes(
     const params = parseRequestInput(reply, testCaseParams, request.params);
     if (!params.ok) return params.response;
     try {
+      await assertApplicationDatasetsReadable(request, params.value.applicationId, "test_fixture_erase");
       const updated = await deps.applications.eraseTestFixture(
         request.auth.tenantId,
         params.value.applicationId,
         params.value.testCaseId,
-        request.auth.userId
+        request.auth.userId,
+        viewerOf(request)
       );
       return reply.send(serialize(ApplicationTestCaseSchema, updated));
     } catch (error) {
@@ -605,6 +901,7 @@ export async function registerApplicationRoutes(
     const body = parseRequestInput(reply, ConvertErrorReportToTestCaseRequestSchema, request.body);
     if (!body.ok) return body.response;
     try {
+      await assertApplicationDatasetsReadable(request, params.value.applicationId, "error_report_convert");
       await assertPiiSafeTestFixtures(deps.piiProtection, request.auth.tenantId, [
         { fixtureInputs: body.value.fixtureInputs, expectedRows: body.value.expectedRows }
       ]);
@@ -621,7 +918,8 @@ export async function registerApplicationRoutes(
           expectedColumns: body.value.expectedColumns,
           expectedRows: body.value.expectedRows
         },
-        request.auth.userId
+        request.auth.userId,
+        viewerOf(request)
       );
       return reply.code(201).send(serialize(ApplicationTestCaseSchema, created));
     } catch (error) {
@@ -638,11 +936,13 @@ export async function registerApplicationRoutes(
       return reply.code(503).send(apiError("test_runner_unavailable", "Application test runner is not configured."));
     }
     try {
+      await assertApplicationDatasetsReadable(request, params.value.applicationId, "test_run");
       const outcome = await deps.testRunner.runReleaseTests(
         request.auth.tenantId,
         params.value.applicationId,
         params.value.releaseId,
-        request.auth.userId
+        request.auth.userId,
+        viewerOf(request)
       );
       return reply.send(
         serialize(RunApplicationReleaseTestsResponseSchema, {

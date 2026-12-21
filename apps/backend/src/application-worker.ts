@@ -36,6 +36,7 @@ const worker = new ApplicationRunWorker({
   maintenanceDb: privilegedDb,
   applications: deps.applications,
   datasets: deps.datasets,
+  ingestion: deps.datasetIngestion,
   executor: deps.applicationExecutor,
   policyGuard: deps.applicationPolicyGuard,
   logger,

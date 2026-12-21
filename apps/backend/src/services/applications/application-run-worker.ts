@@ -5,6 +5,7 @@ import { type Pool, withTransaction } from "../../lib/db.js";
 import { uuidv7 } from "../../lib/uuid.js";
 import type { ApplicationExecutor, ExecutorInputDataset } from "./application-executor.js";
 import { ApplicationExecutorError } from "./application-executor.js";
+import type { DatasetIngestionService } from "./dataset-ingestion.js";
 import type { ApplicationPolicyGuard } from "./application-policy.js";
 import {
   ApplicationOutputContractError,
@@ -19,6 +20,7 @@ export type ApplicationRunWorkerDeps = {
   maintenanceDb: Pool;
   applications: ApplicationStore;
   datasets: DatasetStore;
+  ingestion?: DatasetIngestionService;
   executor: ApplicationExecutor;
   policyGuard: ApplicationPolicyGuard;
   logger: Pick<FastifyBaseLogger, "info" | "warn" | "error" | "debug">;
@@ -68,6 +70,7 @@ export class ApplicationRunWorker {
     try {
       const reclaimed = await this.reclaimExpiredLeases();
       await this.drainSandboxCleanup();
+      await this.enqueueDueDatasetSyncs();
       const enqueued = await this.enqueueDueScheduledApps();
       const processed = await this.processQueuedRuns();
       return { enqueued, reclaimed, processed };
@@ -174,6 +177,51 @@ export class ApplicationRunWorker {
         this.deps.logger.warn({ err: error, sandboxId: row.sandbox_id }, "sandbox cleanup retry failed");
       }
     }
+  }
+
+  private async enqueueDueDatasetSyncs(): Promise<number> {
+    if (!this.deps.ingestion) return 0;
+    const due = await this.deps.maintenanceDb.query<{
+      tenant_id: string;
+      dataset_id: string;
+    }>(
+      `SELECT d.tenant_id, d.dataset_id
+       FROM datasets d
+       WHERE d.source_kind = 'proxy_mcp'
+         AND d.sync_enabled = true
+         AND (
+           d.last_sync_status <> 'running'
+           OR NOT EXISTS (
+             SELECT 1
+             FROM dataset_sync_runs r
+             WHERE r.tenant_id = d.tenant_id
+               AND r.dataset_id = d.dataset_id
+               AND r.status = 'running'
+               AND (r.lease_expires_at IS NULL OR r.lease_expires_at > clock_timestamp())
+           )
+         )
+         AND (d.next_sync_at IS NULL OR d.next_sync_at <= NOW())
+       ORDER BY d.next_sync_at ASC NULLS FIRST
+       LIMIT $1`,
+      [BATCH_LIMIT]
+    );
+
+    let synced = 0;
+    for (const row of due.rows) {
+      if (this.closed) break;
+      try {
+        await this.deps.ingestion.syncProxyMcpDataset(row.tenant_id, row.dataset_id, {
+          onlyIfDue: true
+        });
+        synced += 1;
+      } catch (error) {
+        this.deps.logger.warn(
+          { err: error, datasetId: row.dataset_id },
+          "failed to run scheduled proxy MCP dataset sync"
+        );
+      }
+    }
+    return synced;
   }
 
   private async enqueueDueScheduledApps(): Promise<number> {
@@ -421,7 +469,8 @@ export class ApplicationRunWorker {
           try {
             validateInputCsvContent(bytes, {
               requiredNonNullColumns: dsSpec.requiredNonNullColumns,
-              columnTypes: dsSpec.columnTypes
+              columnTypes: dsSpec.columnTypes,
+              allowEmpty: snapshot.rowCount === 0 && datasetMeta?.sourceKind === "proxy_mcp"
             });
           } catch (csvError) {
             if (csvError instanceof CsvValidationError) {
@@ -483,6 +532,7 @@ export class ApplicationRunWorker {
         applicationId: application.applicationId,
         runId: run.runId,
         attemptId: attempt.attemptId,
+        executor: release.manifest.executor,
         sqlQuery: release.sqlQuery,
         referenceTime: run.referenceTime,
         timezone: run.timezone,
@@ -538,6 +588,7 @@ export class ApplicationRunWorker {
             )
           : null;
 
+      const runtime = this.deps.executor.getRuntimeDescriptor?.(release.manifest.executor) ?? this.deps.executor;
       await this.deps.applications.publishAttemptOutput({
         tenantId: run.tenantId,
         runId: run.runId,
@@ -553,8 +604,8 @@ export class ApplicationRunWorker {
         inputBytes: result.inputBytes,
         outputBytes: result.outputBytes,
         estimatedCostMicrousd: result.estimatedCostMicrousd,
-        engineVersion: this.deps.executor.engineVersion,
-        templateVersion: this.deps.executor.templateVersion,
+        engineVersion: runtime.engineVersion,
+        templateVersion: runtime.templateVersion,
         outputStorageKey: outputArtifact?.storageKey ?? null,
         outputChecksumSha256: outputArtifact?.checksumSha256 ?? null
       });

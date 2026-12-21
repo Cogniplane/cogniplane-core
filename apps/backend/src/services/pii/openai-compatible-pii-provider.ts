@@ -549,7 +549,16 @@ function normalizeFindings(
     if (!entityType || !VALID_ENTITY_TYPES.has(entityType as PiiEntityType)) continue;
     if (!allowed.has(entityType as PiiEntityType)) continue;
     const value = typeof candidate.value === "string" ? candidate.value : "";
-    if (!value) continue;
+    if (!value) {
+      findings.push({
+        entityType: entityType as PiiEntityType,
+        value: "",
+        start: 0,
+        end: 0,
+        confidence: normalizeConfidence(candidate.confidence)
+      });
+      continue;
+    }
 
     const offsets = clampOffsets(candidate.start, candidate.end, value, sourceText);
     if (!offsets) continue;

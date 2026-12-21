@@ -51,6 +51,7 @@ import { createHash, createHmac, hkdfSync, randomBytes, timingSafeEqual } from "
 
 const ALGORITHM = "sha256";
 const SIGNATURE_VERSION = "v2";
+const SIGNATURE_VERSION_V3 = "v3";
 const NONCE_BYTES = 16;
 const SERVER_KEY_BYTES = 32;
 export const DEFAULT_MAX_FUTURE_SKEW_MS = 30_000;
@@ -120,6 +121,37 @@ export type ProxySignedHeaders = {
   "X-Framework-Signature": string;
 };
 
+export type ProxyV3SignatureInput =
+  | {
+      principalType: "member";
+      tenantId: string;
+      serverId: string;
+      userId: string;
+      sessionId: string;
+      runtimeId: string;
+      body: string | Uint8Array;
+      secret: string;
+      now?: () => number;
+    }
+  | {
+      principalType: "application";
+      tenantId: string;
+      serverId: string;
+      applicationId: string;
+      releaseId?: string;
+      runId: string;
+      body: string | Uint8Array;
+      secret: string;
+      now?: () => number;
+    };
+
+export type ProxyV3SignedHeaders = ProxySignedHeaders & {
+  "X-Framework-Principal-Type": "member" | "application";
+  "X-Framework-Application-Id": string;
+  "X-Framework-Release-Id": string;
+  "X-Framework-Run-Id": string;
+};
+
 type CanonicalParts = {
   tenantId: string;
   serverId: string;
@@ -131,6 +163,13 @@ type CanonicalParts = {
   bodySha256: string;
 };
 
+type CanonicalPartsV3 = CanonicalParts & {
+  principalType: "member" | "application";
+  applicationId: string;
+  releaseId: string;
+  runId: string;
+};
+
 function canonicalString(parts: CanonicalParts): string {
   return [
     SIGNATURE_VERSION,
@@ -139,6 +178,24 @@ function canonicalString(parts: CanonicalParts): string {
     parts.userId,
     parts.sessionId,
     parts.runtimeId,
+    parts.timestamp,
+    parts.nonce,
+    parts.bodySha256
+  ].join("\n");
+}
+
+function canonicalStringV3(parts: CanonicalPartsV3): string {
+  return [
+    SIGNATURE_VERSION_V3,
+    parts.principalType,
+    parts.tenantId,
+    parts.serverId,
+    parts.userId,
+    parts.sessionId,
+    parts.runtimeId,
+    parts.applicationId,
+    parts.releaseId,
+    parts.runId,
     parts.timestamp,
     parts.nonce,
     parts.bodySha256
@@ -183,6 +240,73 @@ export function signProxyHeaders(input: ProxySignatureInput): ProxySignedHeaders
   };
 }
 
+/**
+ * Sign upstream proxy MCP identity headers under v3, carrying an explicit
+ * `member` or `application` principal without forging user/session IDs (D18).
+ */
+export function signProxyHeadersV3(input: ProxyV3SignatureInput): ProxyV3SignedHeaders {
+  const parts: CanonicalPartsV3 =
+    input.principalType === "application"
+      ? {
+          principalType: "application",
+          tenantId: input.tenantId,
+          serverId: input.serverId,
+          userId: "",
+          sessionId: "",
+          runtimeId: "",
+          applicationId: input.applicationId,
+          releaseId: input.releaseId ?? "",
+          runId: input.runId,
+          timestamp: String((input.now ?? Date.now)()),
+          nonce: randomBytes(NONCE_BYTES).toString("base64url"),
+          bodySha256: bodySha256(input.body)
+        }
+      : {
+          principalType: "member",
+          tenantId: input.tenantId,
+          serverId: input.serverId,
+          userId: input.userId,
+          sessionId: input.sessionId,
+          runtimeId: input.runtimeId,
+          applicationId: "",
+          releaseId: "",
+          runId: "",
+          timestamp: String((input.now ?? Date.now)()),
+          nonce: randomBytes(NONCE_BYTES).toString("base64url"),
+          bodySha256: bodySha256(input.body)
+        };
+  assertNoNewline(parts);
+  if (!parts.tenantId || !parts.serverId) {
+    throw new Error("Proxy signature tenantId and serverId must be non-empty.");
+  }
+  if (parts.principalType === "application" && (!parts.applicationId || !parts.runId)) {
+    throw new Error("Application proxy signature requires non-empty applicationId and runId.");
+  }
+  if (parts.principalType === "member" && (!parts.userId || !parts.sessionId || !parts.runtimeId)) {
+    throw new Error("Member proxy signature requires non-empty userId, sessionId, and runtimeId.");
+  }
+  const key = proxyServerSigningKey(input.secret, {
+    tenantId: input.tenantId,
+    serverId: input.serverId
+  });
+  return {
+    "X-Framework-Signature-Version": SIGNATURE_VERSION_V3,
+    "X-Framework-Principal-Type": parts.principalType,
+    "X-Framework-Tenant-Id": parts.tenantId,
+    "X-Framework-Server-Id": parts.serverId,
+    "X-Framework-User-Id": parts.userId,
+    "X-Framework-Session-Id": parts.sessionId,
+    "X-Framework-Runtime-Id": parts.runtimeId,
+    "X-Framework-Application-Id": parts.applicationId,
+    "X-Framework-Release-Id": parts.releaseId,
+    "X-Framework-Run-Id": parts.runId,
+    "X-Framework-Timestamp": parts.timestamp,
+    "X-Framework-Nonce": parts.nonce,
+    "X-Framework-Body-Sha256": parts.bodySha256,
+    "X-Framework-Signature": hmac(canonicalStringV3(parts), key)
+  };
+}
+
 export type VerifyProxyHeadersResult =
   | {
       ok: true;
@@ -191,6 +315,11 @@ export type VerifyProxyHeadersResult =
       userId: string;
       sessionId: string;
       runtimeId: string;
+      version?: "v3";
+      principalType?: "member" | "application";
+      applicationId?: string;
+      releaseId?: string;
+      runId?: string;
       /** Reject a later request that uses this value again. */
       nonce: string;
       timestamp: number;
@@ -318,6 +447,14 @@ export function verifyProxyHeaders(
     throw new Error("verifyProxyHeaders: maxFutureSkewMs must be an integer, zero or more.");
   }
   const version = readHeader(headers, "X-Framework-Signature-Version");
+  const signature = readHeader(headers, "X-Framework-Signature");
+  if (!version || !signature) {
+    return { ok: false, reason: "missing_header" };
+  }
+  if (version !== SIGNATURE_VERSION && version !== SIGNATURE_VERSION_V3) {
+    return { ok: false, reason: "unsupported_version" };
+  }
+
   const parts = {
     tenantId: readHeader(headers, "X-Framework-Tenant-Id"),
     serverId: readHeader(headers, "X-Framework-Server-Id"),
@@ -328,32 +465,94 @@ export function verifyProxyHeaders(
     nonce: readHeader(headers, "X-Framework-Nonce"),
     bodySha256: readHeader(headers, "X-Framework-Body-Sha256")
   };
-  const signature = readHeader(headers, "X-Framework-Signature");
-  if (!version || !signature) {
+
+  if (version === SIGNATURE_VERSION) {
+    for (const value of Object.values(parts)) {
+      if (!value || value.includes("\n")) {
+        return { ok: false, reason: "missing_header" };
+      }
+    }
+    const present = parts as CanonicalParts;
+
+    if (present.serverId !== options.serverId) {
+      return { ok: false, reason: "wrong_server" };
+    }
+
+    // The signer writes String(Date.now()). Refuse other forms ("1e12", " 1",
+    // "0x…") so that verifiers in other languages parse the same values.
+    const ts = TIMESTAMP_PATTERN.test(present.timestamp) ? Number(present.timestamp) : Number.NaN;
+    if (!Number.isSafeInteger(ts) || !Number.isSafeInteger(ts + options.maxAgeMs)) {
+      return { ok: false, reason: "missing_header" };
+    }
+    const now = (options.now ?? Date.now)();
+    // A NaN `now` makes both comparisons false and accepts any timestamp.
+    if (!Number.isFinite(now)) {
+      throw new Error("verifyProxyHeaders: now() must return a finite number.");
+    }
+    if (ts < now - options.maxAgeMs) {
+      return { ok: false, reason: "stale_timestamp" };
+    }
+    if (ts > now + maxFutureSkewMs) {
+      return { ok: false, reason: "future_timestamp" };
+    }
+
+    if (!safeEqual(bodySha256(body), present.bodySha256)) {
+      return { ok: false, reason: "body_mismatch" };
+    }
+
+    if (!safeEqual(hmac(canonicalString(present), serverKey), signature)) {
+      return { ok: false, reason: "bad_signature" };
+    }
+
+    return {
+      ok: true,
+      tenantId: present.tenantId,
+      serverId: present.serverId,
+      userId: present.userId,
+      sessionId: present.sessionId,
+      runtimeId: present.runtimeId,
+      nonce: present.nonce,
+      timestamp: ts,
+      keepNonceUntil: ts + options.maxAgeMs
+    };
+  }
+
+  const principalType = readHeader(headers, "X-Framework-Principal-Type");
+  const applicationId = readHeader(headers, "X-Framework-Application-Id");
+  const releaseId = readHeader(headers, "X-Framework-Release-Id");
+  const runId = readHeader(headers, "X-Framework-Run-Id");
+
+  if (principalType !== "member" && principalType !== "application") {
     return { ok: false, reason: "missing_header" };
   }
-  if (version !== SIGNATURE_VERSION) {
-    return { ok: false, reason: "unsupported_version" };
-  }
-  for (const value of Object.values(parts)) {
-    if (!value || value.includes("\n")) {
+
+  const allV3 = { ...parts, principalType, applicationId, releaseId, runId };
+  for (const value of Object.values(allV3)) {
+    if (value === null || value.includes("\n")) {
       return { ok: false, reason: "missing_header" };
     }
   }
-  const present = parts as CanonicalParts;
+  const presentV3 = allV3 as CanonicalPartsV3;
 
-  if (present.serverId !== options.serverId) {
+  if (!presentV3.tenantId || !presentV3.serverId || !presentV3.timestamp || !presentV3.nonce || !presentV3.bodySha256) {
+    return { ok: false, reason: "missing_header" };
+  }
+  if (presentV3.principalType === "member" && (!presentV3.userId || !presentV3.sessionId || !presentV3.runtimeId)) {
+    return { ok: false, reason: "missing_header" };
+  }
+  if (presentV3.principalType === "application" && (!presentV3.applicationId || !presentV3.runId)) {
+    return { ok: false, reason: "missing_header" };
+  }
+
+  if (presentV3.serverId !== options.serverId) {
     return { ok: false, reason: "wrong_server" };
   }
 
-  // The signer writes String(Date.now()). Refuse other forms ("1e12", " 1",
-  // "0x…") so that verifiers in other languages parse the same values.
-  const ts = TIMESTAMP_PATTERN.test(present.timestamp) ? Number(present.timestamp) : Number.NaN;
+  const ts = TIMESTAMP_PATTERN.test(presentV3.timestamp) ? Number(presentV3.timestamp) : Number.NaN;
   if (!Number.isSafeInteger(ts) || !Number.isSafeInteger(ts + options.maxAgeMs)) {
     return { ok: false, reason: "missing_header" };
   }
   const now = (options.now ?? Date.now)();
-  // A NaN `now` makes both comparisons false and accepts any timestamp.
   if (!Number.isFinite(now)) {
     throw new Error("verifyProxyHeaders: now() must return a finite number.");
   }
@@ -364,22 +563,40 @@ export function verifyProxyHeaders(
     return { ok: false, reason: "future_timestamp" };
   }
 
-  if (!safeEqual(bodySha256(body), present.bodySha256)) {
+  if (!safeEqual(bodySha256(body), presentV3.bodySha256)) {
     return { ok: false, reason: "body_mismatch" };
   }
 
-  if (!safeEqual(hmac(canonicalString(present), serverKey), signature)) {
+  if (!safeEqual(hmac(canonicalStringV3(presentV3), serverKey), signature)) {
     return { ok: false, reason: "bad_signature" };
+  }
+
+  if (
+    presentV3.principalType === "member" &&
+    (presentV3.applicationId || presentV3.releaseId || presentV3.runId)
+  ) {
+    return { ok: false, reason: "missing_header" };
+  }
+  if (
+    presentV3.principalType === "application" &&
+    (presentV3.userId || presentV3.sessionId || presentV3.runtimeId)
+  ) {
+    return { ok: false, reason: "missing_header" };
   }
 
   return {
     ok: true,
-    tenantId: present.tenantId,
-    serverId: present.serverId,
-    userId: present.userId,
-    sessionId: present.sessionId,
-    runtimeId: present.runtimeId,
-    nonce: present.nonce,
+    version: "v3",
+    principalType: presentV3.principalType,
+    tenantId: presentV3.tenantId,
+    serverId: presentV3.serverId,
+    userId: presentV3.userId,
+    sessionId: presentV3.sessionId,
+    runtimeId: presentV3.runtimeId,
+    applicationId: presentV3.applicationId,
+    releaseId: presentV3.releaseId,
+    runId: presentV3.runId,
+    nonce: presentV3.nonce,
     timestamp: ts,
     keepNonceUntil: ts + options.maxAgeMs
   };

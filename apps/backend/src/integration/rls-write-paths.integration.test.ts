@@ -1530,6 +1530,19 @@ const WRITE_PATHS: Record<string, WritePath> = {
     writer: "app",
     write: async () => ({ snapshot_id: (await applicationFixtures()).snapshotId })
   },
+  dataset_access_grants: {
+    path: "DatasetStore.upsertDatasetGrant",
+    writer: "app",
+    write: async () => {
+      const fx = await applicationFixtures();
+      return { dataset_id: fx.datasetId, user_id: fx.grantUserId };
+    }
+  },
+  dataset_sync_runs: {
+    path: "DatasetStore.startSyncRun",
+    writer: "app",
+    write: async () => ({ sync_run_id: (await applicationFixtures()).syncRunId })
+  },
   applications: {
     path: "ApplicationStore.createApplication",
     writer: "app",
@@ -1740,9 +1753,49 @@ const applicationFixtures = once(async () => {
       [owner.tenantId, app.applicationId, gcKey]
     );
   });
+  await dsStore.upsertDatasetGrant(
+    owner.tenantId,
+    ds.datasetId,
+    { userId: owner.userId, role: "data_owner" },
+    owner.userId
+  );
+  const proxyDs = await dsStore.createDataset(
+    owner.tenantId,
+    {
+      name: unique("rls-proxy-ds"),
+      sourceKind: "proxy_mcp",
+      syncEnabled: true,
+      sourceConfig: {
+        serverId: "mcp-rls-1",
+        toolName: "tickets.list",
+        cursorParam: "cursor",
+        limitParam: "limit",
+        pageSize: 50,
+        idColumn: "ticket_id",
+        deletedColumn: null,
+        staticArguments: {},
+        syncIntervalSeconds: 300
+      }
+    },
+    owner.userId
+  );
+  const startedSync = await dsStore.startSyncRun(owner.tenantId, proxyDs.datasetId);
+  if (!startedSync || "skipped" in startedSync) {
+    throw new Error("Failed to start proxy dataset sync in RLS fixture");
+  }
+  await dsStore.finishSyncNoChanges(
+    owner.tenantId,
+    proxyDs.datasetId,
+    startedSync.syncRun.syncRunId,
+    "c-1",
+    300,
+    owner.userId
+  );
   return {
     datasetId: ds.datasetId,
     snapshotId: snap.snapshotId,
+    grantUserId: owner.userId,
+    syncRunId: startedSync.syncRun.syncRunId,
     applicationId: app.applicationId,
     releaseId: rel.releaseId,
     runId: run.runId,
