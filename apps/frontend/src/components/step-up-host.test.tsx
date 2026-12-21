@@ -40,7 +40,7 @@ function mountHost() {
 }
 
 async function confirmWithPassword(dialog: HTMLElement, label: string) {
-  fireEvent.change(within(dialog).getByLabelText("Your password"), { target: { value: "owner password" } });
+  fireEvent.change(await within(dialog).findByLabelText("Your password"), { target: { value: "owner password" } });
   const confirm = within(dialog).getByRole("button", { name: label }) as HTMLButtonElement;
   await waitFor(() => expect(confirm.disabled).toBe(false));
   fireEvent.click(confirm);

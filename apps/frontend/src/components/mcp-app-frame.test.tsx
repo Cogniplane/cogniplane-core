@@ -300,17 +300,20 @@ function renderWidget() {
 it("connects the bridge to the sandbox window and its exact origin, then loads the sandbox page", async () => {
   vi.stubEnv("NEXT_PUBLIC_MCP_APP_SANDBOX_ORIGIN", "https://sandbox.example.test");
   state.fetch.mockResolvedValue(WIDGET_RESPONSE);
+  let connected!: () => void;
+  state.connectGate = new Promise<void>((resolve) => { connected = resolve; });
   renderWidget();
 
   await waitFor(() => expect(state.bridges).toHaveLength(1));
   const frame = screen.getByTitle("Interactive tool view") as HTMLIFrameElement;
   expect(state.transports).toHaveLength(1);
-  // jsdom makes a new window object when the frame navigates; a browser keeps
-  // the same one. Either way the peer is the window of this frame.
-  expect((state.transports[0]!.peer as Window).frameElement).toBe(frame);
+  // Check the peer before navigation replaces the window in jsdom.
+  expect(frame.contentWindow).not.toBeNull();
+  expect(state.transports[0]!.peer).toBe(frame.contentWindow);
   expect(state.transports[0]!.origin).toBe("https://sandbox.example.test");
   expect(state.bridges[0]!.connect).toHaveBeenCalledWith(expect.any(Object));
-  // The page loads after the bridge listens, so its first message is not lost.
+  expect(frame.hasAttribute("src")).toBe(false);
+  connected();
   await waitFor(() => expect(frame.getAttribute("src")).toBe("https://sandbox.example.test/mcp-app-sandbox.html"));
 });
 
