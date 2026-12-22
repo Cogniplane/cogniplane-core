@@ -928,6 +928,48 @@ describe("Application HTTP routes", () => {
     expect((await app.inject({ method: "POST", url: "/datasets/ds-r/sync" })).statusCode).toBe(400);
   });
 
+  test("only managers and data owners read a dataset's connector settings", async () => {
+    const dataset = {
+      datasetId: "ds-1", tenantId: "t-1", name: "CRM", description: "", sourceKind: "proxy_mcp", sensitivity: "standard",
+      sourceConfig: {
+        serverId: "mcp-1", toolName: "tickets.list", cursorParam: "cursor", limitParam: "limit", pageSize: 50, idColumn: "id",
+        deletedColumn: null, staticArguments: { account: "internal-42" }, syncIntervalSeconds: 300
+      },
+      lastCursor: "cursor-internal", maxFreshnessSeconds: null, createdByUserId: null,
+      createdAt: "2026-12-20T00:00:00.000Z", updatedAt: "2026-12-20T00:00:00.000Z", latestSnapshot: null
+    };
+    const syncRun = {
+      syncRunId: "sr-1", tenantId: "t-1", datasetId: "ds-1", sourceKind: "proxy_mcp", status: "succeeded",
+      cursorBefore: null, cursorAfter: "cursor-internal", rowsUpserted: 0, rowsDeleted: 0, snapshotId: null,
+      errorCode: null, errorMessage: null, startedAt: "2026-12-20T00:00:00.000Z", finishedAt: null
+    };
+    const read = async (role: "owner" | "member", grants: unknown[] = []) => {
+      const { app, datasets } = buildTestApp(role, "local");
+      vi.mocked(datasets.listDatasets).mockResolvedValue([dataset] as never);
+      (datasets as unknown as Record<string, unknown>).getDatasetDetail = vi.fn()
+        .mockImplementation(async (_t, _d, viewer: { userId: string }) => ({
+          dataset, snapshots: [], syncRuns: [syncRun],
+          grants: grants.map((g) => ({ ...(g as object), userId: viewer.userId }))
+        }));
+      return {
+        list: (await app.inject({ method: "GET", url: "/datasets" })).body,
+        detail: (await app.inject({ method: "GET", url: "/datasets/ds-1" })).body
+      };
+    };
+    const dataOwner = {
+      tenantId: "t-1", datasetId: "ds-1", role: "data_owner", grantedByUserId: null,
+      createdAt: "2026-12-20T00:00:00.000Z", updatedAt: "2026-12-20T00:00:00.000Z"
+    };
+
+    const member = await read("member");
+    expect(member.list).toContain('"name":"CRM"');
+    expect(member.list + member.detail).not.toContain("internal");
+    const manager = await read("owner");
+    expect(manager.list).toContain("internal-42");
+    expect(manager.detail).toContain("cursor-internal");
+    expect((await read("member", [dataOwner])).detail).toContain("internal-42");
+  });
+
   test("guards pilot-seed (H2, L1), release submit (H3), test runner fixtures (H3), PII HTTP error masking (M4), and run events (M3)", async () => {
     const { app, datasets, applications, piiProtection } = buildTestApp("owner", "local");
     (datasets as unknown as { getDatasetDetail: ReturnType<typeof vi.fn> }).getDatasetDetail = vi.fn().mockResolvedValue(null);

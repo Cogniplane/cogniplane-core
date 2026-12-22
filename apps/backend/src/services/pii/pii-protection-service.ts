@@ -13,11 +13,11 @@ import type {
   PiiProvider,
   PiiScanArtifactInput
 } from "./pii-provider.js";
+import { maskCsvStructure } from "./csv-structure.js";
 import type { RuleBasedPiiDetector } from "./rule-based-pii-detector.js";
 import {
   buildMultiPatternAutomaton,
   containsAnyPattern,
-  hasOverlappingPatternMatches,
   replacePatternsLinear
 } from "./multi-pattern.js";
 import { isPdfContentType } from "./pdf-ocr.js";
@@ -397,6 +397,8 @@ export class PiiProtectionService {
    * Evaluates a dataset CSV snapshot (Phase 2 H7 / M6):
    * runs full-file deterministic rule detection locally and sends AT MOST ONE
    * bounded multi-window `sampled` preview to the provider (never the full CSV).
+   * The provider only reports findings. The redaction is local and literal, so
+   * a model cannot change a value that is not PII.
    */
   async evaluateDatasetCsv(input: {
     tenantId: string;
@@ -411,6 +413,7 @@ export class PiiProtectionService {
 
       const settings = policyRead.policy.settings;
       const mode = settings.mode;
+      const callSignal = signal && input.signal ? AbortSignal.any([signal, input.signal]) : signal ?? input.signal;
       const maxBytes = this.options.artifactMaxBytes ?? 5 * 1024 * 1024;
       if (Buffer.byteLength(input.csvText, "utf8") > maxBytes) {
         throw new PiiProtectionServiceError(
@@ -419,17 +422,13 @@ export class PiiProtectionService {
         );
       }
 
-      const ruleFindings = this.options.ruleDetector.detectCsv(input.csvText, {
+      const csvRules = this.options.ruleDetector.detectCsv(input.csvText, {
         entityTypes: settings.detectors.entityTypes
-      }).findings;
+      });
       // Separate literal content detections from header-level hints so transform
       // mode never scrubs column header names (e.g. "email", "name") (M6/L12).
-      const valueRuleFindings =
-        mode === "transform"
-          ? this.options.ruleDetector.detect(input.csvText, {
-              entityTypes: settings.detectors.entityTypes
-            }).findings
-          : ruleFindings;
+      const headerHints = new Set(csvRules.headerHints);
+      const valueRuleFindings = csvRules.findings.filter((f) => !headerHints.has(f));
       const valueRuleKeys = new Set(valueRuleFindings.map((rf) => `${rf.entityType}\0${rf.value}`));
 
       const previewMaxRows = this.options.csvPreviewRows ?? 10;
@@ -445,29 +444,28 @@ export class PiiProtectionService {
         strategy: "sampled"
       });
 
-      let combinedFindings = mode === "transform" ? valueRuleFindings : ruleFindings;
+      let combinedFindings = mode === "transform" ? valueRuleFindings : csvRules.findings;
       let providerType: string | null = null;
       let providerModel: string | null = null;
-      let preTransformedText: string | null = null;
 
       if (this.options.provider && policyRead.policy.providerUsable) {
         try {
           if (mode === "transform" && withinSample) {
-            // Single bounded transform call when the entire CSV fits inside both row & byte budgets (H7).
-            const tr = await this.callProvider(() =>
-              this.options.provider!.transformText(
+            // The whole CSV fits the row and byte budgets, so the provider reads all of it (H7).
+            const scan = await this.callProvider(() =>
+              this.options.provider!.detectText(
                 {
                   text: input.csvText,
                   entityTypes: settings.detectors.entityTypes,
-                  model: resolveProviderModel(settings)
+                  model: resolveProviderModel(settings),
+                  keepUnlocated: true
                 },
-                signal ?? input.signal
+                callSignal
               )
             );
-            combinedFindings = mergeFindings(valueRuleFindings, tr.findings);
-            providerType = tr.providerType;
-            providerModel = tr.providerModel;
-            preTransformedText = tr.transformedText;
+            combinedFindings = mergeFindings(valueRuleFindings, scan.findings);
+            providerType = scan.providerType;
+            providerModel = scan.providerModel;
           } else {
             const scan = await this.callProvider(async () => {
               if (this.options.provider!.scanCsvPreview) {
@@ -478,16 +476,17 @@ export class PiiProtectionService {
                     entityTypes: settings.detectors.entityTypes,
                     model: resolveProviderModel(settings)
                   },
-                  signal ?? input.signal
+                  callSignal
                 );
               }
               return this.options.provider!.detectText(
                 {
                   text: sampledPreview,
                   entityTypes: settings.detectors.entityTypes,
-                  model: resolveProviderModel(settings)
+                  model: resolveProviderModel(settings),
+                  keepUnlocated: true
                 },
-                signal ?? input.signal
+                callSignal
               );
             });
             combinedFindings = mergeFindings(combinedFindings, scan.findings);
@@ -521,60 +520,39 @@ export class PiiProtectionService {
       }
 
       if (mode === "transform") {
-        // Fail closed when any finding lacks a literal value (e.g. empty preview finding)
-        // or was only identified by the provider outside bounded sample rules (H7/M6).
-        const unresolvedEmptyOrUnsampled = combinedFindings.some(
-          (f) => !f.value || (!withinSample && !valueRuleKeys.has(`${f.entityType}\0${f.value}`))
+        const incomplete = (detail: string) => new PiiProtectionServiceError("pii_transform_incomplete", detail);
+        const { masked, headerEnd, bodyStart } = maskCsvStructure(input.csvText);
+        // Fail closed when the provider reports PII that a literal redaction
+        // cannot remove: no value, a value that no cell contains, or a value
+        // from a sample, which can have variants in the rows it did not read (H7/M6).
+        const unresolved = combinedFindings.some(
+          (f) =>
+            !f.value ||
+            (!valueRuleKeys.has(`${f.entityType}\0${f.value}`) && (!withinSample || !masked.includes(f.value)))
         );
-        if (unresolvedEmptyOrUnsampled) {
-          throw new PiiProtectionServiceError(
-            "pii_transform_incomplete",
-            "CSV contains PII that cannot be completely redacted within bounded preview transform limits."
-          );
+        if (unresolved) {
+          throw incomplete("CSV contains PII that cannot be completely redacted within bounded preview transform limits.");
         }
 
-        const findingValues = combinedFindings.map((f) => f.value).filter((v) => v.length > 0);
-        const combinedAutomaton = buildMultiPatternAutomaton(findingValues);
-        const origHeaderLine = rawCsvRecords[0] ?? "";
-        const origDataText = rawCsvRecords.slice(1).join("\n");
+        const automaton = buildMultiPatternAutomaton(combinedFindings.map((f) => f.value));
+        const hasPii = (maskedText: string) =>
+          containsAnyPattern(automaton, maskedText) ||
+          this.options.ruleDetector.detect(maskedText, { entityTypes: settings.detectors.entityTypes }).findings.length > 0;
 
         // Reject literal PII in the CSV header row rather than silently preserving it (H7).
-        const headerRuleHits = this.options.ruleDetector.detect(origHeaderLine, {
-          entityTypes: settings.detectors.entityTypes
-        }).findings;
-        if (headerRuleHits.length > 0 || containsAnyPattern(combinedAutomaton, origHeaderLine)) {
-          throw new PiiProtectionServiceError(
-            "pii_transform_incomplete",
-            "CSV header row contains literal PII that cannot be redacted safely."
-          );
+        if (hasPii(masked.slice(0, headerEnd))) {
+          throw incomplete("CSV header row contains literal PII that cannot be redacted safely.");
         }
 
-        const rawLines = preTransformedText ? splitCsvPhysicalRecords(preTransformedText) : rawCsvRecords;
-        const headerLine = rawLines[0] ?? "";
-        const candidateDataText = rawLines.slice(1).join("\n");
-        let scrubbedBody = enforceRedactions(candidateDataText, combinedFindings);
-
-        // If the provider left an overlapping tail or literal PII unredacted, re-scrub
-        // deterministically from original data spans so overlapping findings merge cleanly.
-        const needsDeterministicOverlapScrub =
-          preTransformedText !== null &&
-          (hasOverlappingPatternMatches(origDataText, findingValues) ||
-            this.options.ruleDetector.detect(scrubbedBody, { entityTypes: settings.detectors.entityTypes }).findings.length > 0);
-        if (needsDeterministicOverlapScrub) {
-          scrubbedBody = enforceRedactions(origDataText, combinedFindings);
+        const redactedBody = replacePatternsLinear(
+          input.csvText.slice(bodyStart),
+          combinedFindings,
+          masked.slice(bodyStart)
+        );
+        if (hasPii(maskCsvStructure(redactedBody).masked)) {
+          throw incomplete("CSV contains PII that cannot be completely redacted within bounded preview transform limits.");
         }
-        const transformedText = rawCsvRecords.length > 1 ? `${origHeaderLine}\n${scrubbedBody}` : headerLine;
-
-        const residualRuleHits = this.options.ruleDetector.detect(scrubbedBody, {
-          entityTypes: settings.detectors.entityTypes
-        }).findings;
-        const leaked = containsAnyPattern(combinedAutomaton, scrubbedBody) || residualRuleHits.length > 0;
-        if (leaked) {
-          throw new PiiProtectionServiceError(
-            "pii_transform_incomplete",
-            "CSV contains PII that cannot be completely redacted within bounded preview transform limits."
-          );
-        }
+        const transformedText = input.csvText.slice(0, bodyStart) + redactedBody;
 
         return {
           action: "transform",

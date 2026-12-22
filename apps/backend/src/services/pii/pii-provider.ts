@@ -37,6 +37,12 @@ export interface PiiDetectTextInput {
   entityTypes: PiiEntityType[];
   /** Optional per-call model override; falls back to the provider's default. */
   model?: string;
+  /**
+   * Keep a finding whose value is empty or is not in the text, with a 0,0
+   * span. By default such a finding is dropped. A caller that redacts must
+   * see it, because it reports PII that a literal redaction cannot remove.
+   */
+  keepUnlocated?: boolean;
 }
 
 export interface PiiTransformTextInput {

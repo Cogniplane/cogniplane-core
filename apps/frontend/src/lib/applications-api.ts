@@ -84,6 +84,13 @@ export async function syncProxyMcpDataset(
   });
 }
 
+export async function setDatasetSyncEnabled(datasetId: string, syncEnabled: boolean): Promise<DatasetRecord> {
+  return requestJson(`/datasets/${encodeURIComponent(datasetId)}/sync-schedule`, DatasetSchema, {
+    method: "PUT",
+    body: JSON.stringify({ syncEnabled })
+  });
+}
+
 export async function upsertDatasetGrant(
   datasetId: string,
   input: { userId: string; role: "data_owner" | "reader" }

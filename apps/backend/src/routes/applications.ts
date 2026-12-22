@@ -23,6 +23,9 @@ import {
   ReportApplicationErrorRequestSchema,
   RunApplicationReleaseTestsResponseSchema,
   TriggerApplicationRunRequestSchema,
+  type DatasetDetailResponse,
+  type DatasetRecord,
+  UpdateDatasetSyncScheduleRequestSchema,
   UpsertDatasetGrantRequestSchema
 } from "@cogniplane/shared-types";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
@@ -146,6 +149,31 @@ function buildSamplePilotCsv(now: Date): string {
   ].join("\n");
 }
 
+/**
+ * A dataset without its connector settings. `staticArguments` and the cursors
+ * can hold values of the source system, so only managers and data owners read them.
+ */
+function withoutSourceSettings(dataset: DatasetRecord): DatasetRecord {
+  return { ...dataset, sourceConfig: null, lastCursor: null };
+}
+
+function visibleDatasetDetail(
+  detail: DatasetDetailResponse,
+  viewer: { userId: string; role: string }
+): DatasetDetailResponse {
+  const isDataOwner = detail.grants.some((g) => g.userId === viewer.userId && g.role === "data_owner");
+  if (isDatasetManager(viewer) || isDataOwner) return detail;
+  return {
+    ...detail,
+    dataset: withoutSourceSettings(detail.dataset),
+    syncRuns: detail.syncRuns.map((run) => ({ ...run, cursorBefore: null, cursorAfter: null }))
+  };
+}
+
+function isDatasetManager(viewer: { role: string }): boolean {
+  return viewer.role === "owner" || viewer.role === "admin";
+}
+
 export type ApplicationRouteDeps = {
   db: Parameters<typeof ensureUser>[0];
   datasets: DatasetStore;
@@ -215,8 +243,10 @@ export async function registerApplicationRoutes(
   };
 
   app.get("/datasets", async (request, reply) => {
-    const datasets = await deps.datasets.listDatasets(request.auth.tenantId, viewerOf(request));
-    return reply.send({ datasets: datasets.map((d) => serialize(DatasetSchema, d)) });
+    const viewer = viewerOf(request);
+    const datasets = await deps.datasets.listDatasets(request.auth.tenantId, viewer);
+    const visible = isDatasetManager(viewer) ? datasets : datasets.map(withoutSourceSettings);
+    return reply.send({ datasets: visible.map((d) => serialize(DatasetSchema, d)) });
   });
 
   app.get("/datasets/:datasetId", async (request, reply) => {
@@ -229,7 +259,7 @@ export async function registerApplicationRoutes(
         viewerOf(request)
       );
       if (!detail) return reply.code(404).send(notFoundError("Dataset not found."));
-      return reply.send(serialize(DatasetDetailResponseSchema, detail));
+      return reply.send(serialize(DatasetDetailResponseSchema, visibleDatasetDetail(detail, viewerOf(request))));
     } catch (error) {
       return handleDomainError(reply, error);
     }
@@ -280,7 +310,8 @@ export async function registerApplicationRoutes(
                   setting: "dataset_proxy",
                   datasetId,
                   serverId: body.value.sourceConfig!.serverId,
-                  toolName: body.value.sourceConfig!.toolName
+                  toolName: body.value.sourceConfig!.toolName,
+                  change: "created"
                 });
                 if (notice) await notice(client);
               }
@@ -380,6 +411,43 @@ export async function registerApplicationRoutes(
         return reply.code(409).send(apiError("sync_skipped", "Dataset sync could not be started."));
       }
       return reply.send(serialize(DatasetSyncResponseSchema, outcome));
+    } catch (error) {
+      return handleDomainError(reply, error);
+    }
+  });
+
+  app.put("/datasets/:datasetId/sync-schedule", async (request, reply) => {
+    if (!requireRole(request, reply, "owner", "admin")) return;
+    await ensureUser(deps.db, request.auth.userId);
+    const params = parseRequestInput(reply, datasetIdParams, request.params);
+    if (!params.ok) return params.response;
+    const body = parseRequestInput(reply, UpdateDatasetSyncScheduleRequestSchema, request.body);
+    if (!body.ok) return body.response;
+    const { syncEnabled } = body.value;
+    try {
+      if (syncEnabled && !(await deps.dataRoutes.requireStepUpForAction(request, reply, "dataset.sync_enable"))) {
+        return;
+      }
+      const dataset = await deps.datasets.setSyncEnabled(
+        request.auth.tenantId,
+        params.value.datasetId,
+        syncEnabled,
+        viewerOf(request),
+        {
+          alsoInTransaction: async (client, before) => {
+            if (!syncEnabled || !before.sourceConfig) return;
+            const notice = deps.dataRoutes.ownerNotice(request, {
+              setting: "dataset_proxy",
+              datasetId: before.datasetId,
+              serverId: before.sourceConfig.serverId,
+              toolName: before.sourceConfig.toolName,
+              change: "sync_enabled"
+            });
+            if (notice) await notice(client);
+          }
+        }
+      );
+      return reply.send(serialize(DatasetSchema, dataset));
     } catch (error) {
       return handleDomainError(reply, error);
     }

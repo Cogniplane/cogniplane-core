@@ -20,6 +20,7 @@ const apiMocks = vi.hoisted(() => ({
   seedPilotApplication: vi.fn(),
   uploadDatasetCsvSnapshot: vi.fn(),
   syncProxyMcpDataset: vi.fn(),
+  setDatasetSyncEnabled: vi.fn(),
   getApplicationDetail: vi.fn(),
   triggerApplicationRun: vi.fn(),
   approveApplicationRelease: vi.fn(),
@@ -366,5 +367,9 @@ describe("ApplicationReportView", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Sync now/i }));
     await waitFor(() => expect(apiMocks.syncProxyMcpDataset).toHaveBeenCalledWith("ds-proxy-1"));
+
+    expect(screen.getByText(/Scheduled sync on/)).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "Turn off scheduled sync" }));
+    await waitFor(() => expect(apiMocks.setDatasetSyncEnabled).toHaveBeenCalledWith("ds-proxy-1", false));
   });
 });

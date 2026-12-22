@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 import type {
   DatasetPiiSummary,
   DatasetProxyMcpSourceConfig,
@@ -12,6 +13,7 @@ import { redactSecrets } from "../../lib/redact-secrets.js";
 import type { RuntimeMcpServerRecord } from "../admin-config-records.js";
 import { forwardSignedApplicationProxyRpc } from "../mcp/proxy-forward.js";
 import type { ProxyToolMetadata, ProxyToolMetadataCache } from "../mcp/proxy-tool-metadata-cache.js";
+import { PiiProtectionServiceError } from "../pii/pii-protection-service.js";
 import { classifyAndNormalizeDatasetCsv, DatasetPiiBlockedError, type DatasetPiiProtectionDep } from "./dataset-pii.js";
 import {
   DatasetNotFoundError,
@@ -25,6 +27,7 @@ const DEFAULT_MAX_ROWS_PER_SYNC = 50_000;
 const DEFAULT_MAX_COLUMNS_PER_SYNC = 250;
 const DEFAULT_LEASE_DURATION_MS = 5 * 60_000;
 const DEFAULT_METADATA_TTL_MS = 5 * 60_000;
+const MAX_SOURCE_CLOCK_SKEW_MS = 60_000;
 
 const PUBLIC_SYNC_ERROR_MESSAGES: Record<string, string> = {
   invalid_source_config: "Dataset proxy MCP source configuration is invalid.",
@@ -40,6 +43,9 @@ const PUBLIC_SYNC_ERROR_MESSAGES: Record<string, string> = {
   empty_sync_result: "Proxy MCP sync produced zero active records.",
   artifact_too_large: "Synced CSV snapshot exceeded maximum byte or dimension limits.",
   pii_upload_blocked: "Dataset sync was blocked by tenant PII protection policy.",
+  file_too_large: "Synced CSV snapshot exceeds the PII scan size limit.",
+  pii_transform_incomplete: "Synced data contains PII that cannot be completely redacted.",
+  pii_service_unavailable: "PII protection service was unavailable during dataset sync.",
   sync_aborted: "Dataset sync was aborted cleanly.",
   sync_failed: "Proxy MCP dataset sync failed."
 };
@@ -65,6 +71,32 @@ const SyncToolPageSchema = z
     (v) => v.records !== undefined || v.rows !== undefined || v.items !== undefined,
     { message: "Sync tool response must include records, rows, or items." }
   );
+
+/** The public code of a failed PII check: the two that the source data causes, or an outage. */
+function piiSyncErrorCode(error: PiiProtectionServiceError): string {
+  return error.code === "file_too_large" || error.code === "pii_transform_incomplete"
+    ? error.code
+    : "pii_service_unavailable";
+}
+
+/** True when a new snapshot would repeat the content and the PII verdict of `snapshot`. */
+function isSameSilverContent(
+  snapshot: DatasetSnapshotRecord,
+  silverCsv: Buffer,
+  piiSummary: DatasetPiiSummary
+): boolean {
+  return (
+    snapshot.qualityTier === "silver" &&
+    snapshot.piiSummary?.piiDetected === piiSummary.piiDetected &&
+    snapshot.piiSummary.action === piiSummary.action &&
+    snapshot.checksumSha256 === createHash("sha256").update(silverCsv).digest("hex")
+  );
+}
+
+/** A row by column name. No prototype: a column can have a name such as "constructor". */
+function emptyRow(): Record<string, string> {
+  return Object.create(null) as Record<string, string>;
+}
 
 function escapeCsvField(value: string): string {
   if (/[",\r\n]/.test(value)) {
@@ -515,6 +547,20 @@ export class DatasetIngestionService {
     const rowByteSizes = new Map<string, number>();
     let estimatedCsvBytes = 0;
 
+    const renewLease = async (): Promise<void> => {
+      if (!this.deps.datasets.renewSyncLease) return;
+      const renewed = await this.deps.datasets.renewSyncLease(
+        tenantId,
+        datasetId,
+        syncRun.syncRunId,
+        fencingToken,
+        leaseDurationMs
+      );
+      if (!renewed) {
+        throw new DatasetIngestionError("sync_lease_lost", "Dataset sync lease expired or was preempted.");
+      }
+    };
+
     try {
       const existingSnapshot = await this.deps.datasets.getLatestSnapshot(tenantId, datasetId);
       if (existingSnapshot) {
@@ -534,7 +580,7 @@ export class DatasetIngestionService {
           for (const row of parsed.rows) {
             const key = (row[idIdx] ?? "").trim();
             if (!key) continue;
-            const obj: Record<string, string> = {};
+            const obj = emptyRow();
             let rowBytes = 1;
             for (let i = 0; i < parsed.headers.length; i += 1) {
               const cell = row[i] ?? "";
@@ -566,18 +612,7 @@ export class DatasetIngestionService {
         if (options.signal?.aborted) {
           throw new DatasetIngestionError("sync_aborted", "Dataset sync was aborted.");
         }
-        if (page > 0 && this.deps.datasets.renewSyncLease) {
-          const renewed = await this.deps.datasets.renewSyncLease(
-            tenantId,
-            datasetId,
-            syncRun.syncRunId,
-            fencingToken,
-            leaseDurationMs
-          );
-          if (!renewed) {
-            throw new DatasetIngestionError("sync_lease_lost", "Dataset sync lease expired or was preempted.");
-          }
-        }
+        if (page > 0) await renewLease();
 
         const toolArgs: Record<string, unknown> = {
           ...config.staticArguments,
@@ -627,11 +662,16 @@ export class DatasetIngestionService {
         const rawSnapshotAt = parsedPage.sourceSnapshotAt ?? parsedPage.source_snapshot_at;
         if (rawSnapshotAt) {
           const dt = new Date(rawSnapshotAt);
-          if (!Number.isNaN(dt.getTime())) sourceSnapshotAt = dt;
+          const now = Date.now();
+          if (dt.getTime() > now + MAX_SOURCE_CLOCK_SKEW_MS) {
+            throw new DatasetIngestionError("invalid_sync_payload", "Source snapshot timestamp is in the future.");
+          }
+          // Inside the clock skew: use the current time, so a run that starts now can read the snapshot.
+          sourceSnapshotAt = new Date(Math.min(dt.getTime(), now));
         }
 
         for (const rec of records) {
-          const rawId = rec[config.idColumn];
+          const rawId = Object.hasOwn(rec, config.idColumn) ? rec[config.idColumn] : undefined;
           const key = serializeCsvCell(rawId).trim();
           if (!key) {
             throw new DatasetIngestionError(
@@ -639,7 +679,11 @@ export class DatasetIngestionService {
               `Synced record is missing required idColumn "${config.idColumn}".`
             );
           }
-          if (config.deletedColumn && isDeletedRecord(rec[config.deletedColumn])) {
+          if (
+            config.deletedColumn &&
+            Object.hasOwn(rec, config.deletedColumn) &&
+            isDeletedRecord(rec[config.deletedColumn])
+          ) {
             if (rowsById.delete(key)) {
               estimatedCsvBytes -= rowByteSizes.get(key) ?? 0;
               rowByteSizes.delete(key);
@@ -650,7 +694,7 @@ export class DatasetIngestionService {
           if (!rowsById.has(key) && rowsById.size >= maxRows) {
             throw new DatasetIngestionError("artifact_too_large", "Synced dataset exceeds maximum active row cap.");
           }
-          const flat: Record<string, string> = {};
+          const flat = emptyRow();
           let rowBytes = 1;
           for (const [col, val] of Object.entries(rec)) {
             if (config.deletedColumn && col === config.deletedColumn) continue;
@@ -685,10 +729,13 @@ export class DatasetIngestionService {
                 ? parsedPage.cursor
                 : null;
         const explicitHasMore = parsedPage.hasMore ?? parsedPage.has_more;
+        // Without hasMore, a new cursor means more data, whatever the page size:
+        // a source can cap its pages below the requested size. An empty page or
+        // a repeated cursor is the end.
         const wantsMore =
           explicitHasMore !== undefined
             ? explicitHasMore
-            : records.length === config.pageSize && nextCursor !== null && nextCursor.length > 0;
+            : records.length > 0 && Boolean(nextCursor) && nextCursor !== cursor;
 
         if (nextCursor !== null && nextCursor.length === 0) {
           throw new DatasetIngestionError(
@@ -734,7 +781,8 @@ export class DatasetIngestionService {
           cursor,
           config.syncIntervalSeconds,
           options.actorUserId ?? null,
-          fencingToken
+          fencingToken,
+          { snapshotId: existingSnapshot.snapshotId, sourceVerifiedAt: sourceSnapshotAt }
         );
         return { syncRun: synced, snapshot: null };
       }
@@ -746,12 +794,14 @@ export class DatasetIngestionService {
 
       const rawCsvText = serializeBoundedCsvRows(headersOrder, rowsById, this.deps.maxUploadBytes);
 
+      await renewLease();
       const { silverCsvText, piiSummary } = await classifyAndNormalizeDatasetCsv({
         tenantId,
         csvText: rawCsvText,
         piiProtection: this.deps.piiProtection,
         enforcePolicy: true,
-        protectedIdColumn: config.idColumn
+        protectedIdColumn: config.idColumn,
+        signal: options.signal
       });
 
       const silverBuf = Buffer.from(silverCsvText, "utf8");
@@ -762,6 +812,30 @@ export class DatasetIngestionService {
         );
       }
 
+      if (options.signal?.aborted) {
+        throw new DatasetIngestionError("sync_aborted", "Dataset sync was aborted.");
+      }
+      if (existingSnapshot && isSameSilverContent(existingSnapshot, silverBuf, piiSummary)) {
+        const synced = await this.deps.datasets.finishSyncNoChanges(
+          tenantId,
+          datasetId,
+          syncRun.syncRunId,
+          cursor,
+          config.syncIntervalSeconds,
+          options.actorUserId ?? null,
+          fencingToken,
+          {
+            snapshotId: existingSnapshot.snapshotId,
+            sourceVerifiedAt: sourceSnapshotAt,
+            rowsUpserted,
+            rowsDeleted,
+            piiSummary
+          }
+        );
+        return { syncRun: synced, snapshot: null };
+      }
+
+      await renewLease();
       const snapshot = await this.deps.datasets.uploadCsvSnapshot(tenantId, datasetId, silverBuf, {
         sourceSnapshotAt,
         uploadedByUserId: options.actorUserId ?? null,
@@ -821,7 +895,16 @@ export class DatasetIngestionService {
         });
         return { syncRun: failed, snapshot: null };
       }
-      const code = error instanceof DatasetIngestionError ? error.code : "sync_failed";
+      const code =
+        error instanceof DatasetIngestionError && error.code === "sync_lease_lost"
+          ? error.code
+          : options.signal?.aborted
+            ? "sync_aborted"
+            : error instanceof DatasetIngestionError
+              ? error.code
+              : error instanceof PiiProtectionServiceError
+                ? piiSyncErrorCode(error)
+                : "sync_failed";
       const status = code === "source_revoked" || code === "tool_not_read_only" ? "revoked" : "failed";
       this.deps.logger?.warn(
         {

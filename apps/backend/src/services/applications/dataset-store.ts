@@ -271,6 +271,8 @@ function mapDataset(row: Record<string, unknown>): DatasetRecord {
     lastSyncStatus: mapSyncStatus(row.last_sync_status),
     lastSyncError: row.last_sync_error ? String(row.last_sync_error) : null,
     syncConsecutiveFailures: Number(row.sync_consecutive_failures ?? 0),
+    verifiedSnapshotId: row.verified_snapshot_id ? String(row.verified_snapshot_id) : null,
+    sourceVerifiedAt: row.source_verified_at ? isoTimestamp(row.source_verified_at) : null,
     maxFreshnessSeconds: row.max_freshness_seconds === null ? null : Number(row.max_freshness_seconds),
     createdByUserId: row.created_by_user_id ? String(row.created_by_user_id) : null,
     createdAt: isoTimestamp(row.created_at),
@@ -828,29 +830,28 @@ export class DatasetStore {
       await this.assertReadableDatasets(tenantId, [datasetId], viewer, { action: "dataset_detail" });
     }
     return withTenantScope(this.db, tenantId, async (client) => {
-      const [snapsRes, grantsRes, syncsRes] = await Promise.all([
-        client.query<Record<string, unknown>>(
-          `SELECT * FROM dataset_snapshots
-           WHERE tenant_id = $1 AND dataset_id = $2
-           ORDER BY version DESC LIMIT 50`,
-          [tenantId, datasetId]
-        ),
-        client.query<Record<string, unknown>>(
-          `SELECT g.*
-           FROM dataset_access_grants g
-           JOIN tenant_memberships tm
-             ON tm.tenant_id = g.tenant_id AND tm.user_id = g.user_id
-           WHERE g.tenant_id = $1 AND g.dataset_id = $2
-           ORDER BY g.created_at ASC`,
-          [tenantId, datasetId]
-        ),
-        client.query<Record<string, unknown>>(
-          `SELECT * FROM dataset_sync_runs
-           WHERE tenant_id = $1 AND dataset_id = $2
-           ORDER BY started_at DESC LIMIT 30`,
-          [tenantId, datasetId]
-        )
-      ]);
+      // One client runs one query at a time.
+      const snapsRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM dataset_snapshots
+         WHERE tenant_id = $1 AND dataset_id = $2
+         ORDER BY version DESC LIMIT 50`,
+        [tenantId, datasetId]
+      );
+      const grantsRes = await client.query<Record<string, unknown>>(
+        `SELECT g.*
+         FROM dataset_access_grants g
+         JOIN tenant_memberships tm
+           ON tm.tenant_id = g.tenant_id AND tm.user_id = g.user_id
+         WHERE g.tenant_id = $1 AND g.dataset_id = $2
+         ORDER BY g.created_at ASC`,
+        [tenantId, datasetId]
+      );
+      const syncsRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM dataset_sync_runs
+         WHERE tenant_id = $1 AND dataset_id = $2
+         ORDER BY started_at DESC LIMIT 30`,
+        [tenantId, datasetId]
+      );
       return {
         dataset,
         snapshots: snapsRes.rows.map(mapSnapshot),
@@ -1034,6 +1035,55 @@ export class DatasetStore {
     });
   }
 
+  /**
+   * Turns scheduled sync on or off. A revoked source turns it off, so this is
+   * how a manager resumes the schedule. `alsoInTransaction` runs only when the
+   * value changes.
+   */
+  async setSyncEnabled(
+    tenantId: string,
+    datasetId: string,
+    syncEnabled: boolean,
+    viewer: DatasetViewer,
+    options?: { alsoInTransaction?: (client: PoolClient, dataset: DatasetRecord) => Promise<void> }
+  ): Promise<DatasetRecord> {
+    await withTenantScope(this.db, tenantId, async (client) => {
+      const current = await client.query<Record<string, unknown>>(
+        `SELECT * FROM datasets WHERE tenant_id = $1 AND dataset_id = $2 FOR UPDATE`,
+        [tenantId, datasetId]
+      );
+      if (current.rowCount === 0) throw new DatasetNotFoundError("Dataset not found.");
+      const before = mapDataset(current.rows[0]!);
+      await assertReadableDatasetsInTx(client, tenantId, [datasetId], viewer, { action: "dataset_sync_schedule" });
+      if (before.sourceKind !== "proxy_mcp") {
+        throw new DatasetValidationError("Only proxy_mcp datasets have a sync schedule.");
+      }
+      if (before.syncEnabled === syncEnabled) return;
+      await client.query(
+        `UPDATE datasets
+         SET sync_enabled = $3,
+             next_sync_at = CASE WHEN $3 THEN now() ELSE NULL END,
+             sync_consecutive_failures = CASE WHEN $3 THEN 0 ELSE sync_consecutive_failures END,
+             last_sync_error = CASE WHEN $3 AND last_sync_status = 'revoked' THEN NULL ELSE last_sync_error END,
+             last_sync_status = CASE WHEN $3 AND last_sync_status = 'revoked' THEN 'idle' ELSE last_sync_status END,
+             updated_at = now()
+         WHERE tenant_id = $1 AND dataset_id = $2`,
+        [tenantId, datasetId, syncEnabled]
+      );
+      await AuditEventStore.createInTransaction(client, {
+        tenantId,
+        sessionId: null,
+        userId: viewer.userId,
+        type: syncEnabled ? "application.dataset_sync_enabled" : "application.dataset_sync_disabled",
+        payload: { datasetId, previousSyncStatus: before.lastSyncStatus }
+      });
+      await options?.alsoInTransaction?.(client, before);
+    });
+    const updated = await this.getDataset(tenantId, datasetId);
+    if (!updated) throw new DatasetNotFoundError("Dataset not found.");
+    return updated;
+  }
+
   async startSyncRun(
     tenantId: string,
     datasetId: string,
@@ -1079,6 +1129,21 @@ export class DatasetStore {
                finished_at = now()
            WHERE tenant_id = $1 AND dataset_id = $2 AND sync_run_id = $3 AND status = 'running'`,
           [tenantId, datasetId, active.sync_run_id]
+        );
+        // A lost lease is a failure. The first one retries at once (a worker
+        // restart); a sync that keeps losing its lease backs off.
+        await client.query(
+          `UPDATE datasets
+           SET last_sync_status = 'failed',
+               last_sync_error = 'Dataset sync lease expired before completion.',
+               next_sync_at = CASE
+                 WHEN sync_enabled THEN now() + make_interval(secs => LEAST(3600, sync_consecutive_failures * 60))
+                 ELSE NULL
+               END,
+               sync_consecutive_failures = sync_consecutive_failures + 1,
+               updated_at = now()
+           WHERE tenant_id = $1 AND dataset_id = $2`,
+          [tenantId, datasetId]
         );
       }
 
@@ -1159,7 +1224,15 @@ export class DatasetStore {
     cursorAfter: string | null,
     syncIntervalSeconds: number,
     actorUserId: string | null,
-    fencingToken = 1
+    fencingToken: number,
+    /** The snapshot that the sync found unchanged, and the source time of the check. */
+    verified: {
+      snapshotId: string;
+      sourceVerifiedAt: Date;
+      rowsUpserted?: number;
+      rowsDeleted?: number;
+      piiSummary?: DatasetPiiSummary | null;
+    }
   ): Promise<DatasetSyncRunRecord> {
     return withTenantScope(this.db, tenantId, async (client) => {
       // Lock datasets row before dataset_sync_runs to preserve canonical lock ordering (M2/H6).
@@ -1175,14 +1248,24 @@ export class DatasetStore {
         `UPDATE dataset_sync_runs
          SET status = 'succeeded',
              cursor_after = $4,
-             rows_upserted = 0,
-             rows_deleted = 0,
+             rows_upserted = $6,
+             rows_deleted = $7,
+             pii_summary_json = $8::jsonb,
              lease_expires_at = NULL,
              finished_at = now()
          WHERE tenant_id = $1 AND dataset_id = $2 AND sync_run_id = $3
            AND status = 'running' AND fencing_token = $5
          RETURNING *`,
-        [tenantId, datasetId, syncRunId, cursorAfter, fencingToken]
+        [
+          tenantId,
+          datasetId,
+          syncRunId,
+          cursorAfter,
+          fencingToken,
+          verified.rowsUpserted ?? 0,
+          verified.rowsDeleted ?? 0,
+          verified.piiSummary ? JSON.stringify(verified.piiSummary) : null
+        ]
       );
       if (res.rowCount !== 1) {
         throw new DatasetValidationError("Sync lease lost before no-change completion.");
@@ -1195,16 +1278,21 @@ export class DatasetStore {
              last_sync_error = NULL,
              sync_consecutive_failures = 0,
              next_sync_at = CASE WHEN sync_enabled THEN now() + make_interval(secs => $4) ELSE NULL END,
+             source_verified_at = CASE
+               WHEN verified_snapshot_id = $5 THEN GREATEST(source_verified_at, $6::timestamptz)
+               ELSE $6::timestamptz
+             END,
+             verified_snapshot_id = $5,
              updated_at = now()
          WHERE tenant_id = $1 AND dataset_id = $2`,
-        [tenantId, datasetId, cursorAfter, syncIntervalSeconds]
+        [tenantId, datasetId, cursorAfter, syncIntervalSeconds, verified.snapshotId, verified.sourceVerifiedAt]
       );
       await AuditEventStore.createInTransaction(client, {
         tenantId,
         sessionId: null,
         userId: actorUserId,
         type: "application.dataset_synced",
-        payload: { datasetId, syncRunId, noChanges: true, cursorAfter }
+        payload: { datasetId, syncRunId, noChanges: true, cursorAfter, verifiedSnapshotId: verified.snapshotId }
       });
       return mapSyncRun(res.rows[0]!);
     });
@@ -1272,15 +1360,17 @@ export class DatasetStore {
         `UPDATE datasets
          SET last_sync_status = $3,
              last_sync_error = $4,
-             sync_consecutive_failures = sync_consecutive_failures + 1,
+             sync_consecutive_failures = sync_consecutive_failures + CASE WHEN $6 THEN 0 ELSE 1 END,
              sync_enabled = CASE WHEN $3 = 'revoked' THEN false ELSE sync_enabled END,
              next_sync_at = CASE
                WHEN $3 = 'revoked' OR NOT sync_enabled THEN NULL
+               WHEN $6 THEN now()
                ELSE now() + make_interval(secs => LEAST(3600, GREATEST($5, (sync_consecutive_failures + 1) * 60)))
              END,
              updated_at = now()
          WHERE tenant_id = $1 AND dataset_id = $2`,
-        [tenantId, datasetId, input.status, input.errorMessage, interval]
+        // A worker shutdown is not a source failure: the next worker resumes at once.
+        [tenantId, datasetId, input.status, input.errorMessage, interval, input.errorCode === "sync_aborted"]
       );
       await AuditEventStore.createInTransaction(client, {
         tenantId,

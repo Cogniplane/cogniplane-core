@@ -1058,7 +1058,10 @@ describe("DatasetStore Phase 2 unit coverage", () => {
     // H6: expired lease is reclaimed cleanly and issues fencingToken=2
     const started = await store.startSyncRun("t-1", "ds-1", { onlyIfDue: true });
     expect(started && !("skipped" in started) && started.syncRun.fencingToken).toBe(2);
-    const noChange = await store.finishSyncNoChanges("t-1", "ds-1", "sr-1", "c-1", 300, "u-1", 2);
+    const noChange = await store.finishSyncNoChanges("t-1", "ds-1", "sr-1", "c-1", 300, "u-1", 2, {
+      snapshotId: "snap-1",
+      sourceVerifiedAt: new Date()
+    });
     expect(noChange.status).toBe("succeeded");
     const failed = await store.failSyncRun("t-1", "ds-1", "sr-1", {
       status: "revoked",

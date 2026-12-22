@@ -99,16 +99,22 @@ async function resolveLatestPinnedInputsInTx(
   for (const dsSpec of inputs) {
     const snapRes = maxSnapshotAt
       ? await client.query<Record<string, unknown>>(
-          `SELECT * FROM dataset_snapshots
-           WHERE tenant_id = $1 AND dataset_id = $2 AND source_snapshot_at <= $3
-           ORDER BY source_snapshot_at DESC, version DESC
+          `SELECT s.*, d.source_verified_at
+           FROM dataset_snapshots s
+           LEFT JOIN datasets d
+             ON d.tenant_id = s.tenant_id AND d.dataset_id = s.dataset_id AND d.verified_snapshot_id = s.snapshot_id
+           WHERE s.tenant_id = $1 AND s.dataset_id = $2 AND s.source_snapshot_at <= $3
+           ORDER BY s.source_snapshot_at DESC, s.version DESC
            LIMIT 1`,
           [tenantId, dsSpec.datasetId, maxSnapshotAt]
         )
       : await client.query<Record<string, unknown>>(
-          `SELECT * FROM dataset_snapshots
-           WHERE tenant_id = $1 AND dataset_id = $2
-           ORDER BY version DESC
+          `SELECT s.*, d.source_verified_at
+           FROM dataset_snapshots s
+           LEFT JOIN datasets d
+             ON d.tenant_id = s.tenant_id AND d.dataset_id = s.dataset_id AND d.verified_snapshot_id = s.snapshot_id
+           WHERE s.tenant_id = $1 AND s.dataset_id = $2
+           ORDER BY s.version DESC
            LIMIT 1`,
           [tenantId, dsSpec.datasetId]
         );
@@ -123,6 +129,7 @@ async function resolveLatestPinnedInputsInTx(
       checksumSha256: String(row.checksum_sha256),
       sourceFormat: row.source_format === "parquet" ? "parquet" : "csv",
       sourceSnapshotAt: isoTimestamp(row.source_snapshot_at),
+      sourceVerifiedAt: row.source_verified_at ? isoTimestamp(row.source_verified_at) : null,
       schema: Array.isArray(row.schema_json) ? (row.schema_json as PinnedInputSnapshot["schema"]) : []
     };
   }

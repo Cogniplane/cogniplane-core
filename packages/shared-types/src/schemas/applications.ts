@@ -141,6 +141,9 @@ export const DatasetSchema = z.object({
   lastSyncStatus: DatasetSyncStatusSchema.optional(),
   lastSyncError: z.string().nullable().optional(),
   syncConsecutiveFailures: z.number().int().min(0).optional(),
+  /** The snapshot that a later sync found unchanged, and the source time of that check. */
+  verifiedSnapshotId: z.string().nullable().optional(),
+  sourceVerifiedAt: IsoDateSchema.nullable().optional(),
   maxFreshnessSeconds: z.number().int().positive().nullable(),
   createdByUserId: z.string().nullable(),
   createdAt: IsoDateSchema,
@@ -357,6 +360,8 @@ export const PinnedInputSnapshotSchema = z.object({
   checksumSha256: z.string(),
   sourceFormat: z.enum(["parquet", "csv"]),
   sourceSnapshotAt: IsoDateSchema,
+  /** When a sync last found this snapshot unchanged at its source. */
+  sourceVerifiedAt: IsoDateSchema.nullable().optional(),
   schema: z.array(DatasetColumnSchema)
 });
 export type PinnedInputSnapshot = z.infer<typeof PinnedInputSnapshotSchema>;
@@ -488,6 +493,8 @@ export const CreateDatasetRequestSchema = z.object({
     });
   }
 });
+
+export const UpdateDatasetSyncScheduleRequestSchema = z.object({ syncEnabled: z.boolean() }).strict();
 
 export const UpsertDatasetGrantRequestSchema = z.object({
   userId: z.string().trim().min(1),

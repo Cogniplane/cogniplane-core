@@ -11,10 +11,13 @@ const BOUNDED_FALLBACK_PREVIEW_BYTES = 4096;
 
 function inferFlaggedColumns(
   csvText: string,
-  findingValues: readonly string[]
+  findingValues: readonly string[],
+  hintedColumns: ReadonlySet<string>
 ): string[] {
-  const uniqueValues = [...new Set(findingValues.filter((v) => v.length > 0))];
-  if (uniqueValues.length === 0) return [];
+  // A finding from a column name flags that column. Its value is the column
+  // name, which must not be searched for in the cells.
+  const uniqueValues = [...new Set(findingValues.filter((v) => v.length > 0 && !hintedColumns.has(v.trim())))];
+  if (uniqueValues.length === 0 && hintedColumns.size === 0) return [];
   let parsed: { headers: string[]; rows: string[][] };
   try {
     parsed = parseCsvRecords(csvText, { allowEmpty: true });
@@ -25,6 +28,10 @@ function inferFlaggedColumns(
   const flagged: string[] = [];
   for (let colIdx = 0; colIdx < parsed.headers.length; colIdx += 1) {
     const colName = parsed.headers[colIdx]!;
+    if (hintedColumns.has(colName)) {
+      flagged.push(colName);
+      continue;
+    }
     const uniqueCells = new Set<string>();
     for (const row of parsed.rows) {
       const cell = row[colIdx] ?? "";
@@ -101,6 +108,7 @@ export async function classifyAndNormalizeDatasetCsv(input: {
   piiProtection?: DatasetPiiProtectionDep;
   enforcePolicy?: boolean;
   protectedIdColumn?: string;
+  signal?: AbortSignal;
 }): Promise<{
   silverCsvText: string;
   piiSummary: DatasetPiiSummary;
@@ -109,6 +117,7 @@ export async function classifyAndNormalizeDatasetCsv(input: {
   const ruleScan = DEFAULT_RULE_DETECTOR.detectCsv(csvText, {
     entityTypes: [...PII_ENTITY_TYPES]
   });
+  const hintedColumns = new Set(ruleScan.headerHints.map((f) => f.value.trim()));
   const ruleValues = ruleScan.findings.map((f) => f.value);
   const ruleTypes = [...new Set(ruleScan.findings.map((f) => f.entityType))];
 
@@ -119,7 +128,7 @@ export async function classifyAndNormalizeDatasetCsv(input: {
         piiDetected: ruleScan.findings.length > 0,
         entityTypes: ruleTypes,
         action: "allow",
-        flaggedColumns: inferFlaggedColumns(csvText, ruleValues),
+        flaggedColumns: inferFlaggedColumns(csvText, ruleValues, hintedColumns),
         findingCount: ruleScan.findings.length,
         previewStrategy: "rules_only"
       }
@@ -128,7 +137,7 @@ export async function classifyAndNormalizeDatasetCsv(input: {
 
   let decision: PiiDecision;
   if (piiProtection.evaluateDatasetCsv) {
-    decision = await piiProtection.evaluateDatasetCsv({ tenantId, csvText });
+    decision = await piiProtection.evaluateDatasetCsv({ tenantId, csvText, signal: input.signal });
   } else {
     // Fallback for lightweight unit mocks lacking evaluateDatasetCsv:
     // bound text sent to evaluateText to at most a sampled preview when large.
@@ -180,7 +189,7 @@ export async function classifyAndNormalizeDatasetCsv(input: {
       piiDetected: true,
       entityTypes: [...new Set([...combinedTypes, decision.blockReason])],
       action: "block",
-      flaggedColumns: inferFlaggedColumns(csvText, combinedValues),
+      flaggedColumns: inferFlaggedColumns(csvText, combinedValues, hintedColumns),
       findingCount: Math.max(1, findingCount),
       previewStrategy: "head_tail_sampled"
     };
@@ -195,7 +204,7 @@ export async function classifyAndNormalizeDatasetCsv(input: {
       piiDetected: true,
       entityTypes: combinedTypes,
       action: "transform",
-      flaggedColumns: inferFlaggedColumns(csvText, combinedValues),
+      flaggedColumns: inferFlaggedColumns(csvText, combinedValues, hintedColumns),
       findingCount: Math.max(1, findingCount),
       previewStrategy: "head_tail_sampled"
     };
@@ -203,15 +212,18 @@ export async function classifyAndNormalizeDatasetCsv(input: {
     return { silverCsvText: decision.transformedText, piiSummary: summary };
   }
 
+  // With the policy off or out of scope, only the local rules read the file.
+  const providerSkipped =
+    decision.action === "allow" && (decision.reason === "disabled" || decision.reason === "scope_excluded");
   return {
     silverCsvText: csvText,
     piiSummary: {
       piiDetected: decision.action === "report" || findingCount > 0,
       entityTypes: combinedTypes,
       action: "allow",
-      flaggedColumns: inferFlaggedColumns(csvText, combinedValues),
+      flaggedColumns: inferFlaggedColumns(csvText, combinedValues, hintedColumns),
       findingCount,
-      previewStrategy: "head_tail_sampled"
+      previewStrategy: providerSkipped ? "rules_only" : "head_tail_sampled"
     }
   };
 }

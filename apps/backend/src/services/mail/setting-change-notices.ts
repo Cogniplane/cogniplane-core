@@ -57,7 +57,7 @@ export type DataSettingChange =
   | SkillReleaseChange
   | { setting: "skill_marketplace" }
   | { setting: "application_release"; applicationId: string; releaseId: string; action: "approved" | "rolled_back" | "mandate_revoked" }
-  | { setting: "dataset_proxy"; datasetId: string; serverId: string; toolName: string }
+  | { setting: "dataset_proxy"; datasetId: string; serverId: string; toolName: string; change: "created" | "sync_enabled" }
   | { setting: "member_role"; targetUserId: string; previousRole: string; role: string };
 
 const POLICY_RULE_CHANGES: Record<PolicyRuleChange["change"], string> = {
@@ -164,7 +164,12 @@ export function describeChange(change: DataSettingChange): Field[] {
         ["Dataset ID", headerSafe(change.datasetId)],
         ["MCP server ID", headerSafe(change.serverId)],
         ["Read-only tool", headerSafe(change.toolName)],
-        ["Change", "A scheduled organization proxy MCP dataset binding was created."]
+        [
+          "Change",
+          change.change === "created"
+            ? "A scheduled organization proxy MCP dataset binding was created."
+            : "Scheduled sync of the dataset was turned on."
+        ]
       ];
     case "member_role":
       return [

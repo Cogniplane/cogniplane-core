@@ -1,4 +1,5 @@
 import type { PiiEntityType } from "@cogniplane/shared-types";
+import { maskCsvStructure } from "./csv-structure.js";
 import type { PiiFinding } from "./pii-provider.js";
 
 interface RuleMatch {
@@ -79,6 +80,11 @@ export interface RuleBasedDetectionResult {
   handledEntityTypes: Set<PiiEntityType>;
 }
 
+export interface CsvRuleDetectionResult extends RuleBasedDetectionResult {
+  /** The part of `findings` that comes from a column name, not from a value. */
+  headerHints: PiiFinding[];
+}
+
 export interface RuleBasedDetectOptions {
   entityTypes: PiiEntityType[];
 }
@@ -109,11 +115,12 @@ export class RuleBasedPiiDetector {
   }
 
   /**
-   * Scan the full CSV for literal values and check its header for column hints.
+   * Scan each cell of the CSV for literal values and check its header for column hints.
    * The service can also send a preview to its configured provider.
    */
-  detectCsv(csvText: string, options: RuleBasedDetectOptions): RuleBasedDetectionResult {
-    const result = this.detect(csvText, options);
+  detectCsv(csvText: string, options: RuleBasedDetectOptions): CsvRuleDetectionResult {
+    const values = this.detect(maskCsvStructure(csvText).masked, options);
+    const hints: PiiFinding[] = [];
     const allowed = new Set<PiiEntityType>(options.entityTypes);
     const headerLine = firstCsvRecord(csvText);
     const headers = splitCsvRow(headerLine);
@@ -125,7 +132,7 @@ export class RuleBasedPiiDetector {
       if (!hint || !allowed.has(hint)) return;
       const columnOffset = columnOffsets[columnIndex] ?? -1;
       if (columnOffset < 0) return;
-      result.findings.push({
+      hints.push({
         entityType: hint,
         value: headers[columnIndex] ?? "",
         start: columnOffset,
@@ -134,7 +141,7 @@ export class RuleBasedPiiDetector {
       });
     });
 
-    return result;
+    return { ...values, findings: [...values.findings, ...hints], headerHints: hints };
   }
 }
 

@@ -8,6 +8,7 @@ import {
   listApplications,
   listDatasets,
   seedPilotApplication,
+  setDatasetSyncEnabled,
   syncProxyMcpDataset,
   uploadDatasetCsvSnapshot
 } from "../../lib/applications-api";
@@ -82,6 +83,19 @@ export function ApplicationsConsole() {
       await refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to sync proxy MCP dataset.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSetSyncEnabled(datasetId: string, syncEnabled: boolean) {
+    setBusy(true);
+    setError(null);
+    try {
+      await setDatasetSyncEnabled(datasetId, syncEnabled);
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to change the sync schedule.");
     } finally {
       setBusy(false);
     }
@@ -211,21 +225,34 @@ export function ApplicationsConsole() {
                       ? `Snapshot v${ds.latestSnapshot.version} · ${ds.latestSnapshot.rowCount} rows · source time ${new Date(ds.latestSnapshot.sourceSnapshotAt).toLocaleString()}`
                       : "No snapshots uploaded yet"}
                     {ds.sourceKind === "proxy_mcp"
-                      ? ` · Sync: ${ds.lastSyncStatus ?? "idle"}${ds.lastSyncError ? ` (${ds.lastSyncError})` : ""}`
+                      ? ` · Sync: ${ds.lastSyncStatus ?? "idle"}${ds.lastSyncError ? ` (${ds.lastSyncError})` : ""} · Scheduled sync ${ds.syncEnabled ? "on" : "off"}`
+                      : ""}
+                    {ds.sourceVerifiedAt && ds.verifiedSnapshotId === ds.latestSnapshot?.snapshotId
+                      ? ` · No source changes as of ${new Date(ds.sourceVerifiedAt).toLocaleString()}`
                       : ""}
                   </div>
                 </div>
                 {isAdminOrOwner ? (
                   <div className="flex flex-wrap items-center gap-2">
                     {ds.sourceKind === "proxy_mcp" ? (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={busy}
-                        onClick={() => void handleSyncDataset(ds.datasetId)}
-                      >
-                        Sync now
-                      </Button>
+                      <>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => void handleSyncDataset(ds.datasetId)}
+                        >
+                          Sync now
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => void handleSetSyncEnabled(ds.datasetId, !ds.syncEnabled)}
+                        >
+                          {ds.syncEnabled ? "Turn off scheduled sync" : "Turn on scheduled sync"}
+                        </Button>
+                      </>
                     ) : (
                       <Button
                         variant="outline"

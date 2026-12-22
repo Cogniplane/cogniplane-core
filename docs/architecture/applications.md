@@ -22,6 +22,9 @@ snapshots, the run event ledger, and retirement of `tool_events`. Decisions:
 - **No false zero:** if inputs fail freshness or execution fails, the previous
   valid output remains current while displaying `source_snapshot_at`, `run`
   time, and `published_at` separately.
+- **Freshness:** a run measures the age of an input from `source_snapshot_at`,
+  or from `datasets.source_verified_at` when a later sync found that same
+  snapshot (`verified_snapshot_id`) unchanged. The pinned inputs record both.
 - **Configuration:** `APPLICATION_WORKER_ENABLED` defaults to `false` in the
   API process so execution runs in the separate standalone worker process
   (`apps/backend/src/application-worker.ts`) unless explicitly enabled
@@ -92,17 +95,33 @@ snapshots, the run event ledger, and retirement of `tool_events`. Decisions:
   rules (`ApplicationPolicyGuard.checkDatasetSyncPolicy`) before every RPC page,
   enforce fenced sync leases (`lease_expires_at`, `fencing_token`) and
   monotonic cursors, deduplicate upserts and `deletedColumn` tombstones by
-  `idColumn`, skip redundant snapshots on no-op syncs, preserve `last_cursor`
-  across outages, and record fixed operator-safe error messages without exposing
-  raw upstream diagnostics.
-  `ApplicationRunWorker` polls due `proxy_mcp` syncs alongside application runs.
+  `idColumn`, preserve `last_cursor` across outages, and record fixed
+  operator-safe error messages without exposing raw upstream diagnostics.
+  - **Pages:** `hasMore` decides when the source sends it. Without it, a
+    non-empty page with a new `nextCursor` means more data, whatever the page
+    size. A source time more than 60 seconds in the future fails the sync.
+  - **No change:** a sync that finds no change, or that gives identical content
+    with the same PII verdict, publishes no snapshot. It records
+    `source_verified_at`. No retention job deletes old snapshots.
+  - **Scheduling:** `ApplicationRunWorker.syncTick` runs due syncs apart from
+    application runs: at most 4 at a time in a worker, one for each tenant. A
+    shutdown aborts them, and they are due again at once. A sync that loses its
+    lease retries at once, then backs off.
+  - **Revocation:** a revoked source (server disabled, policy block, tool not
+    read-only) turns `sync_enabled` off. A manager turns it on again with
+    `PUT /datasets/:datasetId/sync-schedule`: step-up (`dataset.sync_enable`),
+    owner notice and audit event. Turning it off needs no step-up.
+  - **Connector settings:** only managers and the dataset's `data_owner` read
+    `sourceConfig` and the cursors.
 - **Bronze -> Silver PII classification and multi-window CSV sampling (`fact 12`):**
   CSV uploads and synced snapshots run `PiiProtectionService.evaluateDatasetCsv`
   (full-file `RuleBasedPiiDetector.detectCsv` locally plus a single bounded
   multi-window `strategy: "sampled"` preview sent to any provider), stamping
   `quality_tier = 'silver'` and `pii_summary_json` on `dataset_snapshots`
-  (legacy un-evaluated snapshots retain `'unclassified'`). In `transform` mode,
-  Silver normalization verifies CSV structure and rejects `proxy_mcp`
+  (legacy un-evaluated snapshots retain `'unclassified'`). In `transform` mode
+  the provider only reports findings: the redaction is local and literal, and it
+  fails closed on a reported value that no cell contains.
+  Silver normalization also verifies CSV structure and rejects `proxy_mcp`
   redactions that mutate or collapse `idColumn` (`id_column_pii_conflict`).
 - **Restricted dataset sensitivity & explicit grants (`fact 22` vs D17):**
   datasets with `sensitivity = 'restricted'` require an explicit row in

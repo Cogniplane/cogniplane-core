@@ -1789,7 +1789,9 @@ const applicationFixtures = once(async () => {
     startedSync.syncRun.syncRunId,
     "c-1",
     300,
-    owner.userId
+    owner.userId,
+    startedSync.syncRun.fencingToken ?? 1,
+    { snapshotId: snap.snapshotId, sourceVerifiedAt: new Date() }
   );
   return {
     datasetId: ds.datasetId,

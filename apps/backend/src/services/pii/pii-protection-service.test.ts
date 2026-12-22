@@ -12,7 +12,7 @@ import {
   type PiiPolicyReader,
   type PiiSubject
 } from "./pii-protection-service.js";
-import type { PdfImageCoverage, PiiProvider } from "./pii-provider.js";
+import type { PdfImageCoverage, PiiFinding, PiiProvider } from "./pii-provider.js";
 import { RuleBasedPiiDetector } from "./rule-based-pii-detector.js";
 
 function buildSettings(overrides: Partial<PiiProtectionSettings> = {}): PiiProtectionSettings {
@@ -1492,15 +1492,15 @@ test("buildCsvPreview sampled strategy includes head, middle, and tail rows", as
 
 test("evaluateDatasetCsv scans full CSV with rule detector while sending bounded preview to provider (H7/M6)", async () => {
   const providerPreviews: string[] = [];
-  const providerTransformCalls: string[] = [];
+  const providerFullTextCalls: string[] = [];
   const provider = stubProvider({
     scanCsvPreview: async ({ preview }) => {
       providerPreviews.push(preview);
       return { findings: [], summaryText: null, providerType: "stub", providerModel: "m" };
     },
-    transformText: async ({ text }) => {
-      providerTransformCalls.push(text);
-      return { transformedText: text, findings: [], providerType: "stub", providerModel: "m" };
+    detectText: async ({ text }) => {
+      providerFullTextCalls.push(text);
+      return { findings: [], providerType: "stub", providerModel: "m" };
     }
   });
 
@@ -1540,8 +1540,8 @@ test("evaluateDatasetCsv scans full CSV with rule detector while sending bounded
   if (transformed.action === "transform") {
     expect(transformed.transformedText).not.toContain("secret-late@acme.test");
   }
-  // Large CSV never forwards full content to provider.transformText; only bounded scanCsvPreview is sent.
-  expect(providerTransformCalls.length).toBe(0);
+  // Large CSV never forwards full content to provider.detectText; only bounded scanCsvPreview is sent.
+  expect(providerFullTextCalls.length).toBe(0);
   expect(providerPreviews.length).toBe(2);
   expect(Buffer.byteLength(providerPreviews[1]!, "utf8")).toBeLessThanOrEqual(4096);
 
@@ -1557,7 +1557,7 @@ test("evaluateDatasetCsv scans full CSV with rule detector while sending bounded
 });
 
 test("evaluateDatasetCsv enforces row budget on transform, fails closed on empty preview findings, keeps sampled tails, and preserves headers (H7/M6)", async () => {
-  // 1. Small byte count (< 4096B) but > csvPreviewRows (10) still makes only 1 scanCsvPreview call and never calls transformText
+  // 1. Small byte count (< 4096B) but > csvPreviewRows (10) still makes only 1 scanCsvPreview call and never sends the full text
   const calls: string[] = [];
   const multiRowCsv = ["id,note", ...Array.from({ length: 21 }, (_, i) => `${i + 1},alice@acme.test`)].join("\n") + "\n";
   expect(Buffer.byteLength(multiRowCsv, "utf8")).toBeLessThan(4096);
@@ -1568,9 +1568,9 @@ test("evaluateDatasetCsv enforces row budget on transform, fails closed on empty
         calls.push(`scan:${preview.length}`);
         return { findings: [], summaryText: null, providerType: "stub", providerModel: "m" };
       },
-      transformText: async ({ text }) => {
-        calls.push(`transform:${text.length}`);
-        return { transformedText: text, findings: [], providerType: "stub", providerModel: "m" };
+      detectText: async ({ text }) => {
+        calls.push(`full:${text.length}`);
+        return { findings: [], providerType: "stub", providerModel: "m" };
       }
     }),
     ruleDetector: new RuleBasedPiiDetector(),
@@ -1587,8 +1587,7 @@ test("evaluateDatasetCsv enforces row budget on transform, fails closed on empty
   const emptyValService = new PiiProtectionService({
     policyReader: stubReader(buildSettings({ enabled: true, mode: "transform" })),
     provider: stubProvider({
-      transformText: async ({ text }) => ({
-        transformedText: text,
+      detectText: async () => ({
         findings: [{ entityType: "person_name", value: "", start: 0, end: 0, confidence: "medium" }],
         providerType: "stub",
         providerModel: "m"
@@ -1632,7 +1631,7 @@ test("evaluateDatasetCsv enforces row budget on transform, fails closed on empty
     expect(headerOk.transformedText).not.toContain("alice@acme.test");
   }
 
-  // 5. CR-only (\r) 12-row CSV respects row limit (> 10), never calls transformText, and redacts CR rows cleanly
+  // 5. CR-only (\r) 12-row CSV respects row limit (> 10), never sends the full text, and redacts CR rows cleanly
   const crCalls: string[] = [];
   const crCsv = ["id,email", ...Array.from({ length: 12 }, (_, i) => `${i + 1},u${i}@acme.test`)].join("\r");
   const crService = new PiiProtectionService({
@@ -1642,9 +1641,9 @@ test("evaluateDatasetCsv enforces row budget on transform, fails closed on empty
         crCalls.push(`scan:${preview.split("\n").length}`);
         return { findings: [], summaryText: null, providerType: "stub", providerModel: "m" };
       },
-      transformText: async ({ text }) => {
-        crCalls.push(`transform:${text.length}`);
-        return { transformedText: text, findings: [], providerType: "stub", providerModel: "m" };
+      detectText: async ({ text }) => {
+        crCalls.push(`full:${text.length}`);
+        return { findings: [], providerType: "stub", providerModel: "m" };
       }
     }),
     ruleDetector: new RuleBasedPiiDetector(),
@@ -1674,8 +1673,7 @@ test("evaluateDatasetCsv enforces row budget on transform, fails closed on empty
             {
               message: {
                 content: JSON.stringify({
-                  transformedText: "id,name\n1,Jane Doe\n",
-                  findings: [{ entityType: "person_name", value: "", confidence: "medium" }]
+                                  findings: [{ entityType: "person_name", value: "", confidence: "medium" }]
                 })
               }
             }
@@ -1737,8 +1735,7 @@ test("evaluateDatasetCsv enforces row budget on transform, fails closed on empty
   const overlapService = new PiiProtectionService({
     policyReader: stubReader(buildSettings({ enabled: true, mode: "transform" })),
     provider: stubProvider({
-      transformText: async ({ text }) => ({
-        transformedText: text.replace("+1 415 555 1234", "[REDACTED:phone]"),
+      detectText: async () => ({
         findings: [
           {
             entityType: "phone",
@@ -1794,8 +1791,7 @@ test("evaluateDatasetCsv enforces row budget on transform, fails closed on empty
   const identicalOverlapService = new PiiProtectionService({
     policyReader: stubReader(buildSettings({ enabled: true, mode: "transform" })),
     provider: stubProvider({
-      transformText: async ({ text }) => ({
-        transformedText: text.replace("Lee Lee", "[REDACTED:person_name]"),
+      detectText: async () => ({
         findings: [
           { entityType: "person_name", value: "Lee Lee", start: 0, end: 7, confidence: "high" },
           { entityType: "person_name", value: "Lee Lee", start: 4, end: 11, confidence: "high" }
@@ -1815,6 +1811,56 @@ test("evaluateDatasetCsv enforces row budget on transform, fails closed on empty
   });
   expect(identicalOverlapRes.action).toBe("transform");
   if (identicalOverlapRes.action === "transform") {
-    expect(identicalOverlapRes.transformedText).toBe("id,note\n1,[REDACTED:person_name]");
+    expect(identicalOverlapRes.transformedText).toBe("id,note\n1,[REDACTED:person_name]\n");
   }
+});
+
+function transformService(findings: PiiFinding[]): PiiProtectionService {
+  return new PiiProtectionService({
+    policyReader: stubReader(buildSettings({ enabled: true, mode: "transform" })),
+    provider: stubProvider({
+      detectText: async () => ({ findings, providerType: "stub", providerModel: "m" }),
+      transformText: async () => {
+        throw new Error("a dataset must not be rewritten by the model");
+      }
+    }),
+    ruleDetector: new RuleBasedPiiDetector(),
+    timeoutMs: 5000
+  });
+}
+
+const unlocated = (entityType: PiiFinding["entityType"], value: string): PiiFinding => ({
+  entityType, value, start: 0, end: 0, confidence: "high"
+});
+
+test("evaluateDatasetCsv redacts only the reported values and keeps every other byte", async () => {
+  const csvText = '\uFEFFid,name,amount\r\n1,"Doe, Jane",1250\r\n2,"a ""b""\r\nc",1520\r\n';
+  const result = await transformService([unlocated("person_name", "Doe, Jane")]).evaluateDatasetCsv({ tenantId: "t1", csvText });
+  expect(result).toMatchObject({
+    action: "transform",
+    transformedText: csvText.replace("Doe, Jane", "[REDACTED:person_name]")
+  });
+});
+
+test("evaluateDatasetCsv fails closed on a reported value that no single cell contains", async () => {
+  // "Jane,Doe" is in the raw text, but it spans two cells.
+  for (const value of ["Jane,Doe", "J. Doe"]) {
+    await expect(
+      transformService([unlocated("person_name", value)]).evaluateDatasetCsv({ tenantId: "t1", csvText: "first,last\nJane,Doe\n" })
+    ).rejects.toMatchObject({ code: "pii_transform_incomplete" });
+  }
+});
+
+test("a number at a row end and the next row's ID are not a phone number", async () => {
+  const csvText = "id,amount\n1000001,250\n1000002,300\n";
+  const detector = new RuleBasedPiiDetector();
+  expect(detector.detect(csvText, { entityTypes: ["phone"] }).findings).toHaveLength(1);
+  expect(detector.detectCsv(csvText, { entityTypes: ["phone"] }).findings).toEqual([]);
+  expect(await transformService([]).evaluateDatasetCsv({ tenantId: "t1", csvText })).toEqual({ action: "allow", reason: "no_findings" });
+
+  // A real phone number after a row break is still found, with its offset in the file.
+  const withPhone = 'id,note\n250,"call\n415 555 1234"\n251,4155551235\n';
+  const found = detector.detectCsv(withPhone, { entityTypes: ["phone"] }).findings;
+  expect(found.map((f) => f.value)).toEqual(["415 555 1234", "4155551235"]);
+  for (const f of found) expect(withPhone.slice(f.start, f.end)).toBe(f.value);
 });

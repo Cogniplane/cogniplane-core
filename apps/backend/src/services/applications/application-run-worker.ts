@@ -34,12 +34,16 @@ const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_LEASE_DURATION_MS = 180_000;
 const DEFAULT_MAX_AGGREGATE_INPUT_BYTES = 50 * 1024 * 1024;
 const BATCH_LIMIT = 10;
+const MAX_CONCURRENT_SYNCS = 4;
 
 export class ApplicationRunWorker {
   readonly workerOwnerId = `app-worker-${uuidv7()}`;
   private timer: NodeJS.Timeout | null = null;
   private running = false;
   private closed = false;
+  private startingSyncs = false;
+  private readonly syncsByTenant = new Map<string, Promise<boolean>>();
+  private readonly syncAbort = new AbortController();
 
   constructor(private readonly deps: ApplicationRunWorkerDeps) {}
 
@@ -48,9 +52,11 @@ export class ApplicationRunWorker {
     const interval = this.deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.timer = setInterval(() => {
       void this.tick();
+      void this.syncTick();
     }, interval);
     this.timer.unref?.();
     void this.tick();
+    void this.syncTick();
   }
 
   async close(): Promise<void> {
@@ -59,9 +65,11 @@ export class ApplicationRunWorker {
       clearInterval(this.timer);
       this.timer = null;
     }
-    while (this.running) {
+    this.syncAbort.abort();
+    while (this.running || this.startingSyncs) {
       await new Promise((r) => setTimeout(r, 25));
     }
+    await Promise.all(this.syncsByTenant.values());
   }
 
   async tick(): Promise<{ enqueued: number; reclaimed: number; processed: number }> {
@@ -70,7 +78,6 @@ export class ApplicationRunWorker {
     try {
       const reclaimed = await this.reclaimExpiredLeases();
       await this.drainSandboxCleanup();
-      await this.enqueueDueDatasetSyncs();
       const enqueued = await this.enqueueDueScheduledApps();
       const processed = await this.processQueuedRuns();
       return { enqueued, reclaimed, processed };
@@ -179,49 +186,92 @@ export class ApplicationRunWorker {
     }
   }
 
-  private async enqueueDueDatasetSyncs(): Promise<number> {
-    if (!this.deps.ingestion) return 0;
+  /**
+   * Starts the due dataset syncs that fit in the free slots, and waits for
+   * the ones it started. It is separate from `tick`, so a slow source never
+   * delays application runs. A later call fills the slots that are free by
+   * then. One sync per tenant: a tenant with slow sources cannot take every
+   * slot.
+   */
+  async syncTick(): Promise<number> {
+    if (!this.deps.ingestion || this.closed || this.startingSyncs) return 0;
+    this.startingSyncs = true;
+    let started: Array<Promise<boolean>> = [];
+    try {
+      started = await this.startDueDatasetSyncs(this.deps.ingestion);
+    } catch (error) {
+      this.deps.logger.error({ err: error }, "application dataset sync tick failed");
+    } finally {
+      this.startingSyncs = false;
+    }
+    const results = await Promise.all(started);
+    return results.filter(Boolean).length;
+  }
+
+  private async startDueDatasetSyncs(
+    ingestion: Pick<DatasetIngestionService, "syncProxyMcpDataset">
+  ): Promise<Array<Promise<boolean>>> {
+    const freeSlots = MAX_CONCURRENT_SYNCS - this.syncsByTenant.size;
+    if (freeSlots <= 0) return [];
     const due = await this.deps.maintenanceDb.query<{
       tenant_id: string;
       dataset_id: string;
     }>(
-      `SELECT d.tenant_id, d.dataset_id
-       FROM datasets d
-       WHERE d.source_kind = 'proxy_mcp'
-         AND d.sync_enabled = true
-         AND (
-           d.last_sync_status <> 'running'
-           OR NOT EXISTS (
-             SELECT 1
-             FROM dataset_sync_runs r
-             WHERE r.tenant_id = d.tenant_id
-               AND r.dataset_id = d.dataset_id
-               AND r.status = 'running'
-               AND (r.lease_expires_at IS NULL OR r.lease_expires_at > clock_timestamp())
+      `SELECT tenant_id, dataset_id
+       FROM (
+         SELECT DISTINCT ON (d.tenant_id) d.tenant_id, d.dataset_id, d.next_sync_at
+         FROM datasets d
+         WHERE d.source_kind = 'proxy_mcp'
+           AND d.sync_enabled = true
+           AND d.tenant_id <> ALL($2::text[])
+           AND (
+             d.last_sync_status <> 'running'
+             OR NOT EXISTS (
+               SELECT 1
+               FROM dataset_sync_runs r
+               WHERE r.tenant_id = d.tenant_id
+                 AND r.dataset_id = d.dataset_id
+                 AND r.status = 'running'
+                 AND (r.lease_expires_at IS NULL OR r.lease_expires_at > clock_timestamp())
+             )
            )
-         )
-         AND (d.next_sync_at IS NULL OR d.next_sync_at <= NOW())
-       ORDER BY d.next_sync_at ASC NULLS FIRST
+           AND (d.next_sync_at IS NULL OR d.next_sync_at <= NOW())
+         ORDER BY d.tenant_id, d.next_sync_at ASC NULLS FIRST
+       ) due
+       ORDER BY next_sync_at ASC NULLS FIRST
        LIMIT $1`,
-      [BATCH_LIMIT]
+      [freeSlots, [...this.syncsByTenant.keys()]]
     );
 
-    let synced = 0;
+    const started: Array<Promise<boolean>> = [];
     for (const row of due.rows) {
-      if (this.closed) break;
-      try {
-        await this.deps.ingestion.syncProxyMcpDataset(row.tenant_id, row.dataset_id, {
-          onlyIfDue: true
-        });
-        synced += 1;
-      } catch (error) {
-        this.deps.logger.warn(
-          { err: error, datasetId: row.dataset_id },
-          "failed to run scheduled proxy MCP dataset sync"
-        );
-      }
+      if (this.closed || this.syncsByTenant.size >= MAX_CONCURRENT_SYNCS) break;
+      if (this.syncsByTenant.has(row.tenant_id)) continue;
+      const sync = this.runDatasetSync(ingestion, row.tenant_id, row.dataset_id).finally(() => {
+        this.syncsByTenant.delete(row.tenant_id);
+      });
+      this.syncsByTenant.set(row.tenant_id, sync);
+      started.push(sync);
     }
-    return synced;
+    return started;
+  }
+
+  private async runDatasetSync(
+    ingestion: Pick<DatasetIngestionService, "syncProxyMcpDataset">,
+    tenantId: string,
+    datasetId: string
+  ): Promise<boolean> {
+    try {
+      await ingestion.syncProxyMcpDataset(tenantId, datasetId, {
+        onlyIfDue: true,
+        leaseOwner: this.workerOwnerId,
+        signal: this.syncAbort.signal
+      });
+      return true;
+    } catch (error) {
+      this.deps.logger.warn({ err: error, datasetId }, "failed to run scheduled proxy MCP dataset sync");
+      return false;
+    }
   }
 
   private async enqueueDueScheduledApps(): Promise<number> {
@@ -403,6 +453,14 @@ export class ApplicationRunWorker {
         }
 
         const snapTime = new Date(snapshot.sourceSnapshotAt);
+        // A later sync that found this snapshot unchanged proves that it was
+        // still current then. A check after the reference time counts as
+        // current at the reference time.
+        const verifiedAt = [
+          pinned?.sourceVerifiedAt,
+          datasetMeta?.verifiedSnapshotId === snapshot.snapshotId ? datasetMeta.sourceVerifiedAt : null
+        ].reduce((latest, at) => (at ? Math.max(latest, new Date(at).getTime()) : latest), 0);
+        const freshAsOfMs = Math.max(snapTime.getTime(), Math.min(verifiedAt, refMs));
         if (snapTime.getTime() > refMs) {
           await this.deps.applications.failAttempt({
             tenantId: run.tenantId,
@@ -420,7 +478,7 @@ export class ApplicationRunWorker {
           (v): v is number => typeof v === "number" && v > 0
         );
         const effectiveMaxAgeSec = ageCandidates.length > 0 ? Math.min(...ageCandidates) : null;
-        if (effectiveMaxAgeSec !== null && refMs - snapTime.getTime() > effectiveMaxAgeSec * 1000) {
+        if (effectiveMaxAgeSec !== null && refMs - freshAsOfMs > effectiveMaxAgeSec * 1000) {
           await this.deps.applications.failAttempt({
             tenantId: run.tenantId,
             runId: run.runId,
@@ -496,6 +554,7 @@ export class ApplicationRunWorker {
           checksumSha256: snapshot.checksumSha256,
           sourceFormat: snapshot.sourceFormat,
           sourceSnapshotAt: snapshot.sourceSnapshotAt,
+          sourceVerifiedAt: verifiedAt > 0 ? new Date(verifiedAt).toISOString() : null,
           schema: snapshot.schema
         };
         inputDatasets.push({

@@ -199,7 +199,7 @@ export class OpenAiCompatiblePiiProvider implements PiiProvider {
     );
 
     return {
-      findings: normalizeFindings(raw.findings, input.text, input.entityTypes),
+      findings: normalizeFindings(raw.findings, input.text, input.entityTypes, input.keepUnlocated),
       providerType: this.type,
       providerModel: model
     };
@@ -537,7 +537,8 @@ function artifactSystemPrompt(entityTypes: PiiEntityType[]): string {
 function normalizeFindings(
   raw: RawFinding[] | undefined,
   sourceText: string,
-  allowedEntityTypes: PiiEntityType[]
+  allowedEntityTypes: PiiEntityType[],
+  keepUnlocated = false
 ): PiiFinding[] {
   if (!Array.isArray(raw)) return [];
 
@@ -549,19 +550,9 @@ function normalizeFindings(
     if (!entityType || !VALID_ENTITY_TYPES.has(entityType as PiiEntityType)) continue;
     if (!allowed.has(entityType as PiiEntityType)) continue;
     const value = typeof candidate.value === "string" ? candidate.value : "";
-    if (!value) {
-      findings.push({
-        entityType: entityType as PiiEntityType,
-        value: "",
-        start: 0,
-        end: 0,
-        confidence: normalizeConfidence(candidate.confidence)
-      });
-      continue;
-    }
-
-    const offsets = clampOffsets(candidate.start, candidate.end, value, sourceText);
-    if (!offsets) continue;
+    const located = value ? clampOffsets(candidate.start, candidate.end, value, sourceText) : null;
+    if (!located && !keepUnlocated) continue;
+    const offsets = located ?? { start: 0, end: 0 };
 
     findings.push({
       entityType: entityType as PiiEntityType,

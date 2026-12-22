@@ -232,6 +232,8 @@ export const AUDIT_EVENT_TYPES = [
   "application.dataset_synced",
   "application.dataset_sync_failed",
   "application.dataset_sync_revoked",
+  "application.dataset_sync_enabled",
+  "application.dataset_sync_disabled",
   "application.dataset_grant_updated",
   "application.dataset_grant_removed",
   "application.restricted_dataset_accessed",

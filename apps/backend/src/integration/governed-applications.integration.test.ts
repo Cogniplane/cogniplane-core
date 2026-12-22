@@ -1303,6 +1303,150 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
     ).rejects.toMatchObject({ statusCode: 409, code: "test_case_unavailable" });
   });
 
+  test("Phase 2: a no-change sync keeps data fresh, a revoked schedule resumes, and lost leases back off", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "cogniplane-app-p2-sync-"));
+    tempDirs.push(dir);
+    const datasets = new DatasetStore(appPool(), new LocalArtifactStorage(dir));
+    const templateVersion = resolveExecutorTemplateVersion("tpl-v1");
+    const applications = new ApplicationStore(appPool(), { engineVersion: APPLICATION_ENGINE_VERSION, templateVersion });
+    const { tenantId, owner1, owner2 } = await seedTenantWithTwoOwners();
+    const viewer = { userId: owner1, role: "owner" };
+    const dataset = await datasets.createDataset(
+      tenantId,
+      {
+        name: "Quiet source", sourceKind: "proxy_mcp", syncEnabled: true, maxFreshnessSeconds: 3600,
+        sourceConfig: {
+          serverId: "mcp-1", toolName: "tickets.list", cursorParam: "cursor", limitParam: "limit", pageSize: 2,
+          idColumn: "ticket_id", staticArguments: {}, syncIntervalSeconds: 60
+        }
+      },
+      owner1
+    );
+    const { datasetId } = dataset;
+    const start = async (onlyIfDue = false) => {
+      const started = await datasets.startSyncRun(tenantId, datasetId, { onlyIfDue });
+      return started && "syncRun" in started ? started.syncRun : null;
+    };
+    const current = async () => (await datasets.getDataset(tenantId, datasetId))!;
+
+    const first = (await start())!;
+    const snapshot = await datasets.uploadCsvSnapshot(tenantId, datasetId, Buffer.from("ticket_id\nA\n", "utf8"), {
+      sourceSnapshotAt: new Date(Date.now() - 2 * 3_600_000),
+      uploadedByUserId: null, qualityTier: "silver", syncRunId: first.syncRunId, fencingToken: first.fencingToken
+    });
+
+    const app = await applications.createApplication(
+      tenantId, { slug: "quiet-source-app", name: "Quiet", scheduleCron: null, scheduleTimezone: "UTC" }, owner1
+    );
+    const draft = await applications.createDraftRelease(
+      tenantId, app.applicationId,
+      {
+        sqlQuery: "SELECT ticket_id FROM tickets ORDER BY ticket_id", metricDefinition: "Tickets",
+        manifest: {
+          inputs: [{ alias: "tickets", datasetId, requiredColumns: ["ticket_id"] }],
+          outputColumns: [{ name: "ticket_id", type: "text" }], maxOutputRows: 10, declaredActions: [],
+          limits: { timeoutMs: 30_000, memoryMb: 256, threads: 1 }, executor: "e2b_duckdb"
+        }
+      },
+      owner1, viewer
+    );
+    await applications.submitReleaseForApproval(tenantId, app.applicationId, draft.releaseId, owner1, viewer);
+    await applications.approveRelease(
+      tenantId, app.applicationId, draft.releaseId,
+      { userId: owner2, role: "owner", coolingOffMs: 0, verifyLocalOrWorkOsStepUp: async () => "ok" },
+      { expectedRevisionHash: draft.revisionHash }
+    );
+    const warn = vi.fn();
+    const worker = new ApplicationRunWorker({
+      db: appPool(), maintenanceDb: maintenancePool(), applications, datasets,
+      executor: {
+        engineVersion: APPLICATION_ENGINE_VERSION, templateVersion,
+        executeDuckDb: vi.fn().mockResolvedValue({
+          sandboxId: null, columns: [{ name: "ticket_id", type: "text" }], rows: [{ ticket_id: "A" }], fullRows: [{ ticket_id: "A" }],
+          totalRowCount: 1, executorStartMs: 1, executorDurationMs: 5, inputBytes: 2, outputBytes: 2, estimatedCostMicrousd: 1
+        })
+      },
+      policyGuard: new ApplicationPolicyGuard({
+        rules: new PolicyRuleStore(appPool()), decisions: new PolicyDecisionStore(appPool()),
+        tenantSettings: new TenantSettingsStore(appPool())
+      }),
+      logger: { ...createSilentLogger(), warn } as never
+    });
+    const runOnce = async () => {
+      const run = await applications.enqueueRun(tenantId, app.applicationId, {
+        triggerKind: "manual", humanPresence: true, initiatedByUserId: owner1, timezone: "UTC", viewer
+      });
+      await worker.tick();
+      const detail = await applications.getApplicationDetail(tenantId, app.applicationId, viewer);
+      return detail?.recentRuns.find((r) => r.runId === run.runId);
+    };
+
+    // The two-hour-old snapshot is stale until a sync finds it unchanged.
+    expect(await runOnce()).toMatchObject({ status: "failed", errorCode: "stale_dataset_snapshot" });
+    const quiet = (await start())!;
+    await datasets.finishSyncNoChanges(tenantId, datasetId, quiet.syncRunId, "c-1", 60, null, quiet.fencingToken!, {
+      snapshotId: snapshot.snapshotId, sourceVerifiedAt: new Date()
+    });
+    expect(await current()).toMatchObject({ lastSyncStatus: "succeeded", verifiedSnapshotId: snapshot.snapshotId });
+    expect(await runOnce()).toMatchObject({ status: "succeeded" });
+
+    // A revoked source turns the schedule off. A manager turns it on again.
+    const revoked = (await start())!;
+    await datasets.failSyncRun(tenantId, datasetId, revoked.syncRunId, {
+      status: "revoked", fencingToken: revoked.fencingToken, errorCode: "source_revoked", errorMessage: "Revoked."
+    });
+    expect(await current()).toMatchObject({ syncEnabled: false, nextSyncAt: null, lastSyncStatus: "revoked" });
+    const notice = vi.fn().mockResolvedValue(undefined);
+    const resumed = await datasets.setSyncEnabled(tenantId, datasetId, true, viewer, { alsoInTransaction: notice });
+    expect(resumed).toMatchObject({ syncEnabled: true, lastSyncStatus: "idle", lastSyncError: null, syncConsecutiveFailures: 0 });
+    expect(resumed.nextSyncAt).not.toBeNull();
+    await datasets.setSyncEnabled(tenantId, datasetId, true, viewer, { alsoInTransaction: notice });
+    expect(notice).toHaveBeenCalledTimes(1);
+
+    // A first lost lease retries at once. A second one waits.
+    const expireLease = (syncRunId: string) => withTenantScope(appPool(), tenantId, (client) =>
+      client.query(
+        `UPDATE dataset_sync_runs SET lease_expires_at = NOW() - INTERVAL '1 minute' WHERE tenant_id = $1 AND sync_run_id = $2`,
+        [tenantId, syncRunId]
+      ));
+    await expireLease((await start(true))!.syncRunId);
+    const retry = await start(true);
+    expect(retry).not.toBeNull();
+    await expireLease(retry!.syncRunId);
+    expect(await start(true)).toBeNull();
+    expect(await current()).toMatchObject({ lastSyncStatus: "failed", syncConsecutiveFailures: 2 });
+
+    // A worker shutdown is not a failure: the sync is due again at once.
+    const stopped = (await start())!;
+    await datasets.failSyncRun(tenantId, datasetId, stopped.syncRunId, {
+      status: "failed", fencingToken: stopped.fencingToken, errorCode: "sync_aborted", errorMessage: "Aborted.", syncIntervalSeconds: 60
+    });
+    expect((await current()).syncConsecutiveFailures).toBe(2);
+    expect(await start(true)).not.toBeNull();
+
+    // The maintenance role can close a test execution that a crashed runner left open.
+    const client = await superuserPool().connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL session_replication_role = replica"); // The row needs no test case here.
+      await client.query(
+        `INSERT INTO application_test_executions
+           (tenant_id, execution_id, application_id, release_id, test_case_id, status, reserved_ms, sandbox_id, started_at)
+         VALUES ($1, 'exec-crashed', $2, $3, 'tc-none', 'running', 1000, 'sbx-crashed', NOW() - INTERVAL '1 hour')`,
+        [tenantId, app.applicationId, draft.releaseId]
+      );
+      await client.query("COMMIT");
+    } finally {
+      client.release();
+    }
+    await worker.tick();
+    const execution = await superuserPool().query(
+      `SELECT status, reserved_ms FROM application_test_executions WHERE tenant_id = $1 AND execution_id = 'exec-crashed'`, [tenantId]
+    );
+    expect(execution.rows).toEqual([{ status: "failed", reserved_ms: 0 }]);
+    expect(warn).not.toHaveBeenCalledWith(expect.anything(), "failed to reclaim abandoned application test executions");
+  });
+
   test("Phase 2: restricted dataset grants + audit log + proxy MCP incremental worker sync", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "cogniplane-app-p2-"));
     tempDirs.push(dir);
@@ -1374,7 +1518,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
       datasets.assertReadableDatasets(tenantId, [restrictedDs.datasetId], { userId: owner2, role: "admin" })
     ).rejects.toBeInstanceOf(DatasetAccessDeniedError);
 
-    // Incremental proxy MCP sync driven through ApplicationRunWorker.tick()
+    // Incremental proxy MCP sync driven through ApplicationRunWorker.syncTick()
     let callNum = 0;
     let tombstoningLastRecord = false;
     const dispatchRpc = vi.fn().mockImplementation(async (req: { rpc: { id: string; method: string } }) => {
@@ -1488,7 +1632,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
       policyGuard,
       logger: createSilentLogger()
     });
-    await worker.tick();
+    await worker.syncTick();
 
     const detail = await datasets.getDatasetDetail(tenantId, restrictedDs.datasetId, { userId: owner1, role: "owner" });
     expect(detail?.dataset.lastCursor).toBe("cursor-2");
@@ -1553,12 +1697,13 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
         "cursor-stale",
         60,
         owner1,
-        1
+        1,
+        { snapshotId: detail!.snapshots[0]!.snapshotId, sourceVerifiedAt: new Date() }
       )
     ).rejects.toThrow(/fencing|lease/i);
     expect(syncRun1.syncRunId).toBeTruthy();
 
-    // Production scheduler (worker.tick()) reclaims an expired 'running' lease AND reconciles deleting the last remaining row (H6 + tombstone regression)
+    // Production scheduler (worker.syncTick()) reclaims an expired 'running' lease AND reconciles deleting the last remaining row (H6 + tombstone regression)
     await withTenantScope(appPool(), tenantId, async (client) => {
       await client.query(
         `UPDATE dataset_sync_runs SET lease_expires_at = NOW() - INTERVAL '1 minute'
@@ -1566,13 +1711,15 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
         [tenantId, (reclaimed as { syncRun: { syncRunId: string } }).syncRun.syncRunId]
       );
       await client.query(
-        `UPDATE datasets SET last_sync_status = 'running', next_sync_at = NOW() - INTERVAL '1 minute'
+        `UPDATE datasets
+         SET last_sync_status = 'running', next_sync_at = NOW() - INTERVAL '1 minute',
+             sync_consecutive_failures = 0 -- A first lost lease retries at once.
          WHERE tenant_id = $1 AND dataset_id = $2`,
         [tenantId, restrictedDs.datasetId]
       );
     });
     tombstoningLastRecord = true;
-    await worker.tick();
+    await worker.syncTick();
     const afterWorkerReclaim = await datasets.getDatasetDetail(tenantId, restrictedDs.datasetId, { userId: owner1, role: "owner" });
     expect(afterWorkerReclaim?.dataset.lastSyncStatus).toBe("succeeded");
     expect(afterWorkerReclaim?.dataset.lastCursor).toBe("cursor-3");

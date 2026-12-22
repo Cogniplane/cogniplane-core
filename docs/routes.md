@@ -141,6 +141,7 @@ Other auth rules are in the subsystem documents.
 - POST `/datasets` (step-up)
 - POST `/datasets/:datasetId/snapshots/csv`
 - POST `/datasets/:datasetId/sync`
+- PUT `/datasets/:datasetId/sync-schedule` (step-up)
 - POST `/datasets/:datasetId/grants`
 - DELETE `/datasets/:datasetId/grants/:userId`
 - GET `/applications`

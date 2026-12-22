@@ -1,10 +1,12 @@
 import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, expect, test, vi } from "vitest";
 import type { DatasetRecord, DatasetSnapshotRecord, DatasetSyncRunRecord } from "@cogniplane/shared-types";
 
 import { DatasetIngestionError, DatasetIngestionService } from "./dataset-ingestion.js";
+import { PiiProtectionServiceError } from "../pii/pii-protection-service.js";
 import { classifyAndNormalizeDatasetCsv, DatasetPiiBlockedError } from "./dataset-pii.js";
 import { DatasetNotFoundError, DatasetValidationError, type DatasetStore } from "./dataset-store.js";
 import type { RuntimeMcpServerRecord } from "../admin-config-records.js";
@@ -422,7 +424,10 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
     const outcome = await service.syncProxyMcpDataset("t-1", "ds-proxy-1");
     expect(outcome?.snapshot).toBeNull();
     expect(datasets.uploadCsvSnapshot).not.toHaveBeenCalled();
-    expect(datasets.finishSyncNoChanges).toHaveBeenCalledWith("t-1", "ds-proxy-1", "sr-4", "c-3", 300, null, 1);
+    expect(datasets.finishSyncNoChanges).toHaveBeenCalledWith("t-1", "ds-proxy-1", "sr-4", "c-3", 300, null, 1, {
+      snapshotId: "snap-0",
+      sourceVerifiedAt: expect.any(Date)
+    });
   });
 
   test("handles missing dataset, non-proxy dataset, missing idColumn, and empty first sync", async () => {
@@ -1142,6 +1147,139 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
   });
 });
 
+describe("DatasetIngestionService page, time and content rules", () => {
+  type Page = Record<string, unknown>;
+
+  /** Runs one sync against `pages`, with `existingCsv` as the latest snapshot. */
+  async function runSync(options: {
+    pages: Page[];
+    existingCsv?: string;
+    config?: Partial<NonNullable<DatasetRecord["sourceConfig"]>>;
+    evaluateDatasetCsv?: () => Promise<never>;
+    signal?: AbortSignal;
+    onPage?: () => void;
+  }) {
+    const base = makeProxyDataset();
+    const dataset = makeProxyDataset({ sourceConfig: { ...base.sourceConfig!, ...options.config } });
+    const run = {
+      syncRunId: "sr", tenantId: "t-1", datasetId: "ds-proxy-1", sourceKind: "proxy_mcp", status: "running", fencingToken: 1,
+      cursorBefore: null, cursorAfter: null, rowsUpserted: 0, rowsDeleted: 0, snapshotId: null, errorCode: null, errorMessage: null,
+      startedAt: "2026-12-20T00:00:00.000Z", finishedAt: null
+    } satisfies DatasetSyncRunRecord;
+    const snapshot = options.existingCsv === undefined ? null : {
+      snapshotId: "snap-0", qualityTier: "silver", schema: [],
+      piiSummary: { piiDetected: false, entityTypes: [], action: "allow", flaggedColumns: [], findingCount: 0 },
+      checksumSha256: createHash("sha256").update(options.existingCsv).digest("hex")
+    };
+    const uploaded: string[] = [];
+    const datasets = {
+      startSyncRun: vi.fn().mockResolvedValue({ dataset, syncRun: run }),
+      getLatestSnapshot: vi.fn().mockResolvedValue(snapshot),
+      readSnapshotBytes: vi.fn().mockResolvedValue(Buffer.from(options.existingCsv ?? "", "utf8")),
+      renewSyncLease: vi.fn().mockResolvedValue(true),
+      uploadCsvSnapshot: vi.fn().mockImplementation(async (_t, _d, csv: Buffer) => {
+        uploaded.push(csv.toString("utf8"));
+        return { snapshotId: "snap-1" };
+      }),
+      finishSyncNoChanges: vi.fn().mockResolvedValue({ ...run, status: "succeeded" }),
+      getSyncRun: vi.fn().mockResolvedValue({ ...run, status: "succeeded" }),
+      failSyncRun: vi.fn().mockImplementation(async (_t, _d, _s, input) => ({ ...run, ...input }))
+    };
+    const server = makeServer();
+    const dispatchRpc = vi.fn();
+    for (const page of options.pages) {
+      dispatchRpc.mockImplementationOnce(async () => {
+        options.onPage?.();
+        options.signal?.throwIfAborted();
+        return { jsonrpc: "2.0", id: "1", result: { structuredContent: page } };
+      });
+    }
+    const outcome = await new DatasetIngestionService({
+      datasets: datasets as unknown as DatasetStore,
+      mcpServers: { getMcpServer: vi.fn().mockResolvedValue(server) },
+      proxyToolMetadataCache: makeAllowedMetaCache(server),
+      checkSyncAllowed: vi.fn().mockResolvedValue({ allowed: true }),
+      ...(options.evaluateDatasetCsv
+        ? { piiProtection: { evaluateText: vi.fn(), evaluateDatasetCsv: options.evaluateDatasetCsv } }
+        : {}),
+      signingSecret: "a".repeat(64),
+      rpcLimits: { allowPrivateAddresses: false, timeoutMs: 5_000, maxResponseBytes: 1024 * 1024 },
+      maxUploadBytes: 1024 * 1024,
+      dispatchRpc
+    }).syncProxyMcpDataset("t-1", "ds-proxy-1", { signal: options.signal });
+    return { outcome, datasets, dispatchRpc, uploaded };
+  }
+
+  test("follows nextCursor without hasMore when the source caps pages below pageSize", async () => {
+    const { dispatchRpc, uploaded, datasets } = await runSync({
+      config: { pageSize: 500 },
+      pages: [
+        { records: [{ ticket_id: "A" }], nextCursor: "c-1" },
+        { records: [{ ticket_id: "B" }], nextCursor: "c-2" },
+        // The source repeats its last cursor when it has nothing more.
+        { records: [], nextCursor: "c-2" }
+      ]
+    });
+    expect(dispatchRpc).toHaveBeenCalledTimes(3);
+    expect(uploaded).toEqual(["ticket_id\nA\nB\n"]);
+    expect(datasets.uploadCsvSnapshot.mock.calls[0]![3]).toMatchObject({ cursorAfter: "c-2", rowsUpserted: 2 });
+  });
+
+  test("rejects a future source time and clamps one inside the clock skew", async () => {
+    const future = await runSync({ pages: [{ records: [{ ticket_id: "A" }], hasMore: false, sourceSnapshotAt: "2099-01-01T00:00:00.000Z" }] });
+    expect(future.outcome?.syncRun.errorCode).toBe("invalid_sync_payload");
+    expect(future.uploaded).toEqual([]);
+
+    const skewed = await runSync({
+      pages: [{ records: [{ ticket_id: "A" }], hasMore: false, sourceSnapshotAt: new Date(Date.now() + 30_000).toISOString() }]
+    });
+    expect(skewed.datasets.uploadCsvSnapshot.mock.calls[0]![3].sourceSnapshotAt.getTime()).toBeLessThanOrEqual(Date.now());
+  });
+
+  test("records a check instead of a new snapshot when the content is identical", async () => {
+    const pages = [{ records: [{ ticket_id: "A", state: "open" }], nextCursor: "c-9", hasMore: false }];
+    const same = await runSync({ existingCsv: "ticket_id,state\nA,open\n", pages });
+    expect(same.datasets.uploadCsvSnapshot).not.toHaveBeenCalled();
+    expect(same.datasets.finishSyncNoChanges).toHaveBeenCalledWith(
+      "t-1", "ds-proxy-1", "sr", "c-9", 300, null, 1,
+      expect.objectContaining({ snapshotId: "snap-0", rowsUpserted: 1, rowsDeleted: 0 })
+    );
+    const changed = await runSync({ existingCsv: "ticket_id,state\nA,closed\n", pages });
+    expect(changed.datasets.uploadCsvSnapshot).toHaveBeenCalledTimes(1);
+  });
+
+  test("gives a PII failure its own public code", async () => {
+    const pages = [{ records: [{ ticket_id: "A" }], hasMore: false }];
+    for (const [thrown, code] of [
+      ["file_too_large", "file_too_large"],
+      ["pii_transform_incomplete", "pii_transform_incomplete"],
+      ["pii_timeout", "pii_service_unavailable"]
+    ] as const) {
+      const { outcome } = await runSync({
+        pages,
+        evaluateDatasetCsv: async () => { throw new PiiProtectionServiceError(thrown, "internal detail"); }
+      });
+      expect(outcome?.syncRun).toMatchObject({ status: "failed", errorCode: code });
+      expect(outcome?.syncRun.errorMessage).not.toContain("internal detail");
+    }
+  });
+
+  test("stores a sparse column named like an Object.prototype key", async () => {
+    const { uploaded } = await runSync({
+      pages: [{ records: [{ ticket_id: "A" }, { ticket_id: "B", constructor: "Acme" }], hasMore: false }]
+    });
+    expect(uploaded).toEqual(["ticket_id,constructor\nA,\nB,Acme\n"]);
+  });
+
+  test("reports sync_aborted when the worker stops during a request", async () => {
+    const abort = new AbortController();
+    const { outcome } = await runSync({
+      signal: abort.signal, onPage: () => abort.abort(), pages: [{ records: [{ ticket_id: "A" }], hasMore: false }]
+    });
+    expect(outcome?.syncRun).toMatchObject({ status: "failed", errorCode: "sync_aborted" });
+  });
+});
+
 describe("Bronze -> Silver PII classification and v3 proxy forwarding", () => {
   test("classifyAndNormalizeDatasetCsv covers rules-only, sampled evaluateArtifact block/findings, and non-enforced block", async () => {
     const rulesOnly = await classifyAndNormalizeDatasetCsv({
@@ -1151,6 +1289,21 @@ describe("Bronze -> Silver PII classification and v3 proxy forwarding", () => {
     expect(rulesOnly.piiSummary.piiDetected).toBe(true);
     expect(rulesOnly.piiSummary.previewStrategy).toBe("rules_only");
     expect(rulesOnly.piiSummary.flaggedColumns).toEqual(["assignee"]);
+
+    // A column name is a hint for its own column, not a value to find in other cells.
+    const hinted = await classifyAndNormalizeDatasetCsv({
+      tenantId: "t-1",
+      csvText: "id,email,note\n1,none,the email bounced\n"
+    });
+    expect(hinted.piiSummary.flaggedColumns).toEqual(["email"]);
+
+    // With the policy off, no preview was sampled.
+    const policyOff = await classifyAndNormalizeDatasetCsv({
+      tenantId: "t-1",
+      csvText: "id\n1\n",
+      piiProtection: { evaluateText: vi.fn(), evaluateDatasetCsv: vi.fn().mockResolvedValue({ action: "allow", reason: "disabled" }) }
+    });
+    expect(policyOff.piiSummary.previewStrategy).toBe("rules_only");
 
     const sampledBlocked = {
       evaluateText: vi.fn().mockResolvedValue({ action: "allow" as const, findings: [] }),

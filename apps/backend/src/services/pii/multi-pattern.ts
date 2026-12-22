@@ -74,44 +74,16 @@ export function containsAnyPattern(automaton: MultiPatternAutomaton, text: strin
   return false;
 }
 
-/** Returns true iff `text` contains any two overlapping matches across `patterns`. */
-export function hasOverlappingPatternMatches(text: string, patterns: readonly string[]): boolean {
-  if (!text || patterns.length === 0) return false;
-  const automaton = buildMultiPatternAutomaton(patterns);
-  if (automaton.patterns.length === 0) return false;
-  const { nodes, patterns: pats } = automaton;
-  const hits: Array<{ start: number; end: number }> = [];
-  let state = 0;
-
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i]!;
-    while (state !== 0 && !nodes[state]!.next.has(ch)) {
-      state = nodes[state]!.fail;
-    }
-    state = nodes[state]!.next.get(ch) ?? 0;
-    const outs = nodes[state]!.outputs;
-    for (let j = 0; j < outs.length; j += 1) {
-      const len = pats[outs[j]!]!.length;
-      hits.push({ start: i - len + 1, end: i + 1 });
-    }
-  }
-  if (hits.length < 2) return false;
-  hits.sort((a, b) => a.start - b.start || a.end - b.end);
-  let maxEnd = hits[0]!.end;
-  for (let i = 1; i < hits.length; i += 1) {
-    if (hits[i]!.start < maxEnd) return true;
-    maxEnd = hits[i]!.end;
-  }
-  return false;
-}
-
 /**
  * Replaces every literal finding value in `text` in linear O(text.length + matches log matches)
  * time, preferring longer patterns at the same start offset without nested rescanning.
+ * `searchText` is a same-length view of `text` to match against, for example
+ * a CSV with its cell breaks masked, so that no match spans two cells.
  */
 export function replacePatternsLinear(
   text: string,
-  findings: ReadonlyArray<{ entityType: string; value: string }>
+  findings: ReadonlyArray<{ entityType: string; value: string }>,
+  searchText: string = text
 ): string {
   if (!text || findings.length === 0) return text;
   const replacementByValue = new Map<string, string>();
@@ -128,8 +100,8 @@ export function replacePatternsLinear(
   const hits: Array<{ start: number; end: number; patIdx: number }> = [];
   let state = 0;
 
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i]!;
+  for (let i = 0; i < searchText.length; i += 1) {
+    const ch = searchText[i]!;
     while (state !== 0 && !nodes[state]!.next.has(ch)) {
       state = nodes[state]!.fail;
     }
