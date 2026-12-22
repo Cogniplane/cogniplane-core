@@ -1,5 +1,9 @@
+import { spawn } from "node:child_process";
 import { Buffer } from "node:buffer";
-import type { DatasetColumn } from "@cogniplane/shared-types";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type { ApplicationExecutorKind, DatasetColumn } from "@cogniplane/shared-types";
 
 import { redactSecrets } from "../../lib/redact-secrets.js";
 import {
@@ -33,6 +37,7 @@ export type ExecuteDuckDbInput = {
   applicationId: string;
   runId: string;
   attemptId: string;
+  executor?: ApplicationExecutorKind;
   sqlQuery: string;
   referenceTime: string;
   timezone: string;
@@ -61,6 +66,10 @@ export type ExecuteDuckDbResult = {
 export interface ApplicationExecutor {
   readonly engineVersion: string;
   readonly templateVersion: string;
+  getRuntimeDescriptor?(executorKind?: ApplicationExecutorKind): {
+    engineVersion: string;
+    templateVersion: string;
+  };
   executeDuckDb(input: ExecuteDuckDbInput): Promise<ExecuteDuckDbResult>;
   killSandbox?(sandboxId: string): Promise<void>;
 }
@@ -392,5 +401,268 @@ export class E2bApplicationExecutor implements ApplicationExecutor {
         await input.onSandboxKillFailed?.(sandboxId, reason).catch(() => undefined);
       }
     }
+  }
+}
+
+export type LocalDuckDbProcessRunner = (input: {
+  command: string;
+  args: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  timeoutMs: number;
+}) => Promise<{ exitCode: number | null; timedOut: boolean }>;
+
+async function defaultLocalProcessRunner(input: {
+  command: string;
+  args: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  timeoutMs: number;
+}): Promise<{ exitCode: number | null; timedOut: boolean }> {
+  return await new Promise((resolve, reject) => {
+    const child = spawn(input.command, input.args, {
+      cwd: input.cwd,
+      env: input.env,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    let timedOut = false;
+    let settled = false;
+
+    const killGroup = () => {
+      try {
+        if (child.pid) {
+          process.kill(-child.pid, "SIGKILL");
+        } else {
+          child.kill("SIGKILL");
+        }
+      } catch {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Process already exited.
+        }
+      }
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGroup();
+    }, input.timeoutMs);
+
+    // Drain pipes so a chatty subprocess cannot deadlock on buffer limits.
+    child.stdout?.resume();
+    child.stderr?.resume();
+
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      if (!settled) {
+        settled = true;
+        resolve({ exitCode: code, timedOut });
+      }
+    });
+  });
+}
+
+/**
+ * Local subprocess DuckDB executor behind the ApplicationExecutor interface
+ * (D-10 interim option when E2B benchmarks are not yet completed). Opt-in via
+ * APPLICATION_LOCAL_EXECUTOR_ENABLED; executes `python3 -I` in an ephemeral temp
+ * directory with an empty secret-free environment and wall timeout enforcement.
+ */
+export class LocalDuckDbApplicationExecutor implements ApplicationExecutor {
+  readonly engineVersion = APPLICATION_ENGINE_VERSION;
+  readonly templateVersion: string;
+
+  constructor(
+    private readonly deps: {
+      enabled: boolean;
+      pythonCommand?: string;
+      templateId?: string;
+      maxReadBytes: number;
+      processRunner?: LocalDuckDbProcessRunner;
+    }
+  ) {
+    this.templateVersion = resolveExecutorTemplateVersion(deps.templateId ?? "local-duckdb");
+  }
+
+  async executeDuckDb(input: ExecuteDuckDbInput): Promise<ExecuteDuckDbResult> {
+    if (!this.deps.enabled) {
+      throw new ApplicationExecutorError(
+        "executor_not_configured",
+        "Local DuckDB executor is disabled in this environment (enable APPLICATION_LOCAL_EXECUTOR_ENABLED)."
+      );
+    }
+
+    const startWall = Date.now();
+    const workDir = await mkdtemp(path.join(os.tmpdir(), "cogniplane-duckdb-"));
+    const inputsDir = path.join(workDir, "inputs");
+    const specPath = path.join(workDir, "spec.json");
+    const outputPath = path.join(workDir, "output.json");
+    const scriptPath = path.join(workDir, "runner.py");
+
+    try {
+      await mkdir(inputsDir, { recursive: true });
+      const specInputs: Array<{
+        alias: string;
+        format: string;
+        path: string;
+        requiredColumns?: string[];
+        requiredNonNullColumns?: string[];
+        columnTypes?: Record<string, DatasetColumn["type"]>;
+      }> = [];
+      let inputBytes = 0;
+
+      for (let i = 0; i < input.inputs.length; i += 1) {
+        const item = input.inputs[i]!;
+        const ext = item.format === "parquet" ? "parquet" : "csv";
+        const filePath = path.join(inputsDir, `input_${i}.${ext}`);
+        inputBytes += item.bytes.byteLength;
+        await writeFile(filePath, item.bytes);
+        specInputs.push({
+          alias: item.alias,
+          format: item.format,
+          path: filePath,
+          ...(item.requiredColumns ? { requiredColumns: item.requiredColumns } : {}),
+          ...(item.requiredNonNullColumns ? { requiredNonNullColumns: item.requiredNonNullColumns } : {}),
+          ...(item.columnTypes ? { columnTypes: item.columnTypes } : {})
+        });
+      }
+
+      await writeFile(
+        specPath,
+        JSON.stringify({
+          expectedDuckdbVersion: APPLICATION_DUCKDB_VERSION,
+          inputs: specInputs,
+          sqlQuery: input.sqlQuery,
+          referenceTime: input.referenceTime,
+          timezone: input.timezone,
+          limits: input.limits,
+          maxOutputRows: input.maxOutputRows,
+          fullExportRowLimit: input.fullExportRowLimit ?? 25_000
+        }),
+        "utf8"
+      );
+      await writeFile(scriptPath, RUNNER_PYTHON_SCRIPT, "utf8");
+
+      const executorStartMs = Date.now() - startWall;
+      const execStart = Date.now();
+      const runner = this.deps.processRunner ?? defaultLocalProcessRunner;
+      const result = await runner({
+        command: this.deps.pythonCommand ?? "python3",
+        args: ["-I", scriptPath, specPath, outputPath],
+        cwd: workDir,
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          LANG: "C.UTF-8",
+          LC_ALL: "C.UTF-8",
+          HOME: workDir,
+          TMPDIR: workDir
+        },
+        timeoutMs: input.limits.timeoutMs
+      });
+      const executorDurationMs = Date.now() - execStart;
+
+      if (result.timedOut) {
+        throw new ApplicationExecutorError(
+          "duckdb_execution_failed",
+          `Local DuckDB execution timed out after ${input.limits.timeoutMs} ms.`
+        );
+      }
+      if (result.exitCode !== 0) {
+        throw new ApplicationExecutorError(
+          "duckdb_execution_failed",
+          redactSecrets(`Local DuckDB execution failed (exit ${String(result.exitCode)})`)
+        );
+      }
+
+      const info = await stat(outputPath);
+      if (info.size > this.deps.maxReadBytes) {
+        throw new ApplicationExecutorError("output_too_large", "Application output exceeds maximum readable byte limit.");
+      }
+      const rawOutput = await readFile(outputPath);
+      if (rawOutput.byteLength > this.deps.maxReadBytes) {
+        throw new ApplicationExecutorError("output_too_large", "Application output exceeds maximum readable byte limit.");
+      }
+      const parsed = JSON.parse(rawOutput.toString("utf8")) as {
+        duckdbVersion?: string;
+        columns: Array<{ name: string; type: DatasetColumn["type"] }>;
+        rows: Array<Record<string, unknown>>;
+        fullRows?: Array<Record<string, unknown>>;
+        totalRowCount: number;
+      };
+      if (parsed.duckdbVersion && parsed.duckdbVersion !== APPLICATION_DUCKDB_VERSION) {
+        throw new ApplicationExecutorError(
+          "runtime_version_mismatch",
+          `Unexpected DuckDB runtime version "${parsed.duckdbVersion}".`
+        );
+      }
+
+      return {
+        sandboxId: null,
+        duckdbVersion: parsed.duckdbVersion,
+        columns: parsed.columns,
+        rows: parsed.rows,
+        fullRows: parsed.fullRows ?? parsed.rows,
+        totalRowCount: Number(parsed.totalRowCount ?? parsed.rows.length),
+        executorStartMs,
+        executorDurationMs,
+        inputBytes,
+        outputBytes: rawOutput.byteLength,
+        estimatedCostMicrousd: 0
+      };
+    } finally {
+      await rm(workDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+}
+
+export class CompositeApplicationExecutor implements ApplicationExecutor {
+  readonly engineVersion: string;
+  readonly templateVersion: string;
+
+  constructor(
+    private readonly deps: {
+      e2b: ApplicationExecutor;
+      local: ApplicationExecutor;
+    }
+  ) {
+    this.engineVersion = deps.e2b.engineVersion;
+    this.templateVersion = deps.e2b.templateVersion;
+  }
+
+  getRuntimeDescriptor(executorKind?: ApplicationExecutorKind): {
+    engineVersion: string;
+    templateVersion: string;
+  } {
+    if (executorKind === "local_duckdb") {
+      return {
+        engineVersion: this.deps.local.engineVersion,
+        templateVersion: this.deps.local.templateVersion
+      };
+    }
+    return {
+      engineVersion: this.deps.e2b.engineVersion,
+      templateVersion: this.deps.e2b.templateVersion
+    };
+  }
+
+  async executeDuckDb(input: ExecuteDuckDbInput): Promise<ExecuteDuckDbResult> {
+    if (input.executor === "local_duckdb") {
+      return this.deps.local.executeDuckDb(input);
+    }
+    return this.deps.e2b.executeDuckDb(input);
+  }
+
+  async killSandbox(sandboxId: string): Promise<void> {
+    await this.deps.e2b.killSandbox?.(sandboxId);
   }
 }

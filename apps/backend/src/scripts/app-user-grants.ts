@@ -13,7 +13,7 @@ export const APP_USER_GRANTS = {
     "admin_mcp_servers", "admin_mcp_connection_tests", "admin_mcp_app_csp_requests", "admin_skills",
     "application_error_reports", "application_releases", "application_run_attempts", "application_run_outputs",
     "application_runs", "application_test_cases", "application_test_executions", "application_test_fixtures", "application_test_results",
-    "applications", "datasets",
+    "applications", "datasets", "dataset_sync_runs",
     "approvals", "artifact_download_tokens", "artifacts", "user_jira_identities",
     "email_outbox", "local_identities", "member_mcp_credentials", "messages", "message_tool_results",
     "model_spending_calls", "model_spending_reservations", "organization_skill_author_updates",
@@ -30,6 +30,7 @@ export const APP_USER_GRANTS = {
   ],
   "SELECT, INSERT, UPDATE, DELETE": [
     "admin_mcp_app_csp_approvals", "admin_skill_revisions", "agent_memories", "auth_action_tokens",
+    "dataset_access_grants",
     "local_passwords", "personal_skills", "pi_durable_sessions", "policy_rule", "project_files",
     "project_memberships", "project_skills", "scheduled_jobs",
     "tenant_memberships", "user_github_connections", "user_jira_cleanups", "user_jira_connections", "user_microsoft_connections",

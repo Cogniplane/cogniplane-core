@@ -682,6 +682,23 @@ describe("ApplicationRunWorker", () => {
       (await runWithOverrides({ snapshot: makeSnapshot(csv, { sourceSnapshotAt: "2020-01-01T00:00:00.000Z" }) })).mock.calls[0]?.[0]
     ).toMatchObject({ status: "failed", errorCode: "stale_dataset_snapshot" });
 
+    // 7b. The same old snapshot, found unchanged by a later sync, passes the freshness check
+    const oldSnapshot = makeSnapshot(csv, { sourceSnapshotAt: "2020-01-01T00:00:00.000Z" });
+    const verifiedPin = (sourceVerifiedAt: string) => makeClaimed({
+      pinnedInputs: {
+        tickets: {
+          snapshotId: oldSnapshot.snapshotId, datasetId: DS_ID, version: 1, checksumSha256: oldSnapshot.checksumSha256,
+          sourceFormat: "csv", sourceSnapshotAt: oldSnapshot.sourceSnapshotAt, sourceVerifiedAt, schema: oldSnapshot.schema
+        }
+      }
+    });
+    expect(
+      (await runWithOverrides({ claimed: verifiedPin(NOW.toISOString()), snapshot: oldSnapshot })).mock.calls[0]?.[0]?.errorCode
+    ).not.toBe("stale_dataset_snapshot");
+    expect(
+      (await runWithOverrides({ claimed: verifiedPin("2020-01-02T00:00:00.000Z"), snapshot: oldSnapshot })).mock.calls[0]?.[0]
+    ).toMatchObject({ errorCode: "stale_dataset_snapshot" });
+
     // 8. Missing required columns
     expect(
       (await runWithOverrides({ snapshot: makeSnapshot(csv, { schema: [{ name: "ticket_id", type: "text" }] }) })).mock.calls[0]?.[0]
@@ -709,5 +726,78 @@ describe("ApplicationRunWorker", () => {
     expect(
       (await runWithOverrides({ executeError: new ApplicationExecutorError("e2b_timeout", "Timed out") })).mock.calls[0]?.[0]
     ).toMatchObject({ status: "failed", errorCode: "e2b_timeout" });
+  });
+
+  type SyncCall = { tenantId: string; datasetId: string; options: { onlyIfDue?: boolean; signal?: AbortSignal } };
+
+  /** A worker with `due` datasets, whose syncs run `sync`. `calls` holds each started sync. */
+  function makeSyncWorker(
+    due: Array<{ tenant_id: string; dataset_id: string }>,
+    sync: (call: SyncCall) => Promise<unknown>,
+    logger: Record<string, unknown> = silentLogger as never
+  ) {
+    const maintenanceDb = new FakePool();
+    maintenanceDb.onQuery("FROM datasets", (_sql, params) => {
+      const busyTenants = (params?.[1] ?? []) as string[];
+      const rows = due.filter((row) => !busyTenants.includes(row.tenant_id));
+      return { rows, rowCount: rows.length };
+    });
+    maintenanceDb.onQuery(/.*/, () => ({ rows: [], rowCount: 0 }));
+    const calls: SyncCall[] = [];
+    const worker = new ApplicationRunWorker({
+      db: new FakePool().asPool(),
+      maintenanceDb: maintenanceDb.asPool(),
+      applications: {} as ApplicationStore,
+      datasets: {} as DatasetStore,
+      ingestion: {
+        syncProxyMcpDataset: (tenantId: string, datasetId: string, options: SyncCall["options"]) => {
+          const call = { tenantId, datasetId, options };
+          calls.push(call);
+          return sync(call);
+        }
+      } as never,
+      executor: {
+        engineVersion: APPLICATION_ENGINE_VERSION,
+        templateVersion: APPLICATION_TEMPLATE_VERSION,
+        executeDuckDb: vi.fn()
+      },
+      policyGuard: {} as ApplicationPolicyGuard,
+      logger: logger as never
+    });
+    return { worker, calls };
+  }
+
+  test("syncTick runs due syncs with onlyIfDue and survives a failed one", async () => {
+    const warn = vi.fn();
+    const { worker, calls } = makeSyncWorker(
+      [{ tenant_id: "t-1", dataset_id: "ds-1" }, { tenant_id: "t-2", dataset_id: "ds-2" }],
+      async ({ tenantId }) => {
+        if (tenantId === "t-2") throw new Error("transient network error");
+        return null;
+      },
+      { ...silentLogger, warn }
+    );
+    expect(await worker.syncTick()).toBe(1);
+    expect(calls.map((c) => [c.tenantId, c.datasetId, c.options.onlyIfDue])).toEqual([["t-1", "ds-1", true], ["t-2", "ds-2", true]]);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  test("a slow sync does not delay runs, holds one slot per tenant, and stops on close", async () => {
+    const due = ["t-1", "t-1", "t-2", "t-3", "t-4", "t-5"].map((tenant_id, i) => ({ tenant_id, dataset_id: `ds-${i}` }));
+    const { worker, calls } = makeSyncWorker(due, ({ options }) =>
+      new Promise((_resolve, reject) => {
+        options.signal!.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      })
+    );
+    const syncing = worker.syncTick();
+    await vi.waitFor(() => expect(calls.map((c) => c.tenantId)).toEqual(["t-1", "t-2", "t-3", "t-4"]));
+    // Every slot is in use, and the run loop still completes.
+    expect(await worker.tick()).toEqual({ enqueued: 0, reclaimed: 0, processed: 0 });
+    expect(await worker.syncTick()).toBe(0);
+    expect(calls).toHaveLength(4);
+
+    await worker.close();
+    expect(await syncing).toBe(0);
+    expect(await worker.syncTick()).toBe(0);
   });
 });

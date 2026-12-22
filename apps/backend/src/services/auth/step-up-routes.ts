@@ -95,7 +95,10 @@ export const STEP_UP_ROUTES = {
   "POST /admin/skills/:skillId/publish": "skill.publish",
   "POST /admin/skill-submissions/:id/release": "skill.submission_release",
   "POST /projects/:projectId/skills/:skillId/action": "skill.project_release",
-  "POST /applications/:applicationId/releases/:releaseId/approve": "application.release_approve"
+  "POST /applications/:applicationId/releases/:releaseId/approve": "application.release_approve",
+  "POST /datasets": "dataset.proxy_create",
+  // Turning scheduled sync on; turning it off needs no step-up.
+  "PUT /datasets/:datasetId/sync-schedule": "dataset.sync_enable"
 } as const satisfies Record<string, StepUpAction>;
 
 /**

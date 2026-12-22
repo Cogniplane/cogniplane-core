@@ -35,6 +35,7 @@ import {
   PILOT_STALE_TICKETS_SQL
 } from "./application-sql.js";
 import { ApplicationDomainError, type ApplicationStore, validateScheduleInputs } from "./application-store.js";
+import { classifyAndNormalizeDatasetCsv, DatasetPiiBlockedError, type DatasetPiiProtectionDep } from "./dataset-pii.js";
 import { type DatasetStore, inspectCsvBuffer } from "./dataset-store.js";
 
 const MAX_CONTEXT_CHARS = 12_000;
@@ -279,7 +280,7 @@ export class ApplicationAuthoringService {
       artifactStorage: Pick<ArtifactStorage, "openReadStream">;
       datasets: DatasetStore;
       applications: ApplicationStore;
-      piiProtection?: Pick<PiiProtectionService, "evaluateText">;
+      piiProtection?: DatasetPiiProtectionDep;
       modelSpending?: Pick<ModelSpendingStore, "hasLimit">;
       utilityClient?: UtilityLlmClient | null;
       getTenantAnthropicApiKey?: (tenantId: string) => Promise<string | null>;
@@ -449,6 +450,14 @@ export class ApplicationAuthoringService {
       : null;
     if (input.datasetId && !targetDataset) {
       throw new ApplicationDomainError(404, "dataset_not_found", "Selected dataset was not found.");
+    }
+    if (targetDataset && typeof this.deps.datasets.assertReadableDatasets === "function") {
+      await this.deps.datasets.assertReadableDatasets(
+        tenantId,
+        [targetDataset.datasetId],
+        { userId, role: "member" },
+        { action: "author_from_session" }
+      );
     }
     if (targetDataset && (!targetDataset.latestSnapshot || targetDataset.latestSnapshot.schema.length === 0)) {
       throw new ApplicationDomainError(
@@ -663,22 +672,23 @@ export class ApplicationAuthoringService {
       resolvedDataset = targetDataset;
     } else {
       let safeCsvBuf: Buffer | null = null;
+      let piiSummary = null;
       if (csvSample?.buffer) {
-        let buf = csvSample.buffer;
-        if (this.deps.piiProtection) {
-          const piiEval = await this.deps.piiProtection.evaluateText({
+        try {
+          const classified = await classifyAndNormalizeDatasetCsv({
             tenantId,
-            text: buf.toString("utf8"),
-            subject: { kind: "upload" }
+            csvText: csvSample.buffer.toString("utf8"),
+            piiProtection: this.deps.piiProtection,
+            enforcePolicy: true
           });
-          if (piiEval.action === "block") {
-            throw new ApplicationDomainError(422, "pii_upload_blocked", piiEval.blockReason);
+          safeCsvBuf = Buffer.from(classified.silverCsvText, "utf8");
+          piiSummary = classified.piiSummary;
+        } catch (err) {
+          if (err instanceof DatasetPiiBlockedError) {
+            throw new ApplicationDomainError(422, "pii_upload_blocked", err.blockReason);
           }
-          if (piiEval.action === "transform") {
-            buf = Buffer.from(piiEval.transformedText, "utf8");
-          }
+          throw err;
         }
-        safeCsvBuf = buf;
       }
 
       resolvedDataset = await this.deps.datasets.createDataset(
@@ -693,7 +703,9 @@ export class ApplicationAuthoringService {
       if (safeCsvBuf) {
         const snap = await this.deps.datasets.uploadCsvSnapshot(tenantId, resolvedDataset.datasetId, safeCsvBuf, {
           sourceSnapshotAt: csvSample!.sourceSnapshotAt,
-          uploadedByUserId: userId
+          uploadedByUserId: userId,
+          qualityTier: "silver",
+          piiSummary
         });
         resolvedDataset = {
           ...resolvedDataset,
@@ -701,6 +713,8 @@ export class ApplicationAuthoringService {
             snapshotId: snap.snapshotId,
             version: snap.version,
             sourceFormat: snap.sourceFormat,
+            qualityTier: snap.qualityTier,
+            piiSummary: snap.piiSummary,
             rowCount: snap.rowCount,
             fileSizeBytes: snap.fileSizeBytes,
             checksumSha256: snap.checksumSha256,
@@ -749,7 +763,8 @@ export class ApplicationAuthoringService {
           testCases: testCaseInputs,
           submitForApproval: input.submitForApproval
         },
-        userId
+        userId,
+        { userId, role: "member" }
       );
       return {
         previewOnly: false,

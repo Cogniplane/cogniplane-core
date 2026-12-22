@@ -22,6 +22,7 @@ const SKILL_RELEASE = "After this release, the agents of your users follow this 
 const SKILL_SOURCE = "This address controls where admins import skills from. All owners get an email about this change.";
 const PROJECT_SKILL_RELEASE = "After this release, the agents of the people who can edit this project follow this skill. All owners get an email about this change.";
 const APPLICATION_RELEASE = "Once approved, this application runs autonomously under the organization's mandate. All owners get an email about this change.";
+const DATASET_SYNC = "Scheduled sync copies data from the MCP server into this organization dataset. All owners get an email about this change.";
 
 const COPY: Partial<Record<StepUpAction, Copy>> = {
   "tenant.provider_key": { title: "Change the provider API key", confirmLabel: "Save key", description: DATA_SETTING },
@@ -45,7 +46,9 @@ const COPY: Partial<Record<StepUpAction, Copy>> = {
   "skill.publish": { title: "Release this skill to all members", confirmLabel: "Release", description: SKILL_RELEASE },
   "skill.submission_release": { title: "Release the submitted skill", confirmLabel: "Release", description: SKILL_RELEASE },
   "skill.project_release": { title: "Release this project skill", confirmLabel: "Release", description: PROJECT_SKILL_RELEASE },
-  "application.release_approve": { title: "Approve this application release", confirmLabel: "Approve & activate", description: APPLICATION_RELEASE }
+  "application.release_approve": { title: "Approve this application release", confirmLabel: "Approve & activate", description: APPLICATION_RELEASE },
+  "dataset.proxy_create": { title: "Connect this dataset to an MCP server", confirmLabel: "Connect", description: DATASET_SYNC },
+  "dataset.sync_enable": { title: "Turn on scheduled sync", confirmLabel: "Turn on", description: DATASET_SYNC }
 };
 
 type Pending = {

@@ -13,7 +13,7 @@ import {
   verifyReleaseRuntimeAndHash
 } from "./application-sql.js";
 import { ApplicationDomainError, type ApplicationStore } from "./application-store.js";
-import { CsvValidationError, validateInputCsvContent } from "./dataset-store.js";
+import { CsvValidationError, type DatasetViewer, validateInputCsvContent } from "./dataset-store.js";
 
 const MAX_TEST_SUITE_CASES = 20;
 
@@ -133,11 +133,17 @@ export class ApplicationTestRunner {
         Partial<
           Pick<
             ApplicationStore,
-            "getApplication" | "attachTestSandbox" | "completeTestExecution" | "queueSandboxCleanup"
+            "getApplication" | "getApplicationDetail" | "attachTestSandbox" | "completeTestExecution" | "queueSandboxCleanup"
           >
         >;
       executor: ApplicationExecutor;
       policyGuard?: Pick<ApplicationPolicyGuard, "checkRunKillSwitch">;
+      assertReadableDatasets?: (
+        tenantId: string,
+        datasetIds: readonly string[],
+        viewer: DatasetViewer,
+        auditContext?: { action: string; applicationId?: string; releaseId?: string; runId?: string }
+      ) => Promise<void>;
     }
   ) {}
 
@@ -145,7 +151,8 @@ export class ApplicationTestRunner {
     tenantId: string,
     applicationId: string,
     releaseId: string,
-    actorUserId: string
+    actorUserId: string,
+    viewer?: DatasetViewer
   ): Promise<{ release: ApplicationReleaseRecord; results: ApplicationTestResultRecord[] }> {
     const app = this.deps.applications.getApplication
       ? await this.deps.applications.getApplication(tenantId, applicationId)
@@ -189,6 +196,21 @@ export class ApplicationTestRunner {
     const runnableCases = allCases.filter(
       (tc) => tc.status === "active" && tc.fixtureStatus === "present" && tc.fixtureInputs.length > 0
     );
+    if (viewer && this.deps.assertReadableDatasets) {
+      const appDetail =
+        runnableCases.length > 0 && this.deps.applications.getApplicationDetail
+          ? await this.deps.applications.getApplicationDetail(tenantId, applicationId)
+          : null;
+      const referencedDatasetIds = [
+        ...release.manifest.inputs.map((inp) => inp.datasetId),
+        ...(appDetail ? appDetail.releases.flatMap((r) => r.manifest.inputs.map((inp) => inp.datasetId)) : [])
+      ];
+      await this.deps.assertReadableDatasets(tenantId, referencedDatasetIds, viewer, {
+        action: "test_run",
+        applicationId,
+        releaseId
+      });
+    }
     if (runnableCases.length > MAX_TEST_SUITE_CASES) {
       throw new ApplicationDomainError(
         400,
@@ -255,6 +277,7 @@ export class ApplicationTestRunner {
           applicationId,
           runId: `test-${releaseId}-${tc.testCaseId}`,
           attemptId: reservation.executionId,
+          executor: release.manifest.executor,
           sqlQuery: release.sqlQuery,
           referenceTime: tc.referenceTime,
           timezone: tc.timezone,
@@ -305,7 +328,7 @@ export class ApplicationTestRunner {
           throw new ApplicationDomainError(
             503,
             "executor_not_configured",
-            "Isolated DuckDB executor (E2B_API_KEY) is not configured in this environment."
+            error.message || "DuckDB executor is not configured in this environment."
           );
         }
         if (error instanceof ApplicationDomainError) {

@@ -449,6 +449,7 @@ export async function buildApp() {
         maintenanceDb: privilegedDb,
         applications: deps.applications,
         datasets: deps.datasets,
+        ingestion: deps.datasetIngestion,
         executor: deps.applicationExecutor,
         policyGuard: deps.applicationPolicyGuard,
         logger: app.log,

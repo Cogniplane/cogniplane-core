@@ -55,6 +55,8 @@ checks and before the change:
 - Checks that cannot spend a token run first: a missing MCP server answers 404,
   and an MCP connection edit from an older version answers 409
   `mcp_server_conflict`, before the step-up check.
+- A dataset with a proxy MCP source needs step-up on creation and when its
+  scheduled sync is turned on, not when it is turned off.
 - Data routes outside `/admin/` use the admin rate limit (`admin_query`).
 
 ## Weaker controls and skill releases

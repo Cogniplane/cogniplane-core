@@ -22,6 +22,9 @@ snapshots, the run event ledger, and retirement of `tool_events`. Decisions:
 - **No false zero:** if inputs fail freshness or execution fails, the previous
   valid output remains current while displaying `source_snapshot_at`, `run`
   time, and `published_at` separately.
+- **Freshness:** a run measures the age of an input from `source_snapshot_at`,
+  or from `datasets.source_verified_at` when a later sync found that same
+  snapshot (`verified_snapshot_id`) unchanged. The pinned inputs record both.
 - **Configuration:** `APPLICATION_WORKER_ENABLED` defaults to `false` in the
   API process so execution runs in the separate standalone worker process
   (`apps/backend/src/application-worker.ts`) unless explicitly enabled
@@ -80,3 +83,71 @@ snapshots, the run event ledger, and retirement of `tool_events`. Decisions:
   (single-sample measurement per dataset size; repeat across multiple trials for
   production capacity planning) to benchmark startup latency, execution duration,
   input/output volume, and estimated cost across 100 / 1,000 / 10,000 rows.
+
+## Phase 2 real data sources, PII silver tier, and interim local executor
+
+- **Organization-owned proxy MCP ingestion (`DatasetIngestionService`):** `datasets`
+  with `source_kind = 'proxy_mcp'` require step-up (`dataset.proxy_create`) + owner
+  notice on registration, pull incremental pages from a published, enabled,
+  organization-scoped (`credential_scope = 'organization'`) proxy MCP server using
+  `v3` application-principal signatures (`signProxyHeadersV3`), verify
+  `readOnlyHint = true` (`ProxyToolMetadataCache`) and live Policy Center
+  rules (`ApplicationPolicyGuard.checkDatasetSyncPolicy`) before every RPC page,
+  enforce fenced sync leases (`lease_expires_at`, `fencing_token`) and
+  monotonic cursors, deduplicate upserts and `deletedColumn` tombstones by
+  `idColumn`, preserve `last_cursor` across outages, and record fixed
+  operator-safe error messages without exposing raw upstream diagnostics.
+  - **Pages:** `hasMore` decides when the source sends it. Without it, a
+    non-empty page with a new `nextCursor` means more data, whatever the page
+    size. A source time more than 60 seconds in the future fails the sync.
+  - **Limits:** a sync reads at most 250 pages (`DEFAULT_MAX_PAGES_PER_SYNC`)
+    and a dataset holds at most 50,000 rows (`DEFAULT_MAX_ROWS_PER_SYNC`), so
+    the default page size of 200 can fill it. The [upload size
+    limit](projects-and-files.md) also applies, and the [PII scan size
+    limit](pii.md) when the PII policy covers uploads. A sync over a limit
+    fails and saves no progress.
+  - **No change:** a sync that finds no change, or that gives identical content
+    with the same PII verdict, publishes no snapshot. It records
+    `source_verified_at`. No retention job deletes old snapshots.
+  - **Scheduling:** `ApplicationRunWorker.syncTick` runs due syncs apart from
+    application runs: at most 4 at a time in a worker, one for each tenant. A
+    shutdown aborts them, and they are due again at once. A sync that loses its
+    lease retries at once, then backs off.
+  - **Revocation:** a revoked source (server disabled, policy block, tool not
+    read-only) turns `sync_enabled` off. A manager turns it on again with
+    `PUT /datasets/:datasetId/sync-schedule`: step-up (`dataset.sync_enable`),
+    owner notice and audit event. Turning it off needs no step-up.
+  - **Connector settings:** only managers and the dataset's `data_owner` read
+    `sourceConfig` and the cursors.
+- **Bronze -> Silver PII classification and multi-window CSV sampling (`fact 12`):**
+  CSV uploads and synced snapshots run `PiiProtectionService.evaluateDatasetCsv`
+  (full-file `RuleBasedPiiDetector.detectCsv` locally plus a single bounded
+  multi-window `strategy: "sampled"` preview sent to any provider), stamping
+  `quality_tier = 'silver'` and `pii_summary_json` on `dataset_snapshots`
+  (legacy un-evaluated snapshots retain `'unclassified'`). In `transform` mode
+  the provider only reports findings: the redaction is local and literal, and it
+  fails closed on a reported value that no cell contains.
+  Silver normalization also verifies CSV structure and rejects `proxy_mcp`
+  redactions that mutate or collapse `idColumn` (`id_column_pii_conflict`).
+- **Restricted dataset sensitivity & explicit grants (`fact 22` vs D17):**
+  datasets with `sensitivity = 'restricted'` require an explicit row in
+  `dataset_access_grants` (`data_owner` or `reader`, joined to live
+  `tenant_memberships`) even for tenant owners and admins across catalog listing,
+  detail, authoring, release lifecycle, run outputs/events, and error/test
+  flows; grant mutations lock the dataset row and preserve at least one
+  `data_owner`, and every authorized read emits
+  `application.restricted_dataset_accessed`.
+- **Interim `local_duckdb` executor (`D-10` interim option):** when E2B sandbox
+  capacity benchmarks are not yet completed, manifests may select
+  `executor: 'local_duckdb'`, routed by `CompositeApplicationExecutor` to
+  `LocalDuckDbApplicationExecutor` (opt-in via
+  `APPLICATION_LOCAL_EXECUTOR_ENABLED=true`, default `false`, using
+  `APPLICATION_LOCAL_EXECUTOR_PYTHON` defaulting to `python3`). It resolves its
+  own runtime template metadata (`local-duckdb`), runs the DuckDB runner script
+  via `python3 -I` in an ephemeral secret-free directory with wall-timeout
+  process-group termination, and keeps `e2b_duckdb` as the default isolated
+  executor. **Security caveat:** `local_duckdb` executes inside the worker OS
+  context without kernel network namespaces or container cgroup memory limits,
+  so enable it only in local dev or worker-isolated deployments.
+- **Warehouse direct-read & lakehouse roadmap:** see
+  [dataset-warehouse-and-lakehouse.md](./dataset-warehouse-and-lakehouse.md).

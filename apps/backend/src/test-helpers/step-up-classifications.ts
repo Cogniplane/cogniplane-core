@@ -123,8 +123,9 @@ export const CORE_NO_STEP_UP: Record<string, string> = {
   "PUT /projects/:projectId/archive": "project owner changes archive state under project access checks; later writes still require project access",
   "PUT /projects/:projectId": "project editor renames the project; does not change sharing or instructions",
   "PUT /projects/:projectId/sessions": "moves owned sessions after checking source and target project access; no new member grant",
-  "POST /datasets": "owner/admin creates an organization dataset container; contains no data or executable program",
   "POST /datasets/:datasetId/snapshots/csv": "owner/admin uploads an immutable CSV snapshot; no program executes until a release is approved",
+  "POST /datasets/:datasetId/sync": "owner/admin triggers an incremental snapshot sync from an organization proxy MCP server; no program executes until D-3 approval",
+  "DELETE /datasets/:datasetId/grants/:userId": "dataset owner revokes an existing dataset access grant without expanding permissions",
   "POST /applications": "owner/admin creates an inactive enterprise application container with no active release",
   "POST /applications/pilot-seed": "owner/admin seeds the inactive pilot dataset, application and pending-approval draft; nothing runs until D-3 approval",
   "POST /applications/:applicationId/releases": "owner/admin saves an inactive draft release; nothing runs until D-3 approval",
@@ -144,6 +145,7 @@ export const CORE_NO_STEP_UP: Record<string, string> = {
 export const SURVIVING_REVOCATION: Record<string, { reason: string; bead: string }> = {
   "POST /admin/projects/:projectId/recover-owner": { reason: "organization admin grants persistent owner role on an ownerless project to a current tenant member; no fresh proof", bead: "fff0" },
   "PUT /projects/:projectId/members/:userId": { reason: "project owner can grant persistent membership to another current tenant member; self-removal also uses this route", bead: "fff0" },
+  "POST /datasets/:datasetId/grants": { reason: "dataset owner or owner/admin can grant persistent dataset read or owner access to another current tenant member; no fresh proof", bead: "fff0" },
   "PUT /projects/:projectId/sharing": { reason: "project owner can share existing sessions and files with the organization after audience confirmation, without fresh proof", bead: "fff0" },
   "POST /me/github-connection/authorize": { reason: "starts external OAuth; callback saves a connection bound to local security version, but WorkOS has no revocation marker", bead: "q4w0.21" },
   "POST /me/github-connection/confirm": { reason: "reactivates own suspended connection using provider-attested login; WorkOS lacks account revocation", bead: "q4w0.21" },

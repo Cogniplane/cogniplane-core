@@ -21,11 +21,13 @@ export const MAINTENANCE_GRANTS = {
     "tenant_org_settings", "artifacts", "pii_scan_runs", "projects", "project_memberships",
     "local_identities", "auth_action_tokens", "user_passkeys", "tenant_member_removals",
     "admin_skill_revisions", "pi_durable_sessions",
-    "dataset_snapshots", "application_run_outputs", "applications", "application_runs", "application_run_attempts"
+    "datasets", "dataset_snapshots", "dataset_sync_runs", "application_run_outputs", "applications", "application_runs", "application_run_attempts"
   ],
+  // application_test_executions: the application worker closes the test
+  // executions that a crashed runner left open.
   "SELECT, UPDATE": [
     "scheduled_jobs", "scheduled_job_runs", "pii_scan_jobs", "approvals",
-    "artifact_download_tokens", "message_tool_results"
+    "artifact_download_tokens", "message_tool_results", "application_test_executions"
   ],
   // email_outbox: the mail worker claims, finishes, and purges messages of
   // every tenant. Messages are written by app_user in the tenant's scope.

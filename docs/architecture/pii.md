@@ -48,7 +48,8 @@ shows provider status, scan metrics, queue state and the breaker timeline (`GET
   key, a scan in this mode fails with `pii_kek_missing`). No route decrypts
   them. Keeping more raw values is a [weaker
   change](sensitive-changes.md#weaker-controls-and-skill-releases).
-- CSV files: rules scan the whole file; the provider gets only a preview (the
+- CSV files: rules scan the whole file, cell by cell (`maskCsvStructure`), so a
+  match never spans two cells; the provider gets only a preview (the
   header and the first rows, bounded by `PII_CSV_PREVIEW_ROWS` and
   `PII_CSV_PREVIEW_MAX_BYTES`, in UTF-8 bytes; `buildCsvPreview`).
 - Scopes: chat prompts, uploads, and import sources that overlays register. The

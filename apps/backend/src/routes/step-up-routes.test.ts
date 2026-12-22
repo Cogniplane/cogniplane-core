@@ -179,7 +179,17 @@ const CASES: Record<StepUpRoute, Case> = {
   },
   "POST /applications/:applicationId/releases/:releaseId/approve": {
     url: "/applications/app-1/releases/rel-1/approve", payload: { expectedRevisionHash: "a".repeat(64) }
-  }
+  },
+  "POST /datasets": {
+    url: "/datasets",
+    payload: {
+      name: "Census Proxy Dataset",
+      sourceKind: "proxy_mcp",
+      sourceConfig: { serverId: MCP_SERVER_ID, toolName: "tickets.list", idColumn: "ticket_id" }
+    }
+  },
+  // Turning scheduled sync on: turning it off needs no step-up.
+  "PUT /datasets/:datasetId/sync-schedule": { url: "/datasets/ds-census/sync-schedule", payload: { syncEnabled: true } }
 };
 
 /**
@@ -217,6 +227,12 @@ const DATA_ROUTES: Partial<Record<StepUpRoute, DataSettingChange>> = {
   },
   "POST /applications/:applicationId/releases/:releaseId/approve": {
     setting: "application_release", applicationId: "app-1", releaseId: "rel-1", action: "approved"
+  },
+  "POST /datasets": {
+    setting: "dataset_proxy", datasetId: "ds-census", serverId: MCP_SERVER_ID, toolName: "tickets.list", change: "created"
+  },
+  "PUT /datasets/:datasetId/sync-schedule": {
+    setting: "dataset_proxy", datasetId: "ds-census", serverId: MCP_SERVER_ID, toolName: "tickets.list", change: "sync_enabled"
   }
 };
 const DATA_ROUTE_KEYS = Object.keys(DATA_ROUTES) as StepUpRoute[];
@@ -630,7 +646,48 @@ async function buildApp(options: { authSource?: "local" | "workos" } = {}) {
   });
   await registerApplicationRoutes(app, {
     db: pool.asPool(),
-    datasets: recordingStore(calls, "datasets", {}),
+    datasets: recordingStore(calls, "datasets", {
+      setSyncEnabled: async (...args: unknown[]) => {
+        const [tenantId, datasetId, syncEnabled, , opts] = args as [
+          string, string, boolean, unknown,
+          { alsoInTransaction?: (client: unknown, dataset: unknown) => Promise<void> } | undefined
+        ];
+        const dataset = {
+          datasetId, tenantId, name: "Census Proxy Dataset", description: "", sourceKind: "proxy_mcp",
+          sourceConfig: {
+            serverId: MCP_SERVER_ID, toolName: "tickets.list", cursorParam: "cursor", limitParam: "limit", pageSize: 200,
+            idColumn: "ticket_id", staticArguments: {}, syncIntervalSeconds: 300
+          },
+          syncEnabled, maxFreshnessSeconds: null, createdByUserId: "owner-1",
+          createdAt: "2026-10-28T00:00:00.000Z", updatedAt: "2026-10-28T00:00:00.000Z", latestSnapshot: null
+        };
+        await opts?.alsoInTransaction?.(CHANGE_TRANSACTION, dataset);
+        return dataset;
+      },
+      createDataset: async (...args: unknown[]) => {
+        const [, input, actorUserId, opts] = args as [
+          string,
+          { name: string; sourceKind?: "csv_upload" | "proxy_mcp"; sensitivity?: "standard" | "restricted" },
+          string,
+          { alsoInTransaction?: (client: unknown, datasetId: string) => Promise<void> } | undefined
+        ];
+        await opts?.alsoInTransaction?.(CHANGE_TRANSACTION, "ds-census");
+        return {
+          datasetId: "ds-census",
+          tenantId: IDENTITY.tenantId,
+          name: input.name,
+          description: "",
+          sourceKind: input.sourceKind ?? "csv_upload",
+          sensitivity: input.sensitivity ?? "standard",
+          syncEnabled: false,
+          maxFreshnessSeconds: null,
+          createdByUserId: actorUserId,
+          createdAt: "2026-10-28T00:00:00.000Z",
+          updatedAt: "2026-10-28T00:00:00.000Z",
+          latestSnapshot: null
+        };
+      }
+    }),
     applications: recordingStore(calls, "applications", {
       approveRelease: async (...args: unknown[]) => {
         const [, applicationId, releaseId, actor] = args as [
@@ -931,6 +988,31 @@ describe("step-up routes", () => {
     expect(consume).not.toHaveBeenCalled();
     expect(notices).toEqual([]);
     expect(calls).toContain("projectSkills.action");
+  });
+
+  test("creating a csv_upload dataset needs no step-up and sends no notice", async () => {
+    const { app, calls, consume, notices } = await buildApp();
+    const res = await app.inject({
+      method: "POST",
+      url: "/datasets",
+      headers: { origin: ORIGIN },
+      payload: { name: "Plain CSV", sourceKind: "csv_upload" }
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    expect(consume).not.toHaveBeenCalled();
+    expect(notices).toEqual([]);
+    expect(calls).toContain("datasets.createDataset");
+  });
+
+  test("turning scheduled sync off needs no step-up and sends no notice", async () => {
+    const { app, calls, consume, notices } = await buildApp();
+    const res = await app.inject({
+      method: "PUT", url: "/datasets/ds-census/sync-schedule", headers: { origin: ORIGIN }, payload: { syncEnabled: false }
+    });
+    expect(res.statusCode, res.body).toBe(200);
+    expect(consume).not.toHaveBeenCalled();
+    expect(notices).toEqual([]);
+    expect(calls).toContain("datasets.setSyncEnabled");
   });
 
   // A proof for one route cannot be spent on another, and no action waits

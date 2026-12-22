@@ -1,10 +1,17 @@
 import { Buffer } from "node:buffer";
+import { writeFile } from "node:fs/promises";
 import { describe, expect, test, vi } from "vitest";
 import type { PolicyRule } from "@cogniplane/shared-types";
 
 import { ApplicationPolicyGuard } from "./application-policy.js";
-import { E2bApplicationExecutor, ApplicationExecutorError } from "./application-executor.js";
 import {
+  ApplicationExecutorError,
+  CompositeApplicationExecutor,
+  E2bApplicationExecutor,
+  LocalDuckDbApplicationExecutor
+} from "./application-executor.js";
+import {
+  APPLICATION_DUCKDB_VERSION,
   analyzeApplicationSqlAst,
   ApplicationOutputContractError,
   ApplicationSqlValidationError,
@@ -18,7 +25,16 @@ import {
   validateSqlForApplication
 } from "./application-sql.js";
 import { PolicyRuleStore } from "../policy/policy-rule-store.js";
-import { CsvValidationError, inspectCsvBuffer, parseCsvRecords, validateInputCsvContent } from "./dataset-store.js";
+import {
+  CsvValidationError,
+  DatasetAccessDeniedError,
+  DatasetStore,
+  DatasetValidationError,
+  inspectCsvBuffer,
+  parseCsvRecords,
+  validateInputCsvContent
+} from "./dataset-store.js";
+import { FakePool } from "../../test-helpers/fake-pool.js";
 import type { E2bSandboxClassLike, E2bSandboxLike } from "../runtime/e2b-sandbox.js";
 
 describe("CSV snapshot parser", () => {
@@ -651,5 +667,460 @@ describe("E2bApplicationExecutor", () => {
       })
     ).rejects.toThrow(ApplicationExecutorError);
     expect(kill).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("LocalDuckDbApplicationExecutor & CompositeApplicationExecutor", () => {
+  test("LocalDuckDbApplicationExecutor rejects when disabled by default", async () => {
+    const local = new LocalDuckDbApplicationExecutor({ enabled: false, maxReadBytes: 1024 * 1024 });
+    await expect(
+      local.executeDuckDb({
+        tenantId: "t-1",
+        applicationId: "app-1",
+        runId: "run-1",
+        attemptId: "att-1",
+        executor: "local_duckdb",
+        sqlQuery: PILOT_STALE_TICKETS_SQL,
+        referenceTime: "2026-12-20T06:00:00Z",
+        timezone: "UTC",
+        limits: { timeoutMs: 30_000, memoryMb: 512, threads: 2 },
+        maxOutputRows: 100,
+        inputs: [{ alias: "tickets", format: "csv", bytes: Buffer.from("ticket_id\n") }]
+      })
+    ).rejects.toMatchObject({ code: "executor_not_configured" });
+  });
+
+  test("LocalDuckDbApplicationExecutor runs isolated python3 -I with empty secret env and enforces timeout/size checks", async () => {
+    let observedArgs: string[] = [];
+    let observedEnv: NodeJS.ProcessEnv = {};
+    const local = new LocalDuckDbApplicationExecutor({
+      enabled: true,
+      maxReadBytes: 1024 * 1024,
+      processRunner: async ({ args, env }) => {
+        observedArgs = args;
+        observedEnv = env;
+        const outputPath = args[3]!;
+        await writeFile(
+          outputPath,
+          JSON.stringify({
+            duckdbVersion: APPLICATION_DUCKDB_VERSION,
+            columns: [{ name: "ticket_id", type: "text" }],
+            rows: [{ ticket_id: "TCK-1" }],
+            fullRows: [{ ticket_id: "TCK-1" }],
+            totalRowCount: 1
+          }),
+          "utf8"
+        );
+        return { exitCode: 0, timedOut: false };
+      }
+    });
+
+    const out = await local.executeDuckDb({
+      tenantId: "t-1",
+      applicationId: "app-1",
+      runId: "run-1",
+      attemptId: "att-1",
+      executor: "local_duckdb",
+      sqlQuery: "SELECT ticket_id FROM tickets ORDER BY ticket_id",
+      referenceTime: "2026-12-20T06:00:00Z",
+      timezone: "UTC",
+      limits: { timeoutMs: 30_000, memoryMb: 512, threads: 2 },
+      maxOutputRows: 100,
+      inputs: [{ alias: "tickets", format: "csv", bytes: Buffer.from("ticket_id\nTCK-1\n") }]
+    });
+    expect(observedArgs[0]).toBe("-I");
+    expect(observedEnv.E2B_API_KEY).toBeUndefined();
+    expect(observedEnv.DATABASE_URL).toBeUndefined();
+    expect(out.sandboxId).toBeNull();
+    expect(out.rows).toEqual([{ ticket_id: "TCK-1" }]);
+
+    const timedOutLocal = new LocalDuckDbApplicationExecutor({
+      enabled: true,
+      maxReadBytes: 1024 * 1024,
+      processRunner: async () => ({ exitCode: null, timedOut: true })
+    });
+    await expect(
+      timedOutLocal.executeDuckDb({
+        tenantId: "t-1",
+        applicationId: "app-1",
+        runId: "run-1",
+        attemptId: "att-2",
+        executor: "local_duckdb",
+        sqlQuery: "SELECT ticket_id FROM tickets ORDER BY ticket_id",
+        referenceTime: "2026-12-20T06:00:00Z",
+        timezone: "UTC",
+        limits: { timeoutMs: 5_000, memoryMb: 512, threads: 2 },
+        maxOutputRows: 100,
+        inputs: [{ alias: "tickets", format: "csv", bytes: Buffer.from("ticket_id\nTCK-1\n") }]
+      })
+    ).rejects.toMatchObject({ code: "duckdb_execution_failed" });
+  });
+
+  test("CompositeApplicationExecutor routes local_duckdb vs e2b_duckdb", async () => {
+    const e2b = {
+      engineVersion: "duckdb-e2b-v1",
+      templateVersion: "tpl",
+      executeDuckDb: vi.fn().mockResolvedValue({
+        sandboxId: "sbx-1",
+        columns: [],
+        rows: [],
+        totalRowCount: 0,
+        executorStartMs: 1,
+        executorDurationMs: 1,
+        inputBytes: 0,
+        outputBytes: 0,
+        estimatedCostMicrousd: 1
+      }),
+      killSandbox: vi.fn()
+    };
+    const local = {
+      engineVersion: "duckdb-e2b-v1",
+      templateVersion: "local-duckdb",
+      executeDuckDb: vi.fn().mockResolvedValue({
+        sandboxId: null,
+        columns: [],
+        rows: [],
+        totalRowCount: 0,
+        executorStartMs: 1,
+        executorDurationMs: 1,
+        inputBytes: 0,
+        outputBytes: 0,
+        estimatedCostMicrousd: 0
+      })
+    };
+    const composite = new CompositeApplicationExecutor({ e2b, local });
+    const baseInput = {
+      tenantId: "t-1",
+      applicationId: "app-1",
+      runId: "run-1",
+      attemptId: "att-1",
+      sqlQuery: "SELECT ticket_id FROM tickets ORDER BY ticket_id",
+      referenceTime: "2026-12-20T06:00:00Z",
+      timezone: "UTC",
+      limits: { timeoutMs: 10_000, memoryMb: 256, threads: 1 },
+      maxOutputRows: 10,
+      inputs: []
+    };
+    await composite.executeDuckDb({ ...baseInput, executor: "local_duckdb" });
+    expect(local.executeDuckDb).toHaveBeenCalledTimes(1);
+    expect(e2b.executeDuckDb).not.toHaveBeenCalled();
+
+    await composite.executeDuckDb({ ...baseInput, executor: "e2b_duckdb" });
+    expect(e2b.executeDuckDb).toHaveBeenCalledTimes(1);
+    expect(composite.getRuntimeDescriptor("local_duckdb").templateVersion).toBe("local-duckdb");
+    expect(composite.getRuntimeDescriptor("e2b_duckdb").templateVersion).toBe("tpl");
+  });
+});
+
+describe("DatasetStore Phase 2 unit coverage", () => {
+  const sampleDsRow = (overrides: Record<string, unknown> = {}) => ({
+    tenant_id: "t-1",
+    dataset_id: "ds-1",
+    name: "CRM Tickets",
+    description: "",
+    source_kind: "proxy_mcp",
+    sensitivity: "restricted",
+    source_config_json: {
+      serverId: "mcp-1",
+      toolName: "tickets.list",
+      cursorParam: "cursor",
+      limitParam: "limit",
+      pageSize: 50,
+      idColumn: "id",
+      deletedColumn: null,
+      staticArguments: {},
+      syncIntervalSeconds: 300
+    },
+    sync_enabled: true,
+    sync_interval_seconds: 300,
+    next_sync_at: "2026-12-20T00:00:00.000Z",
+    last_cursor: "c-0",
+    last_synced_at: null,
+    last_sync_status: "idle",
+    last_sync_error: null,
+    sync_consecutive_failures: 0,
+    max_freshness_seconds: null,
+    created_by_user_id: "u-1",
+    created_at: "2026-12-20T00:00:00.000Z",
+    updated_at: "2026-12-20T00:00:00.000Z",
+    ...overrides
+  });
+
+  const sampleSyncRow = (overrides: Record<string, unknown> = {}) => ({
+    tenant_id: "t-1",
+    sync_run_id: "sr-1",
+    dataset_id: "ds-1",
+    source_kind: "proxy_mcp",
+    status: "running",
+    fencing_token: 1,
+    lease_expires_at: "2099-01-01T00:00:00.000Z",
+    cursor_before: "c-0",
+    cursor_after: null,
+    rows_upserted: 0,
+    rows_deleted: 0,
+    snapshot_id: null,
+    pii_summary_json: null,
+    error_code: null,
+    error_message: null,
+    started_at: "2026-12-20T00:00:00.000Z",
+    finished_at: null,
+    ...overrides
+  });
+
+  test("validates createDataset inputs, restricted grants, sync runs, and access audits", async () => {
+    const fakeStorage = {
+      put: vi.fn(),
+      openReadStream: vi.fn(),
+      delete: vi.fn()
+    } as never;
+
+    const pool = new FakePool();
+    pool
+      .onQuery("INSERT INTO datasets", () => ({ rows: [sampleDsRow()], rowCount: 1 }))
+      .onQuery("INSERT INTO dataset_access_grants", () => ({
+        rows: [
+          {
+            tenant_id: "t-1",
+            dataset_id: "ds-1",
+            user_id: "u-1",
+            role: "data_owner",
+            granted_by_user_id: "u-1",
+            created_at: "2026-12-20T00:00:00.000Z",
+            updated_at: "2026-12-20T00:00:00.000Z"
+          }
+        ],
+        rowCount: 1
+      }))
+      .onQuery("INSERT INTO audit_events", () => ({ rows: [], rowCount: 1 }))
+      .onQuery("FROM datasets d", () => ({ rows: [sampleDsRow()], rowCount: 1 }))
+      .onQuery("SELECT dataset_id, sensitivity", () => ({
+        rows: [{ dataset_id: "ds-1", sensitivity: "restricted" }],
+        rowCount: 1
+      }))
+      .onQuery("SELECT g.dataset_id", (_s, v) => ({
+        rows: v[1] === "u-1" ? [{ dataset_id: "ds-1" }] : [],
+        rowCount: v[1] === "u-1" ? 1 : 0
+      }))
+      .onQuery("SELECT * FROM dataset_snapshots", () => ({ rows: [], rowCount: 0 }))
+      .onQuery("SELECT g.user_id", () => ({
+        rows: [{ user_id: "u-1" }],
+        rowCount: 1
+      }))
+      .onQuery("SELECT g.*", () => ({
+        rows: [
+          {
+            tenant_id: "t-1",
+            dataset_id: "ds-1",
+            user_id: "u-1",
+            role: "data_owner",
+            granted_by_user_id: "u-1",
+            created_at: "2026-12-20T00:00:00.000Z",
+            updated_at: "2026-12-20T00:00:00.000Z"
+          }
+        ],
+        rowCount: 1
+      }))
+      .onQuery("SELECT g.role", (_s, v) => ({
+        rows: v[2] === "u-1" ? [{ role: "data_owner" }] : [],
+        rowCount: v[2] === "u-1" ? 1 : 0
+      }))
+      .onQuery("SELECT * FROM dataset_sync_runs", () => ({ rows: [sampleSyncRow()], rowCount: 1 }))
+      .onQuery("SELECT dataset_id, source_kind FROM datasets", () => ({
+        rows: [{ dataset_id: "ds-1", source_kind: "proxy_mcp" }],
+        rowCount: 1
+      }))
+      .onQuery("SELECT dataset_id FROM datasets", () => ({ rows: [{ dataset_id: "ds-1" }], rowCount: 1 }))
+      .onQuery("SELECT user_id FROM tenant_memberships", (_s, v) => ({
+        rows: v[1] === "u-2" ? [{ user_id: "u-2" }] : [],
+        rowCount: v[1] === "u-2" ? 1 : 0
+      }))
+      .onQuery("DELETE FROM dataset_access_grants", (_s, v) => ({
+        rows: [],
+        rowCount: v[2] === "u-2" ? 1 : 0
+      }))
+      .onQuery("WHERE tenant_id = $1 AND dataset_id = $2 AND source_kind = 'proxy_mcp'", () => ({
+        rows: [sampleDsRow()],
+        rowCount: 1
+      }))
+      .onQuery("WHERE tenant_id = $1 AND dataset_id = $2 AND status = 'running'", () => ({
+        rows: [{ sync_run_id: "sr-expired" }],
+        rowCount: 1
+      }))
+      .onQuery("AS is_expired", () => ({
+        rows: [{ is_expired: true }],
+        rowCount: 1
+      }))
+      .onQuery("AS is_due", () => ({
+        rows: [{ is_due: true }],
+        rowCount: 1
+      }))
+      .onQuery("SELECT status, fencing_token", () => ({
+        rows: [{ status: "running", fencing_token: 2 }],
+        rowCount: 1
+      }))
+      .onQuery("AS lease_valid", () => ({
+        rows: [{ lease_valid: true }],
+        rowCount: 1
+      }))
+      .onQuery("SELECT (COALESCE(MAX(fencing_token), 0) + 1)", () => ({
+        rows: [{ next_token: "2" }],
+        rowCount: 1
+      }))
+      .onQuery("UPDATE datasets", () => ({ rows: [], rowCount: 1 }))
+      .onQuery("INSERT INTO dataset_sync_runs", () => ({ rows: [sampleSyncRow({ fencing_token: 2 })], rowCount: 1 }))
+      .onQuery("UPDATE dataset_sync_runs", (_s, v) => ({
+        rows: [sampleSyncRow({ status: String(v[3] ?? "succeeded") === "failed" || String(v[3] ?? "") === "revoked" ? v[3] : "succeeded" })],
+        rowCount: 1
+      }));
+
+    const store = new DatasetStore(pool.asPool(), fakeStorage);
+
+    await expect(
+      store.createDataset("t-1", { name: "Bad", sourceKind: "proxy_mcp" }, "u-1")
+    ).rejects.toThrow(DatasetValidationError);
+    await expect(
+      store.createDataset(
+        "t-1",
+        {
+          name: "Bad",
+          sourceKind: "csv_upload",
+          sourceConfig: {
+            serverId: "mcp-1",
+            toolName: "t",
+            cursorParam: "c",
+            limitParam: "l",
+            pageSize: 10,
+            idColumn: "id",
+            deletedColumn: null,
+            staticArguments: {},
+            syncIntervalSeconds: 60
+          }
+        },
+        "u-1"
+      )
+    ).rejects.toThrow(DatasetValidationError);
+
+    const created = await store.createDataset(
+      "t-1",
+      {
+        name: "CRM Tickets",
+        sourceKind: "proxy_mcp",
+        sensitivity: "restricted",
+        syncEnabled: true,
+        sourceConfig: {
+          serverId: "mcp-1",
+          toolName: "tickets.list",
+          cursorParam: "cursor",
+          limitParam: "limit",
+          pageSize: 50,
+          idColumn: "id",
+          deletedColumn: null,
+          staticArguments: {},
+          syncIntervalSeconds: 300
+        }
+      },
+      "u-1"
+    );
+    expect(created.sensitivity).toBe("restricted");
+
+    // H4: manual CSV upload rejected on proxy_mcp datasets
+    await expect(
+      store.uploadCsvSnapshot("t-1", "ds-1", Buffer.from("id\n1\n", "utf8"), { uploadedByUserId: "u-1" })
+    ).rejects.toThrow("Manual CSV uploads are not allowed on proxy_mcp datasets.");
+
+    await expect(
+      store.assertReadableDatasets("t-1", ["ds-1"], { userId: "u-denied", role: "admin" })
+    ).rejects.toThrow(DatasetAccessDeniedError);
+    await store.assertReadableDatasets("t-1", ["ds-1"], { userId: "u-1", role: "owner" }, { action: "read" });
+
+    const detail = await store.getDatasetDetail("t-1", "ds-1", { userId: "u-1", role: "owner" });
+    expect(detail?.grants).toHaveLength(1);
+    expect(await store.listDatasetGrants("t-1", "ds-1")).toHaveLength(1);
+    expect(await store.isDatasetOwner("t-1", "ds-1", "u-1")).toBe(true);
+    expect(await store.isDatasetOwner("t-1", "ds-1", "u-2")).toBe(false);
+
+    // M2: cannot demote or remove the last data_owner of a restricted dataset
+    await expect(
+      store.upsertDatasetGrant("t-1", "ds-1", { userId: "u-1", role: "reader" }, { userId: "u-1", role: "owner" })
+    ).rejects.toThrow("Cannot demote the last data_owner");
+    await expect(
+      store.deleteDatasetGrant("t-1", "ds-1", "u-1", { userId: "u-1", role: "owner" })
+    ).rejects.toThrow("Cannot remove the last data_owner");
+
+    await expect(
+      store.upsertDatasetGrant("t-1", "ds-1", { userId: "non-member", role: "reader" }, "u-1")
+    ).rejects.toThrow(DatasetValidationError);
+    const grant = await store.upsertDatasetGrant("t-1", "ds-1", { userId: "u-2", role: "reader" }, "u-1");
+    expect(grant.userId).toBe("u-1");
+    expect(await store.deleteDatasetGrant("t-1", "ds-1", "u-2", "u-1")).toBe(true);
+    expect(await store.deleteDatasetGrant("t-1", "ds-1", "u-other", "u-1")).toBe(false);
+
+    // H6: expired lease is reclaimed cleanly and issues fencingToken=2
+    const started = await store.startSyncRun("t-1", "ds-1", { onlyIfDue: true });
+    expect(started && !("skipped" in started) && started.syncRun.fencingToken).toBe(2);
+    const noChange = await store.finishSyncNoChanges("t-1", "ds-1", "sr-1", "c-1", 300, "u-1", 2, {
+      snapshotId: "snap-1",
+      sourceVerifiedAt: new Date()
+    });
+    expect(noChange.status).toBe("succeeded");
+    const failed = await store.failSyncRun("t-1", "ds-1", "sr-1", {
+      status: "revoked",
+      fencingToken: 2,
+      errorCode: "source_revoked",
+      errorMessage: "Revoked",
+      actorUserId: "u-1"
+    });
+    expect(failed.status).toBe("revoked");
+    expect(await store.getSyncRun("t-1", "ds-1", "sr-1")).not.toBeNull();
+  });
+
+  test("ApplicationPolicyGuard checkDatasetSyncPolicy enforces serverId category, mcp category, and require_approval fail-closed (H1)", async () => {
+    const policyRule = (effect: "block" | "require_approval", categories: string[]) => ({
+      ruleId: `rule-${effect}-${categories.join("_")}`,
+      tenantId: "t-1",
+      name: `Rule ${effect}`,
+      enabled: true,
+      priority: 1,
+      effect,
+      reason: "Blocked by policy",
+      conditions: { categories },
+      createdAt: "2026-12-20T00:00:00.000Z",
+      updatedAt: "2026-12-20T00:00:00.000Z"
+    });
+    const recorded: Array<Record<string, unknown>> = [];
+    const makeGuard = (rules: unknown[]) =>
+      new ApplicationPolicyGuard({
+        rules: { list: vi.fn().mockResolvedValue(rules) } as never,
+        decisions: {
+          record: vi.fn().mockImplementation(async (_t, d) => {
+            recorded.push(d);
+          })
+        } as never,
+        tenantSettings: {
+          get: vi.fn().mockResolvedValue({ policyEnforcementMode: "enforce" })
+        } as never
+      });
+
+    // ServerId category block matches proxy policy-gate convention
+    const serverBlocked = await makeGuard([policyRule("block", ["mcp-org-1"])]).checkDatasetSyncPolicy({
+      tenantId: "t-1",
+      datasetId: "ds-1",
+      serverId: "mcp-org-1",
+      toolName: "tickets.list"
+    });
+    expect(serverBlocked.allowed).toBe(false);
+    expect(recorded[0]?.toolCategory).toBe("mcp-org-1");
+
+    // require_approval fails closed for background dataset syncs (unlike D21 approved releases)
+    const approvalBlocked = await makeGuard([policyRule("require_approval", ["mcp"])]).checkDatasetSyncPolicy({
+      tenantId: "t-1",
+      datasetId: "ds-1",
+      serverId: "mcp-org-1",
+      toolName: "tickets.list"
+    });
+    expect(approvalBlocked.allowed).toBe(false);
+    if (!approvalBlocked.allowed) {
+      expect(approvalBlocked.reason).toContain("require_approval");
+    }
   });
 });

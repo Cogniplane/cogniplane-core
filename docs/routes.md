@@ -137,8 +137,13 @@ Other auth rules are in the subsystem documents.
 ## [routes/applications.ts](../apps/backend/src/routes/applications.ts)
 
 - GET `/datasets`
-- POST `/datasets`
+- GET `/datasets/:datasetId`
+- POST `/datasets` (step-up)
 - POST `/datasets/:datasetId/snapshots/csv`
+- POST `/datasets/:datasetId/sync`
+- PUT `/datasets/:datasetId/sync-schedule` (step-up)
+- POST `/datasets/:datasetId/grants`
+- DELETE `/datasets/:datasetId/grants/:userId`
 - GET `/applications`
 - POST `/applications`
 - POST `/applications/pilot-seed`

@@ -18,6 +18,9 @@ description = "Known false positives in test fixtures and security documentation
 regexes = [
   '''AKIAIOSFODNN7EXAMPLE''',
   '''ASIAIOSFODNN7EXAMPLE''',
+  # Published test vector in docs/mcp-proxy-signature.md: the key derived from
+  # the fixed secret "test-secret". By value, because the scan reads history.
+  '''0Y_DTVLGQbDiMji2zsPTYoiSLL0Hr0GJpEW0ySDe7vo''',
 ]
 
 # Files that are inherently full of "fake secrets" used as test inputs or

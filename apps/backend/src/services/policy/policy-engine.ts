@@ -180,7 +180,8 @@ export function evaluatePolicy(
  */
 export function evaluateApplicationKillSwitch(
   rules: readonly EvaluableRule[],
-  action: Omit<PolicyActionContext, "turnContext"> & { turnContext?: PolicyReadableTurnContext }
+  action: Omit<PolicyActionContext, "turnContext"> & { turnContext?: PolicyReadableTurnContext },
+  options?: { blockRequireApproval?: boolean }
 ): PolicyEvaluation {
   const appAction: PolicyActionContext = {
     ...action,
@@ -201,10 +202,12 @@ export function evaluateApplicationKillSwitch(
         explanation: `Application blocked: the conditions of policy rule "${rule.name}" cannot be read. An admin must fix, disable or delete the rule.`
       };
     }
-    if (rule.effect !== "block") continue;
+    const effectGating =
+      rule.effect === "block" || (options?.blockRequireApproval === true && rule.effect === "require_approval");
+    if (!effectGating) continue;
     if (!ruleMatches(rule, appAction)) continue;
     return {
-      outcome: "block",
+      outcome: rule.effect,
       matchedRuleId: rule.ruleId,
       matchedRuleName: rule.name,
       gating: true,

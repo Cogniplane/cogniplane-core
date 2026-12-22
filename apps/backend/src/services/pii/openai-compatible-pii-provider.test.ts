@@ -821,3 +821,23 @@ test("a provider that sends headers and then stalls the body times out and count
   await expect(provider.detectText({ text: "hi", entityTypes: ["email"] })).rejects.toMatchObject({ code: "timeout" });
   expect((await breaker.snapshot()).state).toBe("open");
 });
+
+test("detectText drops an empty finding for a prompt and keeps it for a caller that redacts", async () => {
+  const provider = buildProvider(buildFakeFetch({
+    responsePayload: {
+      choices: [{
+        message: {
+          content: JSON.stringify({
+            findings: [{ entityType: "email", value: "" }, { entityType: "person_name", value: "J. Doe" }]
+          })
+        }
+      }]
+    }
+  }));
+  const input = { text: "What is the capital of France?", entityTypes: ["email" as const, "person_name" as const] };
+  expect((await provider.detectText(input)).findings).toEqual([]);
+  expect((await provider.detectText({ ...input, keepUnlocated: true })).findings).toEqual([
+    { entityType: "email", value: "", start: 0, end: 0, confidence: "medium" },
+    { entityType: "person_name", value: "J. Doe", start: 0, end: 0, confidence: "medium" }
+  ]);
+});

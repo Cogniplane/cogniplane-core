@@ -9,8 +9,11 @@ import {
   ApplicationSchema,
   ApplicationTestCaseSchema,
   AuthorApplicationFromSessionResponseSchema,
+  DatasetAccessGrantSchema,
+  DatasetDetailResponseSchema,
   DatasetSchema,
   DatasetSnapshotSchema,
+  DatasetSyncResponseSchema,
   RunApplicationReleaseTestsResponseSchema,
   z,
   type ApplicationDetailResponse,
@@ -26,9 +29,15 @@ import {
   type AuthorApplicationCreated,
   type AuthorApplicationFromSessionRequest,
   type AuthorApplicationPreview,
+  type DatasetAccessGrantRecord,
   type DatasetColumn,
+  type DatasetDetailResponse,
+  type DatasetProxyMcpSourceConfig,
   type DatasetRecord,
-  type DatasetSnapshotRecord
+  type DatasetSensitivity,
+  type DatasetSnapshotRecord,
+  type DatasetSourceKind,
+  type DatasetSyncRunRecord
 } from "@cogniplane/shared-types";
 
 import { requestJson } from "./api-client";
@@ -45,6 +54,59 @@ export async function listApplications(): Promise<ApplicationRecord[]> {
 export async function listDatasets(): Promise<DatasetRecord[]> {
   const res = await requestJson("/datasets", DatasetsListSchema);
   return res.datasets;
+}
+
+export async function getDatasetDetail(datasetId: string): Promise<DatasetDetailResponse> {
+  return requestJson(`/datasets/${encodeURIComponent(datasetId)}`, DatasetDetailResponseSchema);
+}
+
+export async function createDataset(input: {
+  name: string;
+  description?: string;
+  sourceKind?: DatasetSourceKind;
+  sensitivity?: DatasetSensitivity;
+  sourceConfig?: DatasetProxyMcpSourceConfig | null;
+  syncEnabled?: boolean;
+  maxFreshnessSeconds?: number | null;
+}): Promise<DatasetRecord> {
+  return requestJson("/datasets", DatasetSchema, {
+    method: "POST",
+    body: JSON.stringify(input)
+  });
+}
+
+export async function syncProxyMcpDataset(
+  datasetId: string
+): Promise<{ syncRun: DatasetSyncRunRecord; snapshot: DatasetSnapshotRecord | null }> {
+  return requestJson(`/datasets/${encodeURIComponent(datasetId)}/sync`, DatasetSyncResponseSchema, {
+    method: "POST",
+    body: JSON.stringify({})
+  });
+}
+
+export async function setDatasetSyncEnabled(datasetId: string, syncEnabled: boolean): Promise<DatasetRecord> {
+  return requestJson(`/datasets/${encodeURIComponent(datasetId)}/sync-schedule`, DatasetSchema, {
+    method: "PUT",
+    body: JSON.stringify({ syncEnabled })
+  });
+}
+
+export async function upsertDatasetGrant(
+  datasetId: string,
+  input: { userId: string; role: "data_owner" | "reader" }
+): Promise<DatasetAccessGrantRecord> {
+  return requestJson(`/datasets/${encodeURIComponent(datasetId)}/grants`, DatasetAccessGrantSchema, {
+    method: "POST",
+    body: JSON.stringify(input)
+  });
+}
+
+export async function deleteDatasetGrant(datasetId: string, userId: string): Promise<{ deleted: boolean }> {
+  return requestJson(
+    `/datasets/${encodeURIComponent(datasetId)}/grants/${encodeURIComponent(userId)}`,
+    z.object({ deleted: z.boolean() }),
+    { method: "DELETE" }
+  );
 }
 
 export async function seedPilotApplication(): Promise<ApplicationDetailResponse> {

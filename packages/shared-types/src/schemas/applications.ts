@@ -51,9 +51,25 @@ export const APPLICATION_ATTEMPT_STATUSES = [
 export const ApplicationAttemptStatusSchema = z.enum(APPLICATION_ATTEMPT_STATUSES);
 export type ApplicationAttemptStatus = (typeof APPLICATION_ATTEMPT_STATUSES)[number];
 
-export const APPLICATION_EXECUTOR_KINDS = ["e2b_duckdb"] as const;
+export const APPLICATION_EXECUTOR_KINDS = ["e2b_duckdb", "local_duckdb"] as const;
 export const ApplicationExecutorKindSchema = z.enum(APPLICATION_EXECUTOR_KINDS);
 export type ApplicationExecutorKind = (typeof APPLICATION_EXECUTOR_KINDS)[number];
+
+export const DATASET_SOURCE_KINDS = ["csv_upload", "proxy_mcp"] as const;
+export const DatasetSourceKindSchema = z.enum(DATASET_SOURCE_KINDS);
+export type DatasetSourceKind = (typeof DATASET_SOURCE_KINDS)[number];
+
+export const DATASET_SENSITIVITIES = ["standard", "restricted"] as const;
+export const DatasetSensitivitySchema = z.enum(DATASET_SENSITIVITIES);
+export type DatasetSensitivity = (typeof DATASET_SENSITIVITIES)[number];
+
+export const DATASET_QUALITY_TIERS = ["unclassified", "bronze", "silver", "gold"] as const;
+export const DatasetQualityTierSchema = z.enum(DATASET_QUALITY_TIERS);
+export type DatasetQualityTier = (typeof DATASET_QUALITY_TIERS)[number];
+
+export const DATASET_SYNC_STATUSES = ["idle", "running", "succeeded", "failed", "revoked"] as const;
+export const DatasetSyncStatusSchema = z.enum(DATASET_SYNC_STATUSES);
+export type DatasetSyncStatus = (typeof DATASET_SYNC_STATUSES)[number];
 
 export const APPLICATION_PRINCIPAL_TYPES = ["member", "application"] as const;
 export const ApplicationPrincipalTypeSchema = z.enum(APPLICATION_PRINCIPAL_TYPES);
@@ -69,12 +85,65 @@ export const DatasetColumnSchema = z.object({
 });
 export type DatasetColumn = z.infer<typeof DatasetColumnSchema>;
 
+export const DatasetPiiSummarySchema = z.object({
+  piiDetected: z.boolean(),
+  entityTypes: z.array(z.string()),
+  action: z.enum(["allow", "transform", "block"]),
+  flaggedColumns: z.array(z.string()),
+  findingCount: z.number().int().min(0),
+  previewStrategy: z.enum(["head_tail_sampled", "head", "rules_only"]).optional()
+});
+export type DatasetPiiSummary = z.infer<typeof DatasetPiiSummarySchema>;
+
+export const DatasetProxyMcpSourceConfigSchema = z
+  .object({
+    serverId: z.string().trim().min(1),
+    toolName: z.string().trim().min(1).max(160),
+    cursorParam: z.string().trim().min(1).max(64).default("cursor"),
+    limitParam: z.string().trim().min(1).max(64).default("limit"),
+    pageSize: z.number().int().min(1).max(1000).default(200),
+    idColumn: z.string().trim().min(1).max(120),
+    deletedColumn: z.string().trim().min(1).max(120).nullable().optional(),
+    staticArguments: z.record(z.string(), z.unknown()).default({}),
+    syncIntervalSeconds: z.number().int().min(60).max(86_400).default(300)
+  })
+  .superRefine((value, ctx) => {
+    if (value.cursorParam === value.limitParam) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["limitParam"],
+        message: "cursorParam and limitParam must differ."
+      });
+    }
+    if (value.deletedColumn && value.deletedColumn === value.idColumn) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["deletedColumn"],
+        message: "deletedColumn must differ from idColumn."
+      });
+    }
+  });
+export type DatasetProxyMcpSourceConfig = z.infer<typeof DatasetProxyMcpSourceConfigSchema>;
+
 export const DatasetSchema = z.object({
   datasetId: z.string(),
   tenantId: z.string(),
   name: z.string(),
   description: z.string(),
-  sourceKind: z.enum(["csv_upload"]),
+  sourceKind: DatasetSourceKindSchema,
+  sensitivity: DatasetSensitivitySchema.optional(),
+  sourceConfig: DatasetProxyMcpSourceConfigSchema.nullable().optional(),
+  syncEnabled: z.boolean().optional(),
+  syncIntervalSeconds: z.number().int().positive().nullable().optional(),
+  nextSyncAt: IsoDateSchema.nullable().optional(),
+  lastCursor: z.string().nullable().optional(),
+  lastSyncedAt: IsoDateSchema.nullable().optional(),
+  lastSyncStatus: DatasetSyncStatusSchema.optional(),
+  lastSyncError: z.string().nullable().optional(),
+  syncConsecutiveFailures: z.number().int().min(0).optional(),
+  /** The snapshot that a later sync found unchanged, and the source time of that check. */
+  verifiedSnapshotId: z.string().nullable().optional(),
+  sourceVerifiedAt: IsoDateSchema.nullable().optional(),
   maxFreshnessSeconds: z.number().int().positive().nullable(),
   createdByUserId: z.string().nullable(),
   createdAt: IsoDateSchema,
@@ -84,6 +153,8 @@ export const DatasetSchema = z.object({
       snapshotId: z.string(),
       version: z.number().int().min(1),
       sourceFormat: z.enum(["parquet", "csv"]),
+      qualityTier: DatasetQualityTierSchema.optional(),
+      piiSummary: DatasetPiiSummarySchema.nullable().optional(),
       rowCount: z.number().int().min(0),
       fileSizeBytes: z.number().int().min(0),
       checksumSha256: z.string(),
@@ -103,6 +174,9 @@ export const DatasetSnapshotSchema = z.object({
   storageBackend: z.enum(["local", "bucket"]),
   storageKey: z.string(),
   sourceFormat: z.enum(["parquet", "csv"]),
+  qualityTier: DatasetQualityTierSchema.optional(),
+  piiSummary: DatasetPiiSummarySchema.nullable().optional(),
+  syncRunId: z.string().nullable().optional(),
   checksumSha256: z.string(),
   rowCount: z.number().int().min(0),
   fileSizeBytes: z.number().int().min(0),
@@ -112,6 +186,38 @@ export const DatasetSnapshotSchema = z.object({
   createdAt: IsoDateSchema
 });
 export type DatasetSnapshotRecord = z.infer<typeof DatasetSnapshotSchema>;
+
+export const DatasetAccessGrantSchema = z.object({
+  tenantId: z.string(),
+  datasetId: z.string(),
+  userId: z.string(),
+  role: z.enum(["data_owner", "reader"]),
+  grantedByUserId: z.string().nullable(),
+  createdAt: IsoDateSchema,
+  updatedAt: IsoDateSchema
+});
+export type DatasetAccessGrantRecord = z.infer<typeof DatasetAccessGrantSchema>;
+
+export const DatasetSyncRunSchema = z.object({
+  syncRunId: z.string(),
+  tenantId: z.string(),
+  datasetId: z.string(),
+  sourceKind: z.literal("proxy_mcp"),
+  status: z.enum(["running", "succeeded", "failed", "revoked"]),
+  fencingToken: z.number().int().min(1).optional(),
+  leaseExpiresAt: IsoDateSchema.nullable().optional(),
+  cursorBefore: z.string().nullable(),
+  cursorAfter: z.string().nullable(),
+  rowsUpserted: z.number().int().min(0),
+  rowsDeleted: z.number().int().min(0),
+  snapshotId: z.string().nullable(),
+  piiSummary: DatasetPiiSummarySchema.nullable().optional(),
+  errorCode: z.string().nullable(),
+  errorMessage: z.string().nullable(),
+  startedAt: IsoDateSchema,
+  finishedAt: IsoDateSchema.nullable()
+});
+export type DatasetSyncRunRecord = z.infer<typeof DatasetSyncRunSchema>;
 
 export const ApplicationManifestInputSchema = z.object({
   alias: z.string().regex(/^[a-z][a-z0-9_]{0,62}$/),
@@ -254,6 +360,8 @@ export const PinnedInputSnapshotSchema = z.object({
   checksumSha256: z.string(),
   sourceFormat: z.enum(["parquet", "csv"]),
   sourceSnapshotAt: IsoDateSchema,
+  /** When a sync last found this snapshot unchanged at its source. */
+  sourceVerifiedAt: IsoDateSchema.nullable().optional(),
   schema: z.array(DatasetColumnSchema)
 });
 export type PinnedInputSnapshot = z.infer<typeof PinnedInputSnapshotSchema>;
@@ -364,8 +472,48 @@ const PG_INT4_MAX = 2_147_483_647;
 export const CreateDatasetRequestSchema = z.object({
   name: z.string().trim().min(1).max(120),
   description: z.string().trim().max(500).default(""),
+  sourceKind: DatasetSourceKindSchema.default("csv_upload"),
+  sensitivity: DatasetSensitivitySchema.default("standard"),
+  sourceConfig: DatasetProxyMcpSourceConfigSchema.nullable().optional(),
+  syncEnabled: z.boolean().default(false),
   maxFreshnessSeconds: z.number().int().positive().max(31_536_000).nullable().optional()
+}).superRefine((value, ctx) => {
+  if (value.sourceKind === "proxy_mcp" && !value.sourceConfig) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["sourceConfig"],
+      message: "sourceConfig is required for proxy_mcp datasets."
+    });
+  }
+  if (value.sourceKind === "csv_upload" && value.sourceConfig) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["sourceConfig"],
+      message: "sourceConfig is only allowed for proxy_mcp datasets."
+    });
+  }
 });
+
+export const UpdateDatasetSyncScheduleRequestSchema = z.object({ syncEnabled: z.boolean() }).strict();
+
+export const UpsertDatasetGrantRequestSchema = z.object({
+  userId: z.string().trim().min(1),
+  role: z.enum(["data_owner", "reader"]).default("reader")
+});
+
+export const DatasetDetailResponseSchema = z.object({
+  dataset: DatasetSchema,
+  snapshots: z.array(DatasetSnapshotSchema),
+  grants: z.array(DatasetAccessGrantSchema),
+  syncRuns: z.array(DatasetSyncRunSchema)
+});
+export type DatasetDetailResponse = z.infer<typeof DatasetDetailResponseSchema>;
+
+export const DatasetSyncResponseSchema = z.object({
+  syncRun: DatasetSyncRunSchema,
+  snapshot: DatasetSnapshotSchema.nullable()
+});
+export type DatasetSyncResponse = z.infer<typeof DatasetSyncResponseSchema>;
 
 export const CreateApplicationRequestSchema = z.object({
   slug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/),

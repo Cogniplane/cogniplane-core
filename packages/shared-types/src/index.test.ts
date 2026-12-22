@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { displayedToolStatus, isModelEnabled, parseGithubRepositoryName, showNonPrintingCharacters } from "./index.js";
+import {
+  CreateDatasetRequestSchema,
+  UpsertDatasetGrantRequestSchema,
+  displayedToolStatus,
+  isModelEnabled,
+  parseGithubRepositoryName,
+  showNonPrintingCharacters
+} from "./index.js";
 
 describe("parseGithubRepositoryName", () => {
   it.each(["./repo", "../repo", "owner/.", "owner/..", "owner", "owner/name/other"])("rejects %s", (value) => {
@@ -32,4 +39,68 @@ it("applies the provider and model restrictions together", () => {
 
 it("shows invisible characters and preserves line breaks and tabs", () => {
   expect(showNonPrintingCharacters("a\u200Bb\u{E0001}\r\n\tc")).toBe("a⟦U+200B⟧b⟦U+E0001⟧\r\n\tc");
+});
+
+describe("Phase 2 dataset request schemas", () => {
+  it("validates sourceConfig rules for proxy_mcp vs csv_upload", () => {
+    expect(
+      CreateDatasetRequestSchema.safeParse({
+        name: "Missing config",
+        sourceKind: "proxy_mcp"
+      }).success
+    ).toBe(false);
+
+    expect(
+      CreateDatasetRequestSchema.safeParse({
+        name: "Extra config",
+        sourceKind: "csv_upload",
+        sourceConfig: {
+          serverId: "mcp-1",
+          toolName: "tickets.list",
+          idColumn: "ticket_id"
+        }
+      }).success
+    ).toBe(false);
+
+    expect(
+      CreateDatasetRequestSchema.safeParse({
+        name: "Same cursor and limit",
+        sourceKind: "proxy_mcp",
+        sourceConfig: {
+          serverId: "mcp-1",
+          toolName: "tickets.list",
+          cursorParam: "cursor",
+          limitParam: "cursor",
+          idColumn: "ticket_id"
+        }
+      }).success
+    ).toBe(false);
+
+    expect(
+      CreateDatasetRequestSchema.safeParse({
+        name: "Same id and deleted",
+        sourceKind: "proxy_mcp",
+        sourceConfig: {
+          serverId: "mcp-1",
+          toolName: "tickets.list",
+          idColumn: "ticket_id",
+          deletedColumn: "ticket_id"
+        }
+      }).success
+    ).toBe(false);
+
+    const ok = CreateDatasetRequestSchema.safeParse({
+      name: "CRM Tickets",
+      sourceKind: "proxy_mcp",
+      sensitivity: "restricted",
+      syncEnabled: true,
+      sourceConfig: {
+        serverId: "mcp-1",
+        toolName: "tickets.list",
+        idColumn: "ticket_id"
+      }
+    });
+    expect(ok.success).toBe(true);
+    expect(UpsertDatasetGrantRequestSchema.safeParse({ userId: "u-1" }).success).toBe(true);
+  });
 });

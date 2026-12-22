@@ -4,7 +4,14 @@ import { describe, expect, test, vi } from "vitest";
 
 import { ApplicationDomainError, type ApplicationStore } from "../services/applications/application-store.js";
 import { ApplicationSqlValidationError } from "../services/applications/application-sql.js";
-import { CsvValidationError, DatasetNotFoundError, type DatasetStore } from "../services/applications/dataset-store.js";
+import { DatasetIngestionError, type DatasetIngestionService } from "../services/applications/dataset-ingestion.js";
+import {
+  CsvValidationError,
+  DatasetAccessDeniedError,
+  DatasetNotFoundError,
+  DatasetValidationError,
+  type DatasetStore
+} from "../services/applications/dataset-store.js";
 import { DataRouteControl } from "../services/data-route-control.js";
 import { registerApplicationRoutes } from "./applications.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
@@ -124,6 +131,30 @@ function buildTestApp(
       errorReports: []
     }),
     listRunEvents: vi.fn().mockResolvedValue(null),
+    getRun: vi.fn().mockResolvedValue({
+      runId: "run-1",
+      tenantId: "t-1",
+      applicationId: "app-1",
+      releaseId: "rel-1",
+      mandateVersion: 1,
+      triggerKind: "manual",
+      humanPresence: true,
+      initiatedByUserId: "u-1",
+      referenceTime: "2026-12-20T00:00:00.000Z",
+      timezone: "UTC",
+      status: "published",
+      attemptCount: 1,
+      maxAttempts: 3,
+      currentAttemptId: "att-1",
+      winningAttemptId: "att-1",
+      sourceSnapshotAt: "2026-12-20T00:00:00.000Z",
+      startedAt: "2026-12-20T00:00:00.000Z",
+      finishedAt: "2026-12-20T00:00:01.000Z",
+      publishedAt: "2026-12-20T00:00:01.000Z",
+      errorCode: null,
+      errorMessage: null,
+      createdAt: "2026-12-20T00:00:00.000Z"
+    }),
     getRunOutput: vi.fn().mockResolvedValue(null),
     createApplication: vi.fn().mockImplementation(async () => {
       throw new ApplicationDomainError(400, "invalid_schedule", "Invalid schedule expression");
@@ -651,5 +682,484 @@ describe("Application HTTP routes", () => {
     });
     expect(res.statusCode).toBe(400);
     expect(res.json().error).toBe("invalid_schedule");
+  });
+
+  test("restricted dataset detail, grant management, and proxy MCP sync routes enforce Fact 22 ownership", async () => {
+    const app = Fastify();
+    app.decorateRequest("auth", null as never);
+    app.addHook("onRequest", async (request) => {
+      request.auth = {
+        tenantId: "t-1",
+        userId: "u-admin",
+        role: "admin",
+        email: "admin@example.test",
+        displayName: "Admin",
+        session: { authSource: "local", familyId: "fam-1", securityVersion: 1 }
+      } as never;
+    });
+
+    const restrictedDs = {
+      datasetId: "ds-r",
+      tenantId: "t-1",
+      name: "Restricted CRM",
+      description: "",
+      sourceKind: "proxy_mcp" as const,
+      sensitivity: "restricted" as const,
+      sourceConfig: {
+        serverId: "mcp-1",
+        toolName: "tickets.list",
+        cursorParam: "cursor",
+        limitParam: "limit",
+        pageSize: 50,
+        idColumn: "id",
+        deletedColumn: null,
+        staticArguments: {},
+        syncIntervalSeconds: 300
+      },
+      syncEnabled: true,
+      syncIntervalSeconds: 300,
+      lastCursor: null,
+      lastSyncStatus: "idle" as const,
+      syncConsecutiveFailures: 0,
+      maxFreshnessSeconds: null,
+      createdByUserId: "u-1",
+      createdAt: "2026-12-20T00:00:00.000Z",
+      updatedAt: "2026-12-20T00:00:00.000Z",
+      latestSnapshot: null
+    };
+
+    const datasets = {
+      listDatasets: vi.fn().mockResolvedValue([]),
+      getDataset: vi.fn().mockResolvedValue(restrictedDs),
+      getDatasetDetail: vi.fn().mockRejectedValue(new DatasetAccessDeniedError("Restricted dataset access requires an explicit dataset grant.")),
+      assertReadableDatasets: vi.fn().mockRejectedValue(new DatasetAccessDeniedError("Restricted dataset access requires an explicit dataset grant.")),
+      isDatasetOwner: vi.fn().mockResolvedValue(false),
+      upsertDatasetGrant: vi
+        .fn()
+        .mockRejectedValue(new DatasetAccessDeniedError("Restricted dataset data_owner grant required.")),
+      deleteDatasetGrant: vi
+        .fn()
+        .mockRejectedValue(new DatasetAccessDeniedError("Restricted dataset data_owner grant required."))
+    } as unknown as DatasetStore;
+
+    const datasetIngestion = {
+      syncProxyMcpDataset: vi.fn()
+    } as unknown as Pick<DatasetIngestionService, "syncProxyMcpDataset">;
+
+    await app.register((instance) =>
+      registerApplicationRoutes(instance, {
+        db: { query: vi.fn().mockResolvedValue({ rows: [] }), connect: vi.fn() } as never,
+        datasets,
+        datasetIngestion,
+        applications: {
+          getApplicationDetail: vi.fn().mockResolvedValue({
+            application: sampleAppRecord(),
+            activeRelease: sampleReleaseRecord("approved"),
+            releases: [sampleReleaseRecord("approved")],
+            currentOutput: null,
+            recentRuns: [],
+            errorReports: []
+          })
+        } as unknown as ApplicationStore,
+        dataRoutes: new DataRouteControl({ authMode: "jwt", loginTypes: ["local"], ownerNotices: null }),
+        config: createTestConfig({ ARTIFACT_MAX_UPLOAD_BYTES: 1024, E2B_API_KEY: "" })
+      })
+    );
+
+    const detailDenied = await app.inject({ method: "GET", url: "/datasets/ds-r" });
+    expect(detailDenied.statusCode).toBe(403);
+    expect(detailDenied.json().error).toBe("restricted_dataset_access_denied");
+
+    const appDenied = await app.inject({ method: "GET", url: "/applications/app-1" });
+    expect(appDenied.statusCode).toBe(403);
+
+    const grantDenied = await app.inject({
+      method: "POST",
+      url: "/datasets/ds-r/grants",
+      payload: { userId: "u-admin", role: "reader" }
+    });
+    expect(grantDenied.statusCode).toBe(403);
+
+    const syncDenied = await app.inject({ method: "POST", url: "/datasets/ds-r/sync" });
+    expect(syncDenied.statusCode).toBe(403);
+  });
+
+  test("data owner manages dataset grants, syncs proxy MCP dataset, and maps domain error codes", async () => {
+    const app = Fastify();
+    app.decorateRequest("auth", null as never);
+    app.addHook("onRequest", async (request) => {
+      request.auth = {
+        tenantId: "t-1",
+        userId: "u-owner",
+        role: "owner",
+        email: "owner@example.test",
+        displayName: "Owner",
+        session: { authSource: "local", familyId: "fam-1", securityVersion: 1 }
+      } as never;
+    });
+
+    const restrictedDs = {
+      datasetId: "ds-r",
+      tenantId: "t-1",
+      name: "Restricted CRM",
+      description: "",
+      sourceKind: "proxy_mcp" as const,
+      sensitivity: "restricted" as const,
+      sourceConfig: {
+        serverId: "mcp-1",
+        toolName: "tickets.list",
+        cursorParam: "cursor",
+        limitParam: "limit",
+        pageSize: 50,
+        idColumn: "id",
+        deletedColumn: null,
+        staticArguments: {},
+        syncIntervalSeconds: 300
+      },
+      syncEnabled: true,
+      syncIntervalSeconds: 300,
+      lastCursor: null,
+      lastSyncStatus: "idle" as const,
+      syncConsecutiveFailures: 0,
+      maxFreshnessSeconds: null,
+      createdByUserId: "u-owner",
+      createdAt: "2026-12-20T00:00:00.000Z",
+      updatedAt: "2026-12-20T00:00:00.000Z",
+      latestSnapshot: null
+    };
+
+    const datasets = {
+      listDatasets: vi.fn().mockResolvedValue([restrictedDs]),
+      getDataset: vi.fn().mockResolvedValue(restrictedDs),
+      getDatasetDetail: vi.fn().mockResolvedValue({
+        dataset: restrictedDs,
+        snapshots: [],
+        grants: [
+          {
+            tenantId: "t-1",
+            datasetId: "ds-r",
+            userId: "u-owner",
+            role: "data_owner",
+            grantedByUserId: "u-owner",
+            createdAt: "2026-12-20T00:00:00.000Z",
+            updatedAt: "2026-12-20T00:00:00.000Z"
+          }
+        ],
+        syncRuns: []
+      }),
+      assertReadableDatasets: vi.fn().mockResolvedValue(undefined),
+      isDatasetOwner: vi.fn().mockResolvedValue(true),
+      upsertDatasetGrant: vi.fn().mockResolvedValue({
+        tenantId: "t-1",
+        datasetId: "ds-r",
+        userId: "u-2",
+        role: "reader",
+        grantedByUserId: "u-owner",
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z"
+      }),
+      deleteDatasetGrant: vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+    } as unknown as DatasetStore;
+
+    const datasetIngestion = {
+      syncProxyMcpDataset: vi
+        .fn()
+        .mockResolvedValueOnce({
+          syncRun: {
+            syncRunId: "sr-1",
+            tenantId: "t-1",
+            datasetId: "ds-r",
+            sourceKind: "proxy_mcp",
+            status: "succeeded",
+            cursorBefore: null,
+            cursorAfter: "c-1",
+            rowsUpserted: 3,
+            rowsDeleted: 0,
+            snapshotId: null,
+            piiSummary: null,
+            errorCode: null,
+            errorMessage: null,
+            startedAt: "2026-12-20T00:00:00.000Z",
+            finishedAt: "2026-12-20T00:00:01.000Z"
+          },
+          snapshot: null
+        })
+        .mockRejectedValueOnce(new DatasetIngestionError("source_revoked", "Revoked"))
+        .mockRejectedValueOnce(new DatasetIngestionError("upstream_rpc_error", "Bad gateway"))
+        .mockRejectedValueOnce(new DatasetValidationError("Sync already running"))
+    } as unknown as Pick<DatasetIngestionService, "syncProxyMcpDataset">;
+
+    await app.register((instance) =>
+      registerApplicationRoutes(instance, {
+        db: { query: vi.fn().mockResolvedValue({ rows: [] }), connect: vi.fn() } as never,
+        datasets,
+        datasetIngestion,
+        applications: {} as ApplicationStore,
+        dataRoutes: new DataRouteControl({ authMode: "jwt", loginTypes: ["local"], ownerNotices: null }),
+        config: createTestConfig({ ARTIFACT_MAX_UPLOAD_BYTES: 1024, E2B_API_KEY: "" })
+      })
+    );
+
+    const detailRes = await app.inject({ method: "GET", url: "/datasets/ds-r" });
+    expect(detailRes.statusCode).toBe(200);
+    expect(detailRes.json().grants).toHaveLength(1);
+
+    const grantRes = await app.inject({
+      method: "POST",
+      url: "/datasets/ds-r/grants",
+      payload: { userId: "u-2", role: "reader" }
+    });
+    expect(grantRes.statusCode).toBe(200);
+    expect(grantRes.json().userId).toBe("u-2");
+
+    const delOk = await app.inject({ method: "DELETE", url: "/datasets/ds-r/grants/u-2" });
+    expect(delOk.statusCode).toBe(200);
+    expect(delOk.json().deleted).toBe(true);
+
+    const delMiss = await app.inject({ method: "DELETE", url: "/datasets/ds-r/grants/u-2" });
+    expect(delMiss.statusCode).toBe(404);
+
+    const syncOk = await app.inject({ method: "POST", url: "/datasets/ds-r/sync" });
+    expect(syncOk.statusCode).toBe(200);
+    expect(syncOk.json().syncRun.status).toBe("succeeded");
+
+    expect((await app.inject({ method: "POST", url: "/datasets/ds-r/sync" })).statusCode).toBe(403);
+    expect((await app.inject({ method: "POST", url: "/datasets/ds-r/sync" })).statusCode).toBe(502);
+    expect((await app.inject({ method: "POST", url: "/datasets/ds-r/sync" })).statusCode).toBe(400);
+  });
+
+  test("only managers and data owners read a dataset's connector settings", async () => {
+    const dataset = {
+      datasetId: "ds-1", tenantId: "t-1", name: "CRM", description: "", sourceKind: "proxy_mcp", sensitivity: "standard",
+      sourceConfig: {
+        serverId: "mcp-1", toolName: "tickets.list", cursorParam: "cursor", limitParam: "limit", pageSize: 50, idColumn: "id",
+        deletedColumn: null, staticArguments: { account: "internal-42" }, syncIntervalSeconds: 300
+      },
+      lastCursor: "cursor-internal", maxFreshnessSeconds: null, createdByUserId: null,
+      createdAt: "2026-12-20T00:00:00.000Z", updatedAt: "2026-12-20T00:00:00.000Z", latestSnapshot: null
+    };
+    const syncRun = {
+      syncRunId: "sr-1", tenantId: "t-1", datasetId: "ds-1", sourceKind: "proxy_mcp", status: "succeeded",
+      cursorBefore: null, cursorAfter: "cursor-internal", rowsUpserted: 0, rowsDeleted: 0, snapshotId: null,
+      errorCode: null, errorMessage: null, startedAt: "2026-12-20T00:00:00.000Z", finishedAt: null
+    };
+    const read = async (role: "owner" | "member", grants: unknown[] = []) => {
+      const { app, datasets } = buildTestApp(role, "local");
+      vi.mocked(datasets.listDatasets).mockResolvedValue([dataset] as never);
+      (datasets as unknown as Record<string, unknown>).getDatasetDetail = vi.fn()
+        .mockImplementation(async (_t, _d, viewer: { userId: string }) => ({
+          dataset, snapshots: [], syncRuns: [syncRun],
+          grants: grants.map((g) => ({ ...(g as object), userId: viewer.userId }))
+        }));
+      return {
+        list: (await app.inject({ method: "GET", url: "/datasets" })).body,
+        detail: (await app.inject({ method: "GET", url: "/datasets/ds-1" })).body
+      };
+    };
+    const dataOwner = {
+      tenantId: "t-1", datasetId: "ds-1", role: "data_owner", grantedByUserId: null,
+      createdAt: "2026-12-20T00:00:00.000Z", updatedAt: "2026-12-20T00:00:00.000Z"
+    };
+
+    const member = await read("member");
+    expect(member.list).toContain('"name":"CRM"');
+    expect(member.list + member.detail).not.toContain("internal");
+    const manager = await read("owner");
+    expect(manager.list).toContain("internal-42");
+    expect(manager.detail).toContain("cursor-internal");
+    expect((await read("member", [dataOwner])).detail).toContain("internal-42");
+  });
+
+  test("guards pilot-seed (H2, L1), release submit (H3), test runner fixtures (H3), PII HTTP error masking (M4), and run events (M3)", async () => {
+    const { app, datasets, applications, piiProtection } = buildTestApp("owner", "local");
+    (datasets as unknown as { getDatasetDetail: ReturnType<typeof vi.fn> }).getDatasetDetail = vi.fn().mockResolvedValue(null);
+    const restrictedDraft = {
+      ...sampleReleaseRecord("draft"),
+      releaseId: "rel-draft-r",
+      version: 2,
+      manifest: {
+        ...sampleReleaseRecord("draft").manifest,
+        inputs: [{ alias: "tickets", datasetId: "ds-restricted", requiredColumns: ["ticket_id"] }]
+      }
+    };
+    const stdRun = {
+      runId: "run-std",
+      tenantId: "t-1",
+      applicationId: "app-1",
+      releaseId: "rel-1",
+      mandateVersion: 1,
+      triggerKind: "manual" as const,
+      humanPresence: true,
+      initiatedByUserId: "u-1",
+      referenceTime: "2026-12-20T00:00:00.000Z",
+      timezone: "UTC",
+      status: "succeeded" as const,
+      attemptCount: 1,
+      maxAttempts: 3,
+      currentAttemptId: "att-1",
+      winningAttemptId: "att-1",
+      sourceSnapshotAt: "2026-12-20T00:00:00.000Z",
+      startedAt: "2026-12-20T00:00:00.000Z",
+      finishedAt: "2026-12-20T00:00:01.000Z",
+      publishedAt: "2026-12-20T00:00:01.000Z",
+      errorCode: null,
+      errorMessage: null,
+      createdAt: "2026-12-20T00:00:00.000Z"
+    };
+
+    (datasets as unknown as { assertReadableDatasets: ReturnType<typeof vi.fn> }).assertReadableDatasets = vi
+      .fn()
+      .mockImplementation(async (_t: string, ids: string[]) => {
+        if (ids.includes("ds-restricted")) {
+          throw new DatasetAccessDeniedError("Restricted dataset access denied.");
+        }
+      });
+    (datasets.listDatasets as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        datasetId: "ds-pilot",
+        tenantId: "t-1",
+        name: "Pilot Tickets (CSV)",
+        description: "",
+        sourceKind: "csv_upload",
+        sensitivity: "restricted",
+        sourceConfig: null,
+        syncEnabled: false,
+        syncIntervalSeconds: null,
+        lastCursor: null,
+        lastSyncStatus: "idle",
+        syncConsecutiveFailures: 0,
+        maxFreshnessSeconds: null,
+        createdByUserId: "u-owner2",
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+        latestSnapshot: {
+          snapshotId: "snap-p",
+          tenantId: "t-1",
+          datasetId: "ds-pilot",
+          version: 1,
+          storageBackend: "local",
+          storageKey: "k",
+          sourceFormat: "csv",
+          qualityTier: "silver",
+          piiSummary: null,
+          syncRunId: null,
+          checksumSha256: "a".repeat(64),
+          rowCount: 1,
+          fileSizeBytes: 10,
+          schema: [
+            { name: "ticket_id", type: "text" },
+            { name: "title", type: "text" },
+            { name: "status", type: "text" },
+            { name: "assignee", type: "text" },
+            { name: "updated_at", type: "timestamp" },
+            { name: "hours_since_update", type: "integer" }
+          ],
+          sourceSnapshotAt: "2026-12-20T00:00:00.000Z",
+          uploadedByUserId: "u-owner2",
+          createdAt: "2026-12-20T00:00:00.000Z"
+        }
+      }
+    ]);
+    (applications.getApplicationDetail as ReturnType<typeof vi.fn>).mockResolvedValue({
+      application: sampleAppRecord(),
+      activeRelease: sampleReleaseRecord("approved"),
+      releases: [sampleReleaseRecord("approved"), restrictedDraft],
+      currentOutput: null,
+      recentRuns: [stdRun],
+      errorReports: [],
+      testCases: [],
+      testResults: []
+    });
+    (applications.getRun as ReturnType<typeof vi.fn>).mockResolvedValue(stdRun);
+    (applications.listRunEvents as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        eventId: "ev-1",
+        tenantId: "t-1",
+        runId: "run-std",
+        attemptId: "att-1",
+        traceId: "run-std",
+        spanId: "ev-1",
+        parentSpanId: null,
+        eventType: "run.published",
+        severity: "info",
+        attributes: { rowCount: 1 },
+        durationMs: 10,
+        errorClass: null,
+        occurredAt: "2026-12-20T00:00:00.000Z"
+      }
+    ]);
+    (applications.submitReleaseForApproval as ReturnType<typeof vi.fn>).mockRejectedValue(
+      new DatasetAccessDeniedError("Restricted dataset grant required to submit release.")
+    );
+
+    (datasets as unknown as { assertReadableDatasets: ReturnType<typeof vi.fn> }).assertReadableDatasets = vi
+      .fn()
+      .mockImplementation(async (_t: string, ids: string[]) => {
+        if (ids.includes("ds-restricted") || ids.includes("ds-pilot")) {
+          throw new DatasetAccessDeniedError("Restricted dataset access denied.");
+        }
+      });
+    const pilotDatasetDeny = await app.inject({ method: "POST", url: "/applications/pilot-seed" });
+    expect(pilotDatasetDeny.statusCode).toBe(403);
+    expect(pilotDatasetDeny.json().error).toBe("restricted_dataset_access_denied");
+
+    // Existing pilot application reuse denial (distinct from dataset reuse denial)
+    (datasets.listDatasets as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    (applications.getApplicationDetail as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      application: sampleAppRecord(),
+      activeRelease: sampleReleaseRecord("approved"),
+      releases: [{ ...sampleReleaseRecord("approved"), manifest: { ...sampleReleaseRecord("approved").manifest, inputs: [{ alias: "t", datasetId: "ds-restricted", requiredColumns: ["ticket_id"] }] } }],
+      currentOutput: null,
+      recentRuns: [],
+      errorReports: [],
+      testCases: [],
+      testResults: []
+    });
+    const pilotAppDeny = await app.inject({ method: "POST", url: "/applications/pilot-seed" });
+    expect(pilotAppDeny.statusCode).toBe(403);
+
+    // PiiProtectionServiceError raw provider diagnostics are never exposed over HTTP (M4)
+    const { PiiProtectionServiceError } = await import("../services/pii/pii-protection-service.js");
+    piiProtection.evaluateText.mockRejectedValueOnce(
+      new PiiProtectionServiceError("pii_provider_unavailable", "secret Ollama stack: http://10.0.0.9:11434 token=abc")
+    );
+    const maskedPii = await app.inject({
+      method: "POST",
+      url: "/datasets/ds-1/snapshots/csv",
+      payload: { csvText: "ticket_id\nTCK-1\n" }
+    });
+    expect(maskedPii.statusCode).toBe(503);
+    expect(maskedPii.json().message).not.toContain("10.0.0.9");
+    expect(maskedPii.json().message).not.toContain("Ollama");
+
+    const submitDeny = await app.inject({ method: "POST", url: "/applications/app-1/releases/rel-draft-r/submit" });
+    expect(submitDeny.statusCode).toBe(403);
+    expect(submitDeny.json().error).toBe("restricted_dataset_access_denied");
+
+    const eventsOk = await app.inject({ method: "GET", url: "/applications/app-1/runs/run-std/events" });
+    expect(eventsOk.statusCode).toBe(200);
+    expect(eventsOk.json().events).toHaveLength(1);
+
+    // Member GET /applications/:id is NOT blocked by an unrelated restricted draft release
+    const memberApp = buildTestApp("member", "local");
+    (memberApp.datasets as unknown as { assertReadableDatasets: ReturnType<typeof vi.fn> }).assertReadableDatasets = vi
+      .fn()
+      .mockImplementation(async (_t: string, ids: string[]) => {
+        if (ids.includes("ds-restricted")) {
+          throw new DatasetAccessDeniedError("Restricted dataset access denied.");
+        }
+      });
+    (memberApp.applications.getApplicationDetail as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      application: sampleAppRecord(),
+      activeRelease: sampleReleaseRecord("approved"),
+      releases: [sampleReleaseRecord("approved")],
+      currentOutput: null,
+      recentRuns: [],
+      errorReports: [],
+      testCases: [],
+      testResults: []
+    });
+    const memberDetailRes = await memberApp.app.inject({ method: "GET", url: "/applications/app-1" });
+    expect(memberDetailRes.statusCode).toBe(200);
   });
 });

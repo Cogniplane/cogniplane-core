@@ -6,6 +6,7 @@ import {
   DEFAULT_MAX_FUTURE_SKEW_MS,
   proxyServerSigningKey,
   signProxyHeaders,
+  signProxyHeadersV3,
   verifyProxyHeaders
 } from "./mcp-proxy-signature.js";
 
@@ -409,6 +410,221 @@ test("verifyProxyHeaders accepts canonical-cased header names too", () => {
     verifyOptions
   );
   expect(result.ok).toBe(true);
+});
+
+test("matches published docs/mcp-proxy-signature.md v3 test vectors verbatim", () => {
+  const docBody = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}';
+  const docKey = "0Y_DTVLGQbDiMji2zsPTYoiSLL0Hr0GJpEW0ySDe7vo";
+  expect(proxyServerSigningKey("test-secret", { tenantId: "tenant-1", serverId: "server-a" })).toBe(docKey);
+  const docTimestamp = 1700000000000;
+  const docNonce = "vector-nonce-0001";
+  const docBodySha = "uendAwx8IfeVG-LGfE90zy73aWDnNViHtq-jPAdN9VM";
+
+  expect(
+    verifyProxyHeaders(
+      {
+        "x-framework-signature-version": "v3",
+        "x-framework-principal-type": "application",
+        "x-framework-tenant-id": "tenant-1",
+        "x-framework-server-id": "server-a",
+        "x-framework-user-id": "",
+        "x-framework-session-id": "",
+        "x-framework-runtime-id": "",
+        "x-framework-application-id": "app-1",
+        "x-framework-release-id": "rel-2",
+        "x-framework-run-id": "run-9",
+        "x-framework-timestamp": String(docTimestamp),
+        "x-framework-nonce": docNonce,
+        "x-framework-body-sha256": docBodySha,
+        "x-framework-signature": "r_as1F82QDi7XOW25-hFQIFPYek1WbUdRu0L0cypDdE"
+      },
+      docBody,
+      docKey,
+      { serverId: "server-a", maxAgeMs: 60_000, now: () => docTimestamp }
+    )
+  ).toMatchObject({
+    ok: true,
+    version: "v3",
+    principalType: "application",
+    applicationId: "app-1",
+    releaseId: "rel-2",
+    runId: "run-9"
+  });
+
+  expect(
+    verifyProxyHeaders(
+      {
+        "x-framework-signature-version": "v3",
+        "x-framework-principal-type": "member",
+        "x-framework-tenant-id": "tenant-1",
+        "x-framework-server-id": "server-a",
+        "x-framework-user-id": "user-1",
+        "x-framework-session-id": "session-1",
+        "x-framework-runtime-id": "runtime-1",
+        "x-framework-application-id": "",
+        "x-framework-release-id": "",
+        "x-framework-run-id": "",
+        "x-framework-timestamp": String(docTimestamp),
+        "x-framework-nonce": docNonce,
+        "x-framework-body-sha256": docBodySha,
+        "x-framework-signature": "slUCkhutRZa0vnjLpMw7z2ws90n699NpZNNCunZ0PYI"
+      },
+      docBody,
+      docKey,
+      { serverId: "server-a", maxAgeMs: 60_000, now: () => docTimestamp }
+    )
+  ).toMatchObject({
+    ok: true,
+    version: "v3",
+    principalType: "member",
+    userId: "user-1",
+    sessionId: "session-1",
+    runtimeId: "runtime-1"
+  });
+});
+
+test("signProxyHeadersV3 application & member fixed canonical interoperability vectors and malformed rejections", async () => {
+  const { createHash, createHmac } = await import("node:crypto");
+  const expectedBodyDigest = createHash("sha256").update(BODY).digest("base64url");
+  const appHeaders = signProxyHeadersV3({
+    principalType: "application",
+    tenantId: "tenant-1",
+    serverId: "server-a",
+    applicationId: "app-1",
+    releaseId: "rel-2",
+    runId: "run-9",
+    body: BODY,
+    secret: SECRET,
+    now
+  });
+  const canonicalApp = [
+    "v3",
+    "application",
+    "tenant-1",
+    "server-a",
+    "",
+    "",
+    "",
+    "app-1",
+    "rel-2",
+    "run-9",
+    String(NOW),
+    appHeaders["X-Framework-Nonce"],
+    expectedBodyDigest
+  ].join("\n");
+  expect(appHeaders["X-Framework-Body-Sha256"]).toBe(expectedBodyDigest);
+  expect(appHeaders["X-Framework-Signature"]).toBe(createHmac("sha256", KEY_A).update(canonicalApp).digest("base64url"));
+
+  // Spoofing principal type or applicationId breaks signature verification.
+  const spoofedMember = {
+    ...asLowerCase(appHeaders),
+    "x-framework-principal-type": "member",
+    "x-framework-user-id": "user-1",
+    "x-framework-session-id": "s1",
+    "x-framework-runtime-id": "r1"
+  };
+  expect(verifyProxyHeaders(spoofedMember, BODY, KEY_A, verifyOptions)).toEqual({
+    ok: false,
+    reason: "bad_signature"
+  });
+
+  // Invalid principalType or non-empty member fields on an application call fail closed.
+  expect(
+    verifyProxyHeaders({ ...asLowerCase(appHeaders), "x-framework-principal-type": "user" }, BODY, KEY_A, verifyOptions)
+  ).toEqual({ ok: false, reason: "missing_header" });
+  expect(
+    verifyProxyHeaders({ ...asLowerCase(appHeaders), "x-framework-user-id": "injected" }, BODY, KEY_A, verifyOptions)
+  ).toEqual({ ok: false, reason: "bad_signature" });
+  const injectedCanonical = [
+    "v3",
+    "application",
+    "tenant-1",
+    "server-a",
+    "injected",
+    "",
+    "",
+    "app-1",
+    "rel-2",
+    "run-9",
+    String(NOW),
+    "n-injected",
+    expectedBodyDigest
+  ].join("\n");
+  expect(
+    verifyProxyHeaders(
+      {
+        ...asLowerCase(appHeaders),
+        "x-framework-user-id": "injected",
+        "x-framework-nonce": "n-injected",
+        "x-framework-signature": createHmac("sha256", KEY_A).update(injectedCanonical).digest("base64url")
+      },
+      BODY,
+      KEY_A,
+      verifyOptions
+    )
+  ).toEqual({ ok: false, reason: "missing_header" });
+
+  // Empty releaseId is permitted (e.g. scheduled dataset syncs outside a specific release).
+  const syncHeaders = signProxyHeadersV3({
+    principalType: "application",
+    tenantId: "tenant-1",
+    serverId: "server-a",
+    applicationId: "dataset:ds-1",
+    runId: "sync-1",
+    body: BODY,
+    secret: SECRET,
+    now
+  });
+  expect(verifyProxyHeaders(asLowerCase(syncHeaders), BODY, KEY_A, verifyOptions)).toMatchObject({
+    ok: true,
+    version: "v3",
+    principalType: "application",
+    applicationId: "dataset:ds-1",
+    releaseId: "",
+    runId: "sync-1"
+  });
+});
+
+test("verifyProxyHeaders accepts member principal under v3 and rejects incomplete application headers", () => {
+  const memberHeaders = signProxyHeadersV3({
+    principalType: "member",
+    tenantId: "tenant-1",
+    serverId: "server-a",
+    userId: "user-1",
+    sessionId: "session-1",
+    runtimeId: "runtime-1",
+    body: BODY,
+    secret: SECRET,
+    now
+  });
+  expect(verifyProxyHeaders(asLowerCase(memberHeaders), BODY, KEY_A, verifyOptions)).toMatchObject({
+    ok: true,
+    version: "v3",
+    principalType: "member",
+    userId: "user-1",
+    sessionId: "session-1",
+    runtimeId: "runtime-1"
+  });
+
+  const missingRun = {
+    ...asLowerCase(
+      signProxyHeadersV3({
+        principalType: "application",
+        tenantId: "tenant-1",
+        serverId: "server-a",
+        applicationId: "app-1",
+        runId: "run-1",
+        body: BODY,
+        secret: SECRET,
+        now
+      })
+    ),
+    "x-framework-run-id": ""
+  };
+  expect(verifyProxyHeaders(missingRun, BODY, KEY_A, verifyOptions)).toEqual({
+    ok: false,
+    reason: "missing_header"
+  });
 });
 
 // HTTP frameworks usually expose request headers lower-cased; signProxyHeaders
