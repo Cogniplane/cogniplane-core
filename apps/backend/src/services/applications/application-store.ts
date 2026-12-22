@@ -122,6 +122,14 @@ async function resolveLatestPinnedInputsInTx(
       return null;
     }
     const row = snapRes.rows[0]!;
+    // Only a run for a past reference time can select a snapshot without its file.
+    if (row.storage_released_at) {
+      throw new ApplicationDomainError(
+        409,
+        "expired_dataset_snapshot",
+        `The snapshot of input dataset "${dsSpec.alias}" is past its retention period.`
+      );
+    }
     pinned[dsSpec.alias] = {
       snapshotId: String(row.snapshot_id),
       datasetId: String(row.dataset_id),

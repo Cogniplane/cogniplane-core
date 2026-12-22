@@ -108,7 +108,9 @@ snapshots, the run event ledger, and retirement of `tool_events`. Decisions:
     fails and saves no progress.
   - **No change:** a sync that finds no change, or that gives identical content
     with the same PII verdict, publishes no snapshot. It records
-    `source_verified_at`. No retention job deletes old snapshots.
+    `source_verified_at`.
+  - **Retention:** the file of a replaced snapshot is deleted after 30 days
+    by default; its row stays ([retention](data.md#retention-and-deletion)).
   - **Scheduling:** `ApplicationRunWorker.syncTick` runs due syncs apart from
     application runs: at most 4 at a time in a worker, one for each tenant. A
     shutdown aborts them, and they are due again at once. A sync that loses its

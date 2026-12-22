@@ -3365,6 +3365,54 @@ describe("SchedulerWorker retention cleanup", () => {
   });
 });
 
+describe("SchedulerWorker dataset snapshot retention", () => {
+  function setup(releaseExpired: ReturnType<typeof vi.fn>, options: Partial<SchedulerWorkerOptions> = { datasetSnapshotRetentionDays: 45 }) {
+    const { deps } = createFakeDeps({ dueJobs: [] });
+    const logger = { warn: vi.fn(), error: vi.fn(), info: vi.fn() };
+    deps.logger = logger;
+    deps.datasetSnapshots = { releaseExpired } as unknown as SchedulerWorkerDeps["datasetSnapshots"];
+    const worker = new SchedulerWorker(deps, { maxConcurrentJobs: 1, jobTimeoutMs: 60_000, schedulingEnabled: false, ...options });
+    const tick = async () => {
+      await worker.tick();
+      await worker.drain(1_000);
+    };
+    return { logger, tick };
+  }
+
+  test("runs on each tick while snapshots expire or a pass fails, then once an hour", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const releaseExpired = vi.fn()
+        .mockResolvedValueOnce({ releasedSnapshots: 100 })
+        .mockRejectedValueOnce(new Error("database down"))
+        .mockResolvedValue({ releasedSnapshots: 0 });
+      const { logger, tick } = setup(releaseExpired);
+
+      await tick();
+      expect(releaseExpired).toHaveBeenCalledWith(45);
+      expect(logger.info).toHaveBeenCalledWith({ releasedSnapshots: 100 }, "Expired dataset snapshots released");
+      await tick();
+      expect(logger.error).toHaveBeenCalledWith({ error: expect.any(Error) }, "Expired dataset snapshot cleanup failed; will retry");
+      await tick();
+      expect(releaseExpired).toHaveBeenCalledTimes(3);
+
+      await tick();
+      expect(releaseExpired).toHaveBeenCalledTimes(3);
+      vi.setSystemTime(Date.now() + 60 * 60_000);
+      await tick();
+      expect(releaseExpired).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("does nothing without a retention window", async () => {
+    const releaseExpired = vi.fn();
+    await setup(releaseExpired, {}).tick();
+    expect(releaseExpired).not.toHaveBeenCalled();
+  });
+});
+
 describe("SchedulerWorker PII claim interval", () => {
   test("a started worker claims PII jobs every two seconds without its tick, logs a failing claim once a minute, and stops", async () => {
     vi.useFakeTimers();

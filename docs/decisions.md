@@ -241,9 +241,10 @@ the operational pool would contend with chat turns:
 - **Deletion and retention:** every storage locator column (`storage_key`,
   `output_storage_key`) is registered in `STORAGE_LOCATOR_COLUMNS` and drained
   through `application_storage_gc` and tenant deletion ([data](architecture/data.md#stored-objects)).
-  In Phase 1A, dataset snapshots and archived full run outputs stay governed by
-  tenant deletion and explicit catalog retention rather than indefinite
-  untracked blobs; error reports (`application_error_reports`) hold only
+  A replaced dataset snapshot keeps its file for 30 days by default, then only
+  its row (version, checksum, dates) stays
+  ([retention](architecture/data.md#retention-and-deletion)). Archived full run
+  outputs stay until tenant deletion; error reports (`application_error_reports`) hold only
   structural descriptions and run/output references without duplicating raw
   dataset rows.
 - **Backend abstraction:** the `Dataset` catalog contract now supports Phase 2

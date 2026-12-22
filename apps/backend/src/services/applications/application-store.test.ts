@@ -710,6 +710,7 @@ describe("ApplicationStore", () => {
       })
     ).rejects.toMatchObject({ code: "application_run_queue_full" });
 
+    let storageReleasedAt: Date | null = null;
     const okPool = new FakePool();
     okPool.onQuery("FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR UPDATE", () => ({
       rows: [makeAppRow()],
@@ -726,7 +727,8 @@ describe("ApplicationStore", () => {
           checksum_sha256: "abc",
           source_format: "csv",
           source_snapshot_at: NOW,
-          schema_json: [{ name: "ticket_id", type: "text" }]
+          schema_json: [{ name: "ticket_id", type: "text" }],
+          storage_released_at: storageReleasedAt
         }
       ],
       rowCount: 1
@@ -741,6 +743,17 @@ describe("ApplicationStore", () => {
       timezone: "UTC"
     });
     expect(queuedRun.status).toBe("queued");
+
+    // Retention deleted the file of the snapshot at a past reference time.
+    storageReleasedAt = NOW;
+    await expect(
+      new ApplicationStore(okPool.asPool()).enqueueRun(TENANT_ID, APP_ID, {
+        triggerKind: "manual",
+        humanPresence: true,
+        initiatedByUserId: "u-1",
+        referenceTime: new Date("2026-01-01T00:00:00.000Z")
+      })
+    ).rejects.toMatchObject({ statusCode: 409, code: "expired_dataset_snapshot" });
 
     const schedPool = new FakePool();
     schedPool.onQuery("FROM applications", () => ({ rows: [makeAppRow()], rowCount: 1 }));

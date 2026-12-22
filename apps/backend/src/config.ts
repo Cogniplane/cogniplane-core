@@ -304,6 +304,10 @@ export const envSchema = z.object({
   // delete a new session before its run writes the run row.
   SCHEDULED_SESSION_RETENTION_ENABLED: booleanFromEnvSchema.default(true),
   SCHEDULED_SESSION_RETENTION_DAYS: z.coerce.number().int().min(1).default(30),
+  // Deletes the stored file of a dataset snapshot this many days after a newer
+  // snapshot replaced it, unless a current or recent report uses it.
+  DATASET_SNAPSHOT_RETENTION_ENABLED: booleanFromEnvSchema.default(true),
+  DATASET_SNAPSHOT_RETENTION_DAYS: z.coerce.number().int().min(1).default(30),
   SCHEDULER_ENABLED: booleanFromEnvSchema.default(true),
   SCHEDULER_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(30_000),
   SCHEDULER_MAX_CONCURRENT_JOBS: z.coerce.number().int().positive().default(2),

@@ -38,6 +38,7 @@ import { RequestLimitsUnavailableError } from "./services/redis-request-limits.j
 import { resolveStaleMessageDeadline } from "./services/runtime/stale-message-sweeper.js";
 import { PiDurableWakeWorker } from "./services/pi-durable/pi-durable-wake-worker.js";
 import { ApplicationRunWorker } from "./services/applications/application-run-worker.js";
+import { DatasetSnapshotRetention } from "./services/applications/dataset-snapshot-retention.js";
 
 /**
  * Map unhandled errors to a safe envelope so internal Error messages and stack
@@ -425,6 +426,7 @@ export async function buildApp() {
     scheduledSessions: deps.sessions,
     sessionStorage: deps.artifactStorage,
     storageGc: deps.storageGc,
+    datasetSnapshots: new DatasetSnapshotRetention(privilegedDb),
     logger: app.log
   });
 

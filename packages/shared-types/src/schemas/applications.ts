@@ -183,7 +183,9 @@ export const DatasetSnapshotSchema = z.object({
   schema: z.array(DatasetColumnSchema),
   sourceSnapshotAt: IsoDateSchema,
   uploadedByUserId: z.string().nullable(),
-  createdAt: IsoDateSchema
+  createdAt: IsoDateSchema,
+  /** When retention deleted the stored file. The record stays. */
+  storageReleasedAt: IsoDateSchema.nullable().optional()
 });
 export type DatasetSnapshotRecord = z.infer<typeof DatasetSnapshotSchema>;
 

@@ -44,6 +44,10 @@ export const MAINTENANCE_GRANTS = {
   "INSERT": ["audit_events"]
 } as const;
 
+// Snapshot retention (applications/dataset-snapshot-retention.ts) marks the row
+// whose file it deletes. No other column of a snapshot can change.
+export const MAINTENANCE_COLUMN_GRANTS = ["GRANT UPDATE (storage_released_at) ON public.dataset_snapshots"] as const;
+
 export async function ensureMaintenanceRole(
   client: PoolClient,
   password: string,
@@ -81,6 +85,7 @@ export async function ensureMaintenanceRole(
     for (const [privileges, tables] of Object.entries(MAINTENANCE_GRANTS)) {
       await client.query(`GRANT ${privileges} ON ${tables.map(table => `public.${table}`).join(", ")} TO ${role}`);
     }
+    for (const grant of MAINTENANCE_COLUMN_GRANTS) await client.query(`${grant} TO ${role}`);
     await client.query(`GRANT USAGE ON SEQUENCE public.audit_events_id_seq TO ${role}`);
     await client.query("COMMIT");
   } catch (error) {

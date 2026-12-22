@@ -247,7 +247,8 @@ function mapSnapshot(row: Record<string, unknown>): DatasetSnapshotRecord {
     schema: Array.isArray(row.schema_json) ? (row.schema_json as DatasetColumn[]) : [],
     sourceSnapshotAt: isoTimestamp(row.source_snapshot_at),
     uploadedByUserId: row.uploaded_by_user_id ? String(row.uploaded_by_user_id) : null,
-    createdAt: isoTimestamp(row.created_at)
+    createdAt: isoTimestamp(row.created_at),
+    storageReleasedAt: row.storage_released_at ? isoTimestamp(row.storage_released_at) : null
   };
 }
 
