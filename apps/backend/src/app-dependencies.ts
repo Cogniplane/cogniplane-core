@@ -2,7 +2,7 @@ import type { FastifyBaseLogger } from "fastify";
 
 import { getRedis } from "./lib/redis.js";
 import { ProjectFileStore } from "./services/project-file-store.js";
-import type { AppConfig } from "./config.js";
+import { type AppConfig, isMailEnabled } from "./config.js";
 import { type Pool } from "./lib/db.js";
 import type { AttachOverlaysInput, OverlayHandles } from "./overlay-contracts.js";
 import { attachOverlays } from "./overlays.js";
@@ -22,6 +22,9 @@ import { RedisPolicyInvalidationBus } from "./services/policy/policy-cache-inval
 import { PolicyService } from "./services/policy/policy-service.js";
 import { buildRuntimeAdapter } from "./services/runtime/build-runtime-adapters.js";
 import { TurnCoordinationBus } from "./services/turn-coordination-bus.js";
+import { ApplicationActionStore } from "./services/applications/application-action-store.js";
+import { ApplicationTriggerStore } from "./services/applications/application-trigger-store.js";
+import { MailOutbox } from "./services/mail/mail-outbox.js";
 import { ApplicationPolicyGuard } from "./services/applications/application-policy.js";
 import { ApplicationAuthoringService } from "./services/applications/application-authoring.js";
 import {
@@ -120,11 +123,15 @@ export function buildAppDependencies(input: {
   });
   const projectFiles = new ProjectFileStore(db, logger, pii.piiProtection, privilegedDb, extractPdfText);
   const datasets = new DatasetStore(db, bootstrap.artifactStorage);
+  const applicationMail = isMailEnabled(config) ? new MailOutbox({ secret: config.DATA_ENCRYPTION_SECRET }) : null;
   const applications = new ApplicationStore(db, {
+    mail: applicationMail,
     engineVersion: APPLICATION_ENGINE_VERSION,
     templateVersion: resolveExecutorTemplateVersion(config.E2B_TEMPLATE_ID),
     localTemplateVersion: resolveExecutorTemplateVersion("local-duckdb")
   });
+  const applicationTriggers = new ApplicationTriggerStore(db, { secret: config.DATA_ENCRYPTION_SECRET, applications });
+  const applicationActions = new ApplicationActionStore(db, { mail: applicationMail });
   const applicationPolicyGuard = new ApplicationPolicyGuard({
     rules: stores.policyRules,
     decisions: stores.policyDecisions,
@@ -314,6 +321,8 @@ export function buildAppDependencies(input: {
     datasets,
     datasetIngestion,
     applications,
+    applicationTriggers,
+    applicationActions,
     applicationPolicyGuard,
     applicationExecutor,
     applicationTestRunner,

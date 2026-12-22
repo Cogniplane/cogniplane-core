@@ -142,6 +142,7 @@ describe("DatasetStore and CSV validation edge cases", () => {
     }));
     pool.onQuery("INSERT INTO application_storage_gc", () => ({ rows: [], rowCount: 1 }));
     pool.onQuery("COALESCE(MAX(version), 0) + 1", () => ({ rows: [{ next_version: 1 }], rowCount: 1 }));
+    pool.onQuery("FROM application_triggers t", () => ({ rows: [], rowCount: 0 }));
     pool.onQuery("INSERT INTO dataset_snapshots", () => ({
       rows: [
         {

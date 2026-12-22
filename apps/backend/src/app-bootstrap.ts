@@ -33,6 +33,7 @@ import { registerMemoryRoutes } from "./routes/memories.js";
 import { registerPersonalSkillRoutes } from "./routes/personal-skills.js";
 import { registerOrganizationSkillSubmissionRoutes } from "./routes/organization-skill-submissions.js";
 import { registerProjectSkillRoutes } from "./routes/project-skills.js";
+import { registerApplicationWebhookRoutes } from "./routes/application-webhooks.js";
 import { registerApplicationRoutes } from "./routes/applications.js";
 import type { ApplicationRunWorker } from "./services/applications/application-run-worker.js";
 import { buildSettingsRouteStores, registerSettingsRoutes } from "./routes/settings.js";
@@ -151,9 +152,16 @@ export async function registerAppRoutes(
     applications: deps.applications,
     authoring: deps.applicationAuthoring,
     testRunner: deps.applicationTestRunner,
+    triggers: deps.applicationTriggers,
+    actions: deps.applicationActions,
     dataRoutes: routeControls.dataRoutes,
     piiProtection: deps.piiProtection,
     config: app.config
+  });
+  await registerApplicationWebhookRoutes(app, {
+    triggers: deps.applicationTriggers,
+    piiProtection: deps.piiProtection,
+    limits: deps.limits
   });
   await registerMcpRoutes(
     app,

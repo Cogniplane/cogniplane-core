@@ -4,7 +4,7 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 
 import type { AppConfig } from "../config.js";
 import { tryAuthenticateRuntimeToken } from "./auth-runtime-token.js";
-import { isPublicAuthPath, isPublicDownloadRequest } from "./auth-public-paths.js";
+import { isPublicAuthPath, isPublicDownloadRequest, isPublicWebhookRequest } from "./auth-public-paths.js";
 import { sanitizeUrl } from "./sanitize-url.js";
 
 // Constant-time compare of a caller-supplied key against the configured one.
@@ -36,7 +36,11 @@ export function localDevAuth(config: AppConfig, oauthCallbackPaths: readonly str
       return;
     }
 
-    if (isPublicAuthPath(request.url, publicAuthPaths) || isPublicDownloadRequest(request.method, request.url)) {
+    if (
+      isPublicAuthPath(request.url, publicAuthPaths) ||
+      isPublicDownloadRequest(request.method, request.url) ||
+      isPublicWebhookRequest(request.method, request.url)
+    ) {
       return;
     }
 

@@ -58,6 +58,7 @@ export type DataSettingChange =
   | { setting: "skill_marketplace" }
   | { setting: "application_release"; applicationId: string; releaseId: string; action: "approved" | "rolled_back" | "mandate_revoked" }
   | { setting: "dataset_proxy"; datasetId: string; serverId: string; toolName: string; change: "created" | "sync_enabled" }
+  | { setting: "application_webhook"; applicationId: string; triggerId: string; change: "created" | "enabled" | "secret_rotated" }
   | { setting: "member_role"; targetUserId: string; previousRole: string; role: string };
 
 const POLICY_RULE_CHANGES: Record<PolicyRuleChange["change"], string> = {
@@ -73,6 +74,12 @@ const SKILL_RELEASES: Record<SkillReleaseChange["change"], string> = {
   submission_released: "A skill that a member submitted was released.",
   project_released: "A project skill was released to the people who can edit the project."
 };
+
+const WEBHOOK_CHANGES = {
+  created: "A webhook that can start this application was created.",
+  enabled: "A webhook that can start this application was turned on.",
+  secret_rotated: "The signing secret of a webhook was replaced."
+} as const;
 
 const AUDIENCES: Record<NonNullable<SkillReleaseChange["audience"]>, string> = {
   "test-users": "Test users",
@@ -170,6 +177,13 @@ export function describeChange(change: DataSettingChange): Field[] {
             ? "A scheduled organization proxy MCP dataset binding was created."
             : "Scheduled sync of the dataset was turned on."
         ]
+      ];
+    case "application_webhook":
+      return [
+        ["Setting", "Governed application webhook"],
+        ["Application ID", headerSafe(change.applicationId)],
+        ["Webhook ID", headerSafe(change.triggerId)],
+        ["Change", WEBHOOK_CHANGES[change.change]]
       ];
     case "member_role":
       return [

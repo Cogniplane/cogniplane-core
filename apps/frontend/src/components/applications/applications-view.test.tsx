@@ -16,7 +16,7 @@ vi.mock("../../lib/auth-context", () => ({
 
 const apiMocks = vi.hoisted(() => ({
   listApplications: vi.fn(),
-  listDatasets: vi.fn(),
+  listDatasets: vi.fn(async (): Promise<unknown[]> => []),
   seedPilotApplication: vi.fn(),
   uploadDatasetCsvSnapshot: vi.fn(),
   syncProxyMcpDataset: vi.fn(),
@@ -33,10 +33,13 @@ const apiMocks = vi.hoisted(() => ({
   createApplicationReleaseDraft: vi.fn(),
   eraseApplicationTestFixture: vi.fn(),
   runApplicationReleaseTests: vi.fn(),
-  authorApplicationFromSession: vi.fn()
+  authorApplicationFromSession: vi.fn(),
+  listApplicationActions: vi.fn(async () => []),
+  listApplicationTriggers: vi.fn(async () => ({ triggers: [], recentEvents: [] }))
 }));
 
 vi.mock("../../lib/applications-api", () => apiMocks);
+vi.mock("../../lib/admin-api", () => ({ listAdminUsers: vi.fn(async () => []) }));
 
 import { ApplicationsConsole } from "./applications-console";
 import { ApplicationReportView } from "./application-report-view";
@@ -147,6 +150,20 @@ describe("ApplicationReportView", () => {
     await waitFor(() => expect(screen.getByText("Stale Open Tickets (168h)")).toBeTruthy());
     expect(screen.getByText(/Showing the last valid result below/)).toBeTruthy();
     expect(screen.getByText("TCK-101")).toBeTruthy();
+
+    // A rejected email does not make the published report look like a failure.
+    const failed = await apiMocks.getApplicationDetail.mock.results.at(-1)!.value;
+    apiMocks.getApplicationDetail.mockResolvedValue({
+      ...failed,
+      recentRuns: [{
+        ...failed.recentRuns[0], status: "refused", publishedAt: "2026-12-20T07:00:05.000Z",
+        errorCode: "action_rejected", errorMessage: "The external action was rejected. It was not done."
+      }]
+    });
+    cleanup();
+    render(<ApplicationReportView applicationId="app-1" />);
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("The report below is current. The external action was rejected."));
+    expect(screen.queryByText(/did not publish/)).toBeNull();
   });
 
   test("renders D-3 AST lineage, requires review checkbox before approval, and converts error report to test case", async () => {

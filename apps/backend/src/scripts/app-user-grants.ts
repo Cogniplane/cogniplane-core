@@ -11,8 +11,8 @@ export const APP_USER_GRANTS = {
   ],
   "SELECT, INSERT, UPDATE": [
     "admin_mcp_servers", "admin_mcp_connection_tests", "admin_mcp_app_csp_requests", "admin_skills",
-    "application_error_reports", "application_releases", "application_run_attempts", "application_run_outputs",
-    "application_runs", "application_test_cases", "application_test_executions", "application_test_fixtures", "application_test_results",
+    "application_error_reports", "application_events", "application_releases", "application_run_actions", "application_run_attempts", "application_run_outputs",
+    "application_runs", "application_test_cases", "application_test_executions", "application_test_fixtures", "application_test_results", "application_triggers",
     "applications", "datasets", "dataset_sync_runs",
     "approvals", "artifact_download_tokens", "artifacts", "user_jira_identities",
     "email_outbox", "local_identities", "member_mcp_credentials", "messages", "message_tool_results",

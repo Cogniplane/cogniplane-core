@@ -189,6 +189,9 @@ from build arguments). Frontend variables are in `apps/frontend/.env.example`
 | `RESOURCE_READ_LIMIT_PER_TENANT_PER_WINDOW` | number, integer, minimum 0 | `100` | [data](architecture/data.md) |
 | `PDF_PAGE_PREVIEW_LIMIT_PER_USER_PER_WINDOW` | number, integer, minimum 0 | `120` | [data](architecture/data.md) |
 | `PDF_PAGE_PREVIEW_LIMIT_PER_TENANT_PER_WINDOW` | number, integer, minimum 0 | `600` | [data](architecture/data.md) |
+| `APPLICATION_WEBHOOK_LIMIT_PER_IP_PER_WINDOW` | number, integer, minimum 0 | `600` | [data](architecture/data.md) |
+| `APPLICATION_WEBHOOK_LIMIT_PER_ENDPOINT_PER_WINDOW` | number, integer, minimum 0 | `120` | [data](architecture/data.md) |
+| `APPLICATION_WEBHOOK_LIMIT_PER_TENANT_PER_WINDOW` | number, integer, minimum 0 | `600` | [data](architecture/data.md) |
 | `TURN_QUOTA_PER_USER_PER_DAY` | number, integer, minimum 0 | `200` | [data](architecture/data.md), [runtime](architecture/runtime.md) |
 | `TURN_QUOTA_PER_TENANT_PER_DAY` | number, integer, minimum 0 | `1000` | [data](architecture/data.md), [runtime](architecture/runtime.md) |
 | `PROJECT_FILE_RETENTION_ENABLED` | boolean | `true` | [data](architecture/data.md) |

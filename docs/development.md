@@ -35,6 +35,10 @@ Run from the repository root with the
 - Unit tests with fakes do not prove RLS, database policies, pooled connection
   isolation, or a live provider call. Use `apps/backend/src/integration/` for
   database behavior, and say in the PR what stays unverified.
+- `services/applications/application-executor-duckdb.test.ts` runs the report
+  script on the real engine. It skips when no Python with the pinned DuckDB is
+  set; the comment at its start names the variable. CI skips it, so run it after
+  a change to that script.
 - Integration tests create and drop their own database and roles. Use an
   isolated server.
 

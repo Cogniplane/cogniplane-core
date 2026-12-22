@@ -189,7 +189,17 @@ const CASES: Record<StepUpRoute, Case> = {
     }
   },
   // Turning scheduled sync on: turning it off needs no step-up.
-  "PUT /datasets/:datasetId/sync-schedule": { url: "/datasets/ds-census/sync-schedule", payload: { syncEnabled: true } }
+  "PUT /datasets/:datasetId/sync-schedule": { url: "/datasets/ds-census/sync-schedule", payload: { syncEnabled: true } },
+  // A webhook: a dataset refresh trigger, and turning a trigger off, need no step-up.
+  "POST /applications/:applicationId/triggers": {
+    url: "/applications/app-1/triggers", payload: { kind: "webhook", name: "Ticket system" }
+  },
+  "PUT /applications/:applicationId/triggers/:triggerId": {
+    url: "/applications/app-1/triggers/trg-1", payload: { enabled: true }
+  },
+  "POST /applications/:applicationId/triggers/:triggerId/rotate-secret": {
+    url: "/applications/app-1/triggers/trg-1/rotate-secret", payload: { revokePrevious: true }
+  }
 };
 
 /**
@@ -233,6 +243,15 @@ const DATA_ROUTES: Partial<Record<StepUpRoute, DataSettingChange>> = {
   },
   "PUT /datasets/:datasetId/sync-schedule": {
     setting: "dataset_proxy", datasetId: "ds-census", serverId: MCP_SERVER_ID, toolName: "tickets.list", change: "sync_enabled"
+  },
+  "POST /applications/:applicationId/triggers": {
+    setting: "application_webhook", applicationId: "app-1", triggerId: "trg-1", change: "created"
+  },
+  "PUT /applications/:applicationId/triggers/:triggerId": {
+    setting: "application_webhook", applicationId: "app-1", triggerId: "trg-1", change: "enabled"
+  },
+  "POST /applications/:applicationId/triggers/:triggerId/rotate-secret": {
+    setting: "application_webhook", applicationId: "app-1", triggerId: "trg-1", change: "secret_rotated"
   }
 };
 const DATA_ROUTE_KEYS = Object.keys(DATA_ROUTES) as StepUpRoute[];
@@ -256,7 +275,9 @@ function isAccountRoute(route: string): boolean {
 const READS = new Set([
   "accounts.getMemberState", "mfa.hasSecondFactor", "mfa.factorState", "mfa.getPolicy",
   "customModels.list", "mcpAdmin.listMcpServers", "mcpAdmin.listAllowedMcpServerIds", "dynamicConfig.getOrCreateTenantSettings",
-  "integrationStates.get", "integrationRegistry.isReadyToEnable"
+  "integrationStates.get", "integrationRegistry.isReadyToEnable",
+  // The route finds the trigger first: only a webhook that is turned on needs step-up.
+  "applicationTriggers.getTrigger"
 ]);
 
 /** SQL that may run before the step-up check: the target's login path, and the idempotent user row of every admin route. */
@@ -310,6 +331,19 @@ async function commitChange<T>(args: unknown[], saved: T): Promise<T> {
     typeof arg === "function" || (typeof arg === "object" && arg !== null && "type" in arg && "tenantId" in arg));
   const event = (typeof audit === "function" ? audit(saved) : audit) as AuditEventInput | undefined;
   await event?.alsoInTransaction?.(CHANGE_TRANSACTION as never);
+  return saved;
+}
+
+const WEBHOOK_TRIGGER = {
+  triggerId: "trg-1", tenantId: IDENTITY.tenantId, applicationId: "app-1", kind: "webhook", name: "Ticket system", enabled: false,
+  datasetId: null, webhookPath: "/webhooks/tenant-1/trg-1", previousSecretExpiresAt: null, createdByUserId: "owner-1",
+  createdAt: "2026-10-28T00:00:00.000Z", updatedAt: "2026-10-28T00:00:00.000Z"
+};
+
+/** As the store: the owner notice runs in the transaction of the change. */
+async function commitTrigger<T>(actor: unknown, change: "created" | "enabled" | "secret_rotated", saved: T): Promise<T> {
+  const { ownerNotice } = actor as { ownerNotice?: (change: DataSettingChange) => ((client: unknown) => Promise<void>) | undefined };
+  await ownerNotice?.({ setting: "application_webhook", applicationId: "app-1", triggerId: "trg-1", change })?.(CHANGE_TRANSACTION);
   return saved;
 }
 
@@ -721,6 +755,14 @@ async function buildApp(options: { authSource?: "local" | "workos" } = {}) {
         };
       }
     }, ["approveRelease"]),
+    triggers: recordingStore(calls, "applicationTriggers", {
+      getTrigger: async () => WEBHOOK_TRIGGER,
+      createTrigger: async (_tenantId, _applicationId, _input, actor) =>
+        commitTrigger(actor, "created", { trigger: WEBHOOK_TRIGGER, secret: "whsec_census" }),
+      setEnabled: async (_tenantId, _applicationId, _triggerId, _enabled, actor) => commitTrigger(actor, "enabled", WEBHOOK_TRIGGER),
+      rotateSecret: async (_tenantId, _applicationId, _triggerId, _options, actor) =>
+        commitTrigger(actor, "secret_rotated", { trigger: WEBHOOK_TRIGGER, secret: "whsec_census" })
+    }),
     dataRoutes,
     config: CONFIG
   });

@@ -134,6 +134,20 @@ Other auth rules are in the subsystem documents.
 - GET `/admin/users` (admin)
 - POST `/admin/users/:userId/set-beta-tester` (admin)
 
+## [routes/application-events.ts](../apps/backend/src/routes/application-events.ts)
+
+- GET `/applications/:applicationId/triggers`
+- GET `/applications/:applicationId/trigger-events/:eventId`
+- POST `/applications/:applicationId/triggers` (step-up)
+- PUT `/applications/:applicationId/triggers/:triggerId` (step-up)
+- POST `/applications/:applicationId/triggers/:triggerId/rotate-secret` (step-up)
+- GET `/application-actions`
+- POST `/application-actions/:actionId/decision`
+
+## [routes/application-webhooks.ts](../apps/backend/src/routes/application-webhooks.ts)
+
+- POST `/webhooks/:tenantId/:triggerId`
+
 ## [routes/applications.ts](../apps/backend/src/routes/applications.ts)
 
 - GET `/datasets`

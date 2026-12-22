@@ -254,7 +254,21 @@ export const AUDIT_EVENT_TYPES = [
   "application.test_case_executed",
   "application.test_fixture_erased",
   "application.error_report_converted",
-  "application.error_report_resolved"
+  "application.error_report_resolved",
+  "application.run_condition_not_met",
+  "application.trigger_created",
+  "application.trigger_enabled",
+  "application.trigger_disabled",
+  "application.webhook_secret_rotated",
+  "application.webhook_received",
+  "application.webhook_blocked",
+  "application.action_approval_requested",
+  "application.action_approved",
+  "application.action_dispatched",
+  "application.action_failed",
+  "application.action_rejected",
+  "application.action_expired",
+  "application.action_cancelled"
 ] as const;
 
 // An overlay adds its event types to `OverlayAuditEventTypes` (overlay-contracts.ts).

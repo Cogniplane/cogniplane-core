@@ -1,13 +1,19 @@
 "use client";
 
 import {
+  ApplicationActionRecordSchema,
+  ApplicationActionsResponseSchema,
   ApplicationDetailResponseSchema,
   ApplicationErrorReportSchema,
+  ApplicationEventDetailSchema,
   ApplicationReleaseSchema,
   ApplicationRunEventSchema,
   ApplicationRunSchema,
   ApplicationSchema,
   ApplicationTestCaseSchema,
+  ApplicationTriggerSchema,
+  ApplicationTriggersResponseSchema,
+  ApplicationTriggerWithSecretResponseSchema,
   AuthorApplicationFromSessionResponseSchema,
   DatasetAccessGrantSchema,
   DatasetDetailResponseSchema,
@@ -16,8 +22,10 @@ import {
   DatasetSyncResponseSchema,
   RunApplicationReleaseTestsResponseSchema,
   z,
+  type ApplicationActionRecord,
   type ApplicationDetailResponse,
   type ApplicationErrorReportRecord,
+  type ApplicationEventDetail,
   type ApplicationManifest,
   type ApplicationRecord,
   type ApplicationReleaseRecord,
@@ -26,9 +34,13 @@ import {
   type ApplicationTestCaseRecord,
   type ApplicationTestFixtureInput,
   type ApplicationTestResultRecord,
+  type ApplicationTriggerRecord,
+  type ApplicationTriggersResponse,
+  type ApplicationTriggerWithSecretResponse,
   type AuthorApplicationCreated,
   type AuthorApplicationFromSessionRequest,
   type AuthorApplicationPreview,
+  type CreateApplicationTriggerRequest,
   type DatasetAccessGrantRecord,
   type DatasetColumn,
   type DatasetDetailResponse,
@@ -40,7 +52,7 @@ import {
   type DatasetSyncRunRecord
 } from "@cogniplane/shared-types";
 
-import { requestJson } from "./api-client";
+import { API_URL, requestJson } from "./api-client";
 
 const ApplicationsListSchema = z.object({ applications: z.array(ApplicationSchema) });
 const DatasetsListSchema = z.object({ datasets: z.array(DatasetSchema) });
@@ -293,4 +305,74 @@ export async function createApplicationReleaseDraft(
     method: "POST",
     body: JSON.stringify(input)
   });
+}
+
+export async function listApplicationActions(filter: {
+  view: "pending" | "recent";
+  applicationId?: string;
+}): Promise<ApplicationActionRecord[]> {
+  const query = new URLSearchParams({ view: filter.view, ...(filter.applicationId ? { applicationId: filter.applicationId } : {}) });
+  return (await requestJson(`/application-actions?${query}`, ApplicationActionsResponseSchema)).actions;
+}
+
+export async function decideApplicationAction(
+  actionId: string,
+  input: { decision: "approve" | "reject"; note?: string | null }
+): Promise<ApplicationActionRecord> {
+  return requestJson(`/application-actions/${encodeURIComponent(actionId)}/decision`, ApplicationActionRecordSchema, {
+    method: "POST",
+    body: JSON.stringify(input)
+  });
+}
+
+const triggersPath = (applicationId: string) => `/applications/${encodeURIComponent(applicationId)}/triggers`;
+
+export async function listApplicationTriggers(applicationId: string): Promise<ApplicationTriggersResponse> {
+  return requestJson(triggersPath(applicationId), ApplicationTriggersResponseSchema);
+}
+
+/** The answer holds the webhook secret. The backend never shows it again. */
+export async function createApplicationTrigger(
+  applicationId: string,
+  input: CreateApplicationTriggerRequest
+): Promise<ApplicationTriggerWithSecretResponse> {
+  return requestJson(triggersPath(applicationId), ApplicationTriggerWithSecretResponseSchema, {
+    method: "POST",
+    body: JSON.stringify(input)
+  });
+}
+
+export async function setApplicationTriggerEnabled(
+  applicationId: string,
+  triggerId: string,
+  enabled: boolean
+): Promise<ApplicationTriggerRecord> {
+  return requestJson(`${triggersPath(applicationId)}/${encodeURIComponent(triggerId)}`, ApplicationTriggerSchema, {
+    method: "PUT",
+    body: JSON.stringify({ enabled })
+  });
+}
+
+export async function rotateApplicationWebhookSecret(
+  applicationId: string,
+  triggerId: string,
+  revokePrevious: boolean
+): Promise<ApplicationTriggerWithSecretResponse> {
+  return requestJson(
+    `${triggersPath(applicationId)}/${encodeURIComponent(triggerId)}/rotate-secret`,
+    ApplicationTriggerWithSecretResponseSchema,
+    { method: "POST", body: JSON.stringify({ revokePrevious }) }
+  );
+}
+
+export async function getApplicationTriggerEvent(applicationId: string, eventId: string): Promise<ApplicationEventDetail> {
+  return requestJson(
+    `/applications/${encodeURIComponent(applicationId)}/trigger-events/${encodeURIComponent(eventId)}`,
+    ApplicationEventDetailSchema
+  );
+}
+
+/** The address that a sender uses: the public address of the backend. */
+export function webhookUrl(webhookPath: string): string {
+  return new URL(webhookPath, API_URL).toString();
 }

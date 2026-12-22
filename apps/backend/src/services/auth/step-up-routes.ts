@@ -98,7 +98,12 @@ export const STEP_UP_ROUTES = {
   "POST /applications/:applicationId/releases/:releaseId/approve": "application.release_approve",
   "POST /datasets": "dataset.proxy_create",
   // Turning scheduled sync on; turning it off needs no step-up.
-  "PUT /datasets/:datasetId/sync-schedule": "dataset.sync_enable"
+  "PUT /datasets/:datasetId/sync-schedule": "dataset.sync_enable",
+  // A webhook lets a sender outside start runs. A dataset refresh trigger needs
+  // no step-up, like a schedule. Turning a trigger off needs none.
+  "POST /applications/:applicationId/triggers": "application.webhook_create",
+  "PUT /applications/:applicationId/triggers/:triggerId": "application.webhook_enable",
+  "POST /applications/:applicationId/triggers/:triggerId/rotate-secret": "application.webhook_rotate"
 } as const satisfies Record<string, StepUpAction>;
 
 /**

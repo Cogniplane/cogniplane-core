@@ -22,6 +22,7 @@ import { uuidv7 } from "../../lib/uuid.js";
 import type { ArtifactStorage } from "../artifacts/artifact-storage.js";
 import { AuditEventStore } from "../audit-event-store.js";
 import { enqueueApplicationStorageGc } from "../storage/storage-gc.js";
+import { recordDatasetRefreshEventsInTx } from "./application-events.js";
 import {
   StoredFileCommitUnknownError,
   withStoredFileTransaction
@@ -796,6 +797,7 @@ export class DatasetStore {
           );
         }
 
+        await recordDatasetRefreshEventsInTx(client, { tenantId, datasetId, snapshotId });
         await AuditEventStore.createInTransaction(client, {
           tenantId,
           sessionId: null,

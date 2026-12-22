@@ -3,8 +3,10 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import type {
+  AdminUser,
   ApplicationDetailResponse,
   ApplicationErrorReportRecord,
+  ApplicationManifest,
   ApplicationReleaseRecord,
   ApplicationRunEventRecord
 } from "@cogniplane/shared-types";
@@ -16,6 +18,7 @@ import {
   eraseApplicationTestFixture,
   getApplicationDetail,
   listApplicationRunEvents,
+  listDatasets,
   reportApplicationError,
   revokeApplicationMandate,
   rollbackApplicationRelease,
@@ -23,8 +26,14 @@ import {
   submitApplicationRelease,
   triggerApplicationRun
 } from "../../lib/applications-api";
+import { listAdminUsers } from "../../lib/admin-api";
 import { useAuth } from "../../lib/auth-context";
 import { Button } from "../ui/button";
+import { ApplicationTriggers } from "./application-triggers";
+import { ReleaseDraftForm, ReleaseEffects } from "./release-draft-form";
+
+const RUN_STATUS: Record<string, string> = { awaiting_approval: "report published, email waits for approval" };
+const TRIGGER_KIND: Record<string, string> = { data_event: "new data" };
 
 function formatAge(iso: string): string {
   const diffMs = Math.max(0, Date.now() - new Date(iso).getTime());
@@ -84,8 +93,22 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
 
   // Draft release authoring form
   const [draftOpen, setDraftOpen] = useState(false);
-  const [draftSql, setDraftSql] = useState("");
-  const [draftMetric, setDraftMetric] = useState("");
+
+  // Names for the IDs in a release. Without them the page shows the IDs.
+  const [members, setMembers] = useState<AdminUser[]>([]);
+  const [datasetNames, setDatasetNames] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (!isAdminOrOwner) return;
+    let active = true;
+    void listAdminUsers().then((users) => active && setMembers(users), () => undefined);
+    void listDatasets().then(
+      (datasets) => active && setDatasetNames(Object.fromEntries(datasets.map((dataset) => [dataset.datasetId, dataset.name]))),
+      () => undefined
+    );
+    return () => {
+      active = false;
+    };
+  }, [isAdminOrOwner]);
 
   // Error report -> reproducible test case conversion state (L2: multi-input + reported run ref/tz)
   const [convertingReport, setConvertingReport] = useState<ApplicationErrorReportRecord | null>(null);
@@ -232,19 +255,11 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
     }, "Error report reviewed and converted into a regression test case.");
   }
 
-  async function handleCreateDraft(event: React.FormEvent) {
-    event.preventDefault();
-    if (!detail) return;
-    const baseRelease = detail.releases[0] ?? detail.activeRelease;
-    if (!baseRelease) return;
+  async function handleCreateDraft(input: { sqlQuery: string; metricDefinition: string; manifest: ApplicationManifest }) {
     await handleAction(async () => {
-      await createApplicationReleaseDraft(applicationId, {
-        sqlQuery: draftSql.trim(),
-        manifest: baseRelease.manifest,
-        metricDefinition: draftMetric.trim()
-      });
+      await createApplicationReleaseDraft(applicationId, input);
       setDraftOpen(false);
-    }, "Draft release created and AST-verified.");
+    }, "Draft release created and checked.");
   }
 
   if (loading) {
@@ -272,11 +287,17 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
   const testCases = detail.testCases ?? [];
   const testResults = detail.testResults ?? [];
   const latestRun = recentRuns[0] ?? null;
-  const latestRunFailed = latestRun && (latestRun.status === "failed" || latestRun.status === "refused");
+  // A run whose email was rejected or expired is `refused` too, but its report is published.
+  const latestRunFailed = latestRun && !latestRun.publishedAt && (latestRun.status === "failed" || latestRun.status === "refused");
+  const latestActionRefused = latestRun?.publishedAt && latestRun.status === "refused";
   const producingRelease = currentOutput
     ? releases.find((r) => r.releaseId === currentOutput.releaseId) ?? activeRelease
     : activeRelease;
   const baseForDraft = releases[0] ?? activeRelease;
+  const waitsForApproval = recentRuns.some((run) => run.status === "awaiting_approval");
+  const triggerDatasets = [...new Set(releases.flatMap((rel) => rel.manifest.inputs.map((input) => input.datasetId)))].map(
+    (datasetId) => ({ datasetId, name: datasetNames[datasetId] ?? datasetId })
+  );
 
   return (
     <div className="space-y-8">
@@ -324,6 +345,23 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
         <p role="status" className="rounded-lg border border-outline-variant bg-surface-container px-4 py-3 text-sm text-on-surface">
           {notice}
         </p>
+      ) : null}
+
+      {waitsForApproval ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning/30 bg-warning-surface p-4 text-sm text-on-surface">
+          <p>The report below is current. Its email waits for the approval of an owner or an admin.</p>
+          {isAdminOrOwner ? (
+            <Button asChild size="sm" variant="outline">
+              <Link href="/applications/approvals">Review the request</Link>
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {latestActionRefused ? (
+        <div role="status" className="rounded-xl border border-outline-variant bg-surface-container-low p-4 text-sm text-on-surface">
+          The report below is current. {latestRun.errorMessage ?? "Its email was not sent."}
+        </div>
       ) : null}
 
       {latestRunFailed ? (
@@ -404,13 +442,7 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
               <Button
                 size="sm"
                 variant="outline"
-                onClick={() => {
-                  setDraftOpen((v) => !v);
-                  if (!draftOpen) {
-                    setDraftSql(baseForDraft.sqlQuery);
-                    setDraftMetric(baseForDraft.metricDefinition);
-                  }
-                }}
+                onClick={() => setDraftOpen((v) => !v)}
               >
                 {draftOpen ? "Cancel draft" : "New release draft"}
               </Button>
@@ -418,30 +450,13 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
           </div>
 
           {draftOpen && baseForDraft ? (
-            <form onSubmit={handleCreateDraft} className="space-y-2 rounded-lg border border-outline-variant bg-surface-container p-3 text-xs">
-              <div className="font-medium text-on-surface">Author new release draft (inherits manifest v{baseForDraft.version})</div>
-              <label className="block space-y-1">
-                <span className="text-on-surface-variant">Metric definition</span>
-                <input
-                  type="text"
-                  value={draftMetric}
-                  onChange={(e) => setDraftMetric(e.target.value)}
-                  className="w-full rounded border border-input bg-surface-container-lowest px-2.5 py-1.5 text-on-surface"
-                />
-              </label>
-              <label className="block space-y-1">
-                <span className="text-on-surface-variant">Deterministic SQL (AST-checked on save)</span>
-                <textarea
-                  rows={5}
-                  value={draftSql}
-                  onChange={(e) => setDraftSql(e.target.value)}
-                  className="w-full rounded border border-input bg-surface-container-lowest p-2 font-mono text-[11px] text-on-surface"
-                />
-              </label>
-              <Button type="submit" size="sm" disabled={busy || !draftSql.trim()}>
-                Save AST-verified draft
-              </Button>
-            </form>
+            <ReleaseDraftForm
+              key={baseForDraft.releaseId}
+              base={baseForDraft}
+              members={members}
+              busy={busy}
+              onSave={(input) => void handleCreateDraft(input)}
+            />
           ) : null}
 
           <div className="space-y-3">
@@ -516,10 +531,13 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
                             {rel.manifest.maxOutputRows} rows · {rel.manifest.limits.timeoutMs} ms / {rel.manifest.limits.memoryMb}{" "}
                             MB / {rel.manifest.limits.threads} threads
                           </div>
-                          <div>
-                            <span className="font-medium text-on-surface">Declared actions:</span>{" "}
-                            {rel.manifest.declaredActions.length > 0 ? rel.manifest.declaredActions.join(", ") : "none (read-only report)"}
-                          </div>
+                          {rel.manifest.declaredActions.length > 0 || !rel.manifest.actions?.length ? (
+                            <div>
+                              <span className="font-medium text-on-surface">Declared actions:</span>{" "}
+                              {rel.manifest.declaredActions.length > 0 ? rel.manifest.declaredActions.join(", ") : "none"}
+                            </div>
+                          ) : null}
+                          <ReleaseEffects manifest={rel.manifest} members={members} />
                           <div>
                             <span className="font-medium text-on-surface">Inputs:</span>{" "}
                             {rel.manifest.inputs
@@ -594,7 +612,7 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
                               }
                             />
                             <span>
-                              I inspected the SQL, AST lineage, enterprise scope, resource limits, and test suite for SHA-256{" "}
+                              I inspected the SQL, AST lineage, enterprise scope, external action, resource limits, and test suite for SHA-256{" "}
                               <code className="font-mono">{rel.revisionHash.slice(0, 12)}</code>.
                             </span>
                           </label>
@@ -866,6 +884,8 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
         </section>
       ) : null}
 
+      {isAdminOrOwner ? <ApplicationTriggers applicationId={applicationId} datasets={triggerDatasets} /> : null}
+
       <section className="space-y-3 rounded-xl border border-outline-variant bg-surface-container-lowest p-5">
         <h3 className="text-base font-semibold text-on-surface">Recent runs &amp; event ledger</h3>
         {recentRuns.length === 0 ? (
@@ -876,7 +896,7 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
               <div key={run.runId} className="rounded-lg border border-outline-variant p-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-medium text-on-surface">
-                    {run.status} · {run.triggerKind} · ref {new Date(run.referenceTime).toLocaleString()}
+                    {RUN_STATUS[run.status] ?? run.status} · {TRIGGER_KIND[run.triggerKind] ?? run.triggerKind} · ref {new Date(run.referenceTime).toLocaleString()}
                   </span>
                   {isAdminOrOwner ? (
                     <Button size="sm" variant="ghost" onClick={() => void handleInspectRun(run.runId)}>
@@ -884,7 +904,7 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
                     </Button>
                   ) : null}
                 </div>
-                {run.errorMessage ? <p className="mt-1 text-danger">{run.errorMessage}</p> : null}
+                {run.errorMessage ? <p className={run.status === "cancelled" ? "mt-1 text-on-surface-variant" : "mt-1 text-danger"}>{run.errorMessage}</p> : null}
                 {selectedRunId === run.runId ? (
                   <div className="mt-2 space-y-1 border-t border-outline-variant pt-2 font-mono">
                     {runEvents.map((ev) => (

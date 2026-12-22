@@ -148,7 +148,10 @@ export const StepUpActionSchema = z.enum([
   "skill.project_release",
   "application.release_approve",
   "dataset.proxy_create",
-  "dataset.sync_enable"
+  "dataset.sync_enable",
+  "application.webhook_create",
+  "application.webhook_enable",
+  "application.webhook_rotate"
 ]);
 export type StepUpAction = z.infer<typeof StepUpActionSchema>;
 

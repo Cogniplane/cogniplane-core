@@ -4,7 +4,7 @@ import { type AppConfig, arePasskeysEnabled, isLoginTypeEnabled, isPasswordRecov
 import { type AccessTokenPayload, verifyAccessToken, isTokenExpiredError } from "./jwt.js";
 import { tryAuthenticateRuntimeToken } from "./auth-runtime-token.js";
 import { checkAuthAdmission } from "./auth-admission.js";
-import { isPublicAuthPath, isPublicDownloadRequest } from "./auth-public-paths.js";
+import { isPublicAuthPath, isPublicDownloadRequest, isPublicWebhookRequest } from "./auth-public-paths.js";
 import { apiError } from "./http-errors.js";
 import { sanitizeUrl } from "./sanitize-url.js";
 import type { PrivilegedAuthStateLookup, TenantAuthState } from "../services/tenant-member-store.js";
@@ -82,7 +82,11 @@ export function jwtAuth(
       return;
     }
 
-    if (isPublicAuthPath(request.url, publicAuthPaths) || isPublicDownloadRequest(request.method, request.url)) {
+    if (
+      isPublicAuthPath(request.url, publicAuthPaths) ||
+      isPublicDownloadRequest(request.method, request.url) ||
+      isPublicWebhookRequest(request.method, request.url)
+    ) {
       return;
     }
 

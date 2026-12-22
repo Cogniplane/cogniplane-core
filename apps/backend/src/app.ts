@@ -451,6 +451,8 @@ export async function buildApp() {
         maintenanceDb: privilegedDb,
         applications: deps.applications,
         datasets: deps.datasets,
+        triggers: deps.applicationTriggers,
+        actions: deps.applicationActions,
         ingestion: deps.datasetIngestion,
         executor: deps.applicationExecutor,
         policyGuard: deps.applicationPolicyGuard,

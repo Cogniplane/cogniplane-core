@@ -42,36 +42,27 @@ import {
   assertPiiSafeTestFixtures,
   type ApplicationAuthoringService
 } from "../services/applications/application-authoring.js";
+import type { ApplicationStore, ReleaseApprovalActor } from "../services/applications/application-store.js";
 import {
-  ApplicationDomainError,
-  type ApplicationStore,
-  type ReleaseApprovalActor
-} from "../services/applications/application-store.js";
-import {
-  ApplicationSqlValidationError,
   buildPilotManifest,
   PILOT_METRIC_DEFINITION,
   PILOT_STALE_TICKETS_SQL
 } from "../services/applications/application-sql.js";
 import type { RuntimeMcpServerRecord } from "../services/admin-config-records.js";
 import type { ApplicationTestRunner } from "../services/applications/application-test-runner.js";
-import { DatasetIngestionError, type DatasetIngestionService } from "../services/applications/dataset-ingestion.js";
+import type { DatasetIngestionService } from "../services/applications/dataset-ingestion.js";
 import {
   classifyAndNormalizeDatasetCsv,
-  DatasetPiiBlockedError,
   type DatasetPiiProtectionDep
 } from "../services/applications/dataset-pii.js";
-import {
-  CsvValidationError,
-  DatasetAccessDeniedError,
-  DatasetNotFoundError,
-  DatasetValidationError,
-  type DatasetStore
-} from "../services/applications/dataset-store.js";
+import type { DatasetStore } from "../services/applications/dataset-store.js";
+import type { ApplicationActionStore } from "../services/applications/application-action-store.js";
+import type { ApplicationTriggerStore } from "../services/applications/application-trigger-store.js";
 import type { DataRouteControl } from "../services/data-route-control.js";
 import type { ProxyToolMetadataCache } from "../services/mcp/proxy-tool-metadata-cache.js";
-import { PiiProtectionServiceError } from "../services/pii/pii-protection-service.js";
 import { loadE2bSandboxClass } from "../services/runtime/e2b-sandbox.js";
+import { handleDomainError } from "./application-domain-errors.js";
+import { registerApplicationActionRoutes, registerApplicationTriggerRoutes } from "./application-events.js";
 
 const datasetIdParams = z.object({ datasetId: z.string().min(1) });
 const datasetGrantParams = z.object({ datasetId: z.string().min(1), userId: z.string().min(1) });
@@ -85,58 +76,6 @@ const JsonCsvUploadSchema = z.object({
   csvText: z.string().min(1),
   sourceSnapshotAt: z.iso.datetime().optional()
 });
-
-function handleDomainError(reply: FastifyReply, error: unknown): unknown {
-  if (error instanceof ApplicationDomainError) {
-    return reply.code(error.statusCode).send(apiError(error.code, error.message));
-  }
-  if (error instanceof ApplicationSqlValidationError) {
-    return reply.code(400).send(apiError(error.code, error.message));
-  }
-  if (error instanceof CsvValidationError) {
-    return reply.code(400).send(apiError(error.code, error.message));
-  }
-  if (error instanceof DatasetValidationError) {
-    return reply.code(400).send(apiError(error.code, error.message));
-  }
-  if (error instanceof DatasetAccessDeniedError) {
-    return reply.code(403).send(apiError(error.code, error.message));
-  }
-  if (error instanceof DatasetPiiBlockedError) {
-    return reply.code(422).send(apiError(error.code, error.blockReason));
-  }
-  if (error instanceof PiiProtectionServiceError) {
-    const status =
-      error.code === "file_too_large"
-        ? 413
-        : error.code === "pii_transform_incomplete"
-          ? 422
-          : 503;
-    const publicMessage =
-      error.code === "file_too_large"
-        ? "Dataset CSV exceeds maximum PII scan size limit."
-        : error.code === "pii_transform_incomplete"
-          ? "Dataset CSV contains PII that cannot be completely redacted within bounded transform limits."
-          : "PII protection service is temporarily unavailable.";
-    return reply.code(status).send(apiError(error.code, publicMessage));
-  }
-  if (error instanceof DatasetIngestionError) {
-    const status =
-      error.code === "source_revoked" || error.code === "tool_not_read_only"
-        ? 403
-        : error.code === "invalid_source_config" ||
-            error.code === "invalid_source_server" ||
-            error.code === "invalid_sync_payload" ||
-            error.code === "invalid_sync_cursor"
-          ? 400
-          : 502;
-    return reply.code(status).send(apiError(error.code, error.message));
-  }
-  if (error instanceof DatasetNotFoundError) {
-    return reply.code(404).send(apiError(error.code, error.message));
-  }
-  throw error;
-}
 
 function buildSamplePilotCsv(now: Date): string {
   const isoMinusHours = (hours: number) => new Date(now.getTime() - hours * 3_600_000).toISOString();
@@ -185,6 +124,8 @@ export type ApplicationRouteDeps = {
   applications: ApplicationStore;
   authoring?: Pick<ApplicationAuthoringService, "authorFromSession">;
   testRunner?: Pick<ApplicationTestRunner, "runReleaseTests">;
+  triggers?: ApplicationTriggerStore;
+  actions?: ApplicationActionStore;
   dataRoutes: DataRouteControl;
   piiProtection?: DatasetPiiProtectionDep;
   config: Pick<
@@ -241,6 +182,17 @@ export async function registerApplicationRoutes(
       }
     };
   };
+
+  if (deps.triggers) {
+    registerApplicationTriggerRoutes(app, { db: deps.db, triggers: deps.triggers, dataRoutes: deps.dataRoutes });
+  }
+  if (deps.actions) {
+    registerApplicationActionRoutes(app, {
+      db: deps.db,
+      actions: deps.actions,
+      coolingOffMs: deps.config.APPLICATION_APPROVER_COOLING_OFF_MS
+    });
+  }
 
   app.get("/datasets", async (request, reply) => {
     const viewer = viewerOf(request);

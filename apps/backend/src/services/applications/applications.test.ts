@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { describe, expect, test, vi } from "vitest";
-import type { PolicyRule } from "@cogniplane/shared-types";
+import { ApplicationManifestSchema, type PolicyRule } from "@cogniplane/shared-types";
 
 import { ApplicationPolicyGuard } from "./application-policy.js";
 import {
@@ -336,6 +336,52 @@ describe("Application SQL validation and release helpers", () => {
     expect(isReleaseWider({ ...narrower, engineVersion: "duckdb-e2b-v2" }, narrower)).toBe(true);
     expect(isReleaseWider({ ...narrower, sqlQuery: "SELECT ticket_id FROM tickets ORDER BY ticket_id" }, narrower)).toBe(true);
     expect(isReleaseWider(narrower, { ...narrower, manifest: { ...manifest, declaredActions: ["slack_post"] } })).toBe(false);
+  });
+
+  test("an event condition is one read-only query over the inputs that returns should_run", () => {
+    const withCondition = (sqlQuery: string) => ({ ...manifest, eventCondition: { sqlQuery } });
+    const check = (sqlQuery: string) => () => validateSqlForApplication(PILOT_STALE_TICKETS_SQL, withCondition(sqlQuery));
+    expect(check("SELECT COUNT(*) > 5 AS should_run FROM tickets")).not.toThrow();
+    expect(check("SELECT status = 'open' AS should_run FROM tickets ORDER BY ticket_id LIMIT 1")).not.toThrow();
+    for (const sql of [
+      "SELECT COUNT(*) > 5 AS other_name FROM tickets",
+      "SELECT COUNT(*) > 5 AS should_run, 1 AS extra FROM tickets",
+      "SELECT secret_col = 'x' AS should_run FROM tickets",
+      "SELECT COUNT(*) > 5 AS should_run FROM other_table",
+      "DELETE FROM tickets",
+      "SELECT MAX(updated_at) < now() AS should_run FROM tickets",
+      // Which row these read is up to the engine.
+      "SELECT status = 'open' AS should_run FROM tickets LIMIT 1",
+      "SELECT status = 'open' AS should_run FROM tickets OFFSET 3",
+      "SELECT (SELECT status FROM tickets LIMIT 1) = 'open' AS should_run",
+      "WITH one AS (SELECT status FROM tickets LIMIT 1) SELECT COUNT(status) > 0 AS should_run FROM one"
+    ]) {
+      expect(check(sql), sql).toThrow(/^Event condition: /);
+    }
+  });
+
+  test("a new or changed action and a changed condition make a release wider; the hash of an old manifest does not change", () => {
+    const base = { sqlQuery: PILOT_STALE_TICKETS_SQL, manifest, mandateVersion: 1, engineVersion: "duckdb-e2b-v1", templateVersion: "tpl-v1" };
+    const action = {
+      key: "notify", kind: "email" as const, recipientUserIds: ["u-1"], subject: "Hello", message: "", onlyWhenRows: true,
+      requiresApproval: true, approvalTtlMinutes: 60
+    };
+    const withAction = { ...base, manifest: { ...manifest, actions: [action] } };
+    const condition = (sqlQuery: string) => ({ ...base, manifest: { ...manifest, eventCondition: { sqlQuery } } });
+    expect(isReleaseWider(withAction, base)).toBe(true);
+    expect(isReleaseWider(base, withAction)).toBe(false);
+    expect(isReleaseWider(withAction, withAction)).toBe(false);
+    for (const change of [{ requiresApproval: false }, { recipientUserIds: ["u-1", "u-2"] }, { subject: "Other" }]) {
+      expect(isReleaseWider({ ...base, manifest: { ...manifest, actions: [{ ...action, ...change }] } }, withAction)).toBe(true);
+    }
+    expect(isReleaseWider(condition("SELECT TRUE AS should_run"), base)).toBe(false);
+    expect(isReleaseWider(base, condition("SELECT TRUE AS should_run"))).toBe(true);
+    expect(isReleaseWider(condition("SELECT 1 = 1 AS should_run"), condition("SELECT TRUE AS should_run"))).toBe(true);
+
+    const hash = (release: typeof base) => computeReleaseHash({ ...release, metricDefinition: PILOT_METRIC_DEFINITION });
+    const parsed = ApplicationManifestSchema.parse(manifest);
+    expect(hash({ ...base, manifest: parsed })).toBe(hash(base));
+    expect(new Set([hash(base), hash(withAction), hash(condition("SELECT TRUE AS should_run"))]).size).toBe(3);
   });
 
   test("validates output schema and row caps strictly against manifest (C1)", () => {
@@ -693,12 +739,14 @@ describe("LocalDuckDbApplicationExecutor & CompositeApplicationExecutor", () => 
   test("LocalDuckDbApplicationExecutor runs isolated python3 -I with empty secret env and enforces timeout/size checks", async () => {
     let observedArgs: string[] = [];
     let observedEnv: NodeJS.ProcessEnv = {};
+    let runnerScript = "";
     const local = new LocalDuckDbApplicationExecutor({
       enabled: true,
       maxReadBytes: 1024 * 1024,
       processRunner: async ({ args, env }) => {
         observedArgs = args;
         observedEnv = env;
+        runnerScript = await readFile(args[1]!, "utf8");
         const outputPath = args[3]!;
         await writeFile(
           outputPath,
@@ -729,6 +777,10 @@ describe("LocalDuckDbApplicationExecutor & CompositeApplicationExecutor", () => 
       inputs: [{ alias: "tickets", format: "csv", bytes: Buffer.from("ticket_id\nTCK-1\n") }]
     });
     expect(observedArgs[0]).toBe("-I");
+    // The DuckDB cursor reports INTEGER, BIGINT and DOUBLE all as NUMBER, so the runner must ask DESCRIBE.
+    expect(runnerScript).toContain('con.execute("DESCRIBE " + spec["sqlQuery"])');
+    expect(runnerScript).not.toContain("map_col_type(col[1])");
+    expect(runnerScript).toContain("isinstance(v, Decimal)");
     expect(observedEnv.E2B_API_KEY).toBeUndefined();
     expect(observedEnv.DATABASE_URL).toBeUndefined();
     expect(out.sandboxId).toBeNull();

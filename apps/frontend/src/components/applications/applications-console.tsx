@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { ApplicationRecord, DatasetRecord } from "@cogniplane/shared-types";
 
 import {
+  listApplicationActions,
   listApplications,
   listDatasets,
   seedPilotApplication,
@@ -27,6 +28,16 @@ export function ApplicationsConsole() {
   const [csvTargetId, setCsvTargetId] = useState<string | null>(null);
   const [csvText, setCsvText] = useState("");
   const [csvSourceSnapshotAt, setCsvSourceSnapshotAt] = useState("");
+
+  const [waiting, setWaiting] = useState(0);
+  useEffect(() => {
+    if (!isAdminOrOwner) return;
+    let active = true;
+    void listApplicationActions({ view: "pending" }).then((actions) => active && setWaiting(actions.length), () => undefined);
+    return () => {
+      active = false;
+    };
+  }, [isAdminOrOwner]);
 
   const refresh = useCallback(async () => {
     try {
@@ -137,9 +148,14 @@ export function ApplicationsConsole() {
             </p>
           </div>
           {isAdminOrOwner ? (
-            <Button onClick={handleSeedPilot} disabled={busy}>
-              {busy ? "Working…" : "Seed pilot: Stale Open Tickets (168h)"}
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              <Button asChild variant={waiting > 0 ? "secondary" : "outline"}>
+                <Link href="/applications/approvals">{waiting > 0 ? `Approvals (${waiting} waiting)` : "Approvals"}</Link>
+              </Button>
+              <Button onClick={handleSeedPilot} disabled={busy}>
+                {busy ? "Working…" : "Seed pilot: Stale Open Tickets (168h)"}
+              </Button>
+            </div>
           ) : null}
         </div>
 

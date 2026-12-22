@@ -295,6 +295,12 @@ export const envSchema = z.object({
   // pages, so these routes have their own, higher budget.
   PDF_PAGE_PREVIEW_LIMIT_PER_USER_PER_WINDOW: z.coerce.number().int().min(0).default(120),
   PDF_PAGE_PREVIEW_LIMIT_PER_TENANT_PER_WINDOW: z.coerce.number().int().min(0).default(600),
+  // Inbound application webhooks (POST /webhooks/:tenantId/:triggerId). The IP
+  // limit counts every request before its signature is checked. The other two
+  // count only requests with a valid signature.
+  APPLICATION_WEBHOOK_LIMIT_PER_IP_PER_WINDOW: z.coerce.number().int().min(0).default(600),
+  APPLICATION_WEBHOOK_LIMIT_PER_ENDPOINT_PER_WINDOW: z.coerce.number().int().min(0).default(120),
+  APPLICATION_WEBHOOK_LIMIT_PER_TENANT_PER_WINDOW: z.coerce.number().int().min(0).default(600),
   TURN_QUOTA_PER_USER_PER_DAY: z.coerce.number().int().min(0).default(200),
   TURN_QUOTA_PER_TENANT_PER_DAY: z.coerce.number().int().min(0).default(1000),
   PROJECT_FILE_RETENTION_ENABLED: booleanFromEnvSchema.default(true),

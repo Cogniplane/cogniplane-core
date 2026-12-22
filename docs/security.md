@@ -43,6 +43,11 @@ Key resume values by interrupt id. Keep the Policy Center proof bound to
 session, user, tool, server, tool context and argument hash, and single use.
 [approvals](architecture/approvals.md)
 
+The external action of a governed application takes its text and recipients only
+from the approved release. The transaction that queues it checks the deadline,
+the mandate, the active release and Policy Center again.
+[applications](architecture/applications.md#approval)
+
 ### Sensitive changes
 
 Data routes, weaker controls and skill releases need step-up (`requireStepUp`,
@@ -90,7 +95,8 @@ redirect and hide. Every rule is enforced in the backend.
   base64(iv, ciphertext, tag).
 - `DATA_ENCRYPTION_SECRET`:
   - Encrypts: tenant provider keys, connection tokens, MCP and member
-    credentials, integration secret fields, TOTP secrets, the email outbox.
+    credentials, integration secret fields, TOTP secrets, webhook signing
+    secrets, the email outbox.
   - Derives: the runtime token, recovery-code, login-throttle and default
     proxy-signing keys.
   - The full list is the users of the variable (`git grep DATA_ENCRYPTION_SECRET
@@ -133,6 +139,9 @@ redirect and hide. Every rule is enforced in the backend.
 
 ## HTTP controls
 
+- `POST /webhooks/:tenantId/:triggerId` is public. Its signature is the only
+  proof of the sender, and the tenant in the path only selects the row to check
+  ([signed webhooks](architecture/applications.md#signed-webhooks)).
 - Every response, SSE included, gets `STATIC_SECURITY_HEADERS` (the list is in
   `lib/security-headers.ts`) and `X-Request-Id`.
 - CORS (`lib/cors.ts`, `app.ts`): one exact origin, `API_ORIGIN` (the frontend

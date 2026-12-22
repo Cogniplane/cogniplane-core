@@ -7,6 +7,13 @@ export function isPublicAuthPath(url: string, publicPaths: ReadonlySet<string>):
   return publicPaths.has(pathname);
 }
 
+// POST /webhooks/:tenantId/:triggerId authenticates with the signature of the
+// body, which the route checks (routes/application-webhooks.ts). The route
+// never reads `request.auth`.
+export function isPublicWebhookRequest(method: string, url: string): boolean {
+  return method === "POST" && /^\/webhooks\/[^/?]+\/[^/?]+(\?|$)/.test(url);
+}
+
 // GET /downloads/:token authenticates with the single-use token itself. A
 // browser navigation or an <img> request cannot send the Bearer header, so the
 // auth hook must let it through in every mode. The route reads identity from

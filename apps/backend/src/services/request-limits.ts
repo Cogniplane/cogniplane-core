@@ -13,7 +13,9 @@ export type LimitResource =
   | "admin_query"
   | "auth_organizations"
   | "resource_read"
-  | "pdf_page_preview";
+  | "pdf_page_preview"
+  | "application_webhook_source"
+  | "application_webhook";
 type LimitScope = "user" | "tenant";
 type LimitType = "rate_limit" | "usage_quota";
 
@@ -33,7 +35,9 @@ const RESOURCE_LABELS: Record<LimitResource, string> = {
   admin_query: "admin request",
   auth_organizations: "organization list",
   resource_read: "resource read",
-  pdf_page_preview: "PDF page preview"
+  pdf_page_preview: "PDF page preview",
+  application_webhook_source: "webhook request",
+  application_webhook: "webhook event"
 };
 
 export function rateLimitMessage(resource: LimitResource, scope: LimitScope): string {
@@ -69,6 +73,9 @@ export type RequestLimitsConfigKeys = Pick<
   | "RESOURCE_READ_LIMIT_PER_TENANT_PER_WINDOW"
   | "PDF_PAGE_PREVIEW_LIMIT_PER_USER_PER_WINDOW"
   | "PDF_PAGE_PREVIEW_LIMIT_PER_TENANT_PER_WINDOW"
+  | "APPLICATION_WEBHOOK_LIMIT_PER_IP_PER_WINDOW"
+  | "APPLICATION_WEBHOOK_LIMIT_PER_ENDPOINT_PER_WINDOW"
+  | "APPLICATION_WEBHOOK_LIMIT_PER_TENANT_PER_WINDOW"
   | "TURN_QUOTA_PER_USER_PER_DAY"
   | "TURN_QUOTA_PER_TENANT_PER_DAY"
 >;
@@ -134,6 +141,14 @@ export function buildLimitsConfig(config: RequestLimitsConfigKeys): {
         pdf_page_preview: {
           user: config.PDF_PAGE_PREVIEW_LIMIT_PER_USER_PER_WINDOW,
           tenant: config.PDF_PAGE_PREVIEW_LIMIT_PER_TENANT_PER_WINDOW
+        },
+        // Before the signature check: the client IP only. An unsigned request
+        // must not use the budget of the endpoint or the tenant it names.
+        application_webhook_source: { user: config.APPLICATION_WEBHOOK_LIMIT_PER_IP_PER_WINDOW, tenant: 0 },
+        // After the signature check: the endpoint in the user scope.
+        application_webhook: {
+          user: config.APPLICATION_WEBHOOK_LIMIT_PER_ENDPOINT_PER_WINDOW,
+          tenant: config.APPLICATION_WEBHOOK_LIMIT_PER_TENANT_PER_WINDOW
         }
       }
     },

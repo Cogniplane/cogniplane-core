@@ -6,6 +6,7 @@ import { uuidv7 } from "../../lib/uuid.js";
 import type { ApplicationExecutor, ExecutorInputDataset } from "./application-executor.js";
 import { ApplicationExecutorError } from "./application-executor.js";
 import type { DatasetIngestionService } from "./dataset-ingestion.js";
+import type { ApplicationActionStore } from "./application-action-store.js";
 import type { ApplicationPolicyGuard } from "./application-policy.js";
 import {
   ApplicationOutputContractError,
@@ -13,6 +14,7 @@ import {
   verifyReleaseRuntimeAndHash
 } from "./application-sql.js";
 import type { ApplicationStore } from "./application-store.js";
+import { type ApplicationTriggerStore, EVENT_PAYLOAD_RETENTION_DAYS } from "./application-trigger-store.js";
 import { CsvValidationError, type DatasetStore, validateInputCsvContent } from "./dataset-store.js";
 
 export type ApplicationRunWorkerDeps = {
@@ -20,6 +22,10 @@ export type ApplicationRunWorkerDeps = {
   maintenanceDb: Pool;
   applications: ApplicationStore;
   datasets: DatasetStore;
+  /** Turns stored events into runs. */
+  triggers?: Pick<ApplicationTriggerStore, "processEvent">;
+  /** Ends approval requests past their deadline. */
+  actions?: Pick<ApplicationActionStore, "expireAction">;
   ingestion?: DatasetIngestionService;
   executor: ApplicationExecutor;
   policyGuard: ApplicationPolicyGuard;
@@ -34,6 +40,8 @@ const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_LEASE_DURATION_MS = 180_000;
 const DEFAULT_MAX_AGGREGATE_INPUT_BYTES = 50 * 1024 * 1024;
 const BATCH_LIMIT = 10;
+const EVENT_BATCH_LIMIT = 50;
+const PAYLOAD_CLEANUP_INTERVAL_MS = 60 * 60_000;
 const MAX_CONCURRENT_SYNCS = 4;
 
 export class ApplicationRunWorker {
@@ -42,6 +50,7 @@ export class ApplicationRunWorker {
   private running = false;
   private closed = false;
   private startingSyncs = false;
+  private lastPayloadCleanupMs = 0;
   private readonly syncsByTenant = new Map<string, Promise<boolean>>();
   private readonly syncAbort = new AbortController();
 
@@ -78,7 +87,9 @@ export class ApplicationRunWorker {
     try {
       const reclaimed = await this.reclaimExpiredLeases();
       await this.drainSandboxCleanup();
-      const enqueued = await this.enqueueDueScheduledApps();
+      await this.expireDueActions();
+      await this.clearOldEventPayloads();
+      const enqueued = (await this.enqueueDueScheduledApps()) + (await this.processDueEvents());
       const processed = await this.processQueuedRuns();
       return { enqueued, reclaimed, processed };
     } catch (error) {
@@ -301,6 +312,72 @@ export class ApplicationRunWorker {
       }
     }
     return count;
+  }
+
+  /** Ends approval requests past their deadline. The approval route checks the deadline too. */
+  private async expireDueActions(): Promise<void> {
+    if (!this.deps.actions) return;
+    const due = await this.deps.maintenanceDb.query<{ tenant_id: string; action_id: string }>(
+      `SELECT tenant_id, action_id
+       FROM application_run_actions
+       WHERE status = 'pending_approval' AND expires_at <= clock_timestamp()
+       ORDER BY expires_at
+       LIMIT $1`,
+      [EVENT_BATCH_LIMIT]
+    );
+    for (const row of due.rows) {
+      try {
+        await this.deps.actions.expireAction(row.tenant_id, row.action_id);
+      } catch (error) {
+        this.deps.logger.warn({ err: error, actionId: row.action_id }, "failed to expire an application approval request");
+      }
+    }
+  }
+
+  /**
+   * Turns due events into runs. The applications take turns, so the backlog of
+   * one webhook does not delay the events of the others.
+   */
+  private async processDueEvents(): Promise<number> {
+    if (!this.deps.triggers) return 0;
+    const due = await this.deps.maintenanceDb.query<{ tenant_id: string; event_id: string }>(
+      `SELECT tenant_id, event_id
+       FROM (
+         SELECT tenant_id, event_id, received_at,
+                row_number() OVER (PARTITION BY tenant_id, application_id ORDER BY received_at, event_id) AS turn
+         FROM application_events
+         WHERE status = 'pending' AND next_attempt_at <= clock_timestamp()
+       ) waiting
+       ORDER BY turn, received_at
+       LIMIT $1`,
+      [EVENT_BATCH_LIMIT]
+    );
+    let created = 0;
+    for (const row of due.rows) {
+      if (this.closed) break;
+      try {
+        const outcome = await this.deps.triggers.processEvent(row.tenant_id, row.event_id);
+        if (outcome.kind === "run_created") created += 1;
+      } catch (error) {
+        this.deps.logger.warn({ err: error, eventId: row.event_id }, "failed to process an application event");
+      }
+    }
+    return created;
+  }
+
+  /** The event row stays, so a very late second delivery still starts no run. */
+  private async clearOldEventPayloads(): Promise<void> {
+    if (!this.deps.triggers || Date.now() - this.lastPayloadCleanupMs < PAYLOAD_CLEANUP_INTERVAL_MS) return;
+    this.lastPayloadCleanupMs = Date.now();
+    try {
+      await this.deps.maintenanceDb.query(
+        `UPDATE application_events SET payload_text = NULL
+         WHERE payload_text IS NOT NULL AND received_at < now() - make_interval(days => $1::int)`,
+        [EVENT_PAYLOAD_RETENTION_DAYS]
+      );
+    } catch (error) {
+      this.deps.logger.warn({ err: error }, "failed to delete old application event payloads");
+    }
   }
 
   private async processQueuedRuns(): Promise<number> {
@@ -597,6 +674,9 @@ export class ApplicationRunWorker {
         }
       }
 
+      // The condition is part of the approved release. Other triggers ask for a
+      // report whatever the data says, so it applies only to a data event.
+      const conditionSql = run.triggerKind === "data_event" ? release.manifest.eventCondition?.sqlQuery : undefined;
       execStartTime = Date.now();
       const result = await this.deps.executor.executeDuckDb({
         tenantId: run.tenantId,
@@ -605,6 +685,7 @@ export class ApplicationRunWorker {
         attemptId: attempt.attemptId,
         executor: release.manifest.executor,
         sqlQuery: release.sqlQuery,
+        ...(conditionSql ? { conditionSql } : {}),
         referenceTime: run.referenceTime,
         timezone: run.timezone,
         limits: release.manifest.limits,
@@ -629,6 +710,25 @@ export class ApplicationRunWorker {
           await this.deps.applications.queueSandboxCleanup?.(run.tenantId, sandboxId, reason);
         }
       });
+
+      if (conditionSql && result.conditionMet !== true) {
+        // An executor that gives no answer did not check the condition.
+        if (result.conditionMet === undefined) {
+          throw new ApplicationExecutorError("event_condition_not_checked", "The executor did not check the event condition.");
+        }
+        await this.deps.applications.finishConditionNotMet({
+          tenantId: run.tenantId,
+          runId: run.runId,
+          attemptId: attempt.attemptId,
+          fencingToken: attempt.fencingToken,
+          executorStartMs: result.executorStartMs,
+          executorDurationMs: result.executorDurationMs,
+          inputBytes: result.inputBytes,
+          outputBytes: result.outputBytes,
+          estimatedCostMicrousd: result.estimatedCostMicrousd
+        });
+        return;
+      }
 
       validateExecutionOutputAgainstManifest(result.columns, result.rows, release.manifest);
       const previewRows = result.rows.slice(0, release.manifest.maxOutputRows);

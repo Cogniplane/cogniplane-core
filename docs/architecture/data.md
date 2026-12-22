@@ -221,6 +221,9 @@ Fields that agents change most often (the full list is `TenantSettingsSchema` in
     `expired_dataset_snapshot`.
   - Each pass writes one `application.dataset_snapshots_expired` audit event
     for each dataset. It does not delete report outputs.
+- The application worker deletes the payload of a webhook event after 30 days
+  (`EVENT_PAYLOAD_RETENTION_DAYS`, code constant). The event row stays until
+  tenant deletion, so a late duplicate starts no run.
 - Skill revision cleanup runs only when an admin calls it
   ([skills](skills.md#import-and-lifecycle)). Its bundle deletes go through
   the storage queues ([stored objects](#stored-objects)).
@@ -617,6 +620,12 @@ Scheduled turns count only through the lease.
     other people behind the same IP, and a revoked family cannot refuse a valid
     session. A limiter failure lets the request through.
   - Integration OAuth callbacks, per client IP (`OAUTH_CALLBACK_LIMIT_*`).
+- Application webhooks ([signed webhooks](applications.md#signed-webhooks)):
+  `APPLICATION_WEBHOOK_LIMIT_PER_IP_PER_WINDOW` counts each request before its
+  signature check. Only a request with a valid signature uses the budget of the
+  webhook (`APPLICATION_WEBHOOK_LIMIT_PER_ENDPOINT_PER_WINDOW`) and of the
+  tenant (`APPLICATION_WEBHOOK_LIMIT_PER_TENANT_PER_WINDOW`).
+  A limiter failure answers 503.
 - Upgrade: `OAUTH_CALLBACK_LIMIT_*` no longer controls sign-in, refresh or
   sign-out. If you changed those settings for authentication traffic, set
   `AUTH_SIGN_IN_LIMIT_PER_IP_PER_WINDOW` and
