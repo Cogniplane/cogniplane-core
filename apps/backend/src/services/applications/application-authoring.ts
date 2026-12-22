@@ -423,7 +423,10 @@ export class ApplicationAuthoringService {
         return null;
       }
       analyzeApplicationSqlAst(parsed.sqlQuery, parsed.manifest);
-      return parsed;
+      // Chat text shaped this proposal, so it never proposes an external action
+      // or a run condition. A manager adds these in a release draft.
+      const { actions: _actions, eventCondition: _eventCondition, ...manifest } = parsed.manifest;
+      return { ...parsed, manifest };
     } catch {
       return null;
     }

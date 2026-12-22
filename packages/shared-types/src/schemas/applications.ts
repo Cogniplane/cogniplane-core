@@ -27,9 +27,11 @@ export const APPLICATION_TRIGGER_KINDS = [
 export const ApplicationTriggerKindSchema = z.enum(APPLICATION_TRIGGER_KINDS);
 export type ApplicationTriggerKind = (typeof APPLICATION_TRIGGER_KINDS)[number];
 
+/** `awaiting_approval`: the report is published, and its external action waits for a person. */
 export const APPLICATION_RUN_STATUSES = [
   "queued",
   "running",
+  "awaiting_approval",
   "succeeded",
   "failed",
   "refused",
@@ -236,6 +238,44 @@ export const ApplicationManifestOutputColumnSchema = z.object({
   type: z.enum(["text", "integer", "number", "boolean", "timestamp", "unknown"])
 });
 
+/** The boolean column that an event condition must return. */
+export const APPLICATION_EVENT_CONDITION_COLUMN = "should_run";
+
+/**
+ * A query over the release inputs. A run that a data event started continues
+ * only when the query returns one row whose `should_run` is TRUE.
+ */
+export const ApplicationEventConditionSchema = z
+  .object({ sqlQuery: z.string().trim().min(1).max(20_000) })
+  .strict();
+
+export const APPLICATION_ACTION_KINDS = ["email"] as const;
+export const ApplicationActionKindSchema = z.enum(APPLICATION_ACTION_KINDS);
+export type ApplicationActionKind = (typeof APPLICATION_ACTION_KINDS)[number];
+
+/**
+ * One external action of a release. The email holds the text below, the row
+ * count and the report time. It never holds report rows.
+ */
+export const ApplicationEmailActionSchema = z
+  .object({
+    key: z.string().regex(/^[a-z][a-z0-9_-]{0,62}$/),
+    kind: z.literal("email"),
+    /** Members of the organization. */
+    recipientUserIds: z
+      .array(z.string().min(1).max(200))
+      .min(1)
+      .max(20)
+      .refine((ids) => new Set(ids).size === ids.length, "Recipients must be unique."),
+    subject: z.string().trim().min(1).max(150).regex(/^[^\p{Cc}\p{Zl}\p{Zp}]+$/u, "Subject must be one line."),
+    message: z.string().trim().max(2000).default(""),
+    onlyWhenRows: z.boolean().default(true),
+    requiresApproval: z.boolean().default(true),
+    approvalTtlMinutes: z.number().int().min(5).max(10_080).default(1_440)
+  })
+  .strict();
+export type ApplicationEmailAction = z.infer<typeof ApplicationEmailActionSchema>;
+
 export const ApplicationManifestSchema = z.object({
   inputs: z.array(ApplicationManifestInputSchema).min(1),
   outputColumns: z.array(ApplicationManifestOutputColumnSchema).min(1),
@@ -246,7 +286,10 @@ export const ApplicationManifestSchema = z.object({
     memoryMb: z.number().int().min(64).max(4096).default(512),
     threads: z.number().int().min(1).max(8).default(2)
   }),
-  executor: ApplicationExecutorKindSchema.default("e2b_duckdb")
+  executor: ApplicationExecutorKindSchema.default("e2b_duckdb"),
+  // Optional with no default: a manifest without them keeps its revision hash.
+  eventCondition: ApplicationEventConditionSchema.optional(),
+  actions: z.array(ApplicationEmailActionSchema).max(1).optional()
 });
 export type ApplicationManifest = z.infer<typeof ApplicationManifestSchema>;
 
@@ -661,3 +704,139 @@ export const ApplicationDetailResponseSchema = z.object({
   releaseTestSummaries: z.record(z.string(), ReleaseTestSummarySchema).optional()
 });
 export type ApplicationDetailResponse = z.infer<typeof ApplicationDetailResponseSchema>;
+
+export const APPLICATION_EVENT_TRIGGER_KINDS = ["dataset_refresh", "webhook"] as const;
+export const ApplicationEventTriggerKindSchema = z.enum(APPLICATION_EVENT_TRIGGER_KINDS);
+export type ApplicationEventTriggerKind = (typeof APPLICATION_EVENT_TRIGGER_KINDS)[number];
+
+/**
+ * `pending`: not yet turned into a run. `run_created`: `runId` is its one run.
+ * `superseded`: a newer refresh of the same dataset has the run.
+ * `discarded`: no run, `errorCode` says why.
+ */
+export const APPLICATION_EVENT_STATUSES = ["pending", "run_created", "superseded", "discarded"] as const;
+export const ApplicationEventStatusSchema = z.enum(APPLICATION_EVENT_STATUSES);
+export type ApplicationEventStatus = (typeof APPLICATION_EVENT_STATUSES)[number];
+
+export const ApplicationTriggerSchema = z.object({
+  triggerId: z.string(),
+  tenantId: z.string(),
+  applicationId: z.string(),
+  kind: ApplicationEventTriggerKindSchema,
+  name: z.string(),
+  enabled: z.boolean(),
+  datasetId: z.string().nullable(),
+  /** The path of a webhook trigger on the backend. */
+  webhookPath: z.string().nullable(),
+  /** Until when the secret from before the last rotation still works. */
+  previousSecretExpiresAt: IsoDateSchema.nullable(),
+  createdByUserId: z.string().nullable(),
+  createdAt: IsoDateSchema,
+  updatedAt: IsoDateSchema
+});
+export type ApplicationTriggerRecord = z.infer<typeof ApplicationTriggerSchema>;
+
+export const ApplicationEventSchema = z.object({
+  eventId: z.string(),
+  tenantId: z.string(),
+  applicationId: z.string(),
+  triggerId: z.string(),
+  kind: ApplicationEventTriggerKindSchema,
+  /** The sender's `webhook-id`, or the snapshot ID of a dataset refresh. */
+  dedupKey: z.string(),
+  status: ApplicationEventStatusSchema,
+  runId: z.string().nullable(),
+  errorCode: z.string().nullable(),
+  payloadBytes: z.number().int().min(0).nullable(),
+  piiAction: z.enum(["allow", "report", "transform"]).nullable(),
+  receivedAt: IsoDateSchema,
+  processedAt: IsoDateSchema.nullable()
+});
+export type ApplicationEventRecord = z.infer<typeof ApplicationEventSchema>;
+
+/** `payloadText` is the text after the PII gate; null when it was deleted after its retention time. */
+export const ApplicationEventDetailSchema = ApplicationEventSchema.extend({ payloadText: z.string().nullable() });
+export type ApplicationEventDetail = z.infer<typeof ApplicationEventDetailSchema>;
+
+export const CreateApplicationTriggerRequestSchema = z.discriminatedUnion("kind", [
+  z
+    .object({ kind: z.literal("dataset_refresh"), name: z.string().trim().min(1).max(120), datasetId: z.string().min(1) })
+    .strict(),
+  z.object({ kind: z.literal("webhook"), name: z.string().trim().min(1).max(120) }).strict()
+]);
+export type CreateApplicationTriggerRequest = z.infer<typeof CreateApplicationTriggerRequestSchema>;
+
+export const UpdateApplicationTriggerRequestSchema = z.object({ enabled: z.boolean() }).strict();
+
+/** `revokePrevious`: the old secret stops now, not after the overlap time. */
+export const RotateApplicationWebhookSecretRequestSchema = z.object({ revokePrevious: z.boolean().default(false) }).strict();
+
+/** `secret` is shown once, in this response only. */
+export const ApplicationTriggerWithSecretResponseSchema = z.object({
+  trigger: ApplicationTriggerSchema,
+  secret: z.string().nullable()
+});
+export type ApplicationTriggerWithSecretResponse = z.infer<typeof ApplicationTriggerWithSecretResponseSchema>;
+
+export const ApplicationTriggersResponseSchema = z.object({
+  triggers: z.array(ApplicationTriggerSchema),
+  recentEvents: z.array(ApplicationEventSchema)
+});
+export type ApplicationTriggersResponse = z.infer<typeof ApplicationTriggersResponseSchema>;
+
+export const ApplicationWebhookAcceptedResponseSchema = z.object({
+  accepted: z.literal(true),
+  /** True when this `webhook-id` was already stored: it starts no second run. */
+  duplicate: z.boolean()
+});
+
+/** `dispatched`: the emails are in the outbox. `failed`: nothing was sent, `errorCode` says why. */
+export const APPLICATION_ACTION_STATUSES = [
+  "pending_approval",
+  "dispatched",
+  "rejected",
+  "expired",
+  "cancelled",
+  "failed"
+] as const;
+export const ApplicationActionStatusSchema = z.enum(APPLICATION_ACTION_STATUSES);
+export type ApplicationActionStatus = (typeof APPLICATION_ACTION_STATUSES)[number];
+
+export const ApplicationActionRecordSchema = z.object({
+  actionId: z.string(),
+  tenantId: z.string(),
+  applicationId: z.string(),
+  applicationName: z.string(),
+  releaseId: z.string(),
+  releaseVersion: z.number().int().min(1),
+  runId: z.string(),
+  actionKey: z.string(),
+  kind: ApplicationActionKindSchema,
+  status: ApplicationActionStatusSchema,
+  subject: z.string(),
+  message: z.string(),
+  recipients: z.array(
+    z.object({ userId: z.string(), displayName: z.string().nullable(), email: z.string().nullable() })
+  ),
+  rowCount: z.number().int().min(0),
+  referenceTime: IsoDateSchema,
+  createdAt: IsoDateSchema,
+  expiresAt: IsoDateSchema.nullable(),
+  decidedByUserId: z.string().nullable(),
+  decidedAt: IsoDateSchema.nullable(),
+  decisionNote: z.string().nullable(),
+  errorCode: z.string().nullable(),
+  /** Outbox state of the emails. Finished outbox rows are deleted after their retention time. */
+  deliveries: z.object({
+    queued: z.number().int().min(0),
+    sent: z.number().int().min(0),
+    failed: z.number().int().min(0)
+  })
+});
+export type ApplicationActionRecord = z.infer<typeof ApplicationActionRecordSchema>;
+
+export const ApplicationActionsResponseSchema = z.object({ actions: z.array(ApplicationActionRecordSchema) });
+
+export const DecideApplicationActionRequestSchema = z
+  .object({ decision: z.enum(["approve", "reject"]), note: z.string().trim().max(500).nullable().optional() })
+  .strict();

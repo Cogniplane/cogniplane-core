@@ -204,6 +204,9 @@ export class ApplicationPolicyGuard {
   }
 }
 
+/** A rule on this category stops the external actions of applications, and their reports continue. */
+const APPLICATION_ACTION_POLICY = { category: "application_actions", severity: "file_change" } as const;
+
 /**
  * In-transaction Policy Center kill-switch check used inside publication (C2).
  * Acquires the tenant-settings and policy-rule locks in canonical order before
@@ -216,6 +219,8 @@ export async function checkRunKillSwitchInTx(
     tenantId: string;
     applicationId: string;
     slug: string;
+    /** Checks the external action of the run, not the read: see APPLICATION_ACTION_POLICY. */
+    externalAction?: boolean;
   }
 ): Promise<ApplicationPolicyCheckResult> {
   await client.query(`SELECT pg_advisory_xact_lock(hashtextextended('tenant_settings:' || $1, 0))`, [input.tenantId]);
@@ -234,8 +239,7 @@ export async function checkRunKillSwitchInTx(
 
   const evaluation = evaluateApplicationKillSwitch(rules, {
     toolName: input.slug,
-    category: "applications",
-    severity: "read_only",
+    ...(input.externalAction ? APPLICATION_ACTION_POLICY : { category: "applications", severity: "read_only" as const }),
     serverId: input.applicationId,
     turnContext: "application"
   });

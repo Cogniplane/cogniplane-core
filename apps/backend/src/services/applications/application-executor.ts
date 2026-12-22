@@ -39,6 +39,11 @@ export type ExecuteDuckDbInput = {
   attemptId: string;
   executor?: ApplicationExecutorKind;
   sqlQuery: string;
+  /**
+   * Runs before `sqlQuery` in the same process. Unless it returns one row
+   * whose value is TRUE, `sqlQuery` does not run and `conditionMet` is false.
+   */
+  conditionSql?: string;
   referenceTime: string;
   timezone: string;
   limits: { timeoutMs: number; memoryMb: number; threads: number };
@@ -50,6 +55,8 @@ export type ExecuteDuckDbInput = {
 };
 
 export type ExecuteDuckDbResult = {
+  /** Set when the input had `conditionSql`. */
+  conditionMet?: boolean;
   sandboxId: string | null;
   duckdbVersion?: string;
   columns: Array<{ name: string; type: DatasetColumn["type"] }>;
@@ -86,6 +93,7 @@ export class ApplicationExecutorError extends Error {
 
 const RUNNER_PYTHON_SCRIPT = `import json, math, os, sys
 from datetime import date, datetime
+from decimal import Decimal
 import duckdb
 
 with open(sys.argv[1], "r", encoding="utf-8") as f:
@@ -148,6 +156,16 @@ con.execute("SET autoload_known_extensions = false")
 con.execute("SET enable_external_access = false")
 con.execute("SET lock_configuration = true")
 
+condition_sql = spec.get("conditionSql")
+if condition_sql:
+    condition_rows = con.execute(condition_sql).fetchmany(2)
+    if len(condition_rows) > 1:
+        raise RuntimeError("The event condition returned more than one row")
+    if len(condition_rows) == 0 or condition_rows[0][0] is not True:
+        with open(sys.argv[2], "w", encoding="utf-8") as out:
+            json.dump({"duckdbVersion": duckdb.__version__, "conditionMet": False, "columns": [], "rows": [], "fullRows": [], "totalRowCount": 0}, out)
+        sys.exit(0)
+
 cur = con.execute(spec["sqlQuery"])
 desc = cur.description or []
 max_rows = int(spec["maxOutputRows"])
@@ -163,15 +181,18 @@ while True:
         need = export_limit - len(capped_rows)
         capped_rows.extend(batch[:need])
 
-def map_col_type(type_obj):
-    s = str(type_obj).lower()
-    if "int" in s or "bigint" in s:
+# The cursor reports every numeric type as NUMBER, so the exact types come from DESCRIBE.
+INTEGER_TYPES = {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT"}
+
+def map_col_type(type_name):
+    base = str(type_name).upper().split("(")[0].strip()
+    if base in INTEGER_TYPES:
         return "integer"
-    if "float" in s or "double" in s or "decimal" in s or "numeric" in s:
+    if base in ("FLOAT", "DOUBLE", "DECIMAL"):
         return "number"
-    if "bool" in s:
+    if base == "BOOLEAN":
         return "boolean"
-    if "time" in s or "date" in s:
+    if base == "DATE" or (base.startswith("TIMESTAMP") and "[" not in base):
         return "timestamp"
     return "text"
 
@@ -180,16 +201,20 @@ def json_val(v):
         return v
     if isinstance(v, float):
         return None if (math.isnan(v) or math.isinf(v)) else v
+    # A DECIMAL column is a "number" of the output contract: the nearest double, about 15 digits.
+    if isinstance(v, Decimal):
+        return float(v)
     if isinstance(v, (datetime, date)):
         return v.isoformat()
     return str(v)
 
-columns = [{"name": col[0], "type": map_col_type(col[1])} for col in desc]
+column_types = [row[1] for row in con.execute("DESCRIBE " + spec["sqlQuery"]).fetchall()]
+columns = [{"name": desc[i][0], "type": map_col_type(column_types[i])} for i in range(len(desc))]
 full_rows = [{columns[i]["name"]: json_val(r[i]) for i in range(len(columns))} for r in capped_rows]
 rows = full_rows[:max_rows]
 
 with open(sys.argv[2], "w", encoding="utf-8") as out:
-    json.dump({"duckdbVersion": duckdb.__version__, "columns": columns, "rows": rows, "fullRows": full_rows, "totalRowCount": total_rows}, out, ensure_ascii=False)
+    json.dump({"duckdbVersion": duckdb.__version__, "conditionMet": True if condition_sql else None, "columns": columns, "rows": rows, "fullRows": full_rows, "totalRowCount": total_rows}, out, ensure_ascii=False)
 `;
 
 async function readSandboxFileBytes(
@@ -336,6 +361,7 @@ export class E2bApplicationExecutor implements ApplicationExecutor {
           expectedDuckdbVersion: APPLICATION_DUCKDB_VERSION,
           inputs: specInputs,
           sqlQuery: input.sqlQuery,
+          ...(input.conditionSql ? { conditionSql: input.conditionSql } : {}),
           referenceTime: input.referenceTime,
           timezone: input.timezone,
           limits: input.limits,
@@ -365,6 +391,7 @@ export class E2bApplicationExecutor implements ApplicationExecutor {
       const rawOutput = await readSandboxFileBytes(sandbox, outputPath, this.deps.maxReadBytes);
       const parsed = JSON.parse(rawOutput.toString("utf8")) as {
         duckdbVersion?: string;
+        conditionMet?: boolean | null;
         columns: Array<{ name: string; type: DatasetColumn["type"] }>;
         rows: Array<Record<string, unknown>>;
         fullRows?: Array<Record<string, unknown>>;
@@ -383,6 +410,7 @@ export class E2bApplicationExecutor implements ApplicationExecutor {
       return {
         sandboxId,
         duckdbVersion: parsed.duckdbVersion,
+        ...(typeof parsed.conditionMet === "boolean" ? { conditionMet: parsed.conditionMet } : {}),
         columns: parsed.columns,
         rows: parsed.rows,
         fullRows: parsed.fullRows ?? parsed.rows,
@@ -543,6 +571,7 @@ export class LocalDuckDbApplicationExecutor implements ApplicationExecutor {
           expectedDuckdbVersion: APPLICATION_DUCKDB_VERSION,
           inputs: specInputs,
           sqlQuery: input.sqlQuery,
+          ...(input.conditionSql ? { conditionSql: input.conditionSql } : {}),
           referenceTime: input.referenceTime,
           timezone: input.timezone,
           limits: input.limits,
@@ -594,6 +623,7 @@ export class LocalDuckDbApplicationExecutor implements ApplicationExecutor {
       }
       const parsed = JSON.parse(rawOutput.toString("utf8")) as {
         duckdbVersion?: string;
+        conditionMet?: boolean | null;
         columns: Array<{ name: string; type: DatasetColumn["type"] }>;
         rows: Array<Record<string, unknown>>;
         fullRows?: Array<Record<string, unknown>>;
@@ -609,6 +639,7 @@ export class LocalDuckDbApplicationExecutor implements ApplicationExecutor {
       return {
         sandboxId: null,
         duckdbVersion: parsed.duckdbVersion,
+        ...(typeof parsed.conditionMet === "boolean" ? { conditionMet: parsed.conditionMet } : {}),
         columns: parsed.columns,
         rows: parsed.rows,
         fullRows: parsed.fullRows ?? parsed.rows,

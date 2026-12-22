@@ -198,7 +198,11 @@ through an explicit **release** approval:
   actions and output destinations.
 - **Two-person separation:** the release author/submitter cannot approve it. A
   second `owner` or `admin` approves, and the release stores the approver and
-  their role at approval time.
+  their role at approval time. A manager without a grant for a restricted input
+  still counts as the second person, and cannot approve before a data owner
+  gives the grant. If such a manager did not count, a data owner could approve
+  alone by not giving access to anyone. The same rule applies to the approval of
+  an external action (D21).
 - **Cooling-off for new roles:** because a WorkOS role change requires no
   step-up, a member newly promoted to `owner` or `admin` enters a cooling-off
   window (and triggers an owner notice) before they may approve a release.
@@ -258,8 +262,11 @@ the operational pool would contend with chat turns:
 ### D21. Autonomous application execution and Policy Center kill-switch
 
 Once a release is approved under D19, the application runs **autonomously**
-against its manifest-declared inputs and actions without prompting for per-run
-approvals:
+against its manifest-declared inputs without prompting for per-run approvals.
+Reads and reports never wait. One case waits: an external action that the
+approved release marks with `requiresApproval`. The report is published first,
+and only the action waits, in the run status `awaiting_approval`. An approval
+that expires causes no action ([approval](architecture/applications.md#approval)).
 
 - **No inheritance of chat `scheduled` rules:** Policy Center rules scoped to
   `turnContexts: ["scheduled"]` exist for unattended chat prompts and do not
@@ -273,6 +280,23 @@ approvals:
   avoiding `MAX_WORK` explosions in policy-weakening checks.
 - **Rolling-upgrade safety:** reader support for the `application` turn context
   ships before any writer persists `"application"` conditions in `policy_rule`.
+
+### D22. Durable waits and events stay in PostgreSQL
+
+Governed applications wait for events, retries and approvals. Temporal and DBOS
+offer durable workflows for this. We use PostgreSQL rows instead:
+
+- **What waits is small.** An event is a row with a next attempt time. An
+  approval is a row with a deadline. Neither holds a process, so a restart loses
+  nothing.
+- **One transaction.** The snapshot and its event commit together, and so do the
+  approval and its emails. A workflow engine with its own store would need an
+  outbox between the two to give the same guarantee.
+- **No new service.** Self-hosted installs run PostgreSQL already (D3). Temporal
+  adds a server to run, back up and isolate for each tenant.
+- **When to decide again:** a run needs several external actions with an order or
+  a compensation between them, or a wait in the middle of a computation. Today a
+  run has at most one action, and it comes last.
 
 ## Superseded
 

@@ -22,6 +22,7 @@ import { uuidv7 } from "../../lib/uuid.js";
 import type { ArtifactStorage } from "../artifacts/artifact-storage.js";
 import { AuditEventStore } from "../audit-event-store.js";
 import { enqueueApplicationStorageGc } from "../storage/storage-gc.js";
+import { recordDatasetRefreshEventsInTx } from "./application-events.js";
 import {
   StoredFileCommitUnknownError,
   withStoredFileTransaction
@@ -338,6 +339,18 @@ export type DatasetViewer = {
   role: string;
 };
 
+/** SQL: the member `m` can read every restricted dataset among `datasetIds` (a text[] parameter). */
+export function readsAllDatasets(member: string, datasetIds: string): string {
+  return `NOT EXISTS (
+    SELECT 1 FROM datasets d
+    WHERE d.tenant_id = ${member}.tenant_id AND d.dataset_id = ANY(${datasetIds}::text[]) AND d.sensitivity = 'restricted'
+      AND NOT EXISTS (
+        SELECT 1 FROM dataset_access_grants g
+        WHERE g.tenant_id = d.tenant_id AND g.dataset_id = d.dataset_id AND g.user_id = ${member}.user_id
+      )
+  )`;
+}
+
 /**
  * In-transaction check verifying that `viewer` can read/use every referenced
  * dataset (`dataset_access_grants` joined to live `tenant_memberships` for any
@@ -380,7 +393,7 @@ export async function assertReadableDatasetsInTx(
     [tenantId, viewer.userId, restrictedIds]
   );
   if (grantRes.rowCount !== restrictedIds.length) {
-    throw new DatasetAccessDeniedError("Restricted dataset access requires an explicit dataset grant.");
+    throw new DatasetAccessDeniedError("This needs access to a restricted dataset. A data owner of the dataset can give you access.");
   }
 
   await AuditEventStore.createInTransaction(client, {
@@ -796,6 +809,7 @@ export class DatasetStore {
           );
         }
 
+        await recordDatasetRefreshEventsInTx(client, { tenantId, datasetId, snapshotId });
         await AuditEventStore.createInTransaction(client, {
           tenantId,
           sessionId: null,

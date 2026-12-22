@@ -93,7 +93,9 @@ import { TenantSettingsStore } from "../services/tenant-settings-store.js";
 import { endTenantMembership } from "../services/tenant-member-removal.js";
 import { ToolEventStore } from "../services/tool-event-store.js";
 import { UserSettingsStore } from "../services/user-settings-store.js";
+import { ApplicationActionStore } from "../services/applications/application-action-store.js";
 import { ApplicationStore } from "../services/applications/application-store.js";
+import { ApplicationTriggerStore } from "../services/applications/application-trigger-store.js";
 import { buildPilotManifest, PILOT_METRIC_DEFINITION, PILOT_STALE_TICKETS_SQL } from "../services/applications/application-sql.js";
 import { DatasetStore } from "../services/applications/dataset-store.js";
 import { createSilentLogger } from "../test-helpers/silent-logger.js";
@@ -1568,6 +1570,21 @@ const WRITE_PATHS: Record<string, WritePath> = {
     writer: "app",
     write: async () => ({ output_id: (await applicationFixtures()).outputId })
   },
+  application_triggers: {
+    path: "ApplicationTriggerStore.createTrigger",
+    writer: "app",
+    write: async () => ({ trigger_id: (await applicationFixtures()).triggerId })
+  },
+  application_events: {
+    path: "ApplicationTriggerStore.storeWebhookEvent",
+    writer: "app",
+    write: async () => ({ event_id: (await applicationFixtures()).applicationEventId })
+  },
+  application_run_actions: {
+    path: "stageRunActionInTx (ApplicationStore.publishAttemptOutput)",
+    writer: "app",
+    write: async () => ({ action_id: (await applicationFixtures()).actionId })
+  },
   application_run_events: {
     path: "ApplicationStore.recordRunEventInTx",
     writer: "app",
@@ -1627,7 +1644,8 @@ const applicationFixtures = once(async () => {
     delete: async () => undefined
   };
   const dsStore = new DatasetStore(appPool(), fakeStorage);
-  const appStore = new ApplicationStore(appPool());
+  const appStore = new ApplicationStore(appPool(), { mail: new MailOutbox({ secret: "rls-write-paths-application-secret-0123456789" }) });
+  const triggerStore = new ApplicationTriggerStore(appPool(), { secret: "rls-write-paths-application-secret-0123456789", applications: appStore });
   const ds = await dsStore.createDataset(owner.tenantId, { name: unique("rls-ds") }, owner.userId);
   const snap = await dsStore.uploadCsvSnapshot(
     owner.tenantId,
@@ -1645,7 +1663,13 @@ const applicationFixtures = once(async () => {
     app.applicationId,
     {
       sqlQuery: PILOT_STALE_TICKETS_SQL,
-      manifest: buildPilotManifest(ds.datasetId),
+      manifest: {
+        ...buildPilotManifest(ds.datasetId),
+        actions: [{
+          key: "notify", kind: "email", recipientUserIds: [owner.userId], subject: "RLS", message: "",
+          onlyWhenRows: true, requiresApproval: true, approvalTtlMinutes: 60
+        }]
+      },
       metricDefinition: PILOT_METRIC_DEFINITION
     },
     owner.userId
@@ -1703,6 +1727,17 @@ const applicationFixtures = once(async () => {
     estimatedCostMicrousd: 1
   });
   if (!pub.output) throw new Error("Failed to publish output in RLS fixture");
+  const [action] = await new ApplicationActionStore(appPool(), { mail: null }).listActions(
+    owner.tenantId, { view: "pending" }, { userId: owner.userId, role: "owner" }
+  );
+  if (!action) throw new Error("Failed to stage the action in RLS fixture");
+  const { trigger, secret } = await triggerStore.createTrigger(
+    owner.tenantId, app.applicationId, { kind: "webhook", name: "RLS webhook" }, { userId: owner.userId, role: "owner" }
+  );
+  await triggerStore.storeWebhookEvent({
+    tenantId: owner.tenantId, triggerId: trigger.triggerId, webhookId: "rls-1", signedWith: secret!, payloadText: "{}", payloadBytes: 2, piiAction: "allow"
+  });
+  const { recentEvents } = await triggerStore.listTriggers(owner.tenantId, app.applicationId, { userId: owner.userId, role: "owner" });
   const events = await appStore.listRunEvents(owner.tenantId, app.applicationId, run.runId);
   if (!events || events.length === 0) throw new Error("Failed to read run events in RLS fixture");
   const report = await appStore.reportOutputError(
@@ -1803,6 +1838,9 @@ const applicationFixtures = once(async () => {
     runId: run.runId,
     attemptId: claimed.attempt.attemptId,
     outputId: pub.output.outputId,
+    triggerId: trigger.triggerId,
+    applicationEventId: recentEvents[0]!.eventId,
+    actionId: action.actionId,
     eventId: events[0]!.eventId,
     reportId: report.reportId,
     fixtureId: testCase.fixtureId!,

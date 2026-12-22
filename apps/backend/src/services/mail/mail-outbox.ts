@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 
 import { decrypt, encrypt } from "../../lib/crypto-utils.js";
 import { uuidv7 } from "../../lib/uuid.js";
+import { type ApplicationActionMail, renderApplicationActionEmail, renderApprovalRequestEmail } from "./application-emails.js";
 import type { OutgoingMail } from "./mail-sender.js";
 import { type LinkEmailVariant, renderLinkEmail } from "./link-emails.js";
 import { renderSecurityNotice, type SecurityNotice } from "./security-notices.js";
@@ -35,7 +37,11 @@ export const OWNER_NOTICE_WINDOW_MS = OWNER_NOTICE_WINDOW_MINUTES * 60_000;
  */
 type StoredMail = OutgoingMail & { notice?: NoticeDigest };
 
-export type OutboxKind = SecurityNotice["kind"] | "tenant_setting_changed" | "password_reset_link" | "account_setup_link";
+export type OutboxKind = SecurityNotice["kind"] | "tenant_setting_changed" | "password_reset_link" | "account_setup_link"
+  | "application_action" | "application_approval_requested";
+
+/** At most one approval request email for each manager in this time. */
+export const APPROVAL_REQUEST_WINDOW_MS = 15 * 60_000;
 
 /** What the account services need: queue a notice in their transaction. */
 export interface SecurityNoticeQueue {
@@ -49,6 +55,22 @@ export interface SecurityNoticeQueue {
 export interface OwnerNoticeQueue {
   /** Queues one notice to each owner of the tenant with an address. Returns how many it queued. */
   queueOwnerNotice(client: PoolClient, tenantId: string, input: { actorUserId: string; change: DataSettingChange }): Promise<number>;
+}
+
+/** The emails of governed applications (services/applications/application-action-store.ts). */
+export interface ApplicationMailQueue {
+  /**
+   * Queues one email of an action to each member with an address. The action
+   * and the member are the idempotency key: a second call queues nothing.
+   * Returns how many it queued.
+   */
+  queueApplicationAction(
+    client: PoolClient,
+    tenantId: string,
+    input: ApplicationActionMail & { actionId: string; userIds: readonly string[] }
+  ): Promise<number>;
+  /** Tells managers that an action waits, at most once for each manager in APPROVAL_REQUEST_WINDOW_MS. */
+  queueApprovalRequest(client: PoolClient, tenantId: string, input: { userIds: readonly string[]; expiresAt: Date }): Promise<void>;
 }
 
 /** A one-time link to send, in the transaction that issued it. */
@@ -74,7 +96,7 @@ export function encryptMail(mail: OutgoingMail, secret: string): string {
   return encrypt(JSON.stringify(mail), secret);
 }
 
-export class MailOutbox implements AccountMailQueue, OwnerNoticeQueue {
+export class MailOutbox implements AccountMailQueue, OwnerNoticeQueue, ApplicationMailQueue {
   constructor(private readonly deps: { secret: string; now?: () => number }) {}
 
   private now(): number {
@@ -252,6 +274,96 @@ export class MailOutbox implements AccountMailQueue, OwnerNoticeQueue {
     return (result.rowCount ?? 0) > 0;
   }
 
+  async queueApplicationAction(
+    client: PoolClient,
+    tenantId: string,
+    input: ApplicationActionMail & { actionId: string; userIds: readonly string[] }
+  ): Promise<number> {
+    let queued = 0;
+    for (const member of await this.members(client, tenantId, input.userIds)) {
+      const idempotencyKey = `${input.actionId}:${member.user_id}`;
+      const mail: OutgoingMail = {
+        ...renderApplicationActionEmail(input, { to: member.email, organization: member.tenant_name }),
+        messageIdKey: createHash("sha256").update(idempotencyKey, "utf8").digest("hex")
+      };
+      const emailId = await this.insert(client, {
+        tenantId,
+        userId: member.user_id,
+        kind: "application_action",
+        mail,
+        expiresAt: new Date(this.now() + NOTICE_TTL_MS),
+        actionId: input.actionId,
+        idempotencyKey
+      });
+      if (emailId) queued += 1;
+    }
+    return queued;
+  }
+
+  /**
+   * The text names no request, so one email stands for all that wait. An
+   * unsent email for the manager is enough. Within the window of a sent one,
+   * a follow-up waits until the window ends. One that is being sent counts as
+   * sent now.
+   */
+  async queueApprovalRequest(
+    client: PoolClient,
+    tenantId: string,
+    input: { userIds: readonly string[]; expiresAt: Date }
+  ): Promise<void> {
+    await client.query(`SELECT pg_advisory_xact_lock(hashtextextended('approval_notice:' || $1, 0))`, [tenantId]);
+    for (const member of await this.members(client, tenantId, input.userIds)) {
+      const recent = await client.query<{ email_id: string; waiting: boolean; sent_at: Date | null }>(
+        `
+          SELECT email_id, status = 'queued' AS waiting,
+                 CASE WHEN status = 'sending' THEN clock_timestamp() ELSE sent_at END AS sent_at
+          FROM email_outbox
+          WHERE tenant_id = $1 AND user_id = $2 AND kind = 'application_approval_requested'
+            AND ((status = 'queued' AND expires_at > clock_timestamp())
+              OR status = 'sending'
+              OR sent_at > clock_timestamp() - ($3::int * interval '1 millisecond'))
+          ORDER BY waiting DESC, sent_at DESC NULLS LAST
+          LIMIT 1
+          FOR UPDATE
+        `,
+        [tenantId, member.user_id, APPROVAL_REQUEST_WINDOW_MS]
+      );
+      const row = recent.rows[0];
+      if (row?.waiting) {
+        // It must live as long as the newest request that it stands for.
+        await client.query(
+          `UPDATE email_outbox SET expires_at = GREATEST(expires_at, $3), updated_at = now() WHERE tenant_id = $1 AND email_id = $2`,
+          [tenantId, row.email_id, input.expiresAt]
+        );
+        continue;
+      }
+      await this.insert(client, {
+        tenantId,
+        userId: member.user_id,
+        kind: "application_approval_requested",
+        mail: renderApprovalRequestEmail({ to: member.email, organization: member.tenant_name }),
+        expiresAt: input.expiresAt,
+        sendAfter: row?.sent_at ? new Date(row.sent_at.getTime() + APPROVAL_REQUEST_WINDOW_MS) : undefined
+      });
+    }
+  }
+
+  /** Members of the tenant with an address, of every login type. */
+  private async members(client: PoolClient, tenantId: string, userIds: readonly string[]) {
+    const found = await client.query<{ user_id: string; email: string; tenant_name: string }>(
+      `
+        SELECT tm.user_id, u.email, t.tenant_name
+        FROM tenant_memberships tm
+        JOIN users u ON u.user_id = tm.user_id
+        JOIN tenants t ON t.tenant_id = tm.tenant_id
+        WHERE tm.tenant_id = $1 AND tm.user_id = ANY($2::text[]) AND u.email IS NOT NULL
+        ORDER BY tm.user_id
+      `,
+      [tenantId, [...userIds]]
+    );
+    return found.rows;
+  }
+
   private async recipient(client: PoolClient, tenantId: string, userId: string) {
     const found = await client.query<{ email: string | null; display_name: string | null; tenant_name: string }>(
       `
@@ -273,22 +385,28 @@ export class MailOutbox implements AccountMailQueue, OwnerNoticeQueue {
       tenantId: string; userId: string; kind: OutboxKind; mail: OutgoingMail; expiresAt: Date; tokenHash?: string;
       /** The worker sends it at this time, not before. Default: at once. */
       sendAfter?: Date;
+      actionId?: string;
+      idempotencyKey?: string;
     }
-  ): Promise<string> {
+  ): Promise<string | null> {
     const emailId = uuidv7();
     // created_at is the time of this statement, not of the transaction's
     // start: a transaction that waited for the identity lock must not date
     // its email earlier, or the cooldown would end early.
-    await client.query(
+    const inserted = await client.query(
       `
-        INSERT INTO email_outbox (tenant_id, email_id, user_id, kind, message_encrypted, expires_at, token_hash, created_at, next_attempt_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp(), COALESCE($8::timestamptz, clock_timestamp()))
+        INSERT INTO email_outbox (
+          tenant_id, email_id, user_id, kind, message_encrypted, expires_at, token_hash, created_at, next_attempt_at,
+          application_action_id, idempotency_key
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp(), COALESCE($8::timestamptz, clock_timestamp()), $9, $10)
+        ON CONFLICT (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
       `,
       [
         input.tenantId, emailId, input.userId, input.kind, encryptMail(input.mail, this.deps.secret), input.expiresAt,
-        input.tokenHash ?? null, input.sendAfter ?? null
+        input.tokenHash ?? null, input.sendAfter ?? null, input.actionId ?? null, input.idempotencyKey ?? null
       ]
     );
-    return emailId;
+    return inserted.rowCount === 0 ? null : emailId;
   }
 }

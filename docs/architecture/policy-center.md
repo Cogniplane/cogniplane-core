@@ -13,10 +13,13 @@ approval proof is in [approvals](approvals.md#policy-center-approval-proof).
 - A rule is `condition -> effect`. Effects: `allow`, `require_approval`,
   `block`. Conditions:
   - `toolNames`;
-  - `categories`: managed-tool domain or proxy server id;
+  - `categories`: managed-tool domain or proxy server id. For governed
+    applications: `applications` (a run) and `application_actions` (its
+    [external action](applications.md#approval), checked in addition);
   - `severities`: `read_only` or `file_change` (the legacy `command_execution`
-    never matches);
-  - `turnContexts`: `interactive` or `scheduled`.
+    never matches). The external action of an application is `file_change`;
+  - `turnContexts`: `interactive` or `scheduled`. A rule with either one does not
+    match an application, so leave it empty to stop applications.
 
   Conditions are AND; values in one condition are OR; an omitted or empty
   condition matches all.

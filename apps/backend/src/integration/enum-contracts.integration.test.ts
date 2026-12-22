@@ -1,5 +1,9 @@
 import { describe, expect, test } from "vitest";
 import {
+  APPLICATION_ACTION_STATUSES,
+  APPLICATION_EVENT_STATUSES,
+  APPLICATION_EVENT_TRIGGER_KINDS,
+  APPLICATION_RUN_STATUSES,
   MEMORY_PROVENANCES,
   MessageFeedbackRatingSchema,
   PolicyEnforcementModeSchema,
@@ -20,7 +24,11 @@ const contracts = [
   { table: "messages", column: "feedback_rating", values: MessageFeedbackRatingSchema.options },
   { table: "tenant_settings", column: "policy_enforcement_mode", values: PolicyEnforcementModeSchema.options },
   { table: "tenant_settings", column: "web_search_mode", values: WEB_SEARCH_MODES },
-  { table: "agent_memories", column: "provenance", values: MEMORY_PROVENANCES }
+  { table: "agent_memories", column: "provenance", values: MEMORY_PROVENANCES },
+  { table: "application_runs", column: "status", values: APPLICATION_RUN_STATUSES },
+  { table: "application_triggers", column: "kind", values: APPLICATION_EVENT_TRIGGER_KINDS },
+  { table: "application_events", column: "status", values: APPLICATION_EVENT_STATUSES },
+  { table: "application_run_actions", column: "status", values: APPLICATION_ACTION_STATUSES }
 ];
 
 describe.skipIf(!adminDatabaseUrl())("database enum contracts", () => {

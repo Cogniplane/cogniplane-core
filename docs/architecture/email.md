@@ -1,10 +1,10 @@
 # Email
 
 Scope: SMTP transport, account emails (links, security notices, forgot
-password), and the email outbox worker. Owner notices are in [sensitive
+password), application emails, and the email outbox worker. Owner notices are in [sensitive
 changes](sensitive-changes.md#owner-notices).
 
-`services/mail/`, `lib/smtp-settings.ts`, migrations `074`, `075`, `082`. When
+`services/mail/`, `lib/smtp-settings.ts`, migrations `074`, `075`, `082`, `116`. When
 email is on: [startup rules](../configuration.md#startup-rules).
 
 ## Transport
@@ -30,6 +30,17 @@ email is on: [startup rules](../configuration.md#startup-rules).
   (`SELF_RESET_COOLDOWN_MS` in `services/auth/local-account-service.ts`). The
   link sets the password only.
 
+## Application emails
+
+`services/mail/application-emails.ts`. Neither kind has a link.
+
+- `application_action`: the [external
+  action](applications.md#external-action) of an application. The text is plain
+  text from the approved release. It expires after `NOTICE_TTL_MS`.
+- `application_approval_requested`: tells a manager that a request waits. It
+  names no application. A manager gets at most one in
+  `APPROVAL_REQUEST_WINDOW_MS`, and it expires with the request.
+
 ## Outbox
 
 - Outbox: `email_outbox` rows are written in the change's transaction, encrypted
@@ -38,5 +49,7 @@ email is on: [startup rules](../configuration.md#startup-rules).
   with `SKIP LOCKED`. It sends link emails first and rotates between tenants.
 - It retries with backoff, expires old notices (`NOTICE_TTL_MS` in
   `mail-outbox.ts`) and purges finished rows. Delivery is at least once.
+- A row with an `idempotency_key` is queued once for each key in a tenant. Its
+  `Message-ID` is fixed, so a second delivery is the same message.
 - A link email is sent only while its link still works.
 

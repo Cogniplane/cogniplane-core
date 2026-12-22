@@ -401,7 +401,7 @@ describe("ApplicationStore", () => {
       localIdentity?: { security_version: number; status: string } | null;
       app?: Record<string, unknown> | null;
       release?: Record<string, unknown> | null;
-      members?: Array<{ user_id: string; role: string; role_granted_at: Date }>;
+      members?: Array<{ user_id: string; role: string; role_granted_at: Date; reads_all?: boolean }>;
     }) {
       const p = new FakePool();
       p.onQuery("SELECT pg_advisory_xact_lock", () => ({ rows: [], rowCount: 0 }));
@@ -425,6 +425,7 @@ describe("ApplicationStore", () => {
         rows: [makeReleaseRow({ status: "approved", approved_by_user_id: "u-approver", approved_by_role: "owner" })],
         rowCount: 1
       }));
+      p.onQuery("FROM application_run_actions", () => ({ rows: [], rowCount: 0 }));
       p.onQuery("UPDATE applications", () => ({ rows: [], rowCount: 1 }));
       p.onQuery("UPDATE application_error_reports", () => ({ rows: [], rowCount: 0 }));
       p.onQuery("INSERT INTO audit_events", () => ({ rows: [], rowCount: 1 }));
@@ -540,14 +541,35 @@ describe("ApplicationStore", () => {
           app: makeAppRow(),
           release: rel,
           members: [
-            { user_id: "u-author", role: "owner", role_granted_at: oldDate },
-            { user_id: "u-approver", role: "admin", role_granted_at: oldDate }
+            { user_id: "u-author", role: "owner", role_granted_at: oldDate, reads_all: true },
+            { user_id: "u-approver", role: "admin", role_granted_at: oldDate, reads_all: false }
           ]
         }).asPool()
       ).approveRelease(TENANT_ID, APP_ID, REL_ID, makeActor({ userId: "u-author" }), {
         expectedRevisionHash: rel.revision_hash
       })
-    ).rejects.toMatchObject({ code: "self_approval_forbidden" });
+    ).rejects.toMatchObject({
+      code: "self_approval_forbidden",
+      message: expect.stringContaining("A data owner must give one of them access first.")
+    });
+
+    await expect(
+      new ApplicationStore(
+        makeApprovalPool({
+          app: makeAppRow(),
+          release: rel,
+          members: [
+            { user_id: "u-author", role: "owner", role_granted_at: oldDate, reads_all: true },
+            { user_id: "u-approver", role: "admin", role_granted_at: oldDate, reads_all: true }
+          ]
+        }).asPool()
+      ).approveRelease(TENANT_ID, APP_ID, REL_ID, makeActor({ userId: "u-author" }), {
+        expectedRevisionHash: rel.revision_hash
+      })
+    ).rejects.toMatchObject({
+      code: "self_approval_forbidden",
+      message: "The author or submitter of a release cannot approve it. Another owner or admin must approve it."
+    });
 
     await expect(
       new ApplicationStore(
@@ -651,12 +673,16 @@ describe("ApplicationStore", () => {
       rows: [makeReleaseRow({ release_id: "rel-cur", status: "approved" })],
       rowCount: 1
     }));
+    rbOkPool.onQuery("FROM application_run_actions", () => ({ rows: [], rowCount: 0 }));
     rbOkPool.onQuery("UPDATE applications SET active_release_id", () => ({ rows: [], rowCount: 1 }));
     rbOkPool.onQuery("INSERT INTO audit_events", () => ({ rows: [], rowCount: 1 }));
     const rolledBack = await new ApplicationStore(rbOkPool.asPool()).rollbackRelease(TENANT_ID, APP_ID, "rel-old", makeActor());
     expect(rolledBack.releaseId).toBe("rel-old");
 
     const revPool = new FakePool();
+    revPool.onQuery("UPDATE application_events", () => ({ rows: [], rowCount: 0 }));
+    revPool.onQuery("UPDATE email_outbox", () => ({ rows: [], rowCount: 0 }));
+    revPool.onQuery("FROM application_run_actions", () => ({ rows: [], rowCount: 0 }));
     revPool.onQuery("UPDATE applications", () => ({
       rows: [makeAppRow({ status: "suspended", mandate_version: 2, active_release_id: null })],
       rowCount: 1
@@ -888,6 +914,7 @@ describe("ApplicationStore", () => {
         rows: [opts.release ?? makeReleaseRow({ status: "approved" })],
         rowCount: 1
       }));
+      p.onQuery("FROM application_run_actions", () => ({ rows: [], rowCount: 0 }));
       p.onQuery("FROM policy_rule", () => ({ rows: opts.rules ?? [], rowCount: opts.rules?.length ?? 0 }));
       p.onQuery("FROM tenant_settings", () => ({
         rows: [{ policy_enforcement_mode: opts.enforcementMode ?? "enforce" }],

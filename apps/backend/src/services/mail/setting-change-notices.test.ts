@@ -37,7 +37,11 @@ const ALL: Array<[DataSettingChange, string[]]> = [
     ["Setting: Skill release", "Skill ID: notes", "Audience: All members", "Change: The skill was released to all members."]],
   [{ setting: "skill_release", skillId: "notes", change: "revision_activated", audience: null },
     ["Skill ID: notes", "Change: A revision of the skill was released."]],
-  [{ setting: "skill_marketplace" }, ["Setting: Skill marketplace address", "Change: A new address was saved."]]
+  [{ setting: "skill_marketplace" }, ["Setting: Skill marketplace address", "Change: A new address was saved."]],
+  [{ setting: "application_webhook", applicationId: "app-1", triggerId: "trg-1", change: "created" },
+    ["Setting: Governed application webhook", "Application ID: app-1", "Webhook ID: trg-1", "Change: A webhook that can start this application was created."]],
+  [{ setting: "application_webhook", applicationId: "app-1", triggerId: "trg-1", change: "secret_rotated" },
+    ["Change: The signing secret of a webhook was replaced."]]
 ];
 
 test("every notice has the fixed subject and first sentence, and labelled fields: who, which setting and object, when", () => {

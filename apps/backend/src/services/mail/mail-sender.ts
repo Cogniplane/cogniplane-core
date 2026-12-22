@@ -6,7 +6,18 @@ import type { MailFrom, SmtpSettings } from "../../lib/smtp-settings.js";
 // Sends one message. Only the outbox worker calls it, after the change that
 // the message reports has committed. See docs/architecture/email.md.
 
-export type OutgoingMail = { to: string; subject: string; text: string; html: string };
+export type OutgoingMail = {
+  to: string;
+  subject: string;
+  text: string;
+  html: string;
+  /**
+   * The left part of the Message-ID. The outbox can send a message twice when
+   * a process stops at the wrong moment; a fixed ID lets the receiving mail
+   * server see that the two are one message.
+   */
+  messageIdKey?: string;
+};
 
 export interface MailSender {
   send(mail: OutgoingMail): Promise<void>;
@@ -78,6 +89,9 @@ export class SmtpMailSender implements MailSender {
       subject: mail.subject,
       text: mail.text,
       html: mail.html,
+      ...(mail.messageIdKey && /^[A-Za-z0-9.-]{1,128}$/.test(mail.messageIdKey)
+        ? { messageId: `<${mail.messageIdKey}@${this.from.address.slice(this.from.address.lastIndexOf("@") + 1)}>` }
+        : {}),
       // RFC 3834: an automatic message. Out-of-office replies skip it.
       headers: { "Auto-Submitted": "auto-generated" }
     });

@@ -11,7 +11,12 @@ import {
   type WithStatementBinding
 } from "pgsql-ast-parser";
 
-import type { ApplicationManifest, ApplicationSqlAstAnalysis, DatasetColumn } from "@cogniplane/shared-types";
+import {
+  APPLICATION_EVENT_CONDITION_COLUMN,
+  type ApplicationManifest,
+  type ApplicationSqlAstAnalysis,
+  type DatasetColumn
+} from "@cogniplane/shared-types";
 
 export const APPLICATION_ENGINE_VERSION = "duckdb-e2b-v1";
 export const APPLICATION_DUCKDB_VERSION = "1.2.2";
@@ -270,6 +275,18 @@ function hasTopLevelOrderBy(stmt: SelectStatement): boolean {
     return isSelectLikeStatement(stmt.in) && hasTopLevelOrderBy(stmt.in);
   }
   return false;
+}
+
+/** True when a SELECT at any depth has a LIMIT or an OFFSET and no ORDER BY of its own. */
+function hasUnorderedLimit(node: unknown): boolean {
+  if (Array.isArray(node)) return node.some(hasUnorderedLimit);
+  if (typeof node !== "object" || node === null) return false;
+  const { limit, ...rest } = node as { limit?: { limit?: unknown; offset?: unknown }; orderBy?: unknown };
+  if (limit) {
+    if (!(Array.isArray(rest.orderBy) && rest.orderBy.length > 0)) return true;
+    if (hasUnorderedLimit([limit.limit, limit.offset])) return true;
+  }
+  return Object.values(rest).some(hasUnorderedLimit);
 }
 
 function validateExpr(
@@ -730,7 +747,9 @@ function analyzeSelectStatement(
  */
 export function analyzeApplicationSqlAst(
   sqlQuery: string,
-  manifest: ApplicationManifest
+  manifest: Pick<ApplicationManifest, "inputs" | "outputColumns">,
+  /** `condition`: the query returns one value, so it needs no order and can leave inputs out. */
+  options: { condition?: boolean } = {}
 ): ApplicationSqlAstAnalysis {
   const trimmed = sqlQuery.trim().replace(/;+\s*$/, "");
   if (!trimmed) {
@@ -781,7 +800,11 @@ export function analyzeApplicationSqlAst(
     throw new ApplicationSqlValidationError("Only read-only SELECT/WITH queries are allowed.");
   }
 
-  if (!hasTopLevelOrderBy(root)) {
+  // A condition decides if a report and its email happen, so it must not read an arbitrary row.
+  if (options.condition && hasUnorderedLimit(root)) {
+    throw new ApplicationSqlValidationError("LIMIT and OFFSET need an ORDER BY in the same SELECT.");
+  }
+  if (!options.condition && !hasTopLevelOrderBy(root)) {
     throw new ApplicationSqlValidationError("Query must include a top-level ORDER BY clause for deterministic results.");
   }
 
@@ -812,7 +835,7 @@ export function analyzeApplicationSqlAst(
     }
   }
 
-  for (const input of manifest.inputs) {
+  for (const input of options.condition ? [] : manifest.inputs) {
     if (!state.inputsUsed.has(input.alias.toLowerCase())) {
       throw new ApplicationSqlValidationError(`Query must reference declared input alias "${input.alias}".`);
     }
@@ -820,7 +843,7 @@ export function analyzeApplicationSqlAst(
 
   return {
     readOnly: true,
-    ordered: true,
+    ordered: !options.condition,
     deterministic: true,
     hasJoins: state.hasJoins,
     hasCtes: state.hasCtes,
@@ -840,6 +863,18 @@ export function analyzeApplicationSqlAst(
  */
 export function validateSqlForApplication(sqlQuery: string, manifest: ApplicationManifest): void {
   analyzeApplicationSqlAst(sqlQuery, manifest);
+  if (manifest.eventCondition) {
+    try {
+      analyzeApplicationSqlAst(
+        manifest.eventCondition.sqlQuery,
+        { inputs: manifest.inputs, outputColumns: [{ name: APPLICATION_EVENT_CONDITION_COLUMN, type: "boolean" }] },
+        { condition: true }
+      );
+    } catch (error) {
+      if (!(error instanceof ApplicationSqlValidationError)) throw error;
+      throw new ApplicationSqlValidationError(`Event condition: ${error.message}`);
+    }
+  }
 }
 
 function canonicalizeJsonValue(value: unknown): unknown {
@@ -985,6 +1020,17 @@ export function isReleaseWider(candidate: GovernedReleaseShape, current: Governe
     const candCol = candidate.manifest.outputColumns[i]!;
     const currCol = current.manifest.outputColumns[i]!;
     if (candCol.name !== currCol.name || candCol.type !== currCol.type) return true;
+  }
+
+  // A condition only limits data-event runs, so a new one on a release without
+  // one narrows it. A changed or removed condition can start more runs.
+  const currentCondition = current.manifest.eventCondition?.sqlQuery.trim();
+  if (currentCondition !== undefined && candidate.manifest.eventCondition?.sqlQuery.trim() !== currentCondition) return true;
+
+  // Any difference in an external action needs a new review.
+  const currentActionSpecs = new Set((current.manifest.actions ?? []).map((action) => JSON.stringify(canonicalizeJsonValue(action))));
+  for (const action of candidate.manifest.actions ?? []) {
+    if (!currentActionSpecs.has(JSON.stringify(canonicalizeJsonValue(action)))) return true;
   }
 
   const currentActions = new Set(current.manifest.declaredActions);

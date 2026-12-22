@@ -170,6 +170,21 @@ in `public.pi_durable_*` (migrations `107`, `109` and `110`) and drops the legac
 - Durable wakeups: set `PI_DURABLE_WAKE_WORKER_ENABLED=true` only after all
   replicas run this release (including migrations `109` and `110`).
 
+### Upgrade to application events and actions (migration 116)
+
+1. Run the migration job.
+2. Replace every backend, every application worker (`application-worker.ts`),
+   then the frontend.
+3. Only then approve a release that has an email action or an event condition.
+
+An older worker ignores both: it publishes the report, sends no email and does
+not check the condition. An older backend or frontend cannot read a run with the
+status `awaiting_approval`, so its application page fails until you replace it.
+
+A sender of webhooks must reach `POST /webhooks/*` on the backend. The IP limit
+uses the client IP, so set `TRUST_PROXY` for your proxy
+([rate limits](architecture/data.md#rate-limits-and-quotas)).
+
 ### Upgrade to `deepagents` 1.17
 
 This release has no migration. It changes how checkpoints store messages and

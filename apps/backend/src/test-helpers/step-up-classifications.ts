@@ -133,6 +133,8 @@ export const CORE_NO_STEP_UP: Record<string, string> = {
   "POST /applications/:applicationId/releases/:releaseId/rollback": "owner/admin activates an earlier approved release only when its scope and limits are not wider than the current release, with owner notice",
   "POST /applications/:applicationId/revoke-mandate": "owner/admin revokes the application mandate, increments mandate_version, cancels active runs and queues owner notice",
   "POST /applications/:applicationId/runs": "queues a run of an already-approved active release under its approved mandate",
+  "POST /application-actions/:actionId/decision": "owner/admin approves or rejects one external action whose text two people already reviewed in the release; it gives no lasting right",
+  "POST /webhooks/:tenantId/:triggerId": "public webhook entry with no session: the HMAC signature of the body is the proof, and the secret that signs it needed step-up",
   "POST /applications/:applicationId/error-reports": "member records a bug report on an application run output; changes no release or permissions",
   "POST /applications/from-session": "owner/admin synthesizes an inactive application draft and test cases from a chat session; nothing executes until D-3 approval",
   "POST /applications/:applicationId/test-cases": "owner/admin registers a synthetic test fixture and expected output for release verification",
