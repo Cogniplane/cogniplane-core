@@ -146,7 +146,9 @@ describe("trigger changes", () => {
     expect(await on.store.setEnabled(TENANT_ID, "app-1", "trg-1", false, manager())).toMatchObject({ enabled: false });
 
     const off = setup({ restricted: true, trigger: { enabled: false } });
-    await expect(off.store.setEnabled(TENANT_ID, "app-1", "trg-1", true, manager())).rejects.toThrow(/dataset grant/);
+    await expect(off.store.setEnabled(TENANT_ID, "app-1", "trg-1", true, manager())).rejects.toMatchObject({
+      code: "restricted_dataset_access_denied"
+    });
   });
 
   test("owners get a notice when a webhook is turned on, and nothing is written without a change", async () => {

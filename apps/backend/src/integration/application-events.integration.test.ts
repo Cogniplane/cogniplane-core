@@ -616,14 +616,45 @@ describe.skipIf(!adminDatabaseUrl())("application actions", () => {
     expect((await runsOf(s))[0]).toMatchObject({ status: "refused", error_code: "action_approval_expired" });
   });
 
-  test("the person who started the run can approve when no other manager has the dataset grant", async () => {
+  test("an approval waits for a second manager with a dataset grant, for an action and for a release", async () => {
     const s = await setup({ action: {}, sensitivity: "restricted" });
     await s.datasets.upsertDatasetGrant(s.tenantId, s.dataset.datasetId, { userId: s.member, role: "reader" }, s.owner);
     const action = await waitingAction(s, s.owner);
-    const approve = () => s.actions.decide(s.tenantId, action.actionId, { decision: "approve" }, s.ownerActor);
-    await expect(approve()).rejects.toMatchObject({ code: "self_approval_forbidden" });
-    await superuserPool().query(`DELETE FROM dataset_access_grants WHERE tenant_id = $1 AND user_id = $2`, [s.tenantId, s.admin]);
-    expect((await approve()).status).toBe("dispatched");
+    const draft = await s.applications.createDraftRelease(
+      s.tenantId, s.applicationId,
+      { sqlQuery: PILOT_STALE_TICKETS_SQL, manifest: s.manifest, metricDefinition: PILOT_METRIC_DEFINITION }, s.owner
+    );
+    await s.applications.submitReleaseForApproval(s.tenantId, s.applicationId, draft.releaseId, s.owner);
+    const approvals = (actor: Setup["ownerActor"]) => [
+      () => s.actions.decide(s.tenantId, action.actionId, { decision: "approve" }, actor),
+      () => s.applications.approveRelease(
+        s.tenantId, s.applicationId, draft.releaseId,
+        { ...actor, authorizeDatasets: true, verifyLocalOrWorkOsStepUp: async () => "ok" },
+        { expectedRevisionHash: draft.revisionHash }
+      )
+    ];
+    const needsGrant = "A data owner must give one of them access first.";
+    for (const approve of approvals(s.ownerActor)) {
+      await expect(approve()).rejects.toMatchObject({
+        code: "self_approval_forbidden", message: expect.not.stringContaining(needsGrant)
+      });
+    }
+
+    await s.datasets.deleteDatasetGrant(s.tenantId, s.dataset.datasetId, s.admin, s.owner);
+    for (const approve of approvals(s.ownerActor)) {
+      await expect(approve()).rejects.toMatchObject({
+        code: "self_approval_forbidden", message: expect.stringContaining(needsGrant)
+      });
+    }
+    for (const approve of approvals(s.adminActor)) {
+      await expect(approve()).rejects.toMatchObject({ code: "restricted_dataset_access_denied" });
+    }
+    expect(await mailsOf(s, "application_action")).toEqual([]);
+
+    await s.datasets.upsertDatasetGrant(s.tenantId, s.dataset.datasetId, { userId: s.admin, role: "reader" }, s.owner);
+    const [approveAction, approveRelease] = approvals(s.adminActor);
+    expect((await approveAction!()).status).toBe("dispatched");
+    expect((await approveRelease!()).status).toBe("approved");
   });
 
   test("a member sees neither the action nor the condition of a release", async () => {

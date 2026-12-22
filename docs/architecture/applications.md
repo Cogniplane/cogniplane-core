@@ -281,9 +281,10 @@ An action with `requiresApproval` waits. Its run has the status
   `POST /application-actions/:actionId/decision`. They get an email with no
   details, at most one every 15 minutes.
 - The approver is an active owner or admin past the cooling-off time. The person
-  who started the run cannot approve when another manager can. To approve or to
-  reject, a manager needs a grant for each restricted input dataset, so a manager
-  without one does not count as another manager.
+  who started the run cannot approve while another such manager exists. To
+  approve or to reject, a manager needs a grant for each restricted input
+  dataset. A manager without one still counts, so the approval waits until a
+  data owner gives the grant ([D19](../decisions.md#d19-application-release-approval-and-two-person-governance)).
 - An approval checks again, in one transaction with the emails: the deadline,
   the release hash, the mandate, the active release and Policy Center.
 

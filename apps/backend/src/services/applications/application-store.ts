@@ -30,7 +30,7 @@ import type { DataSettingChange } from "../mail/setting-change-notices.js";
 import { lockTenantMembership } from "../member-authority.js";
 import { lockPolicyRules } from "../policy/policy-rule-store.js";
 import { cancelApplicationActionsInTx, stageRunActionInTx } from "./application-action-store.js";
-import { ApplicationDomainError } from "./application-errors.js";
+import { ApplicationDomainError, selfApprovalError } from "./application-errors.js";
 import { discardPendingEventsInTx } from "./application-events.js";
 import { checkRunKillSwitchInTx } from "./application-policy.js";
 import {
@@ -45,7 +45,7 @@ import {
   validateSqlForApplication
 } from "./application-sql.js";
 import { type RunEventInput, recordRunEventInTx } from "./application-run-events.js";
-import { assertReadableDatasetsInTx, type DatasetViewer } from "./dataset-store.js";
+import { assertReadableDatasetsInTx, type DatasetViewer, readsAllDatasets } from "./dataset-store.js";
 
 export { ApplicationDomainError };
 
@@ -1122,15 +1122,16 @@ export class ApplicationStore {
         user_id: string;
         role: string;
         role_granted_at: Date | string;
+        reads_all: boolean;
       }>(
-        `SELECT tm.user_id, tm.role, tm.role_granted_at
+        `SELECT tm.user_id, tm.role, tm.role_granted_at, ${readsAllDatasets("tm", "$2")} AS reads_all
          FROM tenant_memberships tm
          LEFT JOIN local_identities li
            ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
          WHERE tm.tenant_id = $1
            AND tm.role IN ('owner', 'admin')
            AND (li.status IS NULL OR li.status = 'active')`,
-        [tenantId]
+        [tenantId, rel.manifest.inputs.map((input) => input.datasetId)]
       );
       const cutoffMs = Date.now() - Math.max(0, actor.coolingOffMs);
       const actorRow = membersRes.rows.find((m) => m.user_id === actor.userId);
@@ -1148,10 +1149,9 @@ export class ApplicationStore {
       const eligibleManagers = membersRes.rows.filter((m) => new Date(m.role_granted_at).getTime() <= cutoffMs);
       if (eligibleManagers.length > 1) {
         if (actor.userId === rel.createdByUserId || actor.userId === rel.submittedByUserId) {
-          throw new ApplicationDomainError(
-            403,
-            "self_approval_forbidden",
-            "The release author or submitter cannot approve when another eligible organization manager exists."
+          throw selfApprovalError(
+            "The author or submitter of a release cannot approve it. Another owner or admin must approve it.",
+            eligibleManagers.filter((m) => m.user_id !== rel.createdByUserId && m.user_id !== rel.submittedByUserId)
           );
         }
       } else {

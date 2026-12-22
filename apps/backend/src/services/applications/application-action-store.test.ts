@@ -281,11 +281,21 @@ describe("a decision on an action", () => {
     expect(t.queueApplicationAction).not.toHaveBeenCalled();
   });
 
-  test("the person who started the run can approve when no other manager can read the data", async () => {
+  test("a manager without a dataset grant still counts, and the refusal says who must give access", async () => {
     const t = setup({
       action: { initiated_by_user_id: "u-manager" },
       managers: [self, { user_id: "u-other", role_granted_at: LONG_AGO, reads_all: false }]
     });
+    await expect(t.store.decide(TENANT_ID, "act-1", { decision: "approve" }, actor())).rejects.toMatchObject({
+      code: "self_approval_forbidden",
+      message: expect.stringContaining("A data owner must give one of them access first.")
+    });
+    expect(t.queueApplicationAction).not.toHaveBeenCalled();
+    expect(t.runEnds()).toEqual([]);
+  });
+
+  test("the only manager can approve the action of a run that they started", async () => {
+    const t = setup({ action: { initiated_by_user_id: "u-manager" } });
     await t.store.decide(TENANT_ID, "act-1", { decision: "approve" }, actor());
     expect(t.queueApplicationAction).toHaveBeenCalledOnce();
   });

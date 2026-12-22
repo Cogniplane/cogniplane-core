@@ -401,7 +401,7 @@ describe("ApplicationStore", () => {
       localIdentity?: { security_version: number; status: string } | null;
       app?: Record<string, unknown> | null;
       release?: Record<string, unknown> | null;
-      members?: Array<{ user_id: string; role: string; role_granted_at: Date }>;
+      members?: Array<{ user_id: string; role: string; role_granted_at: Date; reads_all?: boolean }>;
     }) {
       const p = new FakePool();
       p.onQuery("SELECT pg_advisory_xact_lock", () => ({ rows: [], rowCount: 0 }));
@@ -541,14 +541,35 @@ describe("ApplicationStore", () => {
           app: makeAppRow(),
           release: rel,
           members: [
-            { user_id: "u-author", role: "owner", role_granted_at: oldDate },
-            { user_id: "u-approver", role: "admin", role_granted_at: oldDate }
+            { user_id: "u-author", role: "owner", role_granted_at: oldDate, reads_all: true },
+            { user_id: "u-approver", role: "admin", role_granted_at: oldDate, reads_all: false }
           ]
         }).asPool()
       ).approveRelease(TENANT_ID, APP_ID, REL_ID, makeActor({ userId: "u-author" }), {
         expectedRevisionHash: rel.revision_hash
       })
-    ).rejects.toMatchObject({ code: "self_approval_forbidden" });
+    ).rejects.toMatchObject({
+      code: "self_approval_forbidden",
+      message: expect.stringContaining("A data owner must give one of them access first.")
+    });
+
+    await expect(
+      new ApplicationStore(
+        makeApprovalPool({
+          app: makeAppRow(),
+          release: rel,
+          members: [
+            { user_id: "u-author", role: "owner", role_granted_at: oldDate, reads_all: true },
+            { user_id: "u-approver", role: "admin", role_granted_at: oldDate, reads_all: true }
+          ]
+        }).asPool()
+      ).approveRelease(TENANT_ID, APP_ID, REL_ID, makeActor({ userId: "u-author" }), {
+        expectedRevisionHash: rel.revision_hash
+      })
+    ).rejects.toMatchObject({
+      code: "self_approval_forbidden",
+      message: "The author or submitter of a release cannot approve it. Another owner or admin must approve it."
+    });
 
     await expect(
       new ApplicationStore(

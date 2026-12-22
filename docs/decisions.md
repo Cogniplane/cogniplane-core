@@ -198,7 +198,11 @@ through an explicit **release** approval:
   actions and output destinations.
 - **Two-person separation:** the release author/submitter cannot approve it. A
   second `owner` or `admin` approves, and the release stores the approver and
-  their role at approval time.
+  their role at approval time. A manager without a grant for a restricted input
+  still counts as the second person, and cannot approve before a data owner
+  gives the grant. If such a manager did not count, a data owner could approve
+  alone by not giving access to anyone. The same rule applies to the approval of
+  an external action (D21).
 - **Cooling-off for new roles:** because a WorkOS role change requires no
   step-up, a member newly promoted to `owner` or `admin` enters a cooling-off
   window (and triggers an owner notice) before they may approve a release.

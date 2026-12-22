@@ -14,11 +14,11 @@ import { uuidv7 } from "../../lib/uuid.js";
 import { AuditEventStore } from "../audit-event-store.js";
 import type { ApplicationMailQueue } from "../mail/mail-outbox.js";
 import { lockPolicyRules } from "../policy/policy-rule-store.js";
-import { ApplicationDomainError, assertLiveManagerInTx } from "./application-errors.js";
+import { ApplicationDomainError, assertLiveManagerInTx, selfApprovalError } from "./application-errors.js";
 import { checkRunKillSwitchInTx } from "./application-policy.js";
 import { recordRunEventInTx } from "./application-run-events.js";
 import { computeReleaseHash } from "./application-sql.js";
-import { assertReadableDatasetsInTx } from "./dataset-store.js";
+import { assertReadableDatasetsInTx, readsAllDatasets } from "./dataset-store.js";
 
 // The external action of a run. The row is created in the transaction that
 // publishes the report, and it is the approval request too. Approval checks
@@ -29,18 +29,6 @@ import { assertReadableDatasetsInTx } from "./dataset-store.js";
 // tenant membership, tenant settings, policy rules, application, run, action.
 
 const LIST_LIMIT = 100;
-
-/** SQL: the member `m` can read every restricted dataset among `datasetIds` (a text[] parameter). */
-function readsAllDatasets(member: string, datasetIds: string): string {
-  return `NOT EXISTS (
-    SELECT 1 FROM datasets d
-    WHERE d.tenant_id = ${member}.tenant_id AND d.dataset_id = ANY(${datasetIds}::text[]) AND d.sensitivity = 'restricted'
-      AND NOT EXISTS (
-        SELECT 1 FROM dataset_access_grants g
-        WHERE g.tenant_id = d.tenant_id AND g.dataset_id = d.dataset_id AND g.user_id = ${member}.user_id
-      )
-  )`;
-}
 
 const ACTIVE_ACCOUNT = `(li.status IS NULL OR li.status = 'active')`;
 
@@ -580,8 +568,9 @@ export class ApplicationActionStore {
   /**
    * The rules of a release approval (D19) apply to an action too: a live owner
    * or admin, not promoted a moment ago, and not the person who started the
-   * run when another manager can decide. A manager without a grant for a
-   * restricted input cannot decide. A rejection needs only the role.
+   * run when another eligible manager exists, with a dataset grant or not. A
+   * manager without a grant for a restricted input cannot decide. A rejection
+   * needs no second person.
    */
   private async assertCanDecide(
     client: PoolClient,
@@ -609,12 +598,9 @@ export class ApplicationActionStore {
         "Recently promoted owners or admins must wait for the cooling-off period before approving."
       );
     }
-    if (run.initiatedByUserId === actor.userId && eligible.some((row) => row.reads_all && row.user_id !== actor.userId)) {
-      throw new ApplicationDomainError(
-        403,
-        "self_approval_forbidden",
-        "The person who started the run cannot approve its action when another owner or admin can."
-      );
+    const others = eligible.filter((row) => row.user_id !== actor.userId);
+    if (run.initiatedByUserId === actor.userId && others.length > 0) {
+      throw selfApprovalError("The person who started the run cannot approve its action. Another owner or admin must approve it.", others);
     }
   }
 
