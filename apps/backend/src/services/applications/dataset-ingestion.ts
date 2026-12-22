@@ -22,8 +22,9 @@ import {
   parseCsvRecords
 } from "./dataset-store.js";
 
-const DEFAULT_MAX_PAGES_PER_SYNC = 25;
 const DEFAULT_MAX_ROWS_PER_SYNC = 50_000;
+// Lets a sync read the maximum number of rows at the default page size (200).
+const DEFAULT_MAX_PAGES_PER_SYNC = 250;
 const DEFAULT_MAX_COLUMNS_PER_SYNC = 250;
 const DEFAULT_LEASE_DURATION_MS = 5 * 60_000;
 const DEFAULT_METADATA_TTL_MS = 5 * 60_000;

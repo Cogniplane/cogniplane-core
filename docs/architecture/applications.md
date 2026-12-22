@@ -100,6 +100,12 @@ snapshots, the run event ledger, and retirement of `tool_events`. Decisions:
   - **Pages:** `hasMore` decides when the source sends it. Without it, a
     non-empty page with a new `nextCursor` means more data, whatever the page
     size. A source time more than 60 seconds in the future fails the sync.
+  - **Limits:** a sync reads at most 250 pages (`DEFAULT_MAX_PAGES_PER_SYNC`)
+    and a dataset holds at most 50,000 rows (`DEFAULT_MAX_ROWS_PER_SYNC`), so
+    the default page size of 200 can fill it. The [upload size
+    limit](projects-and-files.md) also applies, and the [PII scan size
+    limit](pii.md) when the PII policy covers uploads. A sync over a limit
+    fails and saves no progress.
   - **No change:** a sync that finds no change, or that gives identical content
     with the same PII verdict, publishes no snapshot. It records
     `source_verified_at`. No retention job deletes old snapshots.

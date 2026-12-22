@@ -1225,6 +1225,22 @@ describe("DatasetIngestionService page, time and content rules", () => {
     expect(datasets.uploadCsvSnapshot.mock.calls[0]![3]).toMatchObject({ cursorAfter: "c-2", rowsUpserted: 2 });
   });
 
+  test("reads 50,000 rows in one sync at the default page size, and fails when more pages remain", async () => {
+    const makePages = (last: Page) => Array.from({ length: 250 }, (_, page) => ({
+      records: Array.from({ length: 200 }, (_row, row) => ({ ticket_id: `T${page * 200 + row}` })),
+      nextCursor: `c-${page + 1}`,
+      hasMore: true,
+      ...(page === 249 ? last : {})
+    }));
+    const full = await runSync({ pages: makePages({ hasMore: false }) });
+    expect(full.dispatchRpc).toHaveBeenCalledTimes(250);
+    expect(full.datasets.uploadCsvSnapshot.mock.calls[0]![3]).toMatchObject({ cursorAfter: "c-250", rowsUpserted: 50_000 });
+
+    const tooLong = await runSync({ pages: makePages({}) });
+    expect(tooLong.outcome?.syncRun.errorCode).toBe("sync_page_limit_exceeded");
+    expect(tooLong.uploaded).toEqual([]);
+  });
+
   test("rejects a future source time and clamps one inside the clock skew", async () => {
     const future = await runSync({ pages: [{ records: [{ ticket_id: "A" }], hasMore: false, sourceSnapshotAt: "2099-01-01T00:00:00.000Z" }] });
     expect(future.outcome?.syncRun.errorCode).toBe("invalid_sync_payload");
