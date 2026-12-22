@@ -201,6 +201,25 @@ test("scheduled session retention without storage does not keep the worker", () 
   expect(buildSchedulerWorker(config, input)).toBeNull();
 });
 
+test("dataset snapshot retention gets its window, and its setting turns it off", async () => {
+  for (const enabled of [true, false]) {
+    const config = createTestConfig({
+      ...ONLY_SESSION_RETENTION,
+      DATASET_SNAPSHOT_RETENTION_ENABLED: enabled,
+      DATASET_SNAPSHOT_RETENTION_DAYS: 45
+    });
+    const releaseExpired = vi.fn(async () => ({ releasedSnapshots: 0 }));
+    const { input } = makeInput({
+      datasetSnapshots: { releaseExpired },
+      storageGc: { drain: vi.fn(async () => ({ deletedObjects: 0, deletedBundles: 0, pending: 0 })) }
+    });
+    const worker = buildSchedulerWorker(config, input)!;
+    await worker.tick();
+    expect(await worker.drain(1_000)).toBe(true);
+    expect(releaseExpired.mock.calls).toEqual(enabled ? [[45]] : []);
+  }
+});
+
 test("scheduler-enabled worker runs the cron half on tick", async () => {
   const config = createTestConfig({ SCHEDULER_ENABLED: true });
   const { input, listDueJobs } = makeInput();

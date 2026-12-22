@@ -194,6 +194,8 @@ from build arguments). Frontend variables are in `apps/frontend/.env.example`
 | `PROJECT_FILE_RETENTION_ENABLED` | boolean | `true` | [data](architecture/data.md) |
 | `SCHEDULED_SESSION_RETENTION_ENABLED` | boolean | `true` | [data](architecture/data.md) |
 | `SCHEDULED_SESSION_RETENTION_DAYS` | number, integer, minimum 1 | `30` | [data](architecture/data.md), [runtime](architecture/runtime.md) |
+| `DATASET_SNAPSHOT_RETENTION_ENABLED` | boolean | `true` | [data](architecture/data.md) |
+| `DATASET_SNAPSHOT_RETENTION_DAYS` | number, integer, minimum 1 | `30` | [data](architecture/data.md) |
 | `SCHEDULER_ENABLED` | boolean | `true` | [runtime](architecture/runtime.md), [self-hosting](self-hosting.md) |
 | `SCHEDULER_POLL_INTERVAL_MS` | number, integer, > 0 | `30000` | [runtime](architecture/runtime.md), [self-hosting](self-hosting.md) |
 | `SCHEDULER_MAX_CONCURRENT_JOBS` | number, integer, > 0 | `2` | [runtime](architecture/runtime.md), [self-hosting](self-hosting.md) |

@@ -21,6 +21,7 @@ import type { UserSettingsStore } from "./user-settings-store.js";
 import type { ProjectFileStore } from "./project-file-store.js";
 import type { ProjectStore } from "./project-store.js";
 import type { ArtifactStorage } from "./artifacts/artifact-storage.js";
+import type { DatasetSnapshotRetention } from "./applications/dataset-snapshot-retention.js";
 import type { StorageGc } from "./storage/storage-gc.js";
 
 /**
@@ -106,12 +107,14 @@ export function buildSchedulerWorker(
     scheduledSessions?: Pick<SessionStore, "cleanupExpiredScheduled">;
     sessionStorage?: Pick<ArtifactStorage, "delete">;
     storageGc?: Pick<StorageGc, "drain">;
+    datasetSnapshots?: Pick<DatasetSnapshotRetention, "releaseExpired">;
     logger: FastifyBaseLogger;
   }
 ) {
   // The worker drives independent workloads: the cron scheduler, the async
   // PII scan-job drain, project-file retention, session Trash retention,
-  // scheduled session retention, and the storage cleanup queues. Any one
+  // scheduled session retention, dataset snapshot retention (always with the
+  // storage cleanup queues), and the storage cleanup queues. Any one
   // alone is reason enough to run it.
   //
   // The PII drain runs whenever its deps exist. The rule detector queues
@@ -130,6 +133,9 @@ export function buildSchedulerWorker(
   const scheduledSessionRetentionEnabled =
     config.SCHEDULED_SESSION_RETENTION_ENABLED &&
     Boolean(input.scheduledSessions && input.sessionStorage);
+  // Needs the storage queue drain: retention only queues the files.
+  const datasetSnapshotRetentionEnabled =
+    config.DATASET_SNAPSHOT_RETENTION_ENABLED && Boolean(input.datasetSnapshots && input.storageGc);
   // No setting turns it off: a failed object delete stays queued only if a
   // worker retries it.
   const storageGcEnabled = Boolean(input.storageGc);
@@ -177,6 +183,7 @@ export function buildSchedulerWorker(
       scheduledSessions: scheduledSessionRetentionEnabled ? input.scheduledSessions : undefined,
       sessionStorage: sessionRetentionEnabled || scheduledSessionRetentionEnabled ? input.sessionStorage : undefined,
       storageGc: input.storageGc,
+      datasetSnapshots: datasetSnapshotRetentionEnabled ? input.datasetSnapshots : undefined,
       runtimeAdapter: input.runtimeAdapter,
       // Poison-job disable is backed by UserSettingsStore.disableJob; thread it
       // in so the worker can permanently drop invalid-cron / repeatedly-failing
@@ -191,7 +198,8 @@ export function buildSchedulerWorker(
       maxConcurrentPiiJobs: config.PII_SCAN_MAX_CONCURRENT_JOBS,
       jobTimeoutMs: config.SCHEDULER_JOB_TIMEOUT_MS,
       maxConsecutiveFailures: config.SCHEDULER_MAX_CONSECUTIVE_FAILURES,
-      scheduledSessionRetentionDays: config.SCHEDULED_SESSION_RETENTION_DAYS
+      scheduledSessionRetentionDays: config.SCHEDULED_SESSION_RETENTION_DAYS,
+      datasetSnapshotRetentionDays: config.DATASET_SNAPSHOT_RETENTION_DAYS
     }
   );
 }

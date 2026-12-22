@@ -81,7 +81,7 @@ export const STORAGE_LOCATOR_COLUMNS: readonly StorageLocatorColumn[] = [
     column: "storage_key",
     storage: "artifact_object",
     role: "live",
-    note: "Every dataset snapshot keeps its Parquet/CSV object until dataset/tenant deletion."
+    note: "A row with storage_released_at (snapshot retention) no longer owns its Parquet/CSV object."
   },
   {
     table: "application_run_outputs",
@@ -157,7 +157,7 @@ export function artifactObjectReferencedSql(
       WHERE live_artifact.storage_key = ${key} AND ${liveArtifactSql("live_artifact")}
     ) OR EXISTS (
       SELECT 1 FROM dataset_snapshots live_snapshot
-      WHERE live_snapshot.storage_key = ${key}
+      WHERE live_snapshot.storage_key = ${key} AND live_snapshot.storage_released_at IS NULL
     ) OR EXISTS (
       SELECT 1 FROM application_run_outputs live_output
       WHERE live_output.output_storage_key = ${key}

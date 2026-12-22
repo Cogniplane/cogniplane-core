@@ -672,6 +672,11 @@ describe("ApplicationRunWorker", () => {
       errorCode: "snapshot_checksum_mismatch"
     });
 
+    // 5b. Snapshot whose file retention deleted
+    expect(
+      (await runWithOverrides({ snapshot: makeSnapshot(csv, { storageReleasedAt: NOW.toISOString() }) })).mock.calls[0]?.[0]
+    ).toMatchObject({ status: "failed", errorCode: "expired_dataset_snapshot" });
+
     // 6. Future snapshot
     expect(
       (await runWithOverrides({ snapshot: makeSnapshot(csv, { sourceSnapshotAt: "2099-01-01T00:00:00.000Z" }) })).mock.calls[0]?.[0]

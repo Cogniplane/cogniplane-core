@@ -95,6 +95,10 @@ grep privilegedDb apps/backend/src`).
   its pending run together.
 - Retention relies on foreign-key cascades; the role has no direct DELETE on
   every child table.
+- `MAINTENANCE_COLUMN_GRANTS` permits UPDATE on
+  `dataset_snapshots.storage_released_at` only, for [snapshot
+  retention](architecture/data.md#retention-and-deletion). No runtime role can
+  change another column of a snapshot or delete its row.
 - A new cross-tenant worker adds its grants to `MAINTENANCE_GRANTS` and covers
   them in `pnpm test:integration`.
 

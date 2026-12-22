@@ -451,6 +451,18 @@ export class ApplicationRunWorker {
           });
           return;
         }
+        if (snapshot.storageReleasedAt) {
+          await this.deps.applications.failAttempt({
+            tenantId: run.tenantId,
+            runId: run.runId,
+            attemptId: attempt.attemptId,
+            fencingToken: attempt.fencingToken,
+            status: "failed",
+            errorCode: "expired_dataset_snapshot",
+            errorMessage: `The snapshot of input dataset "${dsSpec.alias}" is past its retention period.`
+          });
+          return;
+        }
 
         const snapTime = new Date(snapshot.sourceSnapshotAt);
         // A later sync that found this snapshot unchanged proves that it was

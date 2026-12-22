@@ -203,6 +203,13 @@ test("loadConfig keeps scheduled sessions 30 days by default and refuses a windo
   }
 });
 
+test("loadConfig keeps replaced dataset snapshots 30 days by default and refuses a window under one day", () => {
+  expect(loadConfig(devConfig())).toMatchObject({
+    DATASET_SNAPSHOT_RETENTION_ENABLED: true, DATASET_SNAPSHOT_RETENTION_DAYS: 30
+  });
+  expect(() => loadConfig(devConfig({ DATASET_SNAPSHOT_RETENTION_DAYS: "0" }))).toThrow(/DATASET_SNAPSHOT_RETENTION_DAYS/);
+});
+
 test("loadConfig rejects SKILL_BUNDLE_STORAGE_BACKEND=bucket without SKILL_BUNDLE_BUCKET_NAME", () => {
   expect(() => loadConfig({ SKILL_BUNDLE_STORAGE_BACKEND: "bucket" })).toThrow(/SKILL_BUNDLE_BUCKET_NAME is required when SKILL_BUNDLE_STORAGE_BACKEND=bucket/);
 });

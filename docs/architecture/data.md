@@ -161,7 +161,7 @@ Fields that agents change most often (the full list is `TenantSettingsSchema` in
 
 - Retention of `audit_events` and `tool_events`: [audit
   retention](../operations.md#audit-retention).
-- Session trash, scheduled session and project file retention run in the
+- Session trash, scheduled session, project file and dataset snapshot retention run in the
   scheduler worker ([background workers](runtime.md#background-workers)).
 - Deleted sessions go to trash for `SESSION_TRASH_RETENTION_DAYS`
   (`SESSION_TRASH_RETENTION_ENABLED`). The delete kills the session sandbox
@@ -207,6 +207,20 @@ Fields that agents change most often (the full list is `TenantSettingsSchema` in
   version and becomes a new-file draft. A draft in the trash keeps its trash
   date, so its own 30 days do not restart. The `project_file_retention_deleted`
   audit event lists these drafts in `detachedFileIds`.
+- `DATASET_SNAPSHOT_RETENTION_ENABLED` (scheduler, hourly,
+  `DatasetSnapshotRetention`) deletes the stored file of a dataset snapshot
+  that a newer one replaced more than `DATASET_SNAPSHOT_RETENTION_DAYS` ago.
+  - The row stays with its version, checksum, row count and dates, and gets
+    `storage_released_at`. An old report still names its input, but nobody can
+    open that data again.
+  - Retention keeps, at any age, the latest snapshot of a dataset by version
+    and by source time, a snapshot that a queued or running run pinned, and a
+    snapshot of a current report or of a report published in the retention
+    period. So a row deleted at the source stays in such a snapshot.
+  - A run for a past reference time whose snapshot has no file fails with
+    `expired_dataset_snapshot`.
+  - Each pass writes one `application.dataset_snapshots_expired` audit event
+    for each dataset. It does not delete report outputs.
 - Skill revision cleanup runs only when an admin calls it
   ([skills](skills.md#import-and-lifecycle)). Its bundle deletes go through
   the storage queues ([stored objects](#stored-objects)).
@@ -225,7 +239,8 @@ Artifact storage keys and skill bundle URIs live in two backends.
 every column that holds one, with its role:
 
 - `live`: the row keeps its object. Artifacts count unless their status is
-  `deleted` or a PII rejection released them (`storage_released_at`); every
+  `deleted` or a PII rejection released them (`storage_released_at`); a dataset
+  snapshot counts until retention releases it (`storage_released_at`); every
   project file version counts; every skill revision counts, also of the
   `system` tenant.
 - `derived`: `artifact_download_tokens.storage_key` copies an artifact key and
@@ -239,7 +254,8 @@ Rules:
 
 - A change that drops the last pointer to an object writes the queue row in
   the same transaction. This applies to session purge, artifact deletion, project file deletion
-  or retention, PII rejection (`ArtifactStore.rejectStoredObject`) and skill
+  or retention, dataset snapshot retention, PII rejection
+  (`ArtifactStore.rejectStoredObject`) and skill
   revision cleanup (`SkillRevisionStore.deleteSkillRevision`). The object delete runs after the
   commit. A storage error or a process stop keeps the row, with backoff up to
   one hour.

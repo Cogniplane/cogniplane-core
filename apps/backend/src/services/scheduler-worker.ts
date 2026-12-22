@@ -18,6 +18,7 @@ import { gateChatPrompt, type ChatPromptGateStores } from "./pii/chat-prompt-pii
 import type { PiiScanJobHandler } from "./pii/pii-scan-job-handler.js";
 import type { PiiScanJobRecord, PiiScanJobStore } from "./pii/pii-scan-job-store.js";
 import type { ArtifactStorage } from "./artifacts/artifact-storage.js";
+import type { DatasetSnapshotRetention } from "./applications/dataset-snapshot-retention.js";
 import type { StorageGc } from "./storage/storage-gc.js";
 import { ProjectAccessError } from "./project-access.js";
 import type { ProjectFileStore, ProjectRuntimeFileSnapshot } from "./project-file-store.js";
@@ -215,6 +216,8 @@ export type SchedulerWorkerDeps = {
    * a skill revision cleanup queues objects while those are off.
    */
   storageGc?: Pick<StorageGc, "drain">;
+  /** Retention of replaced dataset snapshots. It queues the files for `storageGc`. */
+  datasetSnapshots?: Pick<DatasetSnapshotRetention, "releaseExpired">;
   /**
    * Disables a job (sets enabled = FALSE) so it permanently leaves the
    * `listDueJobs` query. Used for a job whose cron is invalid; `finishJobRun`
@@ -263,6 +266,8 @@ export type SchedulerWorkerOptions = {
    * (SCHEDULED_SESSION_RETENTION_DAYS). Without it, scheduled sessions stay.
    */
   scheduledSessionRetentionDays?: number;
+  /** DATASET_SNAPSHOT_RETENTION_DAYS. Without it, dataset snapshots keep their files. */
+  datasetSnapshotRetentionDays?: number;
 };
 
 /**
@@ -311,6 +316,8 @@ const STALE_RUN_SWEEP_BUFFER_MS = 60_000;
 
 /** Max orphaned run rows recovered per tick; the rest drain on later ticks. */
 const STALE_RUN_SWEEP_BATCH_SIZE = 100;
+
+const DATASET_SNAPSHOT_CLEANUP_INTERVAL_MS = 60 * 60_000;
 // Failed PII scan jobs whose scan run each tick closes. Later ticks take the rest.
 const UNFINISHED_PII_FAILURE_BATCH = 50;
 // Stalled uploads that each tick closes. Later ticks take the rest.
@@ -337,6 +344,8 @@ export class SchedulerWorker {
   private sessionCleanupInFlight = false;
   private scheduledSessionCleanupInFlight = false;
   private storageGcInFlight = false;
+  private datasetSnapshotCleanupInFlight = false;
+  private nextDatasetSnapshotCleanupAt = 0;
   // Set by stop(): no new job or PII scan is claimed after it.
   private stopping = false;
   // Set by refuseNewTurns(): a claimed job still preparing fails instead of
@@ -426,6 +435,7 @@ export class SchedulerWorker {
     void this.track(this.cleanupExpiredSessions());
     void this.track(this.cleanupExpiredScheduledSessions());
     void this.track(this.drainStorageGc());
+    void this.track(this.releaseExpiredDatasetSnapshots());
 
     const schedulingEnabled = this.options.schedulingEnabled ?? true;
     if (schedulingEnabled) {
@@ -557,6 +567,26 @@ export class SchedulerWorker {
       this.deps.logger.error({ error }, "Expired scheduled session cleanup failed; will retry");
     } finally {
       this.scheduledSessionCleanupInFlight = false;
+    }
+  }
+
+  /** Hourly, but on each tick while a backlog or an error remains. */
+  private async releaseExpiredDatasetSnapshots(): Promise<void> {
+    const retentionDays = this.options.datasetSnapshotRetentionDays;
+    if (!this.deps.datasetSnapshots || !retentionDays || this.datasetSnapshotCleanupInFlight) return;
+    if (Date.now() < this.nextDatasetSnapshotCleanupAt) return;
+    this.datasetSnapshotCleanupInFlight = true;
+    try {
+      const result = await this.deps.datasetSnapshots.releaseExpired(retentionDays);
+      if (result.releasedSnapshots) {
+        this.deps.logger.info(result, "Expired dataset snapshots released");
+      } else {
+        this.nextDatasetSnapshotCleanupAt = Date.now() + DATASET_SNAPSHOT_CLEANUP_INTERVAL_MS;
+      }
+    } catch (error) {
+      this.deps.logger.error({ error }, "Expired dataset snapshot cleanup failed; will retry");
+    } finally {
+      this.datasetSnapshotCleanupInFlight = false;
     }
   }
 
