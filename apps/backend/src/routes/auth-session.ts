@@ -19,9 +19,8 @@ import { RefreshTokenRotationService } from "../services/auth/refresh-token-rota
 import { clientIp, enforceRateLimit, type RateLimitKey } from "../services/rate-limit-reply.js";
 import type { RequestLimitsInterface } from "../services/request-limits.js";
 import type { PrivilegedAuthStateLookup } from "../services/tenant-member-store.js";
-import type { WorkOsMembershipRevalidation } from "../services/auth/workos-membership-revalidation.js";
 
-// The session layer that every login type shares: token issue, refresh with
+// The session layer of `jwt` mode: token issue, refresh with
 // rotation and reuse detection, logout, and /auth/me. A login route proves who
 // the user is, then calls `issueSession`; nothing here knows how that proof
 // was made. See docs/architecture/auth.md.
@@ -187,8 +186,8 @@ export type SessionIdentity = {
   email: string;
   /** How the user proved who they are for this sign-in. */
   amr: AuthMethod[];
-  /** Local accounts: the account's security_version now. */
-  securityVersion?: number;
+  /** The account's security_version now. */
+  securityVersion: number;
 };
 
 /**
@@ -222,7 +221,7 @@ export async function prepareSession(
   const sessionClaims = {
     amr: identity.amr,
     auth_time: Math.floor(Date.now() / 1000),
-    ...(identity.securityVersion === undefined ? {} : { sv: identity.securityVersion })
+    sv: identity.securityVersion
   };
   const refreshTokenId = uuidv7();
   const refreshFamilyId = uuidv7();
@@ -260,8 +259,7 @@ export async function registerSessionRoutes(
     auditEvents,
     limits,
     refreshTokens,
-    authStates,
-    workosMemberships
+    authStates
   }: {
     /** Privileged pool: refresh runs before the tenant context exists. */
     db: Pool;
@@ -270,7 +268,6 @@ export async function registerSessionRoutes(
     limits?: RequestLimitsInterface;
     refreshTokens: RefreshTokenRotationService;
     authStates: Pick<PrivilegedAuthStateLookup, "getAuthState">;
-    workosMemberships?: Pick<WorkOsMembershipRevalidation, "revalidate">;
   }
 ): Promise<void> {
   // A refusal of /auth/refresh never deletes the refresh cookie. The cookie
@@ -308,16 +305,7 @@ export async function registerSessionRoutes(
     // retryable 503, not a 401 that ends the session.
     let admission: ReturnType<typeof checkAuthAdmission>;
     try {
-      admission = checkAuthAdmission(config, await authStates.getAuthState(payload.tid, payload.sub), {
-        sv: payload.sv,
-        authTime: payload.auth_time
-      });
-      if (admission.ok && admission.state.authSource === "workos") {
-        if (!workosMemberships) throw new Error("WorkOS membership revalidation is not configured.");
-        if (!(await workosMemberships.revalidate(payload.tid, payload.sub))) {
-          admission = { ok: false, error: "not_a_member" };
-        }
-      }
+      admission = checkAuthAdmission(await authStates.getAuthState(payload.tid, payload.sub), payload.sv);
     } catch (error) {
       request.log.error({ err: error }, "auth refresh: membership lookup failed");
       reply.header("Retry-After", "1");
@@ -410,7 +398,7 @@ export async function registerSessionRoutes(
       const accessToken = await signAccessToken(config, {
         sub: payload.sub,
         tid: payload.tid,
-        role: admission.state.role,
+        role: admission.role,
         email: user.rows[0]?.email as string | undefined,
         fid: payload.fid,
         ...sessionClaims
@@ -510,7 +498,7 @@ export async function registerSessionRoutes(
     }
 
     const user = await db.query(
-      `SELECT u.user_id, u.email, u.display_name, tm.role, t.tenant_id, t.tenant_name, t.slug, t.login_type
+      `SELECT u.user_id, u.email, u.display_name, tm.role, t.tenant_id, t.tenant_name, t.slug
        FROM users u
        JOIN tenant_memberships tm ON tm.user_id = u.user_id
        JOIN tenants t ON t.tenant_id = tm.tenant_id
@@ -531,10 +519,7 @@ export async function registerSessionRoutes(
       tenantId: row.tenant_id,
       tenantName: row.tenant_name,
       tenantSlug: row.slug,
-      role: row.role,
-      // How this tenant's members sign in; the UI shows local account tools
-      // only for "local".
-      loginType: row.login_type
+      role: row.role
     });
   });
 }

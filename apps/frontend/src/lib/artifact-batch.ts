@@ -16,7 +16,6 @@ function checkBatch(files: BatchFile[]) {
 
 function failureMessage(error: unknown) {
   if (error instanceof ApiError) {
-    if (error.code === "artifact_busy") return "Processing. Try again when the file is ready.";
     if (error.code === "artifact_not_ready") return "Unavailable for download.";
     if ([403, 404, 409, 410].includes(error.status)) return "Unavailable or access changed.";
     if (error.status === 429) return "Too many requests. Try again later.";

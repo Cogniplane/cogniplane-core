@@ -1,4 +1,4 @@
-import Fastify from "fastify";
+import Fastify, { type FastifyRequest } from "fastify";
 import { describe, expect, test, vi } from "vitest";
 
 import { LocalAccountError } from "../services/auth/local-account-service.js";
@@ -14,13 +14,13 @@ import { registerLocalMemberRoutes } from "./tenant-local-members.js";
 
 const LINK = { url: "https://app.test/auth/setup#token=x", expiresAt: "2026-10-29T00:00:00.000Z", purpose: "account_setup" };
 
-type SessionAuth = { authSource: "local" | "workos"; familyId?: string; securityVersion?: number };
-const LOCAL_SESSION: SessionAuth = { authSource: "local", familyId: "family-1", securityVersion: 2 };
+type SessionAuth = NonNullable<FastifyRequest["auth"]["session"]>;
+const SESSION: SessionAuth = { familyId: "family-1", securityVersion: 2 };
 
 async function buildHarness(
   actor: { userId: string; role: TenantMembershipRole },
   targetRole: TenantMembershipRole = "member",
-  session: SessionAuth = LOCAL_SESSION
+  session: SessionAuth | null = SESSION
 ) {
   const redis = new FakeRefreshTokenRedis();
   const refreshTokens = new RefreshTokenRotationService(redis, 60);
@@ -45,7 +45,7 @@ async function buildHarness(
   app.addHook("preHandler", async (request) => {
     request.auth = {
       userId: actor.userId, tenantId: "tenant-1", role: actor.role, isAdmin: actor.role !== "member",
-      session
+      session: session ?? undefined
     };
   });
   await registerLocalMemberRoutes(app, {
@@ -97,7 +97,7 @@ describe("POST /tenant/members", () => {
   // With email off the answer carries the setup link, and with email on the
   // link goes to the address in the body: an access token alone must not
   // create an account that outlives the victim's password change.
-  test("a local manager without a step-up token gets 403 and nothing is created", async () => {
+  test("a manager without a step-up token gets 403 and nothing is created", async () => {
     const { app, accounts } = await buildHarness(OWNER);
     const res = await app.inject({ method: "POST", url: "/tenant/members", payload: { email: "new@example.com", role: "admin" } });
     expect(res.statusCode).toBe(403);
@@ -124,10 +124,12 @@ describe("POST /tenant/members", () => {
     expect((await create(harness, "member", await harness.proof("member.create", {}, ["otp"]))).statusCode).toBe(201);
   });
 
-  // A WorkOS session cannot give a step-up, and a WorkOS tenant has no local
-  // accounts: the route refuses before the service.
-  test("a WorkOS manager gets step_up_required and nothing is created", async () => {
-    const { app, accounts } = await buildHarness(OWNER, "member", { authSource: "workos", familyId: "family-1" });
+  // A step-up token binds to the session family, so without one no token can match.
+  test.each([
+    ["no sign-in session", null],
+    ["a session without a family", { securityVersion: 2 }]
+  ])("a manager with %s gets step_up_required and nothing is created", async (_case, session) => {
+    const { app, accounts } = await buildHarness(OWNER, "member", session);
     const res = await app.inject({
       method: "POST", url: "/tenant/members", payload: { email: "new@example.com", role: "member" }, headers: { "x-step-up": "t".repeat(43) }
     });
@@ -155,7 +157,7 @@ describe("POST /tenant/members", () => {
     expect(accounts.createMember).not.toHaveBeenCalled();
   });
 
-  test.each(["email_in_use", "wrong_login_type", "email_invalid"] as const)("passes the service refusal %s through", async (code) => {
+  test.each(["email_in_use", "email_invalid"] as const)("passes the service refusal %s through", async (code) => {
     const harness = await buildHarness(ADMIN);
     harness.accounts.createMember.mockRejectedValue(new LocalAccountError(code));
     expect((await create(harness, "member")).json()).toEqual({ error: code });

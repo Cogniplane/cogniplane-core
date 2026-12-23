@@ -33,7 +33,7 @@ import { fetchMySecurity } from "../lib/local-auth-api";
 
 const MINUTE = 60_000;
 const ACCESS_TOKEN_LIFETIME = 15 * MINUTE;
-const PERSON = { userId: "u-1", email: "person@example.test", displayName: "Person", tenantId: "t-1", role: "member", loginType: "local" };
+const PERSON = { userId: "u-1", email: "person@example.test", displayName: "Person", tenantId: "t-1", role: "member" };
 const PASSKEY = { id: "cred-1", name: "Laptop", createdAt: "2026-10-01T00:00:00.000Z", lastUsedAt: null, backedUp: true };
 const CODES = ["AAAA-BBBB-CCCC-DDDD"];
 const FACTORS = [
@@ -124,14 +124,13 @@ function installBackend() {
       if (families[id]) families[id].ended = true;
       return { response: json(200, {}), setCookie: null };
     }
-    if (path === "/auth/config") return { response: json(200, { mode: "jwt", loginTypes: ["local"], passwordRecovery: false, passkeys: true }) };
+    if (path === "/auth/config") return { response: json(200, { mode: "jwt", passwordRecovery: false, passkeys: true }) };
     if (!accepts(token)) return { response: json(401, { error: "invalid_token" }) };
     switch (`${method} ${path}`) {
       case "GET /auth/me":
         return { response: json(200, PERSON) };
       case "GET /me/security":
         return { response: json(200, {
-          loginType: "local",
           passwordChangedAt: null,
           totpEnabled: state.totpEnabled,
           passkeyCount: state.passkeyCount,

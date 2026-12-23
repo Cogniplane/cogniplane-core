@@ -8,12 +8,9 @@ import type { OverlayAuditEventTypes } from "../overlay-contracts.js";
 // site. Without this check, it would become an audit row that monitoring
 // silently ignores.
 //
-// The list groups types by domain. Two groups of names do not follow the dotted
-// pattern. They predate this enum, and renaming them would break log-based
-// monitoring:
-//   - /auth/callback emits `role_changed`, which has no domain prefix.
-//   - `artifact_uploaded`, `artifact_generated`, and `artifact_downloaded` use
-//     snake_case, not the `artifact.*` form.
+// The list groups types by domain. `artifact_uploaded`, `artifact_generated` and
+// `artifact_downloaded` do not follow the dotted pattern: they predate this
+// enum, and renaming them would break log-based monitoring.
 //
 // The list gives types built from template literals in full. A construction site can
 // cast with `as AuditEventType`, and consumers still get the type checks.
@@ -115,11 +112,6 @@ export const AUDIT_EVENT_TYPES = [
   "artifact.deleted",
 
   "auth.refresh_token_reuse_detected",
-  "role_changed",
-  // The app keeps its own role when the WorkOS role slug differs. IdP changes do
-  // not propagate after provisioning, so this event shows revocations. They are
-  // not errors.
-  "role_sync_divergence",
   // Local accounts (docs/architecture/local-accounts.md). `login_failed` is
   // written only for an existing account: an unknown email has no tenant.
   // Payloads never hold a password, token, or hash.
@@ -143,17 +135,6 @@ export const AUDIT_EVENT_TYPES = [
   // pin) — a leaked rt_* token replayed from an unexpected peer is refused.
   "mcp.gateway.rejected",
 
-  "pii_blocked",
-  "pii_transformed",
-  "pii_reported",
-  // The PII block succeeded, but deleting the stored object bytes failed. This
-  // event makes the leftover object queryable. Without it, the data-perimeter
-  // guarantee of block mode is silently violated. A future sweep uses this event.
-  "pii_block_object_orphaned",
-  // An invalid stored PII policy stops content in scope. This is not a finding.
-  // This outcome detects no PII and deletes nothing.
-  "pii_policy_invalid",
-
   // `recorded` is a monitor-mode or non-gating evaluation. `enforced` gated the
   // action.
   "policy.decision.recorded",
@@ -176,13 +157,8 @@ export const AUDIT_EVENT_TYPES = [
   "tenant.renamed",
   "tenant.provider_key.updated",
   "tenant.marketplace_url.updated",
-  "tenant.pii_protection.updated",
   "tenant.member.role_changed",
   "tenant.member.removed",
-  // WorkOS shows no active membership for the last owner of the tenant. The
-  // refresh is refused and the membership stays
-  // (services/auth/workos-membership-revalidation.ts).
-  "tenant.member.removal_refused",
   "tenant.member.created",
   "tenant.member.password_reset",
   "tenant.member.link_resent",
@@ -261,7 +237,6 @@ export const AUDIT_EVENT_TYPES = [
   "application.trigger_disabled",
   "application.webhook_secret_rotated",
   "application.webhook_received",
-  "application.webhook_blocked",
   "application.action_approval_requested",
   "application.action_approved",
   "application.action_dispatched",

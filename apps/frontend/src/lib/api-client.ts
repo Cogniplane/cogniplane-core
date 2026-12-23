@@ -7,6 +7,7 @@ import {
   type ZodType
 } from "@cogniplane/shared-types";
 
+import { DEV_TENANT_ID, DEV_USER_ID } from "./dev-mode";
 import { SessionCoordinator, type TokenRefresher } from "./session-coordinator";
 import { parseResponse } from "./validate-response";
 // This module must never run server-side: it holds module-level auth state
@@ -16,8 +17,6 @@ import { parseResponse } from "./validate-response";
 // Next.js from importing this module in the server bundle.
 
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001";
-const DEV_USER_ID = process.env.NEXT_PUBLIC_DEV_USER_ID;
-const DEV_TENANT_ID = process.env.NEXT_PUBLIC_DEV_TENANT_ID ?? "local-dev-tenant";
 // Shared secret for dev-headers mode. It ships in the browser bundle, so it is
 // not a secret from a user of this UI — it only stops an unrelated client that
 // can reach the backend port from asserting an identity.
@@ -181,9 +180,6 @@ export type SessionChangeRequest = {
  * gate opens, so a refresh that waited uses it. It does not go in when the
  * epoch changed during the call (for example, a sign-out came first).
  *
- * `interruptible` lets sign-out cancel a callback, including a pending body.
- * Other session changes retain their existing deadline and queue order.
- *
  * `stopRefresh` is for a sign-out: it aborts the refresh on the wire instead
  * of waiting for its answer, so a hung refresh cannot delay the sign-out. An
  * aborted answer that had not arrived sets no cookie. If its headers had
@@ -193,7 +189,7 @@ export type SessionChangeRequest = {
 export function changeSession<T>(
   send: (request: SessionChangeRequest, signal: AbortSignal) => Promise<T>,
   install?: (result: T) => string | null | undefined,
-  options: { stopRefresh?: boolean; interruptible?: boolean } = {}
+  options: { stopRefresh?: boolean } = {}
 ): Promise<T> {
   return session.changeSession((signal, refreshNow) => send(gatedRequest(signal, refreshNow), signal), install, options);
 }
@@ -408,20 +404,6 @@ async function discardBody(response: Response): Promise<void> {
     await response.body?.cancel();
   } catch {
     // The request succeeded. A body that cannot be cancelled changes nothing.
-  }
-}
-
-// A 404 returns undefined so callers can distinguish it from a successful JSON null.
-export async function requestJsonOptionalOn404<T>(
-  path: string,
-  schema: ZodType<T>,
-  init?: RequestInit
-): Promise<T | undefined> {
-  try {
-    return await requestJson(path, schema, init);
-  } catch (error) {
-    if (error instanceof ApiError && error.status === 404) return undefined;
-    throw error;
   }
 }
 

@@ -64,7 +64,6 @@ async function seedScenario() {
   const otherUserId = await seedUser();
   await seedMembership(tenantId, userId, "admin");
   await seedMembership(tenantId, otherUserId);
-  await seedMembership(otherTenantId, userId);
   const session = await seedSession(tenantId, userId);
   const otherSession = await seedSession(tenantId, otherUserId);
   const foreignSession = await seedSession(otherTenantId, userId);

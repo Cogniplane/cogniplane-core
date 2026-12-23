@@ -25,9 +25,6 @@ import { MessageStore } from "./message-store.js";
 import { MemberMcpCredentialStore } from "./member-mcp-credential-store.js";
 import { McpServerStore } from "./mcp-server-store.js";
 import { McpAppCspStore } from "./mcp/mcp-app-csp-store.js";
-import { PiiAnalyticsStore } from "./pii/pii-analytics-store.js";
-import { PiiScanJobStore } from "./pii/pii-scan-job-store.js";
-import { PiiScanRunStore } from "./pii/pii-scan-run-store.js";
 import { PolicyRuleStore } from "./policy/policy-rule-store.js";
 import { PolicyDecisionStore } from "./policy/policy-decision-store.js";
 import { ActiveTurnsRegistry, deriveStaleAfterMs } from "./active-turns-registry.js";
@@ -68,9 +65,6 @@ export function buildStores(
   const memories = new MemoryStore(db);
   const activeTurns = new ActiveTurnsRegistry(timers ? deriveStaleAfterMs(timers) : undefined);
   const artifacts = new ArtifactStore(db, privilegedDb);
-  const piiScanRuns = new PiiScanRunStore(db);
-  const piiScanJobs = new PiiScanJobStore(db, schedulerDb);
-  const piiAnalytics = new PiiAnalyticsStore(db);
   // One id names this process as the owner of its leases and its runtime rows.
   const executions = new SessionExecutionStore(db, undefined, turnControlDb);
   const runtimeSessions = new RuntimeSessionStore(db, executions.ownerId);
@@ -113,9 +107,6 @@ export function buildStores(
     memories,
     activeTurns,
     artifacts,
-    piiScanRuns,
-    piiScanJobs,
-    piiAnalytics,
     runtimeSessions,
     skills,
     skillRevisions,

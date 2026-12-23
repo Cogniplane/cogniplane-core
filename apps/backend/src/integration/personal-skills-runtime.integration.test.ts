@@ -29,8 +29,7 @@ describe.skipIf(!adminDatabaseUrl())("personal skills runtime isolation", () => 
   test("only released skills reach the owner's standalone runtime", async () => {
     const tenant = await seedTenant(), otherTenant = await seedTenant();
     const owner = await seedUser(), colleague = await seedUser();
-    await Promise.all([seedMembership(tenant, owner), seedMembership(tenant, colleague),
-      seedMembership(otherTenant, owner)]);
+    await Promise.all([seedMembership(tenant, owner), seedMembership(tenant, colleague)]);
     const standalone = await seedSession(tenant, owner);
     const colleagueSession = await seedSession(tenant, colleague);
     const scheduled = await seedSession(tenant, owner);

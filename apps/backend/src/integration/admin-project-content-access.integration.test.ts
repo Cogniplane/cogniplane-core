@@ -32,7 +32,6 @@ import { ProjectFileStore } from "../services/project-file-store.js";
 import { ProjectMemberStore } from "../services/project-member-store.js";
 import { ProjectStore } from "../services/project-store.js";
 import { SessionStore } from "../services/session-store.js";
-import { disabledDraftPii, skipUploadScan } from "../test-helpers/composition-stubs.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
 import { adminDatabaseUrl, appPool, superuserPool } from "./support/database.js";
 import { seedMembership, seedTenant, seedUser } from "./support/fixtures.js";
@@ -122,7 +121,7 @@ async function harness(world: Pick<World, "artifacts" | "messages">) {
   await registerAdminArtifactRoutes(app, { artifacts: world.artifacts });
   // The previews that need a PDF or an Office reader are not called here.
   await registerArtifactRoutes(app, {
-    piiScanEnqueuer: skipUploadScan, sessions, artifacts: world.artifacts,
+    sessions, artifacts: world.artifacts,
     storage: { openReadStream, put: vi.fn(), delete: vi.fn() },
     processor: { extractArtifactText: async () => "file text" },
     limits: { consumeRateLimit: async () => null }
@@ -130,7 +129,7 @@ async function harness(world: Pick<World, "artifacts" | "messages">) {
   await registerSessionRoutes(app, { sessions, messages: world.messages } as unknown as SessionRouteStores);
   await registerProjectRoutes(app, {
     projects: new ProjectStore(appPool()),
-    projectFiles: new ProjectFileStore(appPool(), { warn() {} }, disabledDraftPii),
+    projectFiles: new ProjectFileStore(appPool(), { warn() {} }),
     sessions, artifacts: world.artifacts, auditEvents: new AuditEventStore(appPool())
   } as unknown as ProjectRouteStores);
 
@@ -425,7 +424,7 @@ describe.skipIf(!adminDatabaseUrl())("admin access to project session content", 
     expect(outsiderTokens.rows).toEqual([]);
   });
 
-  test("an owner or admin of another tenant reads nothing, also with a member role in this tenant", async () => {
+  test("an owner or admin of another tenant reads nothing", async () => {
     const world = await seedWorld();
     const foreignTenantId = await seedTenant();
     const foreign: Array<[string, Role]> = [];
@@ -434,9 +433,6 @@ describe.skipIf(!adminDatabaseUrl())("admin access to project session content", 
       await seedMembership(foreignTenantId, userId, role);
       foreign.push([userId, role]);
     }
-    // The foreign admin is also a plain member here: a role in one tenant gives nothing in another.
-    const [foreignAdminId] = foreign[1]!;
-    await seedMembership(world.tenantId, foreignAdminId, "member");
     const h = await harness(world);
 
     for (const [callerId, role] of foreign) {
@@ -457,11 +453,6 @@ describe.skipIf(!adminDatabaseUrl())("admin access to project session content", 
       expect((await h.sessionListIds(world.creatorId)).ids).toEqual([]);
     }
 
-    // In this tenant the foreign admin is a member: the Admin routes refuse.
-    h.as(world.tenantId, foreignAdminId, "member");
-    for (const read of h.adminReads(world.private)) expect((await read()).statusCode).toBe(403);
-    for (const read of h.memberReads(world.private)) expect((await read()).statusCode).toBe(404);
-
     // No event in either tenant, and no token for a file of this tenant.
     for (const tenantId of [world.tenantId, foreignTenantId]) {
       expect(await events(tenantId, "admin.session.viewed")).toEqual([]);
@@ -470,7 +461,7 @@ describe.skipIf(!adminDatabaseUrl())("admin access to project session content", 
     }
   });
 
-  test("an admin token for a project file stops with the admin role and with a PII block, and does not depend on project membership or on Trash", async () => {
+  test("an admin token for a project file stops with the admin role and when the file is no longer ready, and does not depend on project membership or on Trash", async () => {
     const world = await seedWorld();
     const h = await harness(world);
     const { artifactId, sessionId, projectId, artifactName } = world.private;
@@ -522,12 +513,10 @@ describe.skipIf(!adminDatabaseUrl())("admin access to project session content", 
     // A token is for one download.
     expect((await h.get(`/downloads/${beforeTrash}`)).statusCode).toBe(404);
 
-    // A PII block after the token: the token is refused, and no new token is given.
-    const blocked = await tokenOf(world.ownerId, "owner");
-    await superuserPool().query(
-      `UPDATE artifacts SET detail_json = '{"pii":{"status":"blocked","blockReason":"policy"}}' WHERE artifact_id = $1`,
-      [artifactId]);
-    expect((await h.get(`/downloads/${blocked}`)).statusCode).toBe(404);
+    // The file fails after the token: the token is refused, and no new token is given.
+    const outstanding = await tokenOf(world.ownerId, "owner");
+    await superuserPool().query("UPDATE artifacts SET status = 'failed' WHERE artifact_id = $1", [artifactId]);
+    expect((await h.get(`/downloads/${outstanding}`)).statusCode).toBe(404);
     expect((await mintAs(world.ownerId, "owner")).statusCode).toBe(409);
     expect((await h.indexRows(`q=${encodeURIComponent(artifactName)}`)).items).toMatchObject([{ artifactId, canDownload: false }]);
 

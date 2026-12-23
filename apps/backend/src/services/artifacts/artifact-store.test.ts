@@ -1,16 +1,8 @@
 import { test, expect } from "vitest";
-import { isArtifactPiiEligible as sharedIsArtifactPiiEligible } from "@cogniplane/shared-types";
 
 import type { Pool } from "../../lib/db.js";
 
-import {
-  ArtifactCursorError,
-  ArtifactStore,
-  artifactPiiEligibleSql,
-  isArtifactPiiEligible,
-  type ArtifactPiiDetail,
-  type ArtifactRecord
-} from "./artifact-store.js";
+import { ArtifactCursorError, ArtifactStore } from "./artifact-store.js";
 
 class CaptureDatabase {
   lastQuery: { text: string; values: unknown[] } | null = null;
@@ -106,30 +98,6 @@ function artifactRow(overrides: Record<string, unknown> = {}): Record<string, un
   };
 }
 
-test("ArtifactStore.setPiiDetail binds the full PII detail as the JSON patch, scoped to tenant + artifact", async () => {
-  const db = new CaptureDatabase();
-  const store = new ArtifactStore(db as unknown as Pool);
-
-  await store.setPiiDetail("test-tenant", "artifact-1", {
-    status: "scanned",
-    modeApplied: "detect",
-    scanRunId: "scan-123",
-    findingsCount: 2
-  });
-
-  expect(db.lastQuery).toBeTruthy();
-  // Bound contract: $1 tenant, $2 artifact, $3 the serialized PII patch.
-  expect(db.requiredLastQuery.values[0]).toBe("test-tenant");
-  expect(db.requiredLastQuery.values[1]).toBe("artifact-1");
-  const patch = JSON.parse(String(db.requiredLastQuery.values[2]));
-  expect(patch).toEqual({
-    status: "scanned",
-    modeApplied: "detect",
-    scanRunId: "scan-123",
-    findingsCount: 2
-  });
-});
-
 test("ArtifactStore.createGenerated rechecks session upload access and writes its audit event in the insert's transaction", async () => {
   const db = new GeneratedCreateDatabase();
   const store = new ArtifactStore(db as unknown as Pool);
@@ -158,20 +126,6 @@ test("ArtifactStore.createGenerated rechecks session upload access and writes it
   const auditAt = db.seenQueries.findIndex((query) => query.includes("INSERT INTO audit_events"));
   expect(auditAt).toBeGreaterThan(insertAt);
   expect(auditAt).toBeLessThan(db.seenQueries.indexOf("COMMIT"));
-});
-
-test("ArtifactStore.setPiiDetail sends only the caller's partial fields as the patch (server-side merge owns the rest)", async () => {
-  const db = new CaptureDatabase();
-  const store = new ArtifactStore(db as unknown as Pool);
-
-  await store.setPiiDetail("test-tenant", "artifact-1", { status: "transformed" });
-
-  expect(db.lastQuery).toBeTruthy();
-  // Only the field the caller passed is sent — the merge semantics live in the
-  // DB, so the patch must not be padded with undefined keys that would clobber
-  // previously-stored PII detail.
-  const patch = JSON.parse(String(db.requiredLastQuery.values[2]));
-  expect(patch).toEqual({ status: "transformed" });
 });
 
 test("ArtifactStore.consumeDownloadToken binds only the token and gates on token expiry", async () => {
@@ -210,85 +164,17 @@ test("ArtifactStore.peekDownloadToken is read-only and omits the expiry filter s
   expect(db.requiredLastQuery.text.includes("expires_at > NOW()")).toBe(false);
 });
 
-test("ArtifactStore peek and consume both gate on the shared download eligibility SQL", async () => {
-  const eligible = artifactPiiEligibleSql("artifact");
-
+test("ArtifactStore peek and consume both gate on a ready artifact", async () => {
   const peekDb = new CaptureDatabase();
   await new ArtifactStore({} as Pool, peekDb as unknown as Pool).peekDownloadToken({ token: "tok-123" });
   const consumeDb = new CaptureDatabase();
   await new ArtifactStore({} as Pool, consumeDb as unknown as Pool).consumeDownloadToken({ token: "tok-123", audit: downloadAudit });
 
-  // Redemption re-checks eligibility, so a token minted before a later PII block
-  // stops working. Peek and consume share one clause, so a refused request never
-  // burns the token. The clause must be the shared one, not a copy of it.
-  expect(peekDb.requiredLastQuery.text).toContain(eligible);
-  expect(consumeDb.requiredLastQuery.text).toContain(eligible);
-  expect(eligible).toContain("artifact.status = 'ready'");
-  expect(eligible).toContain("artifact.detail_json->'pii'->>'status'");
-});
-
-const PII_STATUSES: NonNullable<ArtifactPiiDetail["status"]>[] = [
-  "pending",
-  "scanning",
-  "scanned",
-  "blocked",
-  "transformed",
-  "failed"
-];
-
-function eligibilityInput(
-  status: ArtifactRecord["status"],
-  pii?: ArtifactPiiDetail
-): Pick<ArtifactRecord, "status" | "detail"> {
-  return { status, detail: pii ? { pii } : {} };
-}
-
-// Every pair of artifact status and PII verdict, with the one answer the rule
-// gives. Only a ready artifact with no verdict, or a scanned or transformed
-// verdict, is eligible. A failed scan and an unknown verdict fail closed.
-const ARTIFACT_STATUSES: ArtifactRecord["status"][] = ["pending", "processing", "ready", "failed", "deleted"];
-const ELIGIBLE_WHEN_READY = new Set<string | undefined>([undefined, "scanned", "transformed"]);
-
-test("isArtifactPiiEligible answers every (status, PII status) pair with the allow-list", () => {
-  for (const status of ARTIFACT_STATUSES) {
-    for (const pii of [undefined, ...PII_STATUSES]) {
-      const expected = status === "ready" && ELIGIBLE_WHEN_READY.has(pii);
-      expect(isArtifactPiiEligible(eligibilityInput(status, pii ? { status: pii } : undefined)), `${status} / ${pii}`)
-        .toBe(expected);
-    }
-  }
-});
-
-test("isArtifactPiiEligible keeps a detect-only verdict and an unscanned record eligible", () => {
-  // Findings alone are not a block: detect mode reports them and allows the file.
-  expect(
-    isArtifactPiiEligible(
-      eligibilityInput("ready", { status: "scanned", modeApplied: "detect", findingsCount: 3 })
-    )
-  ).toBe(true);
-  expect(isArtifactPiiEligible({ status: "ready", detail: undefined as never })).toBe(true);
-  expect(isArtifactPiiEligible({ status: "ready", detail: { pii: {} } })).toBe(true);
-});
-
-test("isArtifactPiiEligible refuses a failed scan and a verdict it does not know", () => {
-  expect(isArtifactPiiEligible(eligibilityInput("ready", { status: "failed" }))).toBe(false);
-  expect(isArtifactPiiEligible({ status: "ready", detail: { pii: { status: "quarantined" as never } } })).toBe(false);
-  expect(isArtifactPiiEligible({ status: "ready", detail: { pii: { status: 1 as never } } })).toBe(false);
-});
-
-test("the SQL eligibility predicate names exactly the verdicts the TS predicate allows", () => {
-  // The SQL twin cannot run here (the integration suite compares them on a real
-  // database). This guards the one thing a fake can: both are built from one list.
-  const sql = artifactPiiEligibleSql("a");
-  for (const status of PII_STATUSES) {
-    const allowed = isArtifactPiiEligible(eligibilityInput("ready", { status }));
-    expect(sql.includes(`'${status}'`), status).toBe(allowed);
-  }
-});
-
-test("the backend rule is the shared rule that the frontend shows", () => {
-  // One function, so a frontend copy cannot drift and offer a file the backend refuses.
-  expect(isArtifactPiiEligible).toBe(sharedIsArtifactPiiEligible);
+  // Redemption re-checks the status, so a token minted before a deletion stops
+  // working. Peek and consume share the condition, so a refused request never
+  // burns the token.
+  expect(peekDb.requiredLastQuery.text).toContain("artifact.status = 'ready'");
+  expect(consumeDb.requiredLastQuery.text).toContain("artifact.status = 'ready'");
 });
 
 test("ArtifactStore.listForUser always scopes to tenant + user and excludes deleted/derived", async () => {

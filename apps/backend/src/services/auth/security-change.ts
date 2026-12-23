@@ -48,11 +48,9 @@ import { lockAccountChats, type ReleasedAccountSandbox, releaseAccountSandboxes 
 // recorded accounts. security-change-sites.test.ts lists every increment in
 // the source, so a new one fails until it is listed and tested.
 //
-// WorkOS accounts have no security version in this database. Only a member
-// removal stops their work. Layer 1 applies to them, and layer 2 through the
-// membership: every context lookup also requires that its owner is still a
-// member of the tenant (tool-execution-context-store.ts), so a removal stops
-// the member's interactive and scheduled turns on every replica.
+// Every context lookup also requires that its owner is still a member of the
+// tenant (tool-execution-context-store.ts), so a member removal stops the
+// member's interactive and scheduled turns on every replica.
 
 /**
  * The accounts of one tenant whose active work must stop, and the sandboxes that the
@@ -237,14 +235,12 @@ export function stopActiveWork(deps: {
 
 /**
  * The security version that admits work for a request: the version that the
- * session carries. Null for a WorkOS session: WorkOS accounts have no
- * security version in this database. A local account compares null as a
- * change, so its work is refused.
+ * session carries. An account compares null as a change, so its work is
+ * refused.
  *
  * AUTH_MODE=dev-headers has no session: the request headers name the user.
- * There the work gets the account's version now, or a local account could
- * not use its tools at all. In jwt mode a request without a session gets
- * null.
+ * There the work gets the account's version now, or the user could not use
+ * its tools at all. In jwt mode a request without a session gets null.
  */
 export async function requestSecurityVersion(
   auth: { tenantId: string; userId: string; session?: { securityVersion?: number } },
@@ -263,23 +259,21 @@ export async function requestSecurityVersion(
 // owner's version now stops acting: the scheduler pauses the job, the read
 // for use does not return the connection, the gateway refuses the context.
 // The owner saves or confirms it again from a current session. So what a
-// stolen access token saved does not outlive the revocation. WorkOS owners
-// store NULL and are never compared.
+// stolen access token saved does not outlive the revocation.
 
 /**
- * SQL condition: the row's owner has no local account (WorkOS), or the
- * account still has the row's `owner_security_version`. A security change
- * increments the version, so every row of the account's older sessions stops
- * matching at once, on every replica, in the same commit as the change. For a
- * local owner, a null version is a mismatch. One read of local_identities by
- * its primary key. `row` must be a constant table name or alias with the
+ * SQL condition: the account of the row's owner still has the row's
+ * `owner_security_version`. A security change increments the version, so every
+ * row of the account's older sessions stops matching at once, on every
+ * replica, in the same commit as the change. A null version is a mismatch. One
+ * read of local_identities by its primary key. `row` must be a constant table name or alias with the
  * columns `tenant_id`, `user_id` and `owner_security_version`; never pass
  * input. `NOT ownerSecurityVersionSql(row)` is "suspended".
  */
 export function ownerSecurityVersionSql(row: string): string {
-  return `NOT EXISTS (SELECT 1 FROM local_identities owner_identity
+  return `EXISTS (SELECT 1 FROM local_identities owner_identity
     WHERE owner_identity.tenant_id=${row}.tenant_id AND owner_identity.user_id=${row}.user_id
-      AND owner_identity.security_version IS DISTINCT FROM ${row}.owner_security_version)`;
+      AND owner_identity.security_version=${row}.owner_security_version)`;
 }
 
 /**
@@ -298,9 +292,7 @@ export class OwnerSecurityVersionChangedError extends Error {
  * Binds a write without a session to the version it started from. Locks the
  * owner's local identity (FOR SHARE, so a concurrent security change waits for
  * the caller's transaction) and throws OwnerSecurityVersionChangedError when
- * the current version is not `expected`. A local owner with `expected` NULL is
- * a difference. An owner without a local identity (WorkOS) passes only with
- * NULL. Call it in the transaction that writes, before the write.
+ * the current version is not `expected`. Call it in the transaction that writes, before the write.
  */
 export async function assertOwnerSecurityVersion(
   client: PoolClient,
@@ -312,11 +304,11 @@ export async function assertOwnerSecurityVersion(
     `SELECT security_version FROM local_identities WHERE tenant_id = $1 AND user_id = $2 FOR SHARE`,
     [tenantId, userId]
   );
-  const current = result.rows[0] ? Number(result.rows[0].security_version) : null;
-  if (current !== expected) throw new OwnerSecurityVersionChangedError();
+  const account = result.rows[0];
+  if (!account || Number(account.security_version) !== expected) throw new OwnerSecurityVersionChangedError();
 }
 
-/** The current security version of a local account, or null for a WorkOS account. */
+/** The current security version of an account, or null when the user has none in this tenant. */
 export async function currentLocalSecurityVersion(db: Pool, tenantId: string, userId: string): Promise<number | null> {
   return withTenantScope(db, tenantId, async (client) => {
     const result = await client.query<{ security_version: number }>(

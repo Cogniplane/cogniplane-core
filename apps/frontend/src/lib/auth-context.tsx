@@ -25,6 +25,7 @@ import {
 } from "./api-client";
 import type { SessionUser } from "@cogniplane/shared-types";
 import { toast } from "sonner";
+import { DEV_TENANT_ID, DEV_USER_ID } from "./dev-mode";
 import { QueryProvider } from "./query-provider";
 import { AgentBehaviorDraftProvider } from "../components/agent-behavior-draft-provider";
 import { clearComposerDrafts } from "../components/composer-drafts.logic";
@@ -38,25 +39,19 @@ export type AuthUser = {
   tenantName?: string;
   tenantSlug?: string;
   role: "owner" | "admin" | "member";
-  /** How this tenant's members sign in. Local tenants get the account tools. */
-  loginType?: "workos" | "local";
 };
 
 type AuthContextValue = {
   user: AuthUser | null;
   accessToken: string | null;
   isLoading: boolean;
-  login: (options?: { organization?: string }) => Promise<void>;
   logout: () => Promise<void>;
   refreshToken: () => Promise<string | null>;
-  completeLogin: (token: string, expectedEpoch?: number) => Promise<boolean>;
+  completeLogin: (token: string) => Promise<boolean>;
   adoptSession: (token: string, sessionUser: SessionUser) => boolean;
 };
 
 const AuthContext = createContext<AuthContextValue | null>(null);
-
-const DEV_USER_ID = process.env.NEXT_PUBLIC_DEV_USER_ID;
-const DEV_TENANT_ID = process.env.NEXT_PUBLIC_DEV_TENANT_ID ?? "local-dev-tenant";
 
 // `cogniplane_session_hint` is a UX-only hint read by middleware.ts to skip
 // the /login flash for returning users on initial paint. It is NOT an
@@ -251,7 +246,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // sign-in or an account change started while this refresh ran.
       if (getSessionEpoch() === epoch) {
         // A refused initial refresh has no session to end. Do not invalidate
-        // a callback that is waiting for that refresh to finish.
+        // a sign-in that is waiting for that refresh to finish.
         if (userRef.current || getAccessToken()) clearSession();
         else {
           clearGenerativeUiDrafts();
@@ -308,10 +303,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const completeLogin = useCallback(
-    async (token: string, expectedEpoch?: number): Promise<boolean> => {
-      // Callback tokens are already installed under the gate.
-      if (expectedEpoch !== undefined && getSessionEpoch() !== expectedEpoch) return false;
-      const epoch = expectedEpoch ?? replaceSession(token);
+    async (token: string): Promise<boolean> => {
+      const epoch = replaceSession(token);
       const ok = await fetchMe(token, epoch);
       if (getSessionEpoch() === epoch) {
         if (ok) {
@@ -374,7 +367,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // and both would send the same cogniplane_refresh cookie before rotation —
       // the backend then treats the second one as reuse and revokes the family.
       const token = await refreshAccessToken();
-      // A callback can install a session while this provider waits at the
+      // A sign-in can install a session while this provider waits at the
       // gate, including after a provider remount. Bootstrap the returned
       // current token in its installed epoch, not the epoch before the wait.
       const epoch = getSessionEpoch();
@@ -391,38 +384,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setIsLoading(false);
     })();
   }, [sendRefresh, fetchMe, setUser]);
-
-  const login = useCallback(
-    async (options?: { organization?: string }) => {
-      const params = new URLSearchParams();
-      if (options?.organization) {
-        params.set("organization", options.organization);
-      }
-
-      const response = await fetch(
-        `${API_URL}/auth/login?${params.toString()}`,
-        { credentials: "include" }
-      );
-      if (!response.ok) {
-        throw new Error(`Sign-in is unavailable right now (${response.status}).`);
-      }
-
-      // A 502 from the gateway sends back an HTML error page, not JSON. Parsing
-      // it unguarded surfaces an opaque SyntaxError, and reading `.url` off the
-      // result navigated the browser to "/undefined".
-      let data: { url?: unknown };
-      try {
-        data = (await response.json()) as { url?: unknown };
-      } catch {
-        throw new Error("Sign-in is unavailable right now.");
-      }
-      if (typeof data.url !== "string" || data.url.length === 0) {
-        throw new Error("Sign-in is unavailable right now.");
-      }
-      window.location.href = data.url;
-    },
-    []
-  );
 
   const logout = useCallback(async () => {
     // The answer deletes the refresh cookie. Hold the gate, so that no refresh
@@ -467,8 +428,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // The shared refresh, which waits for the session-change gate.
   const refreshToken = refreshAccessToken;
   const value = useMemo(
-    () => ({ user, accessToken, isLoading, login, logout, refreshToken, completeLogin, adoptSession }),
-    [user, accessToken, isLoading, login, logout, refreshToken, completeLogin, adoptSession]
+    () => ({ user, accessToken, isLoading, logout, refreshToken, completeLogin, adoptSession }),
+    [user, accessToken, isLoading, logout, refreshToken, completeLogin, adoptSession]
   );
 
   return (

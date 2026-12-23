@@ -3,9 +3,6 @@ import { z } from "zod";
 import { IsoDateSchema } from "./_helpers.js";
 
 export const AdminSessionAlertKindSchema = z.enum([
-  "pii-blocked",
-  "pii-transformed",
-  "pii-detected",
   "approval-rejected",
   "approval-pending",
   "errored"
@@ -105,25 +102,6 @@ export const AdminSessionDetailApprovalSchema = z.object({
 }).passthrough();
 export type AdminSessionDetailApproval = z.infer<typeof AdminSessionDetailApprovalSchema>;
 
-export const AdminSessionDetailPiiRunSchema = z.object({
-  scanRunId: z.string(),
-  subjectType: z.enum(["message", "artifact", "project_instructions"]),
-  subjectId: z.string(),
-  instructionsRevision: z.number().int().nonnegative().nullable().optional(),
-  sourceUserId: z.string().nullable(),
-  mode: z.string(),
-  providerType: z.string().nullable(),
-  providerModel: z.string().nullable(),
-  status: z.string(),
-  findings: z.array(z.unknown()),
-  summaryText: z.string().nullable(),
-  actionTaken: z.string().nullable(),
-  errorMessage: z.string().nullable(),
-  createdAt: IsoDateSchema,
-  completedAt: IsoDateSchema.nullable()
-}).passthrough();
-export type AdminSessionDetailPiiRun = z.infer<typeof AdminSessionDetailPiiRunSchema>;
-
 export const AdminSessionDetailAuditEventSchema = z.object({
   eventType: z.string(),
   userId: z.string(),
@@ -221,7 +199,6 @@ export const AdminSessionDetailResponseSchema = z.object({
   overview: AdminSessionDetailOverviewSchema,
   messages: z.array(AdminSessionDetailMessageSchema),
   approvals: z.array(AdminSessionDetailApprovalSchema),
-  piiRuns: z.array(AdminSessionDetailPiiRunSchema),
   auditEvents: z.array(AdminSessionDetailAuditEventSchema),
   toolEvents: z.array(AdminSessionDetailToolEventSchema),
   messageToolResults: z.array(AdminSessionDetailMessageToolResultSchema),

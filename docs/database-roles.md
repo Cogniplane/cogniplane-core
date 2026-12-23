@@ -44,8 +44,7 @@ list the application privileges. Add only the operations that runtime SQL needs.
 New tables and sequences receive no automatic grant.
 
 - Global `users` and `platform_events` allow SELECT and INSERT, not UPDATE or
-  DELETE. WorkOS profile updates use `maintenance_user`. Operator deletion uses
-  the migration role.
+  DELETE. Operator deletion uses the migration role.
 - `schema_migrations`,
   `tenant_deletion_receipts` and `tenant_deletion_cleanup` have no application
   grant. At startup, `app_user` reads filenames through the
@@ -79,10 +78,10 @@ also the append-only `audit_events` rows. Two controls keep `app_user` out:
 - RLS: the restrictive policy `tenants_no_delete` (migration `088`) refuses
   DELETE to every role under RLS, also to a role that a bulk grant gave DELETE.
 
-`app_user` keeps SELECT and UPDATE on `tenants` for rename and MFA policy.
-It has no INSERT grant. WorkOS sign-in creates tenants on `privilegedDb`;
-local tenant bootstrap uses the migration role.
-`maintenance_user` has no DELETE on `tenants` (`MAINTENANCE_GRANTS`).
+`app_user` keeps SELECT and UPDATE on `tenants` for rename and MFA policy. It
+has no INSERT grant: tenant bootstrap uses the migration role.
+`maintenance_user` has only SELECT on `tenants`, `users` and
+`tenant_memberships` (`MAINTENANCE_GRANTS`).
 
 ## Maintenance grants
 

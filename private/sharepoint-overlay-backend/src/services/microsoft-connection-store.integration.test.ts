@@ -129,7 +129,7 @@ describe.skipIf(!adminDatabaseUrl())("MicrosoftConnectionStore.upsert under RLS"
       refreshTokenEncrypted: "dummy-encrypted-refresh-token",
       refreshTokenExpiresAt: null,
       tokenLastRefreshedAt: null,
-      ownerSecurityVersion: null as number | null
+      ownerSecurityVersion: 0 as number | null
     };
   }
 

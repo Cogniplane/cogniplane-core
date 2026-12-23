@@ -27,13 +27,13 @@ class InMemoryNotionConnectionStore {
     if (this.failAudit) throw new Error("audit insert failed");
     this.audits.push(event);
   }
-  // The stored owner_security_version, and the owner's current local version
-  // (null: a WorkOS owner). Same rule as ownerSecurityVersionSql.
-  ownerSecurityVersion: number | null = null;
-  currentSecurityVersion: number | null = null;
+  // The stored owner_security_version (null never matches) and the owner's
+  // current version. Same rule as ownerSecurityVersionSql.
+  ownerSecurityVersion: number | null = 0;
+  currentSecurityVersion = 0;
 
   private suspended(): boolean {
-    return this.currentSecurityVersion !== null && this.ownerSecurityVersion !== this.currentSecurityVersion;
+    return this.ownerSecurityVersion !== this.currentSecurityVersion;
   }
 
   async get(): Promise<NotionConnectionRecord | null> {
@@ -142,7 +142,7 @@ test("getAuthorizationUrl throws when not configured", async () => {
   const store = new InMemoryNotionConnectionStore();
   const service = new NotionConnectionService(config, store);
 
-  await expect(() => service.getAuthorizationUrl({ tenantId: "t", userId: "u", ownerSecurityVersion: null })).rejects.toThrow(NotionConnectionNotConfiguredError);
+  await expect(() => service.getAuthorizationUrl({ tenantId: "t", userId: "u", ownerSecurityVersion: 0 })).rejects.toThrow(NotionConnectionNotConfiguredError);
 });
 
 test("getAuthorizationUrl returns valid Notion URL", async () => {
@@ -153,7 +153,7 @@ test("getAuthorizationUrl returns valid Notion URL", async () => {
   const { url, browserBinding } = await service.getAuthorizationUrl({
     tenantId: "tenant-1",
     userId: "user-1",
-    ownerSecurityVersion: null
+    ownerSecurityVersion: 0
   });
   const parsed = new URL(url);
   expect(parsed.hostname).toBe("api.notion.com");
@@ -181,7 +181,7 @@ test.each(["none", "runtime", "runtime_sync", "audit"])("completeAuthorization s
   const { url: authUrl, browserBinding } = await service.getAuthorizationUrl({
     tenantId: "tenant-1",
     userId: "user-1",
-    ownerSecurityVersion: null
+    ownerSecurityVersion: 0
   });
   const validStateJwt = new URL(authUrl).searchParams.get("state")!;
 
@@ -279,7 +279,7 @@ test("completeAuthorization consumes Notion OAuth state before token exchange", 
   const { url, browserBinding } = await service.getAuthorizationUrl({
     tenantId: "tenant-1",
     userId: "user-1",
-    ownerSecurityVersion: null
+    ownerSecurityVersion: 0
   });
   const state = new URL(url).searchParams.get("state")!;
   const browserNonce = browserBinding.value;
@@ -308,8 +308,8 @@ test("completeAuthorization rejects a state without the matching browser cookie"
   const config = createTestConfig({ API_ORIGIN: "http://localhost:3000", ...NOTION_OAUTH_OVERRIDES });
   const store = new InMemoryNotionConnectionStore();
   const service = new NotionConnectionService(config, store);
-  const attacker = await service.getAuthorizationUrl({ tenantId: "tenant-a", userId: "attacker", ownerSecurityVersion: null });
-  const victim = await service.getAuthorizationUrl({ tenantId: "tenant-v", userId: "victim", ownerSecurityVersion: null });
+  const attacker = await service.getAuthorizationUrl({ tenantId: "tenant-a", userId: "attacker", ownerSecurityVersion: 0 });
+  const victim = await service.getAuthorizationUrl({ tenantId: "tenant-v", userId: "victim", ownerSecurityVersion: 0 });
   const state = new URL(attacker.url).searchParams.get("state")!;
   let exchangeCalls = 0;
   const fake = createFakeFetch(() => {
@@ -342,7 +342,7 @@ test("completeAuthorization fails when token endpoint returns error", async () =
   const { url: authUrl, browserBinding } = await service.getAuthorizationUrl({
     tenantId: "tenant-1",
     userId: "user-1",
-    ownerSecurityVersion: null
+    ownerSecurityVersion: 0
   });
   const validStateJwt = new URL(authUrl).searchParams.get("state")!;
 
@@ -373,7 +373,7 @@ test("completeAuthorization bounds the token request and handles a non-JSON gate
   const config = createTestConfig({ API_ORIGIN: "http://localhost:3000", ...NOTION_OAUTH_OVERRIDES });
   const store = new InMemoryNotionConnectionStore();
   const service = new NotionConnectionService(config, store);
-  const { url: authUrl, browserBinding } = await service.getAuthorizationUrl({ tenantId: "tenant-1", userId: "user-1", ownerSecurityVersion: null });
+  const { url: authUrl, browserBinding } = await service.getAuthorizationUrl({ tenantId: "tenant-1", userId: "user-1", ownerSecurityVersion: 0 });
   const state = new URL(authUrl).searchParams.get("state")!;
   let signal: AbortSignal | null | undefined;
   const fake = createFakeFetch((_url, init) => {
@@ -696,7 +696,7 @@ test("a connection that an older session saved is suspended until a current sess
 // started before a security change must not overwrite the owner's connection.
 test.each([
   ["a version older than the owner's current one", 2],
-  ["no version for a local owner", null]
+  ["no version", null]
 ])("a callback with %s writes nothing and reports session_changed", async (_label, startedAt) => {
   const config = createTestConfig({ API_ORIGIN: "http://localhost:3000", ...NOTION_OAUTH_OVERRIDES });
   const store = new InMemoryNotionConnectionStore();

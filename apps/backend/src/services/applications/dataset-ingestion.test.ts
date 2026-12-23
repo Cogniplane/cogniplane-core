@@ -6,8 +6,6 @@ import { describe, expect, test, vi } from "vitest";
 import type { DatasetRecord, DatasetSnapshotRecord, DatasetSyncRunRecord } from "@cogniplane/shared-types";
 
 import { DatasetIngestionError, DatasetIngestionService } from "./dataset-ingestion.js";
-import { PiiProtectionServiceError } from "../pii/pii-protection-service.js";
-import { classifyAndNormalizeDatasetCsv, DatasetPiiBlockedError } from "./dataset-pii.js";
 import { DatasetNotFoundError, DatasetValidationError, type DatasetStore } from "./dataset-store.js";
 import type { RuntimeMcpServerRecord } from "../admin-config-records.js";
 import { ProxyToolMetadataCache } from "../mcp/proxy-tool-metadata-cache.js";
@@ -90,7 +88,7 @@ function makeAllowedMetaCache(server: RuntimeMcpServerRecord, toolName = "ticket
 const allowAllSync = vi.fn().mockResolvedValue({ allowed: true });
 
 describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
-  test("syncs incremental pages with v3 application principal, deduplicates upserts & tombstones, and writes Silver PII summary", async () => {
+  test("syncs incremental pages with v3 application principal, deduplicates upserts & tombstones, and publishes the merged snapshot", async () => {
     let latestCsv = Buffer.from(
       "ticket_id,title,assignee\nTCK-1,Old title,alice@acme.test\nTCK-2,To delete,bob@acme.test\n",
       "utf8"
@@ -104,7 +102,6 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
       storageKey: "tenants/t-1/datasets/ds-proxy-1/snap-0.csv",
       sourceFormat: "csv",
       qualityTier: "silver",
-      piiSummary: null,
       checksumSha256: "0".repeat(64),
       rowCount: 2,
       fileSizeBytes: latestCsv.byteLength,
@@ -128,7 +125,6 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
       rowsUpserted: 0,
       rowsDeleted: 0,
       snapshotId: null,
-      piiSummary: null,
       errorCode: null,
       errorMessage: null,
       startedAt: "2026-12-20T01:00:00.000Z",
@@ -147,8 +143,6 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
           ...existingSnap,
           snapshotId: "snap-1",
           version: 2,
-          qualityTier: opts.qualityTier,
-          piiSummary: opts.piiSummary,
           syncRunId: opts.syncRunId
         };
       }),
@@ -185,22 +179,12 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
         }
       });
 
-    const piiProtection = {
-      evaluateText: vi.fn().mockImplementation(async ({ text }) => ({
-        action: "transform" as const,
-        transformedText: text.replaceAll("alice@acme.test", "[REDACTED_EMAIL]"),
-        findings: [{ entityType: "email" }]
-      })),
-      evaluateArtifact: vi.fn().mockResolvedValue({ action: "allow" as const })
-    };
-
     const srv1 = makeServer();
     const service = new DatasetIngestionService({
       datasets,
       mcpServers: { getMcpServer: vi.fn().mockResolvedValue(srv1) },
       proxyToolMetadataCache: makeAllowedMetaCache(srv1),
       checkSyncAllowed: allowAllSync,
-      piiProtection: piiProtection as never,
       signingSecret: "a".repeat(64),
       rpcLimits: { allowPrivateAddresses: false, timeoutMs: 5_000, maxResponseBytes: 1024 * 1024 },
       maxUploadBytes: 1024 * 1024,
@@ -218,7 +202,7 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
     });
     expect(dispatchRpc.mock.calls[1]![0].rpc.params.arguments.cursor).toBe("c-1");
 
-    expect(uploadedCsv).toContain("TCK-1,Updated title,[REDACTED_EMAIL]");
+    expect(uploadedCsv).toContain("TCK-1,Updated title,alice@acme.test");
     expect(uploadedCsv).toContain("TCK-3,New item,user-3");
     expect(uploadedCsv).not.toContain("TCK-2");
     expect(uploadedCsv).not.toContain("Old title");
@@ -227,15 +211,9 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
       "ds-proxy-1",
       expect.any(Buffer),
       expect.objectContaining({
-        qualityTier: "silver",
         cursorAfter: "c-2",
         rowsUpserted: 2,
-        rowsDeleted: 1,
-        piiSummary: expect.objectContaining({
-          piiDetected: true,
-          action: "transform",
-          previewStrategy: "head_tail_sampled"
-        })
+        rowsDeleted: 1
       })
     );
   });
@@ -252,7 +230,6 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
       rowsUpserted: 0,
       rowsDeleted: 0,
       snapshotId: null,
-      piiSummary: null,
       errorCode: null,
       errorMessage: null,
       startedAt: "2026-12-20T01:00:00.000Z",
@@ -290,72 +267,6 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
     );
   });
 
-  test("records pii_upload_blocked without overwriting last snapshot when PII policy blocks sync", async () => {
-    const runningRun: DatasetSyncRunRecord = {
-      syncRunId: "sr-3",
-      tenantId: "t-1",
-      datasetId: "ds-proxy-1",
-      sourceKind: "proxy_mcp",
-      status: "running",
-      cursorBefore: null,
-      cursorAfter: null,
-      rowsUpserted: 0,
-      rowsDeleted: 0,
-      snapshotId: null,
-      piiSummary: null,
-      errorCode: null,
-      errorMessage: null,
-      startedAt: "2026-12-20T01:00:00.000Z",
-      finishedAt: null
-    };
-    const datasets = {
-      startSyncRun: vi.fn().mockResolvedValue({ dataset: makeProxyDataset(), syncRun: runningRun }),
-      getLatestSnapshot: vi.fn().mockResolvedValue(null),
-      uploadCsvSnapshot: vi.fn(),
-      failSyncRun: vi.fn().mockResolvedValue({ ...runningRun, status: "failed", errorCode: "pii_upload_blocked" })
-    } as unknown as DatasetStore;
-
-    const piiProtection = {
-      evaluateText: vi.fn().mockResolvedValue({
-        action: "block",
-        blockReason: "Sensitive email addresses blocked",
-        findings: [{ entityType: "email" }]
-      })
-    };
-
-    const srv3 = makeServer();
-    const service = new DatasetIngestionService({
-      datasets,
-      mcpServers: { getMcpServer: vi.fn().mockResolvedValue(srv3) },
-      proxyToolMetadataCache: makeAllowedMetaCache(srv3),
-      checkSyncAllowed: allowAllSync,
-      piiProtection: piiProtection as never,
-      signingSecret: "a".repeat(64),
-      rpcLimits: { allowPrivateAddresses: false, timeoutMs: 5_000, maxResponseBytes: 1024 * 1024 },
-      maxUploadBytes: 1024 * 1024,
-      dispatchRpc: vi.fn().mockResolvedValue({
-        jsonrpc: "2.0",
-        id: "sr-3:1",
-        result: {
-          structuredContent: {
-            records: [{ ticket_id: "TCK-9", assignee: "blocked@acme.test" }],
-            hasMore: false
-          }
-        }
-      })
-    });
-
-    const outcome = await service.syncProxyMcpDataset("t-1", "ds-proxy-1");
-    expect(outcome?.syncRun.status).toBe("failed");
-    expect(datasets.uploadCsvSnapshot).not.toHaveBeenCalled();
-    expect(datasets.failSyncRun).toHaveBeenCalledWith(
-      "t-1",
-      "ds-proxy-1",
-      "sr-3",
-      expect.objectContaining({ status: "failed", errorCode: DatasetPiiBlockedError.name === "Function" ? "pii_upload_blocked" : "pii_upload_blocked" })
-    );
-  });
-
   test("uses finishSyncNoChanges when incremental poll yields no upserts or deletes", async () => {
     const existingSnap: DatasetSnapshotRecord = {
       snapshotId: "snap-0",
@@ -384,7 +295,6 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
       rowsUpserted: 0,
       rowsDeleted: 0,
       snapshotId: null,
-      piiSummary: null,
       errorCode: null,
       errorMessage: null,
       startedAt: "2026-12-20T01:00:00.000Z",
@@ -468,7 +378,6 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
       rowsUpserted: 0,
       rowsDeleted: 0,
       snapshotId: null,
-      piiSummary: null,
       errorCode: null,
       errorMessage: null,
       startedAt: "2026-12-20T01:00:00.000Z",
@@ -505,7 +414,7 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
     expect(DatasetIngestionError.name).toBe("DatasetIngestionError");
   });
 
-  test("enforces readOnlyHint via ProxyToolMetadataCache, Policy Center admission, cursor/page bounds, sanitized errors, and idColumn PII invariants", async () => {
+  test("enforces readOnlyHint via ProxyToolMetadataCache, Policy Center admission, cursor/page bounds, and sanitized errors", async () => {
     const baseRun: DatasetSyncRunRecord = {
       syncRunId: "sr-sec",
       tenantId: "t-1",
@@ -518,7 +427,6 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
       rowsUpserted: 0,
       rowsDeleted: 0,
       snapshotId: null,
-      piiSummary: null,
       errorCode: null,
       errorMessage: null,
       startedAt: "2026-12-20T01:00:00.000Z",
@@ -682,50 +590,7 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
     expect(genericUpstream?.syncRun.errorCode).toBe("sync_failed");
     expect(genericUpstream?.syncRun.errorMessage).not.toContain("secret_xyz");
 
-    // 7. PII transform mutating idColumn fails closed with id_column_pii_conflict (H8)
-    const idMutatedRes = await new DatasetIngestionService({
-      datasets: makeDatasets(),
-      mcpServers: { getMcpServer: vi.fn().mockResolvedValue(srv) },
-      proxyToolMetadataCache: allowCache(),
-      checkSyncAllowed: allowAllSync,
-      piiProtection: {
-        evaluateText: vi.fn().mockResolvedValue({
-          action: "transform",
-          transformedText: "ticket_id,assignee\n[REDACTED_EMAIL],ok\n",
-          findings: [{ entityType: "email" }]
-        })
-      } as never,
-      signingSecret: "a".repeat(64),
-      rpcLimits: { allowPrivateAddresses: false, timeoutMs: 5_000, maxResponseBytes: 1024 * 1024 },
-      maxUploadBytes: 1024 * 1024,
-      dispatchRpc: vi.fn().mockResolvedValue({
-        jsonrpc: "2.0",
-        id: "1",
-        result: {
-          structuredContent: {
-            records: [{ ticket_id: "alice@acme.test", assignee: "ok" }],
-            hasMore: false
-          }
-        }
-      })
-    }).syncProxyMcpDataset("t-1", "ds-proxy-1");
-    expect(idMutatedRes?.syncRun.errorCode).toBe("pii_upload_blocked");
-    await expect(
-      classifyAndNormalizeDatasetCsv({
-        tenantId: "t-1",
-        csvText: "ticket_id,assignee\nalice@acme.test,ok\n",
-        protectedIdColumn: "ticket_id",
-        piiProtection: {
-          evaluateText: vi.fn().mockResolvedValue({
-            action: "transform",
-            transformedText: "ticket_id,assignee\n[REDACTED_EMAIL],ok\n",
-            findings: [{ entityType: "email" }]
-          })
-        } as never
-      })
-    ).rejects.toMatchObject({ code: "pii_upload_blocked", blockReason: "id_column_pii_conflict" });
-
-    // 8. Terminal cursor rewind (c0 -> c1 -> c0) and empty terminal cursor "" reject with invalid_sync_cursor (H5)
+    // 7. Terminal cursor rewind (c0 -> c1 -> c0) and empty terminal cursor "" reject with invalid_sync_cursor (H5)
     let rewindPage = 0;
     const rewindRes = await new DatasetIngestionService({
       datasets: {
@@ -770,7 +635,7 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
     }).syncProxyMcpDataset("t-1", "ds-proxy-1");
     expect(emptyCursorRes?.syncRun.errorCode).toBe("invalid_sync_cursor");
 
-    // 9. Deleting the last active record via tombstone publishes authoritative 0-row snapshot (allowEmptyRows: true)
+    // 8. Deleting the last active record via tombstone publishes authoritative 0-row snapshot (allowEmptyRows: true)
     const emptyTombDatasets = {
       startSyncRun: vi.fn().mockResolvedValue({ dataset: makeProxyDataset({ lastCursor: "c1" }), syncRun: { ...baseRun, cursorBefore: "c1" } }),
       getLatestSnapshot: vi.fn().mockResolvedValue({ snapshotId: "snap-0" }),
@@ -801,7 +666,7 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
       expect.objectContaining({ allowEmptyRows: true, rowsDeleted: 1 })
     );
 
-    // 10. Failed renewSyncLease mid-pagination aborts BEFORE next RPC with sync_lease_lost
+    // 9. Failed renewSyncLease mid-pagination aborts BEFORE next RPC with sync_lease_lost
     const lostLeaseDispatch = vi.fn().mockResolvedValueOnce({
       jsonrpc: "2.0",
       id: "1",
@@ -824,7 +689,7 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
     ).rejects.toMatchObject({ code: "sync_lease_lost" });
     expect(lostLeaseDispatch).toHaveBeenCalledTimes(1);
 
-    // 11. Transient tools/list RPC error fails sync as upstream_rpc_error (failed), NEVER permanently revoking sync_enabled
+    // 10. Transient tools/list RPC error fails sync as upstream_rpc_error (failed), NEVER permanently revoking sync_enabled
     const freshCache = new ProxyToolMetadataCache();
     const rpcErrMetaRes = await new DatasetIngestionService({
       datasets: makeDatasets(),
@@ -843,7 +708,7 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
     expect(rpcErrMetaRes?.syncRun.status).toBe("failed");
     expect(rpcErrMetaRes?.syncRun.errorCode).toBe("upstream_rpc_error");
 
-    // 12. Incomplete 20-page tools/list listing with trailing nextCursor fails as upstream_rpc_error (never revoked)
+    // 11. Incomplete 20-page tools/list listing with trailing nextCursor fails as upstream_rpc_error (never revoked)
     let pageCounter = 0;
     const exhaustedListingRes = await new DatasetIngestionService({
       datasets: makeDatasets(),
@@ -869,7 +734,7 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
     expect(exhaustedListingRes?.syncRun.status).toBe("failed");
     expect(exhaustedListingRes?.syncRun.errorCode).toBe("upstream_rpc_error");
 
-    // 13. Malformed tool entry or non-string nextCursor fails as upstream_rpc_error (never revoked)
+    // 12. Malformed tool entry or non-string nextCursor fails as upstream_rpc_error (never revoked)
     const malformedToolRes = await new DatasetIngestionService({
       datasets: makeDatasets(),
       mcpServers: { getMcpServer: vi.fn().mockResolvedValue(srv) },
@@ -909,7 +774,7 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
     expect(invalidCursorTypeRes?.syncRun.status).toBe("failed");
     expect(invalidCursorTypeRes?.syncRun.errorCode).toBe("upstream_rpc_error");
 
-    // 14. Empty tool name, non-boolean readOnlyHint, or empty continuation cursor fails as upstream_rpc_error
+    // 13. Empty tool name, non-boolean readOnlyHint, or empty continuation cursor fails as upstream_rpc_error
     for (const malformedResult of [
       { tools: [{ name: "  ", annotations: { readOnlyHint: true } }] },
       { tools: [{ name: "export_records", annotations: { readOnlyHint: "true" } }] },
@@ -933,7 +798,7 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
       expect(malformedRes?.syncRun.errorCode).toBe("upstream_rpc_error");
     }
 
-    // 15. Explicit null metadata fields (annotations/readOnlyHint/_meta/nextCursor) on page 1 or page 2
+    // 14. Explicit null metadata fields (annotations/readOnlyHint/_meta/nextCursor) on page 1 or page 2
     //     fail as upstream_rpc_error with ZERO cache writes
     for (const nullMetaResult of [
       { tools: [{ name: "tickets.list", inputSchema: { type: "object" }, annotations: null }] },
@@ -994,7 +859,7 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
     expect(failCalls.length).toBeGreaterThanOrEqual(10);
   });
 
-  test("applies CSV header PII classification when tombstone deletes empty the snapshot", async () => {
+  test("publishes a snapshot with only the header row when tombstones delete every row", async () => {
     const srv = makeServer();
     const metaCache = makeAllowedMetaCache(srv);
     const prevSnapshot: DatasetSnapshotRecord = {
@@ -1013,14 +878,6 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
         { name: "note", type: "text" }
       ],
       qualityTier: "silver",
-      piiSummary: {
-        piiDetected: false,
-        entityTypes: [],
-        action: "allow",
-        flaggedColumns: [],
-        findingCount: 0,
-        previewStrategy: "rules_only"
-      },
       sourceSnapshotAt: "2026-04-11T00:00:00.000Z",
       uploadedByUserId: null,
       createdAt: "2026-04-11T00:00:00.000Z"
@@ -1044,13 +901,12 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
       startedAt: "2026-04-12T00:00:00.000Z",
       finishedAt: null
     };
-    const uploadMock = vi.fn().mockImplementation(async (_t, _d, _buf, opts) => ({
+    const uploadMock = vi.fn().mockResolvedValue({
       ...prevSnapshot,
-      snapshotId: "snap-empty-pii",
+      snapshotId: "snap-empty",
       version: 2,
-      rowCount: 0,
-      piiSummary: opts.piiSummary
-    }));
+      rowCount: 0
+    });
     const dsStore = {
       getLatestSnapshot: vi.fn().mockResolvedValue(prevSnapshot),
       readSnapshotBytes: vi.fn().mockResolvedValue(Buffer.from("ticket_id,note\n1,ok\n", "utf8")),
@@ -1084,7 +940,7 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
         result: {
           structuredContent: {
             records: [
-              { ticket_id: "2", "jane@example.org": "hi" },
+              { ticket_id: "2", extra: "hi" },
               { ticket_id: "1", deleted: true },
               { ticket_id: "2", deleted: true }
             ],
@@ -1094,56 +950,13 @@ describe("DatasetIngestionService (Phase 2 proxy MCP)", () => {
       })
     });
     const out = await svc.syncProxyMcpDataset("t-1", "ds-proxy-1");
-    expect(out?.snapshot?.piiSummary?.piiDetected).toBe(true);
-    expect(out?.snapshot?.piiSummary?.entityTypes).toContain("email");
-    expect(uploadMock).toHaveBeenCalledTimes(1);
-
-    const failSync = vi.fn().mockImplementation(async (_t, _d, id, payload) => ({
-      ...baseSyncRun,
-      syncRunId: id,
-      status: payload.status,
-      errorCode: payload.errorCode
-    }));
-    const strictUpload = vi.fn();
-    const strictSvc = new DatasetIngestionService({
-      datasets: {
-        ...dsStore,
-        failSyncRun: failSync,
-        uploadCsvSnapshot: strictUpload
-      } as unknown as DatasetStore,
-      mcpServers: { getMcpServer: vi.fn().mockResolvedValue(srv) },
-      proxyToolMetadataCache: metaCache,
-      checkSyncAllowed: allowAllSync,
-      piiProtection: {
-        evaluateText: vi.fn(),
-        evaluateDatasetCsv: vi.fn().mockRejectedValue(
-          Object.assign(new Error("CSV header row contains literal PII"), {
-            name: "PiiProtectionServiceError",
-            code: "pii_transform_incomplete"
-          })
-        )
-      },
-      signingSecret: "a".repeat(64),
-      rpcLimits: { allowPrivateAddresses: false, timeoutMs: 5_000, maxResponseBytes: 1024 * 1024 },
-      maxUploadBytes: 1024 * 1024,
-      dispatchRpc: vi.fn().mockResolvedValue({
-        jsonrpc: "2.0",
-        id: "sr-empty-hdr:1",
-        result: {
-          structuredContent: {
-            records: [
-              { ticket_id: "2", "jane@example.org": "hi" },
-              { ticket_id: "1", deleted: true },
-              { ticket_id: "2", deleted: true }
-            ],
-            hasMore: false
-          }
-        }
-      })
-    });
-    const strictOut = await strictSvc.syncProxyMcpDataset("t-1", "ds-proxy-1");
-    expect(strictOut?.syncRun.status).toBe("failed");
-    expect(strictUpload).not.toHaveBeenCalled();
+    expect(out?.snapshot?.snapshotId).toBe("snap-empty");
+    expect(uploadMock).toHaveBeenCalledExactlyOnceWith(
+      "t-1",
+      "ds-proxy-1",
+      Buffer.from("ticket_id,note,extra\n", "utf8"),
+      expect.objectContaining({ allowEmptyRows: true, preserveSchema: prevSnapshot.schema, rowsDeleted: 2 })
+    );
   });
 });
 
@@ -1155,7 +968,6 @@ describe("DatasetIngestionService page, time and content rules", () => {
     pages: Page[];
     existingCsv?: string;
     config?: Partial<NonNullable<DatasetRecord["sourceConfig"]>>;
-    evaluateDatasetCsv?: () => Promise<never>;
     signal?: AbortSignal;
     onPage?: () => void;
   }) {
@@ -1167,8 +979,7 @@ describe("DatasetIngestionService page, time and content rules", () => {
       startedAt: "2026-12-20T00:00:00.000Z", finishedAt: null
     } satisfies DatasetSyncRunRecord;
     const snapshot = options.existingCsv === undefined ? null : {
-      snapshotId: "snap-0", qualityTier: "silver", schema: [],
-      piiSummary: { piiDetected: false, entityTypes: [], action: "allow", flaggedColumns: [], findingCount: 0 },
+      snapshotId: "snap-0", schema: [],
       checksumSha256: createHash("sha256").update(options.existingCsv).digest("hex")
     };
     const uploaded: string[] = [];
@@ -1199,9 +1010,6 @@ describe("DatasetIngestionService page, time and content rules", () => {
       mcpServers: { getMcpServer: vi.fn().mockResolvedValue(server) },
       proxyToolMetadataCache: makeAllowedMetaCache(server),
       checkSyncAllowed: vi.fn().mockResolvedValue({ allowed: true }),
-      ...(options.evaluateDatasetCsv
-        ? { piiProtection: { evaluateText: vi.fn(), evaluateDatasetCsv: options.evaluateDatasetCsv } }
-        : {}),
       signingSecret: "a".repeat(64),
       rpcLimits: { allowPrivateAddresses: false, timeoutMs: 5_000, maxResponseBytes: 1024 * 1024 },
       maxUploadBytes: 1024 * 1024,
@@ -1264,22 +1072,6 @@ describe("DatasetIngestionService page, time and content rules", () => {
     expect(changed.datasets.uploadCsvSnapshot).toHaveBeenCalledTimes(1);
   });
 
-  test("gives a PII failure its own public code", async () => {
-    const pages = [{ records: [{ ticket_id: "A" }], hasMore: false }];
-    for (const [thrown, code] of [
-      ["file_too_large", "file_too_large"],
-      ["pii_transform_incomplete", "pii_transform_incomplete"],
-      ["pii_timeout", "pii_service_unavailable"]
-    ] as const) {
-      const { outcome } = await runSync({
-        pages,
-        evaluateDatasetCsv: async () => { throw new PiiProtectionServiceError(thrown, "internal detail"); }
-      });
-      expect(outcome?.syncRun).toMatchObject({ status: "failed", errorCode: code });
-      expect(outcome?.syncRun.errorMessage).not.toContain("internal detail");
-    }
-  });
-
   test("stores a sparse column named like an Object.prototype key", async () => {
     const { uploaded } = await runSync({
       pages: [{ records: [{ ticket_id: "A" }, { ticket_id: "B", constructor: "Acme" }], hasMore: false }]
@@ -1296,79 +1088,7 @@ describe("DatasetIngestionService page, time and content rules", () => {
   });
 });
 
-describe("Bronze -> Silver PII classification and v3 proxy forwarding", () => {
-  test("classifyAndNormalizeDatasetCsv covers rules-only, sampled evaluateArtifact block/findings, and non-enforced block", async () => {
-    const rulesOnly = await classifyAndNormalizeDatasetCsv({
-      tenantId: "t-1",
-      csvText: "ticket_id,assignee\nTCK-1,alice@acme.test\n"
-    });
-    expect(rulesOnly.piiSummary.piiDetected).toBe(true);
-    expect(rulesOnly.piiSummary.previewStrategy).toBe("rules_only");
-    expect(rulesOnly.piiSummary.flaggedColumns).toEqual(["assignee"]);
-
-    // A column name is a hint for its own column, not a value to find in other cells.
-    const hinted = await classifyAndNormalizeDatasetCsv({
-      tenantId: "t-1",
-      csvText: "id,email,note\n1,none,the email bounced\n"
-    });
-    expect(hinted.piiSummary.flaggedColumns).toEqual(["email"]);
-
-    // With the policy off, no preview was sampled.
-    const policyOff = await classifyAndNormalizeDatasetCsv({
-      tenantId: "t-1",
-      csvText: "id\n1\n",
-      piiProtection: { evaluateText: vi.fn(), evaluateDatasetCsv: vi.fn().mockResolvedValue({ action: "allow", reason: "disabled" }) }
-    });
-    expect(policyOff.piiSummary.previewStrategy).toBe("rules_only");
-
-    const sampledBlocked = {
-      evaluateText: vi.fn().mockResolvedValue({ action: "allow" as const, findings: [] }),
-      evaluateArtifact: vi.fn().mockResolvedValue({
-        action: "block" as const,
-        blockReason: "email_late_row",
-        findings: [{ entityType: "email", value: "late@acme.test" }]
-      })
-    };
-    await expect(
-      classifyAndNormalizeDatasetCsv({
-        tenantId: "t-1",
-        csvText: "ticket_id,assignee\nTCK-1,late@acme.test\n",
-        piiProtection: sampledBlocked as never,
-        enforcePolicy: true
-      })
-    ).rejects.toThrow(DatasetPiiBlockedError);
-
-    const sampledReported = {
-      evaluateText: vi.fn().mockResolvedValue({ action: "allow" as const, findings: [] }),
-      evaluateArtifact: vi.fn().mockResolvedValue({
-        action: "report" as const,
-        findings: [{ entityType: "email", value: "late@acme.test" }]
-      })
-    };
-    const reportedOut = await classifyAndNormalizeDatasetCsv({
-      tenantId: "t-1",
-      csvText: "ticket_id,assignee\nTCK-1,late@acme.test\n",
-      piiProtection: sampledReported as never,
-      enforcePolicy: true
-    });
-    expect(reportedOut.piiSummary.entityTypes).toContain("email");
-    expect(reportedOut.piiSummary.flaggedColumns).toContain("assignee");
-
-    const nonEnforcedBlock = await classifyAndNormalizeDatasetCsv({
-      tenantId: "t-1",
-      csvText: "ticket_id,assignee\nTCK-1,alice@acme.test\n",
-      piiProtection: {
-        evaluateText: vi.fn().mockResolvedValue({
-          action: "block" as const,
-          blockReason: "policy_block",
-          findings: [{ entityType: "email", value: "alice@acme.test" }]
-        })
-      } as never,
-      enforcePolicy: false
-    });
-    expect(nonEnforcedBlock.piiSummary.action).toBe("block");
-  });
-
+describe("v3 proxy forwarding", () => {
   test("forwardSignedApplicationProxyRpc rejects missing upstream and sends v3 signed RPC", async () => {
     expect(() =>
       forwardSignedApplicationProxyRpc({

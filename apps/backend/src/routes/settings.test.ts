@@ -15,7 +15,6 @@ import { FakePool, type QueryResultRow } from "../test-helpers/fake-pool.js";
 import { InMemoryAuditEventStore } from "../test-helpers/in-memory-audit-events.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
 import { computeNextCronRunAt } from "../lib/cron.js";
-import { PiiProtectionServiceError } from "../services/pii/pii-protection-service.js";
 import {
   userSettingsSectionKeys,
   type CreateScheduledJobResult,
@@ -408,7 +407,6 @@ async function createApp(overrides: {
   integrationRegistry?: SettingsRouteStores["integrationRegistry"];
   config?: SettingsRouteStores["config"];
   limits?: SettingsRouteStores["limits"];
-  piiProtection?: SettingsRouteStores["piiProtection"];
   db?: Pool;
   // The error handler of the real app (`app.ts`).
   appErrorHandler?: boolean;
@@ -424,7 +422,7 @@ async function createApp(overrides: {
   app.decorate("config", createTestConfig({ LOCAL_DEV_USER_ID: "settings-user" }));
   app.decorate("db", overrides.db ?? new FakeDatabase() as unknown as Pool);
   app.addHook("preHandler", async (request) => {
-    // `x-security-version`: a local session with that version. Without it,
+    // `x-security-version`: a session with that version. Without it,
     // the request has no browser session, as in dev mode.
     const securityVersion = request.headers["x-security-version"]?.toString();
     request.auth = {
@@ -433,9 +431,7 @@ async function createApp(overrides: {
       isAdmin: false,
       role: "member" as const,
       ...(securityVersion === undefined ? {} : {
-        session: securityVersion === "workos"
-          ? { authSource: "workos" as const }
-          : { authSource: "local" as const, securityVersion: Number(securityVersion) }
+        session: { securityVersion: Number(securityVersion) }
       })
     };
   });
@@ -470,8 +466,7 @@ async function createApp(overrides: {
         return null;
       },
       sweepExpired() {}
-    },
-    piiProtection: overrides.piiProtection
+    }
   });
   await app.ready();
 
@@ -936,12 +931,6 @@ test("a job keeps the security version of the session that saved it; an edit con
   expect(local.json().scheduledJob).not.toHaveProperty("ownerSecurityVersion");
   expect(local.json().scheduledJob.pausedReason).toBeNull();
 
-  // WorkOS accounts have no security version here.
-  const workos = await app.inject({
-    method: "POST", url: "/me/scheduled-jobs", headers: { "x-security-version": "workos" }, payload: job(true)
-  });
-  expect(settings.ownerSecurityVersions.get(workos.json().scheduledJob.jobId as string)).toBeNull();
-
   // The scheduler paused the job after a security change. The list shows why.
   settings.pauseForSecurityChange(jobId);
   const listed = (await app.inject({ method: "GET", url: "/me/scheduled-jobs" })).json().scheduledJobs as Array<Record<string, unknown>>;
@@ -1034,41 +1023,6 @@ test("in dev-headers mode a job keeps the account's current version; in jwt mode
   const jwtJob = await jwt.app.inject({ method: "POST", url: "/me/scheduled-jobs", payload });
   expect(jwt.settings.ownerSecurityVersions.get(jwtJob.json().scheduledJob.jobId as string)).toBeNull();
   await jwt.app.close();
-});
-
-test("saving an enabled job rejects a prompt the PII policy blocks", async () => {
-  let outage = false;
-  const { app, settings } = await createApp({
-    piiProtection: {
-      async evaluateText({ text }) {
-        if (outage) throw new PiiProtectionServiceError("pii_provider_unavailable", "down");
-        return text.includes("@")
-          ? { action: "block", findings: [], blockReason: "email", providerType: null, providerModel: null }
-          : { action: "allow", reason: "no_findings" };
-      }
-    }
-  });
-  const job = (prompt: string, enabled: boolean) => ({
-    jobName: "Job", cronExpression: "0 9 * * *", timeZone: "UTC", targetType: "prompt", input: { prompt }, enabled
-  });
-
-  const blocked = await app.inject({ method: "POST", url: "/me/scheduled-jobs", payload: job("Mail jane@example.com", true) });
-  expect(blocked.statusCode).toBe(422);
-  expect(blocked.json().error).toBe("pii_block");
-
-  const created = await app.inject({ method: "POST", url: "/me/scheduled-jobs", payload: job("Daily report", true) });
-  expect(created.statusCode).toBe(201);
-  const url = `/me/scheduled-jobs/${created.json().scheduledJob.jobId}`;
-  expect((await app.inject({ method: "PUT", url, payload: job("Mail jane@example.com", true) })).statusCode).toBe(422);
-  // A disabled job does not run, so the owner can always save it.
-  expect((await app.inject({ method: "PUT", url, payload: job("Mail jane@example.com", false) })).statusCode).toBe(200);
-
-  // An outage does not stop the save: the run-time check still applies.
-  outage = true;
-  expect((await app.inject({ method: "POST", url: "/me/scheduled-jobs", payload: job("Mail jane@example.com", true) })).statusCode).toBe(201);
-  expect((await settings.listScheduledJobs("settings-tenant", "settings-user")).scheduledJobs.length).toBe(2);
-
-  await app.close();
 });
 
 test("scheduled job preview uses the scheduler parser without saving a job", async () => {
@@ -1630,7 +1584,12 @@ test.each([
 });
 
 test("notion connection routes expose status, authorization URL, and disconnect flow", async () => {
-  const { app, notionConnections } = await createApp();
+  const { app, notionConnections } = await createApp({
+    db: new FakePool()
+      .onQuery(/INSERT INTO users/, () => ({ rows: [], rowCount: 1 }))
+      .onQuery(/FROM local_identities/, () => ({ rows: [], rowCount: 0 }))
+      .asPool()
+  });
 
   notionConnections.userConnection = {
     notionUserId: "notion-user-1",
@@ -1658,14 +1617,11 @@ test("notion connection routes expose status, authorization URL, and disconnect 
 
   const authorizeResponse = await app.inject({
     method: "POST",
-    url: "/me/notion-connection/authorize",
-    headers: { "x-security-version": "workos" }
+    url: "/me/notion-connection/authorize"
   });
   expect(authorizeResponse.statusCode).toBe(200);
   expect(authorizeResponse.json().url as string).toMatch(/api\.notion\.com\/v1\/oauth\/authorize/);
   expect(notionConnections.authorizeRequested).toBe(true);
-  // A WorkOS session has no security version.
-  expect(notionConnections.authorizeVersion).toBeNull();
 
   const disconnectResponse = await app.inject({
     method: "DELETE",

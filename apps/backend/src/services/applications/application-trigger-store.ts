@@ -87,14 +87,13 @@ function mapEvent(row: Record<string, unknown>): ApplicationEventRecord {
     runId: row.run_id ? String(row.run_id) : null,
     errorCode: row.error_code ? String(row.error_code) : null,
     payloadBytes: row.payload_bytes === null ? null : Number(row.payload_bytes),
-    piiAction: row.pii_action ? (String(row.pii_action) as ApplicationEventRecord["piiAction"]) : null,
     receivedAt: isoTimestamp(row.received_at),
     processedAt: row.processed_at ? isoTimestamp(row.processed_at) : null
   };
 }
 
 const EVENT_COLUMNS = `event_id, tenant_id, application_id, trigger_id, kind, dedup_key, status, run_id,
-  error_code, payload_bytes, pii_action, received_at, processed_at`;
+  error_code, payload_bytes, received_at, processed_at`;
 
 /** SQL columns: the secrets of the trigger `t` that are valid now. */
 const VALID_SECRETS = `t.secret_encrypted,
@@ -331,7 +330,6 @@ export class ApplicationTriggerStore {
     signedWith: string;
     payloadText: string;
     payloadBytes: number;
-    piiAction: "allow" | "report" | "transform";
   }): Promise<"stored" | "duplicate" | "backlog_full" | "disabled"> {
     return withTenantScope(this.db, input.tenantId, async (client) => {
       // The share lock makes this wait for a change that turns the trigger off or replaces its secret.
@@ -360,9 +358,9 @@ export class ApplicationTriggerStore {
       const eventId = uuidv7();
       const ins = await client.query(
         `INSERT INTO application_events (
-           tenant_id, event_id, trigger_id, application_id, kind, dedup_key, payload_text, payload_bytes, pii_action
+           tenant_id, event_id, trigger_id, application_id, kind, dedup_key, payload_text, payload_bytes
          )
-         VALUES ($1, $2, $3, $4, 'webhook', $5, $6, $7, $8)
+         VALUES ($1, $2, $3, $4, 'webhook', $5, $6, $7)
          ON CONFLICT (tenant_id, trigger_id, dedup_key) DO NOTHING`,
         [
           input.tenantId,
@@ -371,8 +369,7 @@ export class ApplicationTriggerStore {
           applicationId,
           input.webhookId,
           input.payloadText,
-          input.payloadBytes,
-          input.piiAction
+          input.payloadBytes
         ]
       );
       if (ins.rowCount === 0) return "duplicate";
@@ -381,32 +378,10 @@ export class ApplicationTriggerStore {
         sessionId: null,
         userId: null,
         type: "application.webhook_received",
-        payload: { applicationId, triggerId: input.triggerId, eventId, piiAction: input.piiAction }
+        payload: { applicationId, triggerId: input.triggerId, eventId }
       });
       return "stored";
     });
-  }
-
-  async recordBlockedWebhook(input: {
-    tenantId: string;
-    applicationId: string;
-    triggerId: string;
-    findingsCount: number;
-  }): Promise<void> {
-    await withTenantScope(this.db, input.tenantId, (client) =>
-      AuditEventStore.createInTransaction(client, {
-        tenantId: input.tenantId,
-        sessionId: null,
-        userId: null,
-        type: "application.webhook_blocked",
-        payload: {
-          applicationId: input.applicationId,
-          triggerId: input.triggerId,
-          reason: "pii_blocked",
-          findingsCount: input.findingsCount
-        }
-      }).then(() => undefined)
-    );
   }
 
   /**

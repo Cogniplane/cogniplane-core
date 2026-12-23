@@ -5,7 +5,6 @@ import { useRef } from "react";
 import { MoonIcon, SunIcon } from "lucide-react";
 
 import { useAuth, type AuthUser } from "../lib/auth-context";
-import { useOrganizations } from "../hooks/use-organizations";
 import { useTheme } from "../lib/theme";
 import { cn } from "@/lib/cn";
 import { openKeyboardShortcuts } from "./keyboard-shortcuts-dialog";
@@ -68,13 +67,10 @@ export function AccountMenu(props: {
   includeTheme?: boolean;
   triggerClassName?: string;
 }) {
-  const { user, login, logout } = useAuth();
+  const { user, logout } = useAuth();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const shortcutsAfterClose = useRef(false);
-  const organizations = useOrganizations(Boolean(user));
   const { theme, toggleTheme } = useTheme();
-  const currentSlug = user?.tenantSlug?.toLowerCase();
-  const otherOrganizations = organizations.filter((org) => org.id.toLowerCase() !== currentSlug);
   const links = accountMenuLinks(props.destinations, user?.role);
   const initials = avatarInitials(user?.displayName, user?.email);
   const name = user?.displayName?.trim() || user?.email;
@@ -124,17 +120,6 @@ export function AccountMenu(props: {
               <span className="font-medium">{link.label}</span>
               <span className="text-xs text-muted-foreground">{link.description}</span>
             </Link>
-          </DropdownMenuItem>
-        ))}
-        {otherOrganizations.length > 0 ? <DropdownMenuSeparator /> : null}
-        {otherOrganizations.map((org) => (
-          <DropdownMenuItem
-            key={org.id}
-            onSelect={() => void login({ organization: org.id })}
-            className="flex flex-col items-start gap-0.5"
-          >
-            <span className="font-medium">Switch to {org.name}</span>
-            <span className="text-xs text-muted-foreground">Sign in to this organization</span>
           </DropdownMenuItem>
         ))}
         <DropdownMenuSeparator />

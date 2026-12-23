@@ -41,11 +41,7 @@ import type {
   ArtifactStorage,
   StoredArtifact,
 } from "./artifacts/artifact-storage.js";
-import { PiiProtectionServiceError, type PiiProtectionService } from "./pii/pii-protection-service.js";
-import { PERMANENT_PII_ERROR_CODES } from "./pii/pii-scan-job-handler.js";
-import { toScannableText, type PdfTextExtractor } from "./pii/scannable-text.js";
 import { isTextReadableArtifact, readStreamAsBoundedText } from "./artifacts/artifact-helpers.js";
-import { artifactPiiEligibleSql } from "./artifacts/artifact-store.js";
 
 export type ProjectFileActor = {
   tenantId: string;
@@ -238,12 +234,8 @@ export class ProjectFileStore {
   constructor(
     private readonly db: Pool,
     private readonly logger: Pick<FastifyBaseLogger, "warn">,
-    private readonly piiProtection: Pick<PiiProtectionService, "evaluateArtifact">,
     private readonly maintenanceDb: Pool = db,
-    private readonly extractPdfText?: PdfTextExtractor,
-  ) {
-    if (!piiProtection) throw new Error("ProjectFileStore requires PII protection.");
-  }
+  ) {}
 
   /**
    * Remove expired Trash and superseded promotion rows, then retry storage
@@ -887,9 +879,9 @@ export class ProjectFileStore {
         415,
       );
     }
-    // Reject authorization and mode failures before provider or storage work.
+    // Reject authorization and mode failures before storage work.
     // The insertion transaction repeats this check because the project mode
-    // may change while the provider or storage operation is in flight.
+    // may change while the storage operation is in flight.
     await this.scoped(actor, true, async (db) => {
       const modeResult = await db.query(
         `SELECT agent_file_mode FROM projects WHERE tenant_id=$1 AND project_id=$2`,
@@ -901,34 +893,6 @@ export class ProjectFileStore {
       if (mode === "create-only" && input.targetFileId)
         throw new ProjectFileError("project_agent_create_only", "Create-only mode cannot update an existing project file.");
     });
-    const decision = await this.piiProtection.evaluateArtifact({
-      tenantId: actor.tenantId,
-      artifact: {
-        artifactId: `project-draft:${uuidv7()}`,
-        contentType: mimeType,
-        entityTypes: [],
-        // Project drafts get no OCR: their image coverage is not stored yet.
-        readContent: async (signal) =>
-          (await toScannableText(mimeType, Buffer.from(input.content), { extractPdfText: this.extractPdfText }, signal)).text
-      },
-      // Project drafts are new bytes entering the shared library, so they
-      // follow the tenant's existing upload PII scope and blocking policy.
-      subject: { kind: "upload" }
-    }).catch((error: unknown) => {
-      // A file the scan cannot read is a client error the agent can act on,
-      // for example by writing a text version instead.
-      if (error instanceof PiiProtectionServiceError && PERMANENT_PII_ERROR_CODES.has(error.code)) {
-        throw new ProjectFileError(error.code, error.message, 422);
-      }
-      throw error;
-    });
-    if (decision.action === "block") {
-      throw new ProjectFileError(
-        "pii_block",
-        "The project draft was blocked by organization policy.",
-        422,
-      );
-    }
     const stored = await input.storage.put({
       storageKey: `project-files/${actor.projectId}/${uuidv7()}`,
       stream: Readable.from([Buffer.from(input.content)])
@@ -1279,7 +1243,7 @@ export class ProjectFileStore {
           ON s.tenant_id=a.tenant_id AND s.session_id=a.session_id
           WHERE a.tenant_id=$1 AND s.project_id=$2 AND a.artifact_id=$3
           AND s.status <> 'deleted' AND a.artifact_type <> 'derived'
-          AND ${artifactPiiEligibleSql("a")} FOR SHARE OF a, s`,
+          AND a.status = 'ready' FOR SHARE OF a, s`,
         [actor.tenantId, actor.projectId, input.artifactId],
       );
       const artifact = source.rows[0];

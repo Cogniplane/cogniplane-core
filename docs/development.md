@@ -23,7 +23,7 @@ Run from the repository root with the
 | `make smoke` | Live local stack test (`/messages` turn); needs real keys |
 | `make e2b-build` | Build the E2B template |
 | `make migrate` | Run migrations |
-| `make seed-dev-data` | Add sample users, token usage and PII scan runs for dashboard work (`seed-dev-data.ts`) |
+| `make seed-dev-data` | Add sample users and token usage for dashboard work (`seed-dev-data.ts`) |
 | `pnpm license:check` | Dependency license gate |
 | `pnpm exec tsx scripts/generate-config-reference.ts` | Regenerate [configuration](configuration.md) |
 | `pnpm exec tsx scripts/generate-route-index.ts` | Regenerate [HTTP routes](routes.md) |

@@ -7,11 +7,12 @@
  *   - 1–2 sessions per user
  *   - ~90 days of assistant messages with token usage + cost spread across
  *     3 models, with plausible weekly / daily rhythms, some with feedback ratings
- *   - 30 days of PII scan runs for the PII dashboard
  */
 
 import { loadConfig } from "../config.js";
 import { createDatabase } from "../lib/db.js";
+import { LOCAL_DEV_TENANT_ID } from "../lib/auth.js";
+import { ensureDevAccount } from "../services/auth/dev-account.js";
 
 const RECOGNIZED_NON_PROD_ENVS = new Set(["development", "dev", "test", ""]);
 const nodeEnv = (typeof process.env.NODE_ENV === "string" ? process.env.NODE_ENV : "").trim().toLowerCase();
@@ -22,7 +23,7 @@ if (!RECOGNIZED_NON_PROD_ENVS.has(nodeEnv)) {
   );
 }
 
-const TENANT_ID = "local-dev-tenant";
+const TENANT_ID = LOCAL_DEV_TENANT_ID;
 
 const USERS = [
   { userId: "dev-user-alice", email: "alice@example.com", displayName: "Alice Dupont" },
@@ -68,18 +69,7 @@ const db = createDatabase(seedConfig);
 
 async function run() {
   for (const user of USERS) {
-    await db.query(
-      `INSERT INTO users (user_id, email, display_name)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (user_id) DO NOTHING`,
-      [user.userId, user.email, user.displayName]
-    );
-    await db.query(
-      `INSERT INTO tenant_memberships (tenant_id, user_id, role)
-       VALUES ($1, $2, 'member')
-       ON CONFLICT (tenant_id, user_id) DO NOTHING`,
-      [TENANT_ID, user.userId]
-    );
+    await ensureDevAccount(db, { tenantId: TENANT_ID, role: "member", ...user });
   }
   console.log(`Ensured ${USERS.length} users.`);
 
@@ -207,88 +197,7 @@ async function run() {
 
   console.log(`Inserted up to ${inserted} assistant messages (skipped existing).`);
 
-  // PII scan runs populate the PII activity dashboard: donut breakdowns,
-  // stacked time series, top offenders, and recent activity. They fall in the
-  // last 30 days, so the default 7d and 30d ranges show data. Each run carries
-  // findings_json with entityType and confidence, which the "by entity" and
-  // "by confidence" charts read.
-  const PII_ENTITIES = ["email", "phone", "ssn", "credit_card", "ip_address", "person_name"];
-  const PII_CONFIDENCES = ["high", "medium", "low"] as const;
-  // action_taken drives the time-series + action breakdown. Weighted toward
-  // allow/report (the common case), with a realistic minority of block/transform.
-  const PII_ACTIONS: Array<{ action: string; status: string; weight: number }> = [
-    { action: "allow",     status: "completed",   weight: 0.5 },
-    { action: "report",    status: "completed",   weight: 0.25 },
-    { action: "block",     status: "blocked",     weight: 0.1 },
-    { action: "transform", status: "transformed", weight: 0.1 },
-    { action: "failed",    status: "failed",      weight: 0.05 } // action_taken NULL when failed
-  ];
-
-  let piiInserted = 0;
-  const PII_DAYS = 30;
-  for (let day = PII_DAYS - 1; day >= 0; day--) {
-    const dayDate = new Date(now);
-    dayDate.setDate(dayDate.getDate() - day);
-    const dayOfWeek = dayDate.getDay();
-    const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
-    const scans = isWeekend ? randInt(0, 2) : randInt(1, 5);
-
-    for (let s = 0; s < scans; s++) {
-      const session = sessions[randInt(0, sessions.length - 1)];
-      const { userId, sessionId } = session;
-
-      const r = rand();
-      let cumulative = 0;
-      let picked = PII_ACTIONS[0];
-      for (const a of PII_ACTIONS) {
-        cumulative += a.weight;
-        if (r < cumulative) { picked = a; break; }
-      }
-      const isFailed = picked.action === "failed";
-      const subjectType = rand() < 0.8 ? "message" : "artifact";
-
-      const findingCount = isFailed ? 0 : randInt(picked.action === "allow" ? 0 : 1, 3);
-      const findings = Array.from({ length: findingCount }, () => ({
-        entityType: PII_ENTITIES[randInt(0, PII_ENTITIES.length - 1)],
-        confidence: PII_CONFIDENCES[randInt(0, PII_CONFIDENCES.length - 1)],
-        excerpt: "[redacted]"
-      }));
-
-      const hourOffset = randInt(8, 22);
-      const scanDate = new Date(dayDate);
-      scanDate.setUTCHours(hourOffset, randInt(0, 59), randInt(0, 59), 0);
-      const scanRunId = `dev-pii-${day}-${s}-${userId.slice(-4)}`;
-
-      await db.query(
-        `INSERT INTO pii_scan_runs
-           (tenant_id, scan_run_id, subject_type, subject_id, source_session_id, source_user_id,
-            mode, provider_type, provider_model, status, findings_json, action_taken,
-            summary_text, error_message, created_at, updated_at, completed_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,'rule-based','dev-seed',$8,$9::jsonb,$10,$11,$12,$13,$13,$14)
-         ON CONFLICT (scan_run_id) DO NOTHING`,
-        [
-          TENANT_ID,
-          scanRunId,
-          subjectType,
-          `${subjectType}-${scanRunId}`,
-          sessionId,
-          userId,
-          // mode column: map action to scan mode (failed -> detect attempt).
-          picked.action === "block" ? "block" : picked.action === "transform" ? "transform" : "detect",
-          picked.status,
-          JSON.stringify(findings),
-          isFailed ? null : picked.action,
-          isFailed ? null : `${findingCount} finding(s) detected`,
-          isFailed ? "provider timeout" : null,
-          scanDate.toISOString(),
-          isFailed ? null : new Date(scanDate.getTime() + randInt(200, 3000)).toISOString()
-        ]
-      );
-      piiInserted++;
-    }
-  }
-  console.log(`Inserted up to ${piiInserted} PII scan runs (skipped existing).`);
-  console.log("Done. Run the token-usage / message-feedback / PII dashboards to see results.");
+  console.log("Done. Run the token-usage / message-feedback dashboards to see results.");
 }
 
 try {

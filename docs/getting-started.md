@@ -70,7 +70,7 @@ starts the backend (`http://localhost:3001`) and the frontend
 1. Stop `make dev`. Start Redis: `docker compose up -d redis`. For email, also
    start the mail catcher: `docker compose --profile mail up -d mailpit` (web UI
    on `http://localhost:8025`).
-2. In `apps/backend/.env`, set `AUTH_MODE=jwt`, `AUTH_LOGIN_TYPES=local`,
+2. In `apps/backend/.env`, set `AUTH_MODE=jwt`,
    `REDIS_URL=redis://localhost:6379`, your own `JWT_SECRET` and
    `DATA_ENCRYPTION_SECRET` (the built-in defaults are refused), and optionally
    `WEBAUTHN_RP_ID=localhost`. For email: `SMTP_URL=smtp://localhost:1025`,

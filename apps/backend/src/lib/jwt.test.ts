@@ -191,7 +191,7 @@ for (const [kind, audience, verify, required] of [
 
     test("preserves valid session claims, including security version zero", async () => {
       const claims = {
-        amr: ["workos", "pwd", "otp", "rec", "pkey"],
+        amr: ["pwd", "otp", "rec", "pkey"],
         auth_time: 1_700_000_000,
         sv: 0,
         fid: "family-1"

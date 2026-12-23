@@ -7,19 +7,17 @@ export const DEFAULT_MAINTENANCE_ROLE = "maintenance_user";
 // Only queries executed through the cross-tenant pool belong here. Tenant
 // workers use app_user again after claiming a tenant's work.
 export const MAINTENANCE_GRANTS = {
-  "SELECT, INSERT, UPDATE": ["tenants", "users", "tenant_memberships"],
   // local_identities, auth_action_tokens, user_passkeys: sign-in looks an
   // account up by email, by link, or by passkey credential id before the
-  // tenant is known. tenant_member_removals: WorkOS sign-in and request
-  // admission read a removal before the tenant scope exists. Read only;
-  // every write goes through app_user in the tenant's scope.
+  // tenant is known. Read only; every write goes through app_user in the
+  // tenant's scope.
   // admin_skill_revisions: the storage cleanup checks that no revision of
   // any tenant names a bundle before it deletes it (storage/storage-gc.ts).
   // pi_durable_sessions: the Pi Durable wake worker discovers due wake rows
   // across tenants before acquiring a fenced app_user execution lease.
   "SELECT": [
-    "tenant_org_settings", "artifacts", "pii_scan_runs", "projects", "project_memberships",
-    "local_identities", "auth_action_tokens", "user_passkeys", "tenant_member_removals",
+    "tenants", "users", "tenant_memberships", "tenant_org_settings", "artifacts", "projects", "project_memberships",
+    "local_identities", "auth_action_tokens", "user_passkeys",
     "admin_skill_revisions", "pi_durable_sessions",
     "datasets", "dataset_snapshots", "dataset_sync_runs", "application_run_outputs", "applications", "application_runs", "application_run_attempts",
     "application_run_actions"
@@ -28,7 +26,7 @@ export const MAINTENANCE_GRANTS = {
   // executions that a crashed runner left open. application_events: it finds
   // due events and deletes payloads past their retention time.
   "SELECT, UPDATE": [
-    "scheduled_jobs", "scheduled_job_runs", "pii_scan_jobs", "approvals",
+    "scheduled_jobs", "scheduled_job_runs", "approvals",
     "artifact_download_tokens", "message_tool_results", "application_test_executions", "application_events"
   ],
   // email_outbox: the mail worker claims, finishes, and purges messages of

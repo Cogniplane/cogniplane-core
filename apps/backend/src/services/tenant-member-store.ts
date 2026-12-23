@@ -1,4 +1,3 @@
-import type { LoginType } from "../config.js";
 import { type Pool, withTenantScope } from "../lib/db.js";
 import { AuditEventStore, type AuditEventInput } from "./audit-event-store.js";
 
@@ -16,21 +15,9 @@ export type LocalAccountStatus = "pending_setup" | "active" | "disabled" | "remo
 
 export type TenantAuthState = {
   role: TenantMembershipRole;
-  /** How the tenant's members sign in. Fixed at tenant creation. */
-  loginType: LoginType;
-  /** Which login path owns the user row. */
-  authSource: LoginType;
-  /** Local accounts only; null for WorkOS users. */
-  localStatus: LocalAccountStatus | null;
-  /** Local accounts only; every token of a session must carry this value. */
-  securityVersion: number | null;
-  /**
-   * The latest removal of this user by the tenant, in seconds since the
-   * epoch (tenant_member_removals). A session that started at or before it is
-   * refused (lib/auth-admission.ts). Unset when the tenant never removed the
-   * user.
-   */
-  removedAt?: number;
+  accountStatus: LocalAccountStatus;
+  /** Every token of a session must carry this value. */
+  securityVersion: number;
 };
 
 function isLocalStatus(value: unknown): value is LocalAccountStatus {
@@ -38,13 +25,9 @@ function isLocalStatus(value: unknown): value is LocalAccountStatus {
 }
 
 const AUTH_STATE_SQL = `
-  SELECT tm.role, t.login_type, u.auth_source, li.status AS local_status, li.security_version,
-    EXTRACT(EPOCH FROM r.removed_at)::float8 AS removed_at
+  SELECT tm.role, li.status AS account_status, li.security_version
   FROM tenant_memberships tm
-  JOIN tenants t ON t.tenant_id = tm.tenant_id
-  JOIN users u ON u.user_id = tm.user_id
-  LEFT JOIN local_identities li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
-  LEFT JOIN tenant_member_removals r ON r.tenant_id = tm.tenant_id AND r.user_id = tm.user_id
+  JOIN local_identities li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
   WHERE tm.tenant_id = $1
     AND tm.user_id = $2
   LIMIT 1
@@ -52,38 +35,17 @@ const AUTH_STATE_SQL = `
 
 type AuthStateRow = {
   role: string;
-  login_type: string;
-  auth_source: string;
-  local_status: string | null;
-  security_version: number | null;
-  removed_at: number | null;
+  account_status: string;
+  security_version: number;
 };
 
 function mapAuthState(row: AuthStateRow | undefined): TenantAuthState | null {
   if (!row) return null;
-  const { role, login_type: loginType, auth_source: authSource } = row;
+  const { role, account_status: accountStatus, security_version: securityVersion } = row;
   if (role !== "owner" && role !== "admin" && role !== "member") return null;
   // An unknown value means a schema this code does not know. Refuse.
-  if (!isLoginType(loginType) || !isLoginType(authSource)) return null;
-  const removal = row.removed_at === null || row.removed_at === undefined ? {} : { removedAt: Number(row.removed_at) };
-  if (authSource === "local") {
-    // A local member without a local identity is a data error: refuse.
-    if (!isLocalStatus(row.local_status) || typeof row.security_version !== "number") return null;
-    return { role, loginType, authSource, localStatus: row.local_status, securityVersion: row.security_version, ...removal };
-  }
-  return { role, loginType, authSource, localStatus: null, securityVersion: null, ...removal };
-}
-
-/**
- * Whether the account itself may act, without a token: a WorkOS user always,
- * a local user only while active, and only in a tenant of its own login type.
- */
-export function isAccountActive(state: TenantAuthState): boolean {
-  return state.authSource === state.loginType && (state.authSource !== "local" || state.localStatus === "active");
-}
-
-function isLoginType(value: unknown): value is LoginType {
-  return value === "workos" || value === "local";
+  if (!isLocalStatus(accountStatus) || typeof securityVersion !== "number") return null;
+  return { role, accountStatus, securityVersion };
 }
 
 /**
@@ -142,11 +104,11 @@ export class TenantMemberStore {
   }
 
   /**
-   * Membership role plus the tenant's login type and the user's login path, in
-   * one query, or null if no membership row exists. It runs in the tenant
-   * scope, so on the app_user pool RLS also limits it to `tenantId`. The
-   * request middleware and refresh use `PrivilegedAuthStateLookup`, which
-   * runs the same SQL and mapping without the transaction.
+   * Membership role plus the state of the account, in one query, or null if
+   * no membership row exists. It runs in the tenant scope, so on the app_user
+   * pool RLS also limits it to `tenantId`. The request middleware and refresh
+   * use `PrivilegedAuthStateLookup`, which runs the same SQL and mapping
+   * without the transaction.
    */
   async getAuthState(tenantId: string, userId: string): Promise<TenantAuthState | null> {
     return withTenantScope(this.db, tenantId, async (client) => {
@@ -156,14 +118,13 @@ export class TenantMemberStore {
   }
 
   /**
-   * The role of a member whose account may act now (`isAccountActive`), or
-   * null. Runtime admission uses it: work for a disabled or not yet set up
+   * The role of a member whose account is active, or null. Runtime admission uses it: work for a disabled or not yet set up
    * local account is refused, also on a replica that did not see the change.
    * `getRole` keeps answering "is this user a member" for admin screens.
    */
   async getActiveRole(tenantId: string, userId: string): Promise<TenantMembershipRole | null> {
     const state = await this.getAuthState(tenantId, userId);
-    return state && isAccountActive(state) ? state.role : null;
+    return state?.accountStatus === "active" ? state.role : null;
   }
 
   async listTenantMembers(tenantId: string): Promise<TenantMemberRecord[]> {
@@ -193,7 +154,7 @@ export class TenantMemberStore {
             le.last_error AS link_email_error
           FROM tenant_memberships tm
           JOIN users u ON u.user_id = tm.user_id
-          LEFT JOIN local_identities li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
+          JOIN local_identities li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
           -- The latest email that carried a link to this account (email on only).
           LEFT JOIN LATERAL (
             SELECT o.kind, o.status, o.updated_at, o.last_error

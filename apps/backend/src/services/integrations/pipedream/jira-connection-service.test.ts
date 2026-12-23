@@ -37,12 +37,13 @@ class MemoryStore {
   cleanupBatch = 500;
   private nextCleanup = 0;
 
-  // The stored owner_security_version per row, and the owner's current local
-  // version (absent: a WorkOS owner). Same rule as ownerSecurityVersionSql.
+  // The stored owner_security_version per row (null never matches), and the
+  // owner's current version; both are 0 when absent. Same rule as ownerSecurityVersionSql.
   ownerVersions = new Map<string, number | null>();
   currentVersions = new Map<string, number>();
   private suspended(key: string) {
-    return this.currentVersions.has(key) && this.ownerVersions.get(key) !== this.currentVersions.get(key);
+    const stored = this.ownerVersions.has(key) ? this.ownerVersions.get(key) : 0;
+    return stored !== (this.currentVersions.get(key) ?? 0);
   }
   async get(tenantId: string, userId: string) {
     const key = `${tenantId}:${userId}`;
@@ -274,7 +275,7 @@ describe("account discovery and selection", () => {
   test("retires an existing identity after a Pipedream project change and preserves cleanup", async () => {
     const { store, pipedream, seedIdentity, saveExisting } = setup();
     const externalId = await seedIdentity();
-    await saveExisting("tenant-a", "user-1", { accountId: "apn_existing", siteId: SITE_A }, null);
+    await saveExisting("tenant-a", "user-1", { accountId: "apn_existing", siteId: SITE_A }, 0);
     const moved = new JiraConnectionService(
       createTestConfig({ ...PIPEDREAM_CONFIG, PIPEDREAM_PROJECT_ID: "proj_other" }),
       store, { get: async () => enabledState() }, undefined, undefined, { warn: () => undefined },
@@ -308,7 +309,7 @@ describe("account discovery and selection", () => {
     const { service, store, pipedream, account, seedIdentity, saveExisting } = setup();
     const externalId = await seedIdentity();
     pipedream.accounts = [account("apn_existing", externalId), account("apn_victim", externalId)];
-    await saveExisting("tenant-a", "user-1", { accountId: "apn_existing", siteId: SITE_A }, null);
+    await saveExisting("tenant-a", "user-1", { accountId: "apn_existing", siteId: SITE_A }, 0);
     expect(await service.listCandidates("tenant-a", "user-1"))
       .toEqual([expect.objectContaining({ accountId: "apn_existing" })]);
     expect(await service.listAccountSites("tenant-a", "user-1", "apn_existing"))
@@ -332,7 +333,7 @@ describe("account discovery and selection", () => {
   ])("still validates %s for the stored account", async (_label, change, code) => {
     const { service, pipedream, account, seedIdentity, saveExisting } = setup();
     pipedream.accounts = [account("apn_existing", await seedIdentity(), change)];
-    await saveExisting("tenant-a", "user-1", { accountId: "apn_existing", siteId: SITE_A }, null);
+    await saveExisting("tenant-a", "user-1", { accountId: "apn_existing", siteId: SITE_A }, 0);
     await expect(service.listAccountSites("tenant-a", "user-1", "apn_existing"))
       .rejects.toMatchObject({ code });
     expect(pipedream.proxyCalls).toEqual([]);
@@ -344,7 +345,7 @@ describe("concurrent lifecycle changes", () => {
     const { service, store, pipedream, account, seedIdentity, saveExisting } = setup();
     const oldId = await seedIdentity();
     pipedream.accounts = [account("apn_old", oldId)];
-    await saveExisting("tenant-a", "user-1", { accountId: "apn_old", siteId: SITE_A }, null);
+    await saveExisting("tenant-a", "user-1", { accountId: "apn_old", siteId: SITE_A }, 0);
 
     const listStarted = deferred();
     const releaseList = deferred();
@@ -362,7 +363,7 @@ describe("concurrent lifecycle changes", () => {
     const newId = await seedIdentity();
     expect(newId).not.toBe(oldId);
     pipedream.accounts.push(account("apn_new", newId));
-    await saveExisting("tenant-a", "user-1", { accountId: "apn_new", siteId: SITE_A }, null);
+    await saveExisting("tenant-a", "user-1", { accountId: "apn_new", siteId: SITE_A }, 0);
 
     releaseList.resolve();
     expect(await disconnect).toBe(true);
@@ -377,7 +378,7 @@ describe("reads", () => {
   async function connected(options: { readsEnabled?: boolean } = {}) {
     const context = setup(options);
     context.pipedream.accounts = [context.account("apn_mine", await context.seedIdentity())];
-    await context.saveExisting("tenant-a", "user-1", { accountId: "apn_mine", siteId: SITE_A }, null);
+    await context.saveExisting("tenant-a", "user-1", { accountId: "apn_mine", siteId: SITE_A }, 0);
     context.pipedream.proxyCalls = [];
     return context;
   }
@@ -514,7 +515,7 @@ describe("reads", () => {
     store.identities.set("tenant-a:user-1", { generation: 0, externalUserId: "cp1_old_secret", binding: null });
     await store.upsert({
       tenantId: "tenant-a", userId: "user-1", externalUserId: "cp1_old_secret", accountId: "apn_old",
-      accountName: null, cloudId: SITE_A, siteName: "Acme", siteUrl: "https://acme.atlassian.net", ownerSecurityVersion: null
+      accountName: null, cloudId: SITE_A, siteName: "Acme", siteUrl: "https://acme.atlassian.net", ownerSecurityVersion: 0
     }, { generation: 0, externalUserId: "cp1_old_secret" });
     expect(await service.read("tenant-a", "user-1", { kind: "issue", issueIdOrKey: "ABC-1", fields: [] }))
       .toMatchObject({ ok: true });
@@ -538,7 +539,7 @@ describe("disconnect", () => {
       account("apn_spare", externalId),
       account("apn_other", service.externalUserIdFor("tenant-a", "user-2"))
     ];
-    await saveExisting("tenant-a", "user-1", { accountId: "apn_mine", siteId: SITE_A }, null);
+    await saveExisting("tenant-a", "user-1", { accountId: "apn_mine", siteId: SITE_A }, 0);
 
     expect(await service.disconnect("tenant-a", "user-1")).toBe(true);
     expect(pipedream.deleted.sort()).toEqual(["apn_mine", "apn_spare"]);
@@ -560,7 +561,7 @@ describe("disconnect", () => {
   test("removes the row even when the remote deletion fails, and keeps the cleanup for a retry", async () => {
     const { service, store, pipedream, account, seedIdentity, saveExisting } = setup();
     pipedream.accounts = [account("apn_mine", await seedIdentity())];
-    await saveExisting("tenant-a", "user-1", { accountId: "apn_mine", siteId: SITE_A }, null);
+    await saveExisting("tenant-a", "user-1", { accountId: "apn_mine", siteId: SITE_A }, 0);
     pipedream.deleteFailure = new PipedreamRequestError("delete_account", 500);
 
     await expect(service.disconnect("tenant-a", "user-1")).rejects.toMatchObject({ code: "cleanup_incomplete" });
@@ -587,7 +588,7 @@ describe("disconnect", () => {
   test("treats an account already deleted in Pipedream as gone", async () => {
     const { service, store, pipedream, account, seedIdentity, saveExisting } = setup();
     pipedream.accounts = [account("apn_mine", await seedIdentity())];
-    await saveExisting("tenant-a", "user-1", { accountId: "apn_mine", siteId: SITE_A }, null);
+    await saveExisting("tenant-a", "user-1", { accountId: "apn_mine", siteId: SITE_A }, 0);
     pipedream.accounts = [];
 
     expect(await service.disconnect("tenant-a", "user-1")).toBe(true);
@@ -598,7 +599,7 @@ describe("disconnect", () => {
   test("never deletes a stored account that now belongs to someone else", async () => {
     const { service, store, pipedream, account, seedIdentity, saveExisting } = setup();
     pipedream.accounts = [account("apn_mine", await seedIdentity())];
-    await saveExisting("tenant-a", "user-1", { accountId: "apn_mine", siteId: SITE_A }, null);
+    await saveExisting("tenant-a", "user-1", { accountId: "apn_mine", siteId: SITE_A }, 0);
     pipedream.accounts[0].external_id = service.externalUserIdFor("tenant-a", "user-2");
 
     expect(await service.disconnect("tenant-a", "user-1")).toBe(true);
@@ -638,7 +639,7 @@ describe("member removal cleanup", () => {
     const { service, store, pipedream, account, seedIdentity, saveExisting } = setup();
     const oldId = await seedIdentity();
     pipedream.accounts = [account("apn_old", oldId), account("apn_unselected", oldId)];
-    await saveExisting("tenant-a", "user-1", { accountId: "apn_old", siteId: SITE_A }, null);
+    await saveExisting("tenant-a", "user-1", { accountId: "apn_old", siteId: SITE_A }, 0);
 
     store.removeMember("tenant-a", "user-1");
     pipedream.listFailure = new PipedreamRequestError("list_accounts", 0, "timeout");
@@ -654,7 +655,7 @@ describe("member removal cleanup", () => {
     const newId = await seedIdentity();
     expect(newId).not.toBe(oldId);
     pipedream.accounts.push(account("apn_new", newId));
-    await saveExisting("tenant-a", "user-1", { accountId: "apn_new", siteId: SITE_A }, null);
+    await saveExisting("tenant-a", "user-1", { accountId: "apn_new", siteId: SITE_A }, 0);
 
     pipedream.listFailure = null;
     expect(await service.retryCleanup("tenant-a", pending.cleanupId)).toEqual({ status: "completed", remoteAccountsDeleted: 2 });
@@ -668,7 +669,7 @@ describe("member removal cleanup", () => {
     const { service, store, pipedream, account, seedIdentity, saveExisting } = setup();
     const oldId = await seedIdentity();
     pipedream.accounts = [account("apn_old", oldId)];
-    await saveExisting("tenant-a", "user-1", { accountId: "apn_old", siteId: SITE_A }, null);
+    await saveExisting("tenant-a", "user-1", { accountId: "apn_old", siteId: SITE_A }, 0);
 
     // The trigger retires the identity; the member comes back and selects a
     // new account before the removal callback runs.
@@ -676,7 +677,7 @@ describe("member removal cleanup", () => {
     store.addMember("tenant-a", "user-1");
     const newId = await seedIdentity();
     pipedream.accounts.push(account("apn_new", newId));
-    await saveExisting("tenant-a", "user-1", { accountId: "apn_new", siteId: SITE_A }, null);
+    await saveExisting("tenant-a", "user-1", { accountId: "apn_new", siteId: SITE_A }, 0);
     const identity = await store.getIdentity("tenant-a", "user-1");
 
     expect(await service.deleteConnection("tenant-a", "user-1")).toBe(true);

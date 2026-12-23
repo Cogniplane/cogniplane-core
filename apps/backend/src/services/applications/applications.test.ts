@@ -911,7 +911,6 @@ describe("DatasetStore Phase 2 unit coverage", () => {
     rows_upserted: 0,
     rows_deleted: 0,
     snapshot_id: null,
-    pii_summary_json: null,
     error_code: null,
     error_message: null,
     started_at: "2026-12-20T00:00:00.000Z",

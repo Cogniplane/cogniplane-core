@@ -6,7 +6,6 @@
 //      `/settings/[integrationId]` route renders at `/settings/microsoft`.
 //   2. The Microsoft file-source factory in the file-source picker.
 //   3. The "Microsoft import" origin label in the artifact panel.
-//   4. The label of the Microsoft imports scope in the PII settings.
 //
 // Imported as a side effect from the host frontend's
 // `apps/frontend/src/overlays.ts`.
@@ -20,7 +19,6 @@ import {
   type FileSourceFactoryInput,
   registerArtifactOrigin,
   registerFileSource,
-  registerPiiScopeLabel,
   registerSettingsSection
 } from "../../../../apps/frontend/src/overlay-sdk/registration";
 
@@ -45,9 +43,6 @@ registerSettingsSection({
 
 // The import route stores `detail.source = "microsoft"` on each artifact.
 registerArtifactOrigin({ detailSource: "microsoft", label: "Microsoft import", tone: "accent" });
-
-// The backend overlay registers this scope key for its imports.
-registerPiiScopeLabel({ scopeKey: "microsoftImports", label: "Microsoft imports" });
 
 registerFileSource({
   integrationId: "microsoft",

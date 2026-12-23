@@ -386,7 +386,7 @@ describe.skipIf(!adminDatabaseUrl())("scheduled job slots", () => {
       tenantId: tenant.tenantId, jobId, userId: tenant.userId, jobName: "fixed prompt", description: null,
       cronExpression: "0 0 1 1 *", timeZone: "UTC", targetType: "prompt", targetRef: null,
       input: { prompt: "A better prompt." }, settingsSnapshot: {}, enabled: true,
-      nextRunAt: new Date(Date.now() + 60 * 60_000).toISOString(), ownerSecurityVersion: null
+      nextRunAt: new Date(Date.now() + 60 * 60_000).toISOString(), ownerSecurityVersion: 0
     }, { maxActive: 0 });
     expect(edited).toMatchObject({ status: "updated", job: { consecutiveFailures: 0 } });
     expect(await jobRow(jobId)).toMatchObject({ consecutive_failures: 0, revision: 1 });

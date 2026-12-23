@@ -1,6 +1,6 @@
 export const queryKeys = {
   auth: {
-    /** Login types this installation offers (GET /auth/config). */
+    /** What the sign-in pages offer (GET /auth/config). */
     config: () => ["auth", "config"] as const
   },
   projects: {
@@ -56,26 +56,6 @@ export const queryKeys = {
     sessionDetail: (sessionId: string) =>
       [...queryKeys.admin.all, "sessions", "detail", sessionId] as const,
     integrations: () => [...queryKeys.admin.all, "integrations"] as const,
-    piiMetricsAll: () => [...queryKeys.admin.all, "pii", "metrics"] as const,
-    piiMetrics: (params: { range: string; from?: string; to?: string }) =>
-      [...queryKeys.admin.piiMetricsAll(), params] as const,
-    piiTop: (params: {
-      range: string;
-      from?: string;
-      to?: string;
-      groupBy: "user" | "session";
-      limit?: number;
-    }) => [...queryKeys.admin.all, "pii", "top", params] as const,
-    piiRecent: (params: {
-      range: string;
-      from?: string;
-      to?: string;
-      actions?: string[];
-      limit?: number;
-    }) => [...queryKeys.admin.all, "pii", "recent", params] as const,
-    piiJobsStats: (params: { range: string; from?: string; to?: string }) =>
-      [...queryKeys.admin.all, "pii", "jobs/stats", params] as const,
-    piiProviderStatus: () => [...queryKeys.admin.all, "pii", "provider-status"] as const,
     policyRules: () => [...queryKeys.admin.all, "policy", "rules"] as const,
     // Params are the serializable decisions filter+paging shape; passed verbatim
     // so two different filter sets get distinct cache entries.
@@ -127,8 +107,6 @@ export const queryKeys = {
     detail: (sessionId: string) => [...queryKeys.sessions.all, "detail", sessionId] as const,
     messages: (sessionId: string) =>
       [...queryKeys.sessions.all, "detail", sessionId, "messages"] as const,
-    artifacts: (sessionId: string) =>
-      [...queryKeys.sessions.all, "detail", sessionId, "artifacts"] as const,
     approvals: (sessionId: string) =>
       [...queryKeys.sessions.all, "detail", sessionId, "approvals"] as const
   },

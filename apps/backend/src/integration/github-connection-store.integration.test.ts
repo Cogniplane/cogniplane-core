@@ -16,7 +16,7 @@ describe.skipIf(!adminDatabaseUrl())("GitHub connection store", () => {
       githubName: null, githubEmail: null, githubAvatarUrl: null, tokenType: "bearer",
       grantedScopes: [], accessTokenEncrypted: "access-old", accessTokenExpiresAt: null,
       refreshTokenEncrypted: refreshToken, refreshTokenExpiresAt: null, tokenLastRefreshedAt: null,
-      ownerSecurityVersion: null
+      ownerSecurityVersion: 0
     });
     const refresh = (expectedGithubUserId: string, expectedRefreshTokenEncrypted: string) =>
       store.updateRefreshedToken({
@@ -50,7 +50,7 @@ describe.skipIf(!adminDatabaseUrl())("GitHub connection store", () => {
     githubName: null, githubEmail: null, githubAvatarUrl: null, tokenType: "bearer",
     grantedScopes: ["repo"], accessTokenEncrypted: "access", accessTokenExpiresAt: null,
     refreshTokenEncrypted: null, refreshTokenExpiresAt: null, tokenLastRefreshedAt: null,
-    ownerSecurityVersion: null
+    ownerSecurityVersion: 0
   });
 
   async function storedList(tenantId: string, userId: string): Promise<string[]> {

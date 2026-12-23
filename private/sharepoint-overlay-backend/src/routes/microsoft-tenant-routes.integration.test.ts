@@ -48,24 +48,20 @@ const SECRET = "microsoft-tenant-routes-integration-secret-32";
 const OLD_DIRECTORY = "11111111-2222-3333-4444-555555555555";
 const NEW_DIRECTORY = "66666666-7777-8888-9999-000000000000";
 
-type Tenant = { tenantId: string; ownerId: string; adminId: string; authSource: "local" | "workos" };
+type Tenant = { tenantId: string; ownerId: string; adminId: string };
 
-async function seedTenant(authSource: Tenant["authSource"] = "local"): Promise<Tenant> {
+async function seedTenant(): Promise<Tenant> {
   const tenantId = `tenant-${randomUUID()}`;
   const ownerId = `owner-${randomUUID()}`;
   const adminId = `admin-${randomUUID()}`;
   const db = superuserPool();
-  await db.query(`INSERT INTO tenants (tenant_id, tenant_name, slug, login_type) VALUES ($1, 'Acme', $1, $2)`, [tenantId, authSource]);
+  await db.query(`INSERT INTO tenants (tenant_id, tenant_name, slug) VALUES ($1, 'Acme', $1)`, [tenantId]);
   for (const [userId, role] of [[ownerId, "owner"], [adminId, "admin"]] as const) {
-    await db.query(`INSERT INTO users (user_id, email, display_name, auth_source) VALUES ($1, $2, $3, $4)`,
-      [userId, `${userId}@example.test`, role, authSource]);
-    if (authSource === "local") {
-      await db.query(`INSERT INTO local_identities (tenant_id, user_id, status, security_version) VALUES ($1, $2, 'active', 1)`, [tenantId, userId]);
-    }
-    await db.query(`INSERT INTO tenant_memberships (tenant_id, user_id, role, user_auth_source) VALUES ($1, $2, $3, $4)`,
-      [tenantId, userId, role, authSource]);
+    await db.query(`INSERT INTO users (user_id, email, display_name) VALUES ($1, $2, $3)`, [userId, `${userId}@example.test`, role]);
+    await db.query(`INSERT INTO local_identities (tenant_id, user_id, status, security_version) VALUES ($1, $2, 'active', 1)`, [tenantId, userId]);
+    await db.query(`INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, $3)`, [tenantId, userId, role]);
   }
-  return { tenantId, ownerId, adminId, authSource };
+  return { tenantId, ownerId, adminId };
 }
 
 /** The app as the owner configured it: reads and writes on. */
@@ -78,7 +74,10 @@ async function seedConfiguredApp(t: Tenant): Promise<IntegrationStateRecord> {
   });
 }
 
-async function buildApp(t: Tenant, ownerNotices: OwnerNoticeQueue = new MailOutbox({ secret: SECRET })) {
+type AppOptions = { ownerNotices?: OwnerNoticeQueue; withStepUp?: boolean };
+
+/** The app with a session of the admin. Each save carries a fresh step-up token, unless `withStepUp` is false. */
+async function buildApp(t: Tenant, { ownerNotices = new MailOutbox({ secret: SECRET }), withStepUp = true }: AppOptions = {}) {
   const config = createTestConfig({ DATA_ENCRYPTION_SECRET: SECRET });
   const logLines: string[] = [];
   const app = Fastify({
@@ -88,16 +87,12 @@ async function buildApp(t: Tenant, ownerNotices: OwnerNoticeQueue = new MailOutb
   const refreshTokens = new RefreshTokenRotationService(redis, 60);
   await refreshTokens.issue({ jti: "jti-1", familyId: "family-1" });
   const stepUp = new StepUpStore(redis);
-  // Route/store tests supply a local session and a fresh action-bound proof.
-  // WorkOS fixtures receive no proof and must fail before the store writes.
   app.addHook("preHandler", async (request) => {
     request.auth = {
       userId: t.adminId, tenantId: t.tenantId, role: "admin", isAdmin: true,
-      session: t.authSource === "local"
-        ? { authSource: "local", familyId: "family-1", securityVersion: 1 }
-        : { authSource: "workos", familyId: "family-1" }
+      session: { familyId: "family-1", securityVersion: 1 }
     };
-    if (t.authSource === "local" && request.method === "PUT") {
+    if (withStepUp && request.method === "PUT") {
       request.headers["x-step-up"] = (await stepUp.create({
         tenantId: t.tenantId, userId: t.adminId, familyId: "family-1", securityVersion: 1,
         action: "integration.overlay_settings"
@@ -204,19 +199,19 @@ describe.skipIf(!adminDatabaseUrl())("PUT /tenant/settings/microsoft on Postgres
     }
   }, LIFECYCLE_TIMEOUT_MS);
 
-  async function harness(t: Tenant, ownerNotices?: OwnerNoticeQueue) {
-    const built = await buildApp(t, ownerNotices);
+  async function harness(t: Tenant, options?: AppOptions) {
+    const built = await buildApp(t, options);
     apps.push(built.app);
     return built;
   }
 
-  test("a WorkOS session cannot save settings even when owner notices are configured", async () => {
-    const t = await seedTenant("workos");
+  test("a session without a step-up token cannot save settings, and nothing is written", async () => {
+    const t = await seedTenant();
     const seeded = await seedConfiguredApp(t);
-    const { app, integrationStates } = await harness(t);
+    const { app, integrationStates } = await harness(t, { withStepUp: false });
     const response = await app.inject({ method: "PUT", url: "/tenant/settings/microsoft", payload: { clientId: "client-new" } });
     expect(response.statusCode).toBe(403);
-    expect(response.json().error).toBe("workos_step_up_unavailable");
+    expect(response.json()).toEqual({ error: "step_up_required", action: "integration.overlay_settings" });
     expect(await integrationStates.get(t.tenantId, "microsoft")).toEqual(seeded);
     expect(await auditEventsOf(t.tenantId)).toEqual([]);
     expect(await noticesOf(t.tenantId)).toEqual([]);
@@ -309,7 +304,7 @@ describe.skipIf(!adminDatabaseUrl())("PUT /tenant/settings/microsoft on Postgres
     const t = await seedTenant();
     const seeded = await seedConfiguredApp(t);
     const failingNotices: OwnerNoticeQueue = { queueOwnerNotice: async () => { throw new Error("outbox unavailable"); } };
-    const { app, integrationStates } = await harness(t, failingNotices);
+    const { app, integrationStates } = await harness(t, { ownerNotices: failingNotices });
 
     const response = await app.inject({
       method: "PUT", url: "/tenant/settings/microsoft", payload: { clientId: "client-new", clientSecret: "secret-new" }

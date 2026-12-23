@@ -143,10 +143,10 @@ export function sessionIdentity(tenantId: string, userId: string, identity: Lock
   };
 }
 
-/** The identity must be active, of a local tenant, and (when given) at the version a flow or session carries. */
+/** The identity must be active and (when given) at the version a flow or session carries. */
 export function assertUsable(identity: LockedIdentity | null, expectedVersion: number | undefined): asserts identity is LockedIdentity {
   if (
-    !identity || identity.status !== "active" || identity.role === null || identity.login_type !== "local" ||
+    !identity || identity.status !== "active" || identity.role === null ||
     (expectedVersion !== undefined && identity.security_version !== expectedVersion)
   ) {
     throw new LocalAccountError("session_changed");
@@ -484,12 +484,12 @@ export class LocalMfaService {
       // tenants: FOR UPDATE there would block the foreign-key checks of
       // enrolments that hold an identity this change must update (deadlock).
       await lockTenantMembership(client, tenantId);
-      const tenant = await client.query<{ mfa_policy: MfaPolicy; login_type: string }>(
-        `SELECT mfa_policy, login_type FROM tenants WHERE tenant_id = $1`,
+      const tenant = await client.query<{ mfa_policy: MfaPolicy }>(
+        `SELECT mfa_policy FROM tenants WHERE tenant_id = $1`,
         [tenantId]
       );
       const row = tenant.rows[0];
-      if (!row || row.login_type !== "local") throw new LocalAccountError("wrong_login_type");
+      if (!row) throw new Error("The tenant does not exist.");
       const actorRole = await currentRole(client, tenantId, actor);
       if (!isManager(actorRole)) throw new LocalAccountError("not_a_manager");
       const previous = row.mfa_policy;

@@ -461,7 +461,7 @@ test("MessageStore.create truncates oversized content before persistence", async
   expect(record.content).toContain("truncated");
 });
 
-test("MessageStore.create persists detail_json with PII metadata and system role", async () => {
+test("MessageStore.create persists detail_json and the system role", async () => {
   const db = new CaptureMessageDatabase();
   const store = new MessageStore(db as unknown as Pool);
 
@@ -471,18 +471,15 @@ test("MessageStore.create persists detail_json with PII metadata and system role
     userId: "user-1",
     role: "system",
     status: "completed",
-    content: "Message blocked by organization policy.",
-    detail: {
-      pii: { status: "blocked", blockReason: "email", modeApplied: "block" }
-    }
+    content: "Chat titled",
+    detail: { note: { kind: "title" } }
   });
 
   // The fake's RETURNING echoes the persisted detail_json, so the mapped
-  // record is the observable proof that PII metadata + the system role round-
+  // record is the observable proof that the detail + the system role round-
   // trip through create() — no need to peek the raw bound JSON.
   expect(record.role).toBe("system");
-  expect(record.detail.pii?.status).toBe("blocked");
-  expect(record.detail.pii?.blockReason).toBe("email");
+  expect(record.detail).toEqual({ note: { kind: "title" } });
 });
 
 test("MessageStore.create defaults detail_json to an empty object", async () => {
@@ -502,22 +499,6 @@ test("MessageStore.create defaults detail_json to an empty object", async () => 
   // fake derives detail_json from what create() bound, so the mapped record
   // is the observable proof of the default.
   expect(record.detail).toEqual({});
-});
-
-test("MessageStore.setPiiDetail issues a jsonb_set merge under detail_json.pii", async () => {
-  const db = new CaptureMessageDatabase();
-  const store = new MessageStore(db as unknown as Pool);
-
-  await store.setPiiDetail("test-tenant", "msg-1", { status: "transformed", transformed: true });
-
-  // setPiiDetail returns void, so the bound values are the ONLY observable
-  // signal that the tenant/message scope and the merged patch reach the query.
-  expect(db.lastValues).toBeTruthy();
-  expect(db.lastValues).toContain("test-tenant");
-  expect(db.lastValues).toContain("msg-1");
-  const patch = JSON.parse(String(db.lastValues![2]));
-  expect(patch.status).toBe("transformed");
-  expect(patch.transformed).toBe(true);
 });
 
 class ScriptedDatabase {
@@ -1311,8 +1292,8 @@ test.each([84000, -1, NaN, Infinity])("maps duration %s to a single validated fi
   const store = new MessageStore(new CaptureMessageDatabase() as unknown as Pool);
   const record = await store.create({
     tenantId: "t", sessionId: "s", userId: "u", role: "assistant", status: "completed", content: "done",
-    detail: { durationMs, pii: { status: "scanned" } }
+    detail: { durationMs, note: "kept" }
   });
   expect(record.durationMs).toBe(durationMs === 84000 ? 84000 : null);
-  expect(record.detail).toEqual({ pii: { status: "scanned" } });
+  expect(record.detail).toEqual({ note: "kept" });
 });

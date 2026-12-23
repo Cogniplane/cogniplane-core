@@ -57,9 +57,8 @@ async function census(overlays: boolean, overrides: Partial<AppConfig> = {}) {
   capture.overlays = overlays;
   capture.routes.clear();
   capture.closeHooks = [];
-  const config = createTestConfig({ AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: ["local", "workos"],
+  const config = createTestConfig({ AUTH_MODE: "jwt",
     MAINTENANCE_DATABASE_URL: "postgres://unused", LOG_LEVEL: "silent",
-    WORKOS_API_KEY: "test", WORKOS_CLIENT_ID: "test", WORKOS_REDIRECT_URI: "https://example.test/callback",
     WEBAUTHN_RP_ID: "localhost", SMTP_URL: "smtps://example.test", MAIL_FROM: "test@example.test", ...overrides });
   vi.mocked(loadConfig).mockReturnValue(config);
   const db = new FakePool().asPool();
@@ -89,7 +88,7 @@ function coreClassifications() {
   for (const reason of Object.values(CORE_NO_STEP_UP)) expect(reason.length).toBeGreaterThan(10);
   for (const risk of Object.values(SURVIVING_REVOCATION)) {
     expect(risk.reason.length).toBeGreaterThan(20);
-    expect(risk.bead).toMatch(/^(fff0|q4w0\.21)$/);
+    expect(risk.bead).toBe("fff0");
   }
   return Object.assign({}, ...groups);
 }
@@ -116,35 +115,29 @@ describe("conditional full-app registration", () => {
   beforeAll(async () => { enabled = await census(false); });
 
   test.each([
-    ["local only", { AUTH_LOGIN_TYPES: ["local"] }],
-    ["WorkOS only", { AUTH_LOGIN_TYPES: ["workos"] }],
     ["mail off", { SMTP_URL: undefined, MAIL_FROM: undefined }],
     ["passkeys off", { WEBAUTHN_RP_ID: undefined }],
     ["mail and passkeys off", { SMTP_URL: undefined, MAIL_FROM: undefined, WEBAUTHN_RP_ID: undefined }],
-    ["development headers", { AUTH_MODE: "dev-headers", AUTH_LOGIN_TYPES: [] }]
+    ["development headers", { AUTH_MODE: "dev-headers" }]
   ] satisfies [string, Partial<AppConfig>][])("%s", async (_name, config: Partial<AppConfig>) => {
     const routes = await census(false, config);
     checkClassification(routes, coreClassifications(), false);
-    const local = config.AUTH_MODE !== "dev-headers" && (config.AUTH_LOGIN_TYPES ?? ["local", "workos"]).includes("local");
-    const workos = config.AUTH_MODE !== "dev-headers" && (config.AUTH_LOGIN_TYPES ?? ["local", "workos"]).includes("workos");
-    expect(routes.has("POST /auth/callback")).toBe(workos);
-    expect(routes.has("POST /auth/local/login")).toBe(local);
-    expect(routes.has("POST /tenant/members")).toBe(local);
+    const accounts = config.AUTH_MODE !== "dev-headers";
+    expect(routes.has("POST /auth/local/login")).toBe(accounts);
+    expect(routes.has("POST /tenant/members")).toBe(accounts);
     const mail = !("SMTP_URL" in config) || Boolean(config.SMTP_URL);
     const passkeys = !("WEBAUTHN_RP_ID" in config) || Boolean(config.WEBAUTHN_RP_ID);
-    expect(routes.has("POST /auth/local/password/forgot")).toBe(local && mail);
-    expect(routes.has("POST /auth/passkey/login/options")).toBe(local && passkeys);
-    expect(routes.has("POST /me/security/passkeys/options")).toBe(local && passkeys);
+    expect(routes.has("POST /auth/local/password/forgot")).toBe(accounts && mail);
+    expect(routes.has("POST /auth/passkey/login/options")).toBe(accounts && passkeys);
+    expect(routes.has("POST /me/security/passkeys/options")).toBe(accounts && passkeys);
     const expected = new Set(enabled);
     for (const route of enabled) {
-      const localRoute = / \/(auth\/(local|passkey|step-up)|me\/security)/.test(route)
+      const accountRoute = / \/(auth\/(refresh|logout|local|passkey|step-up)|me\/security)/.test(route)
         || /^POST \/tenant\/members(?:$|\/)/.test(route)
         || route === "PUT /tenant/settings/security";
       const passkeyRoute = /passkey/.test(route);
       const mailRoute = route === "POST /auth/local/password/forgot";
-      if ((!local && localRoute) || ((!passkeys && passkeyRoute) || (!mail && mailRoute))
-        || (!workos && route === "POST /auth/callback")
-        || (config.AUTH_MODE === "dev-headers" && ["POST /auth/logout", "POST /auth/refresh"].includes(route))) {
+      if ((!accounts && accountRoute) || (!passkeys && passkeyRoute) || (!mail && mailRoute)) {
         expected.delete(route);
       }
     }

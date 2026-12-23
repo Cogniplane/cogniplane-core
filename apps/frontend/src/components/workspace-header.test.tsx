@@ -6,7 +6,6 @@ import { useState } from "react";
 import { AlertDialog, AlertDialogContent, AlertDialogTitle, AlertDialogDescription, AlertDialogCancel } from "./ui/alert-dialog";
 
 vi.mock("../lib/auth-context", () => ({ useAuth: () => ({ user: { displayName: "Ada" } }) }));
-vi.mock("../hooks/use-organizations", () => ({ useOrganizations: () => [] }));
 vi.mock("./theme-toggle", () => ({ ThemeToggle: () => null }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 import { toast } from "sonner";

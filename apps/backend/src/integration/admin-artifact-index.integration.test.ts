@@ -113,7 +113,6 @@ describe.skipIf(!adminDatabaseUrl())("admin file index", () => {
       userId: tenant.first.userId,
       userEmail: `${tenant.first.userId}@example.test`,
       status: "ready",
-      pii: null,
       canDownload: true
     }]);
     expect(ids((await h.list(`userId=${tenant.second.userId}`)).items)).toEqual([tenant.second.artifactId]);
@@ -126,9 +125,8 @@ describe.skipIf(!adminDatabaseUrl())("admin file index", () => {
   test("a query or a cursor returns no file of another tenant", async () => {
     const tenant = await seedTenantWithMembers();
     const foreign = await seedTenantWithMembers();
-    // A user of the other tenant also has a membership and a file here, so
-    // the member filter alone would not tell the two tenants apart.
-    await seedMembership(tenant.tenantId, foreign.first.userId);
+    // A user of the other tenant also has a file here, so the member filter
+    // alone would not tell the two tenants apart.
     const guestSession = await seedSession(tenant.tenantId, foreign.first.userId);
     const guestFile = await seedArtifact(tenant.tenantId, foreign.first.userId, guestSession);
     const own = [...tenant.artifactIds, guestFile].sort();
@@ -313,21 +311,9 @@ describe.skipIf(!adminDatabaseUrl())("admin file index", () => {
 
     const states = {
       ready: tenant.first.artifactId,
-      findings: await seed(),
-      pending: await seed(),
-      processing: await seed(),
-      failed: await seed(),
-      blocked: await seed(),
-      // The object is gone after a PII rejection; the row and its verdict stay.
-      released: await seed()
+      failed: await seed()
     };
-    await update(states.findings, `detail_json = '{"pii":{"status":"scanned","findingsCount":2}}'`);
-    await update(states.pending, `status = 'pending', detail_json = '{"pii":{"status":"pending"}}'`);
-    await update(states.processing, "status = 'processing'");
     await update(states.failed, "status = 'failed'");
-    await update(states.blocked, `detail_json = '{"pii":{"status":"blocked","blockReason":"policy"}}'`);
-    await update(states.released,
-      `status = 'failed', storage_released_at = NOW(), detail_json = '{"pii":{"status":"failed"}}'`);
     const deleted = await seed();
     await update(deleted, "status = 'deleted'");
     const derived = await seed();
@@ -339,31 +325,21 @@ describe.skipIf(!adminDatabaseUrl())("admin file index", () => {
 
     expect(ids(items)).toEqual(Object.values(states).sort());
     const byId = new Map(items.map((item) => [item.artifactId, item]));
-    const expected: Record<keyof typeof states, [AdminArtifactRow["status"], string | null, boolean]> = {
-      ready: ["ready", null, true],
-      findings: ["ready", "scanned", true],
-      pending: ["pending", "pending", false],
-      processing: ["processing", null, false],
-      failed: ["failed", null, false],
-      blocked: ["ready", "blocked", false],
-      released: ["failed", "failed", false]
-    };
-    for (const [name, [status, piiStatus, canDownload]] of Object.entries(expected)) {
-      const artifactId = states[name as keyof typeof states];
-      expect(byId.get(artifactId), name).toMatchObject({ status, canDownload });
-      expect(byId.get(artifactId)!.pii?.status ?? null, name).toBe(piiStatus);
+    for (const [status, artifactId] of Object.entries(states)) {
+      const canDownload = status === "ready";
+      expect(byId.get(artifactId), status).toMatchObject({ status, canDownload });
       // The row and the token route give the same answer for each state.
       const mint = await h.app.inject({ method: "POST", url: `/admin/artifacts/${artifactId}/download-token` });
-      expect(mint.statusCode, name).toBe(canDownload ? 200 : 409);
+      expect(mint.statusCode, status).toBe(canDownload ? 200 : 409);
     }
-    expect(ids((await h.list(`userId=${userId}&status=failed`)).items)).toEqual([states.failed, states.released].sort());
+    expect(ids((await h.list(`userId=${userId}&status=failed`)).items)).toEqual([states.failed]);
     for (const hidden of [deleted, derived]) expect((await h.list(`q=${hidden}`)).items).toEqual([]);
 
     // Each token has its audit event with the admin and the owner; a refusal has none.
     const events = await superuserPool().query<{ user_id: string; payload: { artifactId: string; ownerUserId: string } }>(
       "SELECT user_id, payload FROM audit_events WHERE tenant_id = $1 AND event_type = 'admin.artifact.download_token_minted'",
       [tenant.tenantId]);
-    expect(events.rows.map((row) => row.payload.artifactId).sort()).toEqual([states.ready, states.findings].sort());
+    expect(events.rows.map((row) => row.payload.artifactId).sort()).toEqual([states.ready]);
     for (const row of events.rows) {
       expect(row).toMatchObject({ user_id: tenant.owner.userId, payload: { ownerUserId: userId } });
     }

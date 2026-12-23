@@ -33,7 +33,6 @@ describe.skipIf(!adminDatabaseUrl())("project skills runtime isolation", () => {
     const tenant = await seedTenant(), otherTenant = await seedTenant();
     const owner = await seedUser(), editor = await seedUser(), viewer = await seedUser();
     for (const user of [owner, editor, viewer]) await seedMembership(tenant, user);
-    await seedMembership(otherTenant, owner);
     const projects = new ProjectStore(appPool()), skills = new ProjectSkillStore(appPool());
     const personal = new PersonalSkillStore(appPool()), service = runtimeConfig();
     const project = (await projects.create(tenant, owner, "Research")).projectId;

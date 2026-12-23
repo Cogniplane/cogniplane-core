@@ -22,6 +22,7 @@ import { bootstrapLocalTenant } from "../scripts/local-auth-commands-lib.js";
 import { TenantMemberStore } from "../services/tenant-member-store.js";
 import { SoftAuthenticator } from "../test-helpers/soft-authenticator.js";
 import { adminDatabaseUrl, appPool, maintenancePool, superuserPool } from "./support/database.js";
+import { seedMembership } from "./support/fixtures.js";
 import { IGNORE_SECURITY_CHANGE } from "../test-helpers/security-change.js";
 
 const META: RequestMeta = { ipAddress: null, userAgent: "integration" };
@@ -531,14 +532,14 @@ describe.skipIf(!adminDatabaseUrl())("email outbox (migration 074)", () => {
   });
 });
 
-/** A WorkOS tenant with one owner and `count` queued owner notices that became due `minutesAgo` minutes ago. */
+/** A tenant with one owner and `count` queued owner notices that became due `minutesAgo` minutes ago. */
 async function noticeBacklog(count: number, minutesAgo: number): Promise<string> {
   const tenantId = `backlog-${randomUUID()}`;
   const ownerId = `owner-${randomUUID()}`;
   const db = superuserPool();
   await db.query(`INSERT INTO tenants (tenant_id, tenant_name, slug) VALUES ($1, 'Backlog', $1)`, [tenantId]);
-  await db.query(`INSERT INTO users (user_id, email, auth_source) VALUES ($1, $2, 'workos')`, [ownerId, `${randomUUID()}@example.test`]);
-  await db.query(`INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, 'owner')`, [tenantId, ownerId]);
+  await db.query(`INSERT INTO users (user_id, email) VALUES ($1, $2)`, [ownerId, `${randomUUID()}@example.test`]);
+  await seedMembership(tenantId, ownerId, "owner");
   for (let i = 0; i < count; i += 1) {
     const mail = { to: `${ownerId}@example.test`, subject: `notice ${tenantId} ${i}`, text: "x", html: "<p>x</p>" };
     await db.query(
@@ -762,7 +763,7 @@ describe.skipIf(!adminDatabaseUrl())("forgot password (feature 4b)", () => {
     expect(await openLinks(t.memberId)).toHaveLength(1);
   });
 
-  test("no email for an unknown address, list syntax, an account not active, or a WorkOS user", async () => {
+  test("no email for an unknown address, list syntax, an account not active, or a user without an account", async () => {
     const t = await tenant();
     const { accounts } = services();
     const pending = await accounts.createMember({
@@ -777,9 +778,9 @@ describe.skipIf(!adminDatabaseUrl())("forgot password (feature 4b)", () => {
     await accounts.disableMember(t.tenantId, t.memberId, t.ownerId, META);
     expect(await accounts.requestPasswordReset(t.memberEmail, META)).toBe("not_active");
 
-    const workosEmail = `${randomUUID()}@example.test`;
-    await superuserPool().query(`INSERT INTO users (user_id, email, display_name, auth_source) VALUES ($1, $2, null, 'workos')`, [randomUUID(), workosEmail]);
-    expect(await accounts.requestPasswordReset(workosEmail, META)).toBe("no_account");
+    const plainEmail = `${randomUUID()}@example.test`;
+    await superuserPool().query(`INSERT INTO users (user_id, email, display_name) VALUES ($1, $2, null)`, [randomUUID(), plainEmail]);
+    expect(await accounts.requestPasswordReset(plainEmail, META)).toBe("no_account");
 
     const rows = await superuserPool().query(`SELECT kind FROM email_outbox WHERE kind = 'password_reset_link'`);
     expect(rows.rowCount).toBe(0);

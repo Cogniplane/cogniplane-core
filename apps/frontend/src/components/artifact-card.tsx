@@ -1,8 +1,8 @@
 "use client";
 // ArtifactCard: the one application component of the chat's generative UI
 // catalog. The model sets only `artifactId`. The card reads the name, status,
-// size, type and PII label from the artifact list of the session that the app
-// holds, never from the model. Its one action opens the existing preview, and
+// size and type from the artifact list of the session that the app holds,
+// never from the model. Its one action opens the existing preview, and
 // only on a click of the user. To render or update the card fetches nothing
 // and starts no run. Without a provider, every card shows that the file is not
 // available.
@@ -14,7 +14,6 @@ import { createContext, useContext, useMemo, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { artifactCardPreviewBlock, findSessionArtifact } from "./artifact-card.logic";
 import { formatArtifactStatus, formatFileSize } from "./artifact-panel.logic";
-import { PiiChip } from "./artifact-pii-chip";
 
 /** What the chat shell gives the cards: the session's artifacts, and the
  *  callback that opens the shared preview of one of them. */
@@ -70,16 +69,12 @@ export function GenerativeArtifactCard({ artifactId }: { artifactId: string }) {
   }
 
   const block = artifactCardPreviewBlock(artifact);
-  const pii = artifact.detail?.pii;
 
   return (
     <article aria-label={artifact.artifactName} className={CARD}>
       <FileIcon aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-on-surface-variant" />
       <div className="min-w-0 flex-1">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <strong className="min-w-0 font-medium text-on-surface [overflow-wrap:anywhere]">{artifact.artifactName}</strong>
-          {pii ? <PiiChip pii={pii} /> : null}
-        </div>
+        <strong className="block font-medium text-on-surface [overflow-wrap:anywhere]">{artifact.artifactName}</strong>
         <p className="m-0 pt-1 text-xs text-on-surface-variant [overflow-wrap:anywhere]">
           {formatArtifactStatus(artifact.status)} · {formatFileSize(artifact.fileSizeBytes)} · {artifact.mimeType}
         </p>

@@ -7,8 +7,8 @@ import { PeopleDirectory, personHref } from "../../../components/admin/people/pe
 
 export default function AdminUsersPage() {
   const router = useRouter();
-  // Older links (for example from Privacy activity) point at `?userId=`.
-  // Send them to that person's page instead of the directory.
+  // Older links point at `?userId=`. Send them to that person's page instead
+  // of the directory.
   const legacyUserId = useSearchParams().get("userId");
 
   useEffect(() => {

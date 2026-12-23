@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest";
 
 import { withUtcDateLocale } from "../test-helpers/date-locale";
 
-import { formatMediumDateTime, formatTimestamp } from "./time-format";
+import { formatMediumDateTime, formatRelativeTime, formatTimestamp } from "./time-format";
 
 withUtcDateLocale();
 
@@ -40,5 +40,46 @@ describe("formatMediumDateTime", () => {
   test("valid ISO renders the fixed en-US medium/short format", () => {
     const out = formatMediumDateTime("2026-04-30T12:00:00Z", "x");
     expect(out).toBe("Apr 30, 2026, 12:00 PM");
+  });
+});
+
+describe("formatRelativeTime", () => {
+  test("<30s shows 'just now'", () => {
+    const now = Date.parse("2026-04-30T12:00:00Z");
+    expect(formatRelativeTime("2026-04-30T11:59:55Z", now)).toBe("just now");
+  });
+
+  test("<60s shows seconds-ago", () => {
+    const now = Date.parse("2026-04-30T12:01:00Z");
+    // 45s ago.
+    expect(formatRelativeTime("2026-04-30T12:00:15Z", now)).toBe("45s ago");
+  });
+
+  test("<1h shows minutes-ago", () => {
+    const now = Date.parse("2026-04-30T12:00:00Z");
+    expect(formatRelativeTime("2026-04-30T11:30:00Z", now)).toBe("30m ago");
+  });
+
+  test("<24h shows hours-ago", () => {
+    const now = Date.parse("2026-04-30T12:00:00Z");
+    expect(formatRelativeTime("2026-04-30T07:00:00Z", now)).toBe("5h ago");
+  });
+
+  test("≥24h falls back to a locale date", () => {
+    const now = Date.parse("2026-04-30T12:00:00Z");
+    expect(formatRelativeTime("2026-04-27T12:00:00Z", now)).toBe("Apr 27");
+  });
+
+  test("future timestamp uses 'from now'", () => {
+    const now = Date.parse("2026-04-30T12:00:00Z");
+    expect(formatRelativeTime("2026-04-30T12:30:00Z", now)).toBe("30m from now");
+  });
+
+  test("nullish returns em dash", () => {
+    expect(formatRelativeTime(null)).toBe("—");
+  });
+
+  test("invalid input returns input verbatim", () => {
+    expect(formatRelativeTime("not-a-date")).toBe("not-a-date");
   });
 });

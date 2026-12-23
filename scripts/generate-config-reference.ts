@@ -71,7 +71,7 @@ export function renderConfigTable(source: string, explainedIn = new Map<string, 
 }
 
 // A document mentions a variable when it names it in backticks (`KEY` or
-// `KEY=value`), names a pattern such as `PII_BREAKER_*`, or assigns it on its
+// `KEY=value`), names a pattern such as `SMTP_*`, or assigns it on its
 // own line (`KEY=value` in a shell block). Only the prose of
 // this file counts, and the generated route index does not. Each variable gets
 // at most two links: the startup rules first, then subsystem and reference

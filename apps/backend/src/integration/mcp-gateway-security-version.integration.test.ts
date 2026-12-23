@@ -28,7 +28,7 @@ import { IGNORE_SECURITY_CHANGE } from "../test-helpers/security-change.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
 import { testRuntimePolicy } from "../test-helpers/test-runtime-policy.js";
 import { adminDatabaseUrl, appPool, maintenancePool, superuserPool } from "./support/database.js";
-import { seedMembership, seedRuntimeSession, seedSession, seedTenant, seedUser } from "./support/fixtures.js";
+import { seedRuntimeSession, seedSession } from "./support/fixtures.js";
 
 const META: RequestMeta = { ipAddress: null, userAgent: "integration" };
 const ORIGIN = "https://app.test";
@@ -206,21 +206,15 @@ describe.skipIf(!adminDatabaseUrl())("MCP gateway after a security change of the
     expect(calls).toEqual([owner.userId]);
   });
 
-  test("a local owner's context with no version is refused; a WorkOS owner's context has none and works", async () => {
+  test("a context with no version is refused", async () => {
     const boot = await bootstrapLocalTenant(superuserPool(), ORIGIN, {
       tenantName: "Gateway", ownerEmail: `${randomUUID()}@example.test`, ownerName: null
     });
     await accounts().redeemLink("account_setup", boot.link.url.split("#token=")[1]!, PASSWORD, META);
     const { app, calls, secret } = await gateway();
 
-    const local = await turnInProgress({ tenantId: boot.tenantId, userId: boot.userId }, null, secret);
-    expect((await rpc(app, local, "tools/call")).error?.code).toBe(-32000);
-
-    const tenantId = await seedTenant();
-    const workosUser = await seedUser();
-    await seedMembership(tenantId, workosUser);
-    const workos = await turnInProgress({ tenantId, userId: workosUser }, null, secret);
-    expect((await rpc(app, workos, "tools/call")).error).toBeUndefined();
-    expect(calls).toEqual([workosUser]);
+    const turn = await turnInProgress({ tenantId: boot.tenantId, userId: boot.userId }, null, secret);
+    expect((await rpc(app, turn, "tools/call")).error?.code).toBe(-32000);
+    expect(calls).toEqual([]);
   });
 });

@@ -15,7 +15,6 @@ import { IntegrationOAuthStateStore } from "./integration-oauth-state-store.js";
 import { IntegrationRegistry } from "./integration-registry.js";
 import { JIRA_INTEGRATION_DESCRIPTOR } from "./pipedream/jira-connector.js";
 import { createBuiltinIntegrationRegistry } from "./register-builtin-integrations.js";
-import { PiiImportScopeRegistry } from "../pii/pii-import-scopes.js";
 
 function fakeOAuthHandler(label: string) {
   return {
@@ -56,8 +55,7 @@ function connectorInput(
       async invalidateTenantRuntimes() { return []; }
     },
     managedToolCatalog,
-    managedToolFactoryRegistry: new ManagedToolFactoryRegistry(),
-    piiImportScopes: new PiiImportScopeRegistry()
+    managedToolFactoryRegistry: new ManagedToolFactoryRegistry()
   };
 }
 

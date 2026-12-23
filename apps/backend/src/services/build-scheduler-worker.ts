@@ -7,12 +7,10 @@ import type { DynamicConfigService } from "./dynamic-config-service.js";
 import { toAvailableModel, type CustomModelStore } from "./custom-model-store.js";
 import { AVAILABLE_MODELS } from "../domain/models.js";
 import type { MessageStore } from "./message-store.js";
-import type { PiiScanJobHandler } from "./pii/pii-scan-job-handler.js";
-import type { PiiScanJobStore } from "./pii/pii-scan-job-store.js";
 import { buildApiKeyPresenceCheckers } from "./runtime/api-key-presence.js";
 import type { ProviderCredentials } from "./runtime/provider-credentials.js";
 import { resolveRuntimeModel } from "./runtime/runtime-model-resolver.js";
-import { SchedulerWorker, type SchedulerRuntimeResolution, type SchedulerWorkerDeps } from "./scheduler-worker.js";
+import { SchedulerWorker, type SchedulerRuntimeResolution } from "./scheduler-worker.js";
 import type { SessionStore } from "./session-store.js";
 import type { SessionExecutionStore } from "./session-execution-store.js";
 import type { RequestLimitsInterface } from "./request-limits.js";
@@ -94,10 +92,6 @@ export function buildSchedulerWorker(
     customModels: CustomModelStore;
     providerCredentials: ProviderCredentials;
     auditEvents: AuditEventStore;
-    piiProtection?: SchedulerWorkerDeps["piiProtection"];
-    piiScanRuns?: SchedulerWorkerDeps["piiScanRuns"];
-    piiScanJobs?: PiiScanJobStore;
-    piiScanJobHandler?: PiiScanJobHandler;
     /** Project file retention, and the file snapshot of a project job's turn. */
     projectFiles?: Pick<ProjectFileStore, "cleanupExpired" | "captureRuntimeSnapshot">;
     /** The chat and the settings of a project job's turn. */
@@ -111,18 +105,10 @@ export function buildSchedulerWorker(
     logger: FastifyBaseLogger;
   }
 ) {
-  // The worker drives independent workloads: the cron scheduler, the async
-  // PII scan-job drain, project-file retention, session Trash retention,
-  // scheduled session retention, dataset snapshot retention (always with the
+  // The worker drives independent workloads: the cron scheduler,
+  // project-file retention, session Trash retention, scheduled session retention, dataset snapshot retention (always with the
   // storage cleanup queues), and the storage cleanup queues. Any one
   // alone is reason enough to run it.
-  //
-  // The PII drain runs whenever its deps exist. The rule detector queues
-  // artifact scans without the remote provider, so gating on
-  // PII_PROVIDER_ENABLED would leave those uploads pending forever. The drain
-  // claims jobs through the privileged pool, whose BYPASSRLS role app.ts
-  // asserts at every boot.
-  const piiDrainEnabled = Boolean(input.piiScanJobs && input.piiScanJobHandler);
   const projectRetentionEnabled =
     config.PROJECT_FILE_RETENTION_ENABLED &&
     Boolean(input.projectFiles && input.projectFileStorage);
@@ -141,7 +127,6 @@ export function buildSchedulerWorker(
   const storageGcEnabled = Boolean(input.storageGc);
   if (
     !config.SCHEDULER_ENABLED &&
-    !piiDrainEnabled &&
     !projectRetentionEnabled &&
     !sessionRetentionEnabled &&
     !scheduledSessionRetentionEnabled &&
@@ -172,11 +157,6 @@ export function buildSchedulerWorker(
         caps: { perUser: config.MAX_RUNNING_TURNS_PER_USER, perTenant: config.MAX_RUNNING_TURNS_PER_TENANT }
       },
       auditEvents: input.auditEvents,
-      piiProtection: input.piiProtection,
-      piiScanRuns: input.piiScanRuns,
-      // Without both PII deps, drainPiiScanJobs no-ops.
-      piiScanJobs: piiDrainEnabled ? input.piiScanJobs : undefined,
-      piiScanJobHandler: piiDrainEnabled ? input.piiScanJobHandler : undefined,
       projectFiles: projectRetentionEnabled ? input.projectFiles : undefined,
       projectFileStorage: projectRetentionEnabled ? input.projectFileStorage : undefined,
       sessionTrash: sessionRetentionEnabled ? input.sessionTrash : undefined,
@@ -195,7 +175,6 @@ export function buildSchedulerWorker(
     {
       schedulingEnabled: config.SCHEDULER_ENABLED,
       maxConcurrentJobs: config.SCHEDULER_MAX_CONCURRENT_JOBS,
-      maxConcurrentPiiJobs: config.PII_SCAN_MAX_CONCURRENT_JOBS,
       jobTimeoutMs: config.SCHEDULER_JOB_TIMEOUT_MS,
       maxConsecutiveFailures: config.SCHEDULER_MAX_CONSECUTIVE_FAILURES,
       scheduledSessionRetentionDays: config.SCHEDULED_SESSION_RETENTION_DAYS,

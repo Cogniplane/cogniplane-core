@@ -87,16 +87,6 @@ export const DatasetColumnSchema = z.object({
 });
 export type DatasetColumn = z.infer<typeof DatasetColumnSchema>;
 
-export const DatasetPiiSummarySchema = z.object({
-  piiDetected: z.boolean(),
-  entityTypes: z.array(z.string()),
-  action: z.enum(["allow", "transform", "block"]),
-  flaggedColumns: z.array(z.string()),
-  findingCount: z.number().int().min(0),
-  previewStrategy: z.enum(["head_tail_sampled", "head", "rules_only"]).optional()
-});
-export type DatasetPiiSummary = z.infer<typeof DatasetPiiSummarySchema>;
-
 export const DatasetProxyMcpSourceConfigSchema = z
   .object({
     serverId: z.string().trim().min(1),
@@ -156,7 +146,6 @@ export const DatasetSchema = z.object({
       version: z.number().int().min(1),
       sourceFormat: z.enum(["parquet", "csv"]),
       qualityTier: DatasetQualityTierSchema.optional(),
-      piiSummary: DatasetPiiSummarySchema.nullable().optional(),
       rowCount: z.number().int().min(0),
       fileSizeBytes: z.number().int().min(0),
       checksumSha256: z.string(),
@@ -177,7 +166,6 @@ export const DatasetSnapshotSchema = z.object({
   storageKey: z.string(),
   sourceFormat: z.enum(["parquet", "csv"]),
   qualityTier: DatasetQualityTierSchema.optional(),
-  piiSummary: DatasetPiiSummarySchema.nullable().optional(),
   syncRunId: z.string().nullable().optional(),
   checksumSha256: z.string(),
   rowCount: z.number().int().min(0),
@@ -215,7 +203,6 @@ export const DatasetSyncRunSchema = z.object({
   rowsUpserted: z.number().int().min(0),
   rowsDeleted: z.number().int().min(0),
   snapshotId: z.string().nullable(),
-  piiSummary: DatasetPiiSummarySchema.nullable().optional(),
   errorCode: z.string().nullable(),
   errorMessage: z.string().nullable(),
   startedAt: IsoDateSchema,
@@ -748,13 +735,12 @@ export const ApplicationEventSchema = z.object({
   runId: z.string().nullable(),
   errorCode: z.string().nullable(),
   payloadBytes: z.number().int().min(0).nullable(),
-  piiAction: z.enum(["allow", "report", "transform"]).nullable(),
   receivedAt: IsoDateSchema,
   processedAt: IsoDateSchema.nullable()
 });
 export type ApplicationEventRecord = z.infer<typeof ApplicationEventSchema>;
 
-/** `payloadText` is the text after the PII gate; null when it was deleted after its retention time. */
+/** `payloadText` is null when it was deleted after its retention time. */
 export const ApplicationEventDetailSchema = ApplicationEventSchema.extend({ payloadText: z.string().nullable() });
 export type ApplicationEventDetail = z.infer<typeof ApplicationEventDetailSchema>;
 

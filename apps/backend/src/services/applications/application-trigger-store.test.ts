@@ -56,7 +56,6 @@ function setup(scenario: Scenario = {}) {
     run_id: null,
     error_code: null,
     payload_bytes: 2,
-    pii_action: "allow",
     payload_text: "{}",
     received_at: NOW,
     processed_at: null,
@@ -197,8 +196,7 @@ describe("webhook delivery", () => {
     webhookId: "msg-1",
     signedWith: "current",
     payloadText: "{}",
-    payloadBytes: 2,
-    piiAction: "allow"
+    payloadBytes: 2
   } as const;
 
   test("the endpoint gives the current secret, and the old one during its overlap", async () => {

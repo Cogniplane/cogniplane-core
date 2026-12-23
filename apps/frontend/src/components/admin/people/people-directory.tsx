@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { listAdminUsers } from "../../../lib/admin-api";
 import { useAuth } from "../../../lib/auth-context";
+import { DEV_MODE } from "../../../lib/dev-mode";
 import { toErrorMessage } from "../../../lib/error-utils";
 import { queryKeys } from "../../../lib/query-keys";
 import { PILL_BLUE, PILL_GRAY } from "../../../lib/ui-tokens";
@@ -57,8 +58,8 @@ function PersonRow({ user }: { user: AdminUser }) {
 
 export function PeopleDirectory() {
   const { user: me } = useAuth();
-  // People join a local tenant only when a manager adds them.
-  const canAdd = me?.loginType === "local" && (me.role === "owner" || me.role === "admin");
+  // People join only when a manager adds them. A development build has no accounts.
+  const canAdd = !DEV_MODE && (me?.role === "owner" || me?.role === "admin");
   const [search, setSearch] = useState("");
   const searchId = useId();
   const people = useQuery({ queryKey: queryKeys.admin.users(), queryFn: listAdminUsers });

@@ -13,22 +13,17 @@ import type { ProjectStore } from "./project-store.js";
 import type { AuditEventInput } from "./audit-event-store.js";
 import type { ExecutionActor, SessionExecution } from "./session-execution-store.js";
 import type { LimitExceededErrorPayload } from "./request-limits.js";
-import { PiiProtectionServiceError, type PiiDecision } from "./pii/pii-protection-service.js";
-import type { PiiFinding } from "./pii/pii-provider.js";
-import { textEvaluation } from "../test-helpers/pii-evaluation.js";
 import { GENERIC_TURN_FAILURE } from "./turn-transcript.js";
 import { SessionExecutionError } from "./session-execution-store.js";
 import { RequestLimitsUnavailableError } from "./redis-request-limits.js";
 import {
   OWNER_SECURITY_CHANGED_RUN_ERROR,
-  PROJECT_INSTRUCTIONS_BLOCKED_RUN_ERROR,
   PROJECT_SCHEDULES_UNAVAILABLE_RUN_ERROR,
   PROJECT_STOP_RUN_ERRORS,
   RUNNING_TURN_LIMIT_RUN_ERROR,
   SCHEDULER_STOPPED_RUN_ERROR,
   TURN_LIMITS_UNAVAILABLE_RUN_ERROR,
   TURN_QUOTA_RUN_ERROR,
-  PII_CLAIM_INTERVAL_MS,
   SchedulerWorker,
   type SchedulerRuntimeResolution,
   type SchedulerRuntimeAdapter,
@@ -87,7 +82,7 @@ function makeFakeJob(overrides: Partial<ClaimedScheduledJob> = {}): ClaimedSched
     nextRunAt: "2026-01-01T09:00:00.000Z",
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
-    ownerSecurityVersion: null,
+    ownerSecurityVersion: 0,
     runId: "run-1",
     scheduledFor: "2026-01-01T09:00:00.000Z",
     revision: 0,
@@ -133,8 +128,8 @@ function createFakeDeps(options?: {
   dueJobs?: ClaimedScheduledJob[];
   /** A job is a `claimed` result and null is `not_claimed`. */
   claimReturns?: (ClaimedScheduledJob | ClaimJobResult | null)[];
-  /** The owner's current security version; called for each read. Default null (WorkOS). */
-  ownerSecurityVersion?: () => number | null;
+  /** The owner's current security version; called for each read. Default 0. */
+  ownerSecurityVersion?: () => number;
   /** What `pauseJobForSecurityChange` answers. Default false (nothing to pause). */
   pauseReturns?: boolean;
   runtimeEvents?: BaseEvent[][];
@@ -457,7 +452,7 @@ function createFakeDeps(options?: {
       },
       getOwnerSecurityVersion: async (tenantId: string, userId: string) => {
         ownerVersionReads.push({ tenantId, userId });
-        return options?.ownerSecurityVersion?.() ?? null;
+        return options?.ownerSecurityVersion?.() ?? 0;
       },
       projectJobStop: async (tenantId: string, userId: string, projectId: string) => {
         order.push("projectStop");
@@ -1949,368 +1944,41 @@ describe("SchedulerWorker", () => {
     expect(sessionsCreated.length).toBe(1);
   });
 
-  test("overlapping ticks cannot exceed the PII concurrency cap, and unused reservations are released", async () => {
-    const { deps } = createFakeDeps({ dueJobs: [] });
-
-    const now = new Date().toISOString();
-    const makePiiJob = (jobId: string) => ({
-      tenantId: "test-tenant",
-      jobId,
-      scanRunId: "scan-1",
-      subjectType: "artifact" as const,
-      subjectId: "art-1",
-      sourceSessionId: null,
-      sourceUserId: "user-1",
-      mode: "detect" as const,
-      payload: {},
-      status: "queued" as const,
-      attempts: 0,
-      maxAttempts: 3,
-      transientRetries: 0,
-      runAfter: now,
-      claimedAt: null,
-      completedAt: null,
-      errorMessage: null,
-      createdAt: now,
-      updatedAt: now
-    });
-
-    let releaseClaim = () => {};
-    const claimGate = new Promise<void>((resolve) => {
-      releaseClaim = resolve;
-    });
-    const claimCalls: number[] = [];
-    deps.piiScanJobs = {
-      async listStalledUploads() {
-        return [];
-      },
-      async recoverStalledUpload() {
-        return "skipped" as const;
-      },
-      async sweepStaleClaims() {
-        return 0;
-      },
-      async listUnfinishedFailures() {
-        return [];
-      },
-      async claimDueJobs(limit: number) {
-        claimCalls.push(limit);
-        if (claimCalls.length === 1) {
-          await claimGate;
-          // Cap is 2, reservation took both slots, but only one job exists.
-          return [makePiiJob("pii-1")];
-        }
-        return [];
-      }
-    };
-    deps.piiScanJobHandler = {
-      async finishFailedJob() {},
-      async execute() {
-        await new Promise<void>(() => {}); // hangs — keeps the slot occupied
-      }
-    };
-
-    const worker = new SchedulerWorker(deps, { maxConcurrentJobs: 5, maxConcurrentPiiJobs: 2, jobTimeoutMs: 60_000 });
-
-    const tick1 = worker.tick();
-    // Overlapping tick while tick1 is parked inside claimDueJobs: the full
-    // headroom (2) is already reserved, so this tick must not claim at all.
-    const tick2 = worker.tick();
-    await tick2;
-    expect(claimCalls).toEqual([2]);
-
-    releaseClaim();
-    // tick1 never resolves (the handler hangs), but the claim has settled —
-    // give the microtask queue a beat so the unused reservation is released.
-    await new Promise((resolve) => setImmediate(resolve));
-
-    // One job is running (1 slot held), the second reserved slot was released:
-    // a later tick has exactly 1 slot of headroom again.
-    const tick3 = worker.tick();
-    await tick3;
-    expect(claimCalls).toEqual([2, 1]);
-    void tick1;
-  });
-
-  test("tick closes the scan run of each failed PII job and continues after an error", async () => {
-    const { deps } = createFakeDeps({ dueJobs: [] });
-    const logger = { warn: vi.fn(), error: vi.fn(), info: vi.fn() };
-    deps.logger = logger;
-    const now = new Date().toISOString();
-    const failedJob = (jobId: string) => ({
-      tenantId: "test-tenant", jobId, scanRunId: `scan-${jobId}`, subjectType: "artifact" as const,
-      subjectId: `art-${jobId}`, sourceSessionId: null, sourceUserId: "user-1", mode: "detect" as const,
-      payload: {}, status: "failed" as const, attempts: 3, maxAttempts: 3, transientRetries: 0, runAfter: now, claimedAt: null,
-      completedAt: now, errorMessage: "claim expired", createdAt: now, updatedAt: now
-    });
-    const finished: string[] = [];
-    deps.piiScanJobs = {
-      async listStalledUploads() {
-        return [];
-      },
-      async recoverStalledUpload() {
-        return "skipped" as const;
-      },
-      async sweepStaleClaims() {
-        return 1;
-      },
-      async listUnfinishedFailures() {
-        return [failedJob("pii-1"), failedJob("pii-2")];
-      },
-      async claimDueJobs() {
-        return [];
-      }
-    };
-    deps.piiScanJobHandler = {
-      async finishFailedJob(job) {
-        if (job.jobId === "pii-1") throw new Error("subject write unavailable");
-        finished.push(job.jobId);
-      },
-      async execute() {}
-    };
-
-    await new SchedulerWorker(deps, { maxConcurrentJobs: 2, jobTimeoutMs: 60_000 }).tick();
-
-    expect(finished).toEqual(["pii-2"]);
-    expect(logger.error).toHaveBeenCalledWith(
-      expect.objectContaining({ jobId: "pii-1" }),
-      "Failed to close the scan run of a failed PII scan job"
-    );
-  });
-
-  test("tick recovers stalled uploads after the stale-claim sweep and before the claim, and continues after an error", async () => {
-    const { deps } = createFakeDeps({ dueJobs: [] });
-    const logger = { warn: vi.fn(), error: vi.fn(), info: vi.fn() };
-    deps.logger = logger;
-    const calls: string[] = [];
-    deps.piiScanJobs = {
-      async sweepStaleClaims(staleAfterMs) {
-        calls.push(`sweep:${staleAfterMs}`);
-        return 0;
-      },
-      async listStalledUploads(staleAfterMs, limit) {
-        calls.push(`list:${staleAfterMs}:${limit}`);
-        return [{ tenantId: "tenant-a", artifactId: "art-1" }, { tenantId: "tenant-b", artifactId: "art-2" }];
-      },
-      async recoverStalledUpload(tenantId, artifactId, staleAfterMs) {
-        calls.push(`recover:${tenantId}:${artifactId}:${staleAfterMs}`);
-        if (artifactId === "art-1") throw new Error("database unavailable");
-        return "requeued" as const;
-      },
-      async listUnfinishedFailures() {
-        calls.push("failures");
-        return [];
-      },
-      async claimDueJobs() {
-        calls.push("claim");
-        return [];
-      }
-    };
-    deps.piiScanJobHandler = { async finishFailedJob() {}, async execute() {} };
-
-    await new SchedulerWorker(deps, { maxConcurrentJobs: 2, jobTimeoutMs: 60_000, abortSettleGraceMs: 1_000 }).tick();
-
-    // Cutoff: job timeout + abort grace + 60 s buffer, as the stale-claim sweep.
-    expect(calls).toEqual([
-      "sweep:121000",
-      "list:121000:50",
-      "recover:tenant-a:art-1:121000",
-      "recover:tenant-b:art-2:121000",
-      "failures",
-      "claim"
-    ]);
-    expect(logger.error).toHaveBeenCalledWith(
-      expect.objectContaining({ tenantId: "tenant-a", artifactId: "art-1" }),
-      "Failed to recover a stalled upload"
-    );
-    expect(logger.warn).toHaveBeenCalledWith(
-      { tenantId: "tenant-b", artifactId: "art-2", outcome: "requeued" },
-      "Recovered an upload left pending without a scan job"
-    );
-  });
-
-  test("tick drains PII scan jobs when the subsystem is wired", async () => {
-    const { deps } = createFakeDeps({ dueJobs: [] });
-
-    const now = new Date().toISOString();
-    const piiJob = {
-      tenantId: "test-tenant",
-      jobId: "pii-job-1",
-      scanRunId: "scan-1",
-      subjectType: "artifact" as const,
-      subjectId: "art-1",
-      sourceSessionId: null,
-      sourceUserId: "user-1",
-      mode: "detect" as const,
-      payload: {},
-      status: "queued" as const,
-      attempts: 0,
-      maxAttempts: 3,
-      transientRetries: 0,
-      runAfter: now,
-      claimedAt: null,
-      completedAt: null,
-      errorMessage: null,
-      createdAt: now,
-      updatedAt: now
-    };
-
-    const claimed: typeof piiJob[] = [];
-    const executed: typeof piiJob[] = [];
-    deps.piiScanJobs = {
-      async listStalledUploads() {
-        return [];
-      },
-      async recoverStalledUpload() {
-        return "skipped" as const;
-      },
-      async sweepStaleClaims() {
-        return 0;
-      },
-      async listUnfinishedFailures() {
-        return [];
-      },
-      async claimDueJobs(limit: number) {
-        claimed.push(piiJob);
-        return claimed.slice(0, limit);
-      }
-    };
-    deps.piiScanJobHandler = {
-      async finishFailedJob() {},
-      async execute(job) {
-        executed.push(job as typeof piiJob);
-      }
-    };
-
-    const worker = new SchedulerWorker(deps, { maxConcurrentJobs: 2, jobTimeoutMs: 60_000 });
+  test("tick runs no due job when scheduling is disabled", async () => {
+    const { deps, claimsCalled, sessionsCreated } = createFakeDeps({ dueJobs: [makeFakeJob()] });
+    const worker = new SchedulerWorker(deps, { schedulingEnabled: false, maxConcurrentJobs: 2, jobTimeoutMs: 60_000 });
     await worker.tick();
 
-    expect(claimed.length).toBe(1);
-    expect(executed.length).toBe(1);
-    expect(executed[0].jobId).toBe("pii-job-1");
+    expect(claimsCalled).toEqual([]);
+    expect(sessionsCreated).toEqual([]);
   });
 
-  test("tick drains PII scan jobs but skips cron jobs when schedulingEnabled is false", async () => {
-    const cronJob = makeFakeJob();
-    const { deps, sessionsCreated } = createFakeDeps({
-      dueJobs: [cronJob],
-      claimReturns: [cronJob]
-    });
+  test("a started worker ticks at each interval, logs a failed tick, and stops", async () => {
+    vi.useFakeTimers();
+    try {
+      const { deps } = createFakeDeps({ dueJobs: [] });
+      const logger = { warn: vi.fn(), error: vi.fn(), info: vi.fn() };
+      deps.logger = logger;
+      const listDueJobs = vi.fn(async (_limit: number) => [] as ClaimedScheduledJob[]);
+      deps.settings.listDueJobs = listDueJobs;
+      const worker = new SchedulerWorker(deps, { maxConcurrentJobs: 1, jobTimeoutMs: 60_000 });
+      worker.start(1_000);
 
-    const now = new Date().toISOString();
-    const piiJob = {
-      tenantId: "test-tenant",
-      jobId: "pii-job-1",
-      scanRunId: "scan-1",
-      subjectType: "artifact" as const,
-      subjectId: "art-1",
-      sourceSessionId: null,
-      sourceUserId: "user-1",
-      mode: "detect" as const,
-      payload: {},
-      status: "queued" as const,
-      attempts: 0,
-      maxAttempts: 3,
-      transientRetries: 0,
-      runAfter: now,
-      claimedAt: null,
-      completedAt: null,
-      errorMessage: null,
-      createdAt: now,
-      updatedAt: now
-    };
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(listDueJobs).toHaveBeenCalledTimes(3);
+      expect(logger.error).not.toHaveBeenCalled();
 
-    const executed: typeof piiJob[] = [];
-    deps.piiScanJobs = {
-      async listStalledUploads() {
-        return [];
-      },
-      async recoverStalledUpload() {
-        return "skipped" as const;
-      },
-      async sweepStaleClaims() {
-        return 0;
-      },
-      async listUnfinishedFailures() {
-        return [];
-      },
-      async claimDueJobs(limit: number) {
-        return [piiJob].slice(0, limit);
-      }
-    };
-    deps.piiScanJobHandler = {
-      async finishFailedJob() {},
-      async execute(job) {
-        executed.push(job as typeof piiJob);
-      }
-    };
+      listDueJobs.mockRejectedValueOnce(new Error("database unavailable"));
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(listDueJobs).toHaveBeenCalledTimes(5);
+      expect(logger.error).toHaveBeenCalledTimes(1);
 
-    const worker = new SchedulerWorker(deps, {
-      schedulingEnabled: false,
-      maxConcurrentJobs: 2,
-      jobTimeoutMs: 60_000
-    });
-    await worker.tick();
-
-    // PII drain still runs...
-    expect(executed.length).toBe(1);
-    expect(executed[0].jobId).toBe("pii-job-1");
-    // ...but the cron half is skipped entirely (no scheduled turn executed).
-    expect(sessionsCreated.length).toBe(0);
-  });
-
-  test("tick continues when the PII handler rejects", async () => {
-    const { deps } = createFakeDeps({ dueJobs: [] });
-
-    const now = new Date().toISOString();
-    const piiJob = {
-      tenantId: "test-tenant",
-      jobId: "pii-job-err",
-      scanRunId: "scan-1",
-      subjectType: "artifact" as const,
-      subjectId: "art-1",
-      sourceSessionId: null,
-      sourceUserId: "user-1",
-      mode: "detect" as const,
-      payload: {},
-      status: "queued" as const,
-      attempts: 0,
-      maxAttempts: 3,
-      transientRetries: 0,
-      runAfter: now,
-      claimedAt: null,
-      completedAt: null,
-      errorMessage: null,
-      createdAt: now,
-      updatedAt: now
-    };
-
-    deps.piiScanJobs = {
-      async listStalledUploads() {
-        return [];
-      },
-      async recoverStalledUpload() {
-        return "skipped" as const;
-      },
-      async sweepStaleClaims() {
-        return 0;
-      },
-      async listUnfinishedFailures() {
-        return [];
-      },
-      async claimDueJobs() {
-        return [piiJob];
-      }
-    };
-    deps.piiScanJobHandler = {
-      async finishFailedJob() {},
-      async execute() {
-        throw new Error("handler exploded");
-      }
-    };
-
-    const worker = new SchedulerWorker(deps, { maxConcurrentJobs: 2, jobTimeoutMs: 60_000 });
-    await expect(worker.tick()).resolves.toBeUndefined();
+      worker.stop();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(listDueJobs).toHaveBeenCalledTimes(5);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -2515,82 +2183,12 @@ describe("SchedulerWorker run history", () => {
   });
 });
 
-describe("SchedulerWorker chat-prompt PII policy", () => {
-  function runWithPii(evaluateText: () => Promise<PiiDecision>) {
-    const fake = createFakeDeps({ dueJobs: [makeFakeJob({ input: { prompt: "Email jane@example.com" } })] });
-    fake.deps.piiProtection = textEvaluation(evaluateText, { mode: "block", revision: 6 });
-    fake.deps.piiScanRuns = { create: async () => ({ scanRunId: "scan-1" }) };
-    const worker = new SchedulerWorker(fake.deps, { maxConcurrentJobs: 1, jobTimeoutMs: 60_000, maxConsecutiveFailures: 5 });
-    return { ...fake, run: () => worker.tick() };
-  }
-  const finding: PiiFinding = { entityType: "email", value: "jane@example.com", start: 6, end: 22, confidence: "high" };
-
-  test("a blocked prompt fails the run without saving the prompt or calling the model", async () => {
-    const { run, runMessageCalls, jobRunsCompleted, messagesCreated, recordOutcomeCalls, auditEvents } = runWithPii(
-      async () => ({ action: "block", findings: [finding], blockReason: "email", providerType: null, providerModel: null })
-    );
-    await run();
-
-    expect(runMessageCalls).toEqual([]);
-    expect(jobRunsCompleted[0]).toMatchObject({ status: "failed" });
-    expect(jobRunsCompleted[0].errorMessage).toContain("blocked by organization policy (email)");
-    expect(messagesCreated.map((m) => m.role)).toEqual(["system"]);
-    expect(messagesCreated[0].detail).toMatchObject({ pii: { status: "blocked", modeApplied: "block", policyRevision: 6 } });
-    expect(messagesCreated.some((m) => m.content.includes("jane@example.com"))).toBe(false);
-    expect(auditEvents.some((e) => e.type === "pii_blocked")).toBe(true);
-    // The prompt never changes, so a block counts toward auto-disable.
-    expect(recordOutcomeCalls).toEqual([{ tenantId: "test-tenant", jobId: "job-1", succeeded: false }]);
-  });
-
-  test("a transformed prompt is saved and sent in its transformed form", async () => {
-    const { run, runMessageCalls, messagesCreated, jobRunsCompleted } = runWithPii(async () => ({
-      action: "transform", transformedText: "Email [EMAIL]", findings: [finding], providerType: null, providerModel: null
-    }));
-    await run();
-
-    expect(jobRunsCompleted[0]).toMatchObject({ status: "completed" });
-    expect(runMessageCalls[0].prompt).toBe("Email [EMAIL]");
-    expect(messagesCreated.find((m) => m.role === "user")?.content).toBe("Email [EMAIL]");
-  });
-
-  test("a provider outage fails the run but does not count toward auto-disable", async () => {
-    const { run, runMessageCalls, jobRunsCompleted, messagesCreated, recordOutcomeCalls } = runWithPii(async () => {
-      throw new PiiProtectionServiceError("pii_provider_unavailable", "down");
-    });
-    await run();
-
-    expect(runMessageCalls).toEqual([]);
-    expect(messagesCreated).toEqual([]);
-    expect(jobRunsCompleted[0]).toMatchObject({ status: "failed" });
-    expect(jobRunsCompleted[0].errorMessage).toContain("PII protection was unavailable");
-    expect(recordOutcomeCalls).toEqual([]);
-  });
-
-  test("a permanent PII error counts toward auto-disable", async () => {
-    const { run, runMessageCalls, recordOutcomeCalls } = runWithPii(async () => {
-      throw new PiiProtectionServiceError("file_too_large", "Prompt is too large to scan.");
-    });
-    await run();
-
-    expect(runMessageCalls).toEqual([]);
-    expect(recordOutcomeCalls).toEqual([{ tenantId: "test-tenant", jobId: "job-1", succeeded: false }]);
-  });
-});
-
 // A scheduled turn takes the admission of an interactive turn: a session
 // execution lease with the running-turn caps, then the daily turn quota.
 describe("SchedulerWorker turn admission", () => {
   beforeEach(() => {
     messageIdCounter = 0;
   });
-
-  function withPiiOrder(fake: ReturnType<typeof createFakeDeps>, decision: () => PiiDecision) {
-    fake.deps.piiProtection = textEvaluation(async () => {
-      fake.order.push("pii");
-      return decision();
-    }, { mode: "block", revision: 1 });
-    fake.deps.piiScanRuns = { create: async () => ({ scanRunId: "scan-1" }) };
-  }
 
   /** Advances the fake clock until `done` is true. */
   async function advanceUntil(done: () => boolean, stepMs = 10, maxSteps = 1_000): Promise<void> {
@@ -2640,9 +2238,8 @@ describe("SchedulerWorker turn admission", () => {
     };
   }
 
-  test("takes a scheduled lease with the caps before the PII check, and spends the quota once after it", async () => {
+  test("takes a scheduled lease with the caps, and then spends the quota once", async () => {
     const fake = createFakeDeps({ dueJobs: [makeFakeJob()] });
-    withPiiOrder(fake, () => ({ action: "allow", reason: "no_findings" }));
     const worker = new SchedulerWorker(fake.deps, { maxConcurrentJobs: 1, jobTimeoutMs: 60_000, maxConsecutiveFailures: 3 });
     await worker.tick();
 
@@ -2654,7 +2251,7 @@ describe("SchedulerWorker turn admission", () => {
     }]);
     expect(fake.quotaCalls).toEqual([{ userId: "user-1", tenantId: "test-tenant" }]);
     expect(fake.order).toEqual([
-      "acquire", "pii", "quota", "createSession", "run", "abort", "release", "complete"
+      "acquire", "quota", "createSession", "run", "abort", "release", "complete"
     ]);
     // The runtime and the tool context name the admitted execution.
     const execution = fake.executionsAcquired[0];
@@ -2669,31 +2266,26 @@ describe("SchedulerWorker turn admission", () => {
     expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "completed" });
   });
 
-  test("a blocked prompt spends no quota and releases the lease", async () => {
-    const fake = createFakeDeps({ dueJobs: [makeFakeJob()] });
-    withPiiOrder(fake, () => ({
-      action: "block", blockReason: "email", providerType: null, providerModel: null,
-      findings: [{ entityType: "email", value: "a@b.c", start: 0, end: 5, confidence: "high" }]
-    }));
+  test("the scheduled prompt goes to the model and to the user message as it is", async () => {
+    const prompt = "  Email jane@example.com\nabout card 4111 1111 1111 1111. ";
+    const fake = createFakeDeps({ dueJobs: [makeFakeJob({ input: { prompt } })] });
     const worker = new SchedulerWorker(fake.deps, { maxConcurrentJobs: 1, jobTimeoutMs: 60_000 });
     await worker.tick();
 
-    expect(fake.quotaCalls).toEqual([]);
-    expect(fake.runMessageCalls).toEqual([]);
-    expect(fake.releaseCalls).toEqual(["execution-1"]);
-    expect(fake.order.indexOf("release")).toBeLessThan(fake.order.indexOf("complete"));
+    expect(fake.runMessageCalls.map((call) => call.prompt)).toEqual([prompt]);
+    expect(fake.messagesCreated[0]).toMatchObject({ role: "user", status: "completed", content: prompt });
+    expect(fake.messagesCreated[0].detail).toBeUndefined();
+    expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "completed" });
   });
 
-  test("a running-turn cap refuses the run before the PII check, with a safe message and no auto-disable count", async () => {
+  test("a running-turn cap refuses the run before the quota, with a safe message and no auto-disable count", async () => {
     const fake = createFakeDeps({
       dueJobs: [makeFakeJob()],
       acquireImpl: async () => { throw new SessionExecutionError("running_turn_limit", 429); }
     });
-    withPiiOrder(fake, () => ({ action: "allow", reason: "no_findings" }));
     const worker = new SchedulerWorker(fake.deps, { maxConcurrentJobs: 1, jobTimeoutMs: 60_000, maxConsecutiveFailures: 1 });
     await worker.tick();
 
-    expect(fake.order).not.toContain("pii");
     expect(fake.quotaCalls).toEqual([]);
     expect(fake.messagesCreated).toEqual([]);
     expect(fake.runtimeSessionsCreated).toEqual([]);
@@ -2765,18 +2357,6 @@ describe("SchedulerWorker turn admission", () => {
     expect(fake.releaseCalls).toEqual(["execution-1"]);
     expect(fake.order.slice(-3)).toEqual(["abort", "release", "complete"]);
     expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "failed" });
-  });
-
-  test("releases the lease when the PII provider is down", async () => {
-    const fake = createFakeDeps({ dueJobs: [makeFakeJob()] });
-    fake.deps.piiProtection = textEvaluation(async () => {
-      throw new PiiProtectionServiceError("pii_provider_unavailable", "down");
-    });
-    const worker = new SchedulerWorker(fake.deps, { maxConcurrentJobs: 1, jobTimeoutMs: 60_000 });
-    await worker.tick();
-
-    expect(fake.quotaCalls).toEqual([]);
-    expect(fake.releaseCalls).toEqual(["execution-1"]);
   });
 
   test("a lost lease stops the turn of its execution and leaves the thread", async () => {
@@ -3131,8 +2711,8 @@ describe("SchedulerWorker owner security changes", () => {
     expect(jobRunsCompleted[0]).toMatchObject({ status: "failed", errorMessage: OWNER_SECURITY_CHANGED_RUN_ERROR });
   });
 
-  test("a WorkOS owner and a local owner with an unchanged version run the job", async () => {
-    for (const version of [null, 3]) {
+  test("an owner with an unchanged version runs the job", async () => {
+    for (const version of [0, 3]) {
       const { deps, runMessageCalls, jobRunsCompleted, ownerVersionReads, pauseCalls } = createFakeDeps({
         dueJobs: [makeFakeJob({ ownerSecurityVersion: version })],
         ownerSecurityVersion: () => version
@@ -3410,51 +2990,6 @@ describe("SchedulerWorker dataset snapshot retention", () => {
     const releaseExpired = vi.fn();
     await setup(releaseExpired, {}).tick();
     expect(releaseExpired).not.toHaveBeenCalled();
-  });
-});
-
-describe("SchedulerWorker PII claim interval", () => {
-  test("a started worker claims PII jobs every two seconds without its tick, logs a failing claim once a minute, and stops", async () => {
-    vi.useFakeTimers();
-    try {
-      const { deps } = createFakeDeps({ dueJobs: [] });
-      const logger = { warn: vi.fn(), error: vi.fn(), info: vi.fn() };
-      deps.logger = logger;
-      const claims: number[] = [];
-      let failing = false;
-      const sweeps = vi.fn(async () => 0);
-      deps.piiScanJobs = {
-        listStalledUploads: async () => [],
-        recoverStalledUpload: async () => "skipped" as const,
-        sweepStaleClaims: sweeps,
-        listUnfinishedFailures: async () => [],
-        async claimDueJobs(limit: number) {
-          claims.push(limit);
-          if (failing) throw new Error("database unavailable");
-          return [];
-        }
-      };
-      deps.piiScanJobHandler = { async finishFailedJob() {}, async execute() {} };
-      const worker = new SchedulerWorker(deps, { maxConcurrentJobs: 1, maxConcurrentPiiJobs: 2, jobTimeoutMs: 60_000 });
-      worker.start(10 * 60_000);
-
-      await vi.advanceTimersByTimeAsync(PII_CLAIM_INTERVAL_MS);
-      expect(claims).toEqual([2]);
-      // The interval only claims; recovery stays on the tick.
-      expect(sweeps).not.toHaveBeenCalled();
-
-      failing = true;
-      await vi.advanceTimersByTimeAsync(PII_CLAIM_INTERVAL_MS * 10);
-      expect(claims).toHaveLength(11);
-      expect(logger.error.mock.calls.filter(([, message]) => message === "SchedulerWorker failed to claim PII scan jobs"))
-        .toHaveLength(1);
-
-      worker.stop();
-      await vi.advanceTimersByTimeAsync(PII_CLAIM_INTERVAL_MS * 5);
-      expect(claims).toHaveLength(11);
-    } finally {
-      vi.useRealTimers();
-    }
   });
 });
 
@@ -3736,32 +3271,6 @@ describe("SchedulerWorker project schedules", () => {
     expect(fake.releaseCalls).toEqual(["execution-1"]);
     expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "failed", errorMessage: PROJECT_STOP_RUN_ERRORS.project_access });
     expect(fake.projectPauseCalls).toEqual([expect.objectContaining({ reason: "project_access" })]);
-  });
-
-  test("blocked project instructions fail the run before the quota and the model", async () => {
-    const fake = createFakeDeps({
-      dueJobs: [projectJob()],
-      project: { readable: { instructions: "Contact jane@example.com" } }
-    });
-    const checked: string[] = [];
-    fake.deps.piiProtection = textEvaluation(async (input) => {
-      checked.push(input.text);
-      return input.text === "Contact jane@example.com"
-        ? {
-            action: "block", blockReason: "email", providerType: null, providerModel: null,
-            findings: [{ entityType: "email", value: "jane@example.com", start: 8, end: 24, confidence: "high" }]
-          }
-        : { action: "allow", reason: "no_findings" };
-    }, { mode: "block", revision: 6 });
-    await new SchedulerWorker(fake.deps, options).tick();
-
-    // The current policy checks the prompt and then the instructions, at each run.
-    expect(checked).toEqual(["Generate the daily report", "Contact jane@example.com"]);
-    expect(fake.quotaCalls).toEqual([]);
-    expect(fake.runMessageCalls).toEqual([]);
-    expect(fake.jobRunsCompleted[0]).toMatchObject({ status: "failed", errorMessage: PROJECT_INSTRUCTIONS_BLOCKED_RUN_ERROR });
-    // The creator keeps access, so the job is not paused for its project.
-    expect(fake.projectPauseCalls).toEqual([]);
   });
 
   test("a worker with no project stores fails a project job; it never runs as a personal job", async () => {

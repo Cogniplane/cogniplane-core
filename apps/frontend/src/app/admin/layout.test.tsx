@@ -9,7 +9,6 @@ import AdminLayout from "./layout";
 let pathname = "/admin/overview";
 vi.mock("next/navigation", () => ({ usePathname: () => pathname, useRouter: () => ({ push: vi.fn(), replace: vi.fn() }) }));
 vi.mock("../../lib/auth-context", () => ({ useAuth: vi.fn() }));
-vi.mock("../../hooks/use-organizations", () => ({ useOrganizations: () => [] }));
 vi.mock("../../hooks/use-admin-overview-data", () => ({ useAdminOverviewData: () => ({ skillsCount: 2, mcpServersCount: 1 }) }));
 vi.mock("../../lib/admin-api", () => ({
   listAdminUsers: vi.fn(async () => []),
@@ -19,7 +18,7 @@ vi.mock("../../lib/admin-api", () => ({
 }));
 
 beforeEach(() => {
-  vi.mocked(useAuth).mockReturnValue({ user: { tenantId: "tenant-a", userId: "admin-a", role: "admin", email: "admin@example.test" }, isLoading: false, login: vi.fn(), logout: vi.fn() } as unknown as ReturnType<typeof useAuth>);
+  vi.mocked(useAuth).mockReturnValue({ user: { tenantId: "tenant-a", userId: "admin-a", role: "admin", email: "admin@example.test" }, isLoading: false, logout: vi.fn() } as unknown as ReturnType<typeof useAuth>);
 });
 afterEach(cleanup);
 
@@ -36,7 +35,6 @@ it.each([
   ["/admin/users-archive", "Overview", "Overview"],
   ["/admin/mcp", "Connections", "Connections"],
   ["/admin/integrations", "Connections", "Connections"],
-  ["/admin/pii", "Privacy", "Privacy"],
   ["/admin/organization", "Overview", "Overview"],
   ["/admin/policy", "Policies", "Policies"],
   ["/admin/runtime", "Runtime diagnostics", "Runtime diagnostics"]
@@ -47,10 +45,9 @@ it.each([
   expect(within(desktopNav()).getAllByRole("link").filter((link) => link.getAttribute("aria-current") === "page")).toHaveLength(1);
 });
 
-it("has one Privacy entry and no Organization entry", () => {
+it("has no Organization entry", () => {
   mount("/admin/overview");
   const labels = within(desktopNav()).getAllByRole("link").map((link) => link.textContent);
-  expect(labels.filter((label) => label?.startsWith("Privacy"))).toEqual(["Privacy"]);
   expect(labels.some((label) => label?.startsWith("Organization"))).toBe(false);
   expect(screen.queryByText(/gateway routes|provider selection/i)).toBeNull();
 });

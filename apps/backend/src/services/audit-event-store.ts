@@ -102,36 +102,6 @@ export class AuditEventStore {
       (client) => AuditEventStore.createInTransaction(client, input));
   }
 
-  // A system action with no acting user, such as a background job.
-  async createSystemEvent(input: Omit<AuditEventInput, "userId">): Promise<void> {
-    await withTenantScope(this.db, input.tenantId,
-      (client) => AuditEventStore.createInTransaction(client, { ...input, userId: null }));
-  }
-
-  /**
-   * True when the tenant has an event of this type, written at or after
-   * `since`, whose payload names the PII scan run. A PII scan that finishes an
-   * earlier attempt's decision uses it, so it does not write the same event
-   * twice. `since` keeps the read on the tenant and type index.
-   */
-  async hasPiiScanRunEvent(
-    tenantId: string,
-    type: AuditEventType,
-    scanRunId: string,
-    since: Date
-  ): Promise<boolean> {
-    return withTenantScope(this.db, tenantId, async (client) => {
-      const result = await client.query(
-        `SELECT 1 FROM audit_events
-         WHERE tenant_id = $1 AND event_type = $2 AND created_at >= $3
-           AND payload->>'scanRunId' = $4
-         LIMIT 1`,
-        [tenantId, type, since, scanRunId]
-      );
-      return result.rows.length > 0;
-    });
-  }
-
   async listProjectActivity(
     tenantId: string,
     projectId: string,

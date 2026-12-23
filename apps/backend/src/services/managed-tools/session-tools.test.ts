@@ -405,17 +405,17 @@ test("read_text_artifact: caps maxChars at 20000 when given an absurd value", as
   expect(r.truncated).toBe(true);
 });
 
-// read_text_artifact follows the same PII eligibility as downloads.
+// read_text_artifact reads only a ready artifact, as a download does.
 
-for (const piiStatus of ["blocked", "pending", "scanning"] as const) {
-  test(`read_text_artifact: a ready artifact with a ${piiStatus} PII verdict is not read`, async () => {
+for (const status of ["failed", "deleted"] as const) {
+  test(`read_text_artifact: a ${status} artifact is not read`, async () => {
     let opened = false;
     const deps = {
       ...baseDeps,
       artifacts: {
         ...baseDeps.artifacts,
         async getReadable() {
-          return makeArtifact({ detail: { pii: { status: piiStatus } } });
+          return makeArtifact({ status });
         }
       },
       storage: {
@@ -431,27 +431,7 @@ for (const piiStatus of ["blocked", "pending", "scanning"] as const) {
   });
 }
 
-test("read_text_artifact: a detect-only PII verdict is still read", async () => {
-  const deps = {
-    ...baseDeps,
-    artifacts: {
-      ...baseDeps.artifacts,
-      async getReadable() {
-        return makeArtifact({ detail: { pii: { status: "scanned", findingsCount: 2 } } });
-      }
-    },
-    storage: {
-      async openReadStream() {
-        return { stream: Readable.from([Buffer.from("body")]), fileSizeBytes: 4 };
-      }
-    }
-  };
-  const tool = findTool(deps, "read_text_artifact");
-  const r = (await tool.handler({ context: ctx(), arguments: { artifactId: "a1" } })) as { content: string };
-  expect(r.content).toBe("body");
-});
-
-test("read_text_artifact: a blocked derived text artifact is not read", async () => {
+test("read_text_artifact: a derived text artifact that is not ready is not read", async () => {
   let opened = false;
   const deps = {
     ...baseDeps,
@@ -465,7 +445,7 @@ test("read_text_artifact: a blocked derived text artifact is not read", async ()
           artifactId: "z-derived",
           sourceArtifactId: "z",
           storageKey: "k-derived",
-          detail: { pii: { status: "blocked" } }
+          status: "failed"
         });
       }
     },
@@ -481,7 +461,7 @@ test("read_text_artifact: a blocked derived text artifact is not read", async ()
   expect(opened).toBe(false);
 });
 
-test("read_text_artifact: a block that lands during the read withholds the text", async () => {
+test("read_text_artifact: a deletion that lands during the read withholds the text", async () => {
   let reads = 0;
   const deps = {
     ...baseDeps,
@@ -489,7 +469,7 @@ test("read_text_artifact: a block that lands during the read withholds the text"
       ...baseDeps.artifacts,
       async getReadable() {
         reads += 1;
-        return reads === 1 ? makeArtifact() : makeArtifact({ detail: { pii: { status: "blocked" } } });
+        return reads === 1 ? makeArtifact() : makeArtifact({ status: "deleted" });
       }
     },
     storage: {

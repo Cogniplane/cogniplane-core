@@ -51,10 +51,11 @@ describe.skipIf(!adminDatabaseUrl())("ApprovalStore.resolve", () => {
   });
 
   test("refuses a decision by another user of the same tenant", async () => {
-    const { owner, other, approvalId } = await setup();
-    await seedMembership(owner.tenantId, other.userId);
+    const { owner, approvalId } = await setup();
+    const colleague = await seedUser();
+    await seedMembership(owner.tenantId, colleague);
 
-    expect(await new ApprovalStore(maintenancePool()).resolve(owner.tenantId, approvalId, other.userId, "approve")).toBeNull();
+    expect(await new ApprovalStore(maintenancePool()).resolve(owner.tenantId, approvalId, colleague, "approve")).toBeNull();
     expect(await row(approvalId)).toEqual({ status: "pending", decision: null, resolved_at: null });
   });
 

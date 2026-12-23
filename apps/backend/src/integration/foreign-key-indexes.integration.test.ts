@@ -17,8 +17,6 @@ import {
   seedArtifact,
   seedDownloadToken,
   seedMessage,
-  seedPiiScanJob,
-  seedPiiScanRun,
   seedRuntimeSession,
   seedSession,
   seedTenant,
@@ -39,7 +37,6 @@ const ACTION_FOREIGN_KEYS: readonly ActionForeignKey[] = [
   { table: "approvals", column: "runtime_id", parent: "runtime_sessions", onDelete: "c", nullable: false },
   { table: "artifact_download_tokens", column: "artifact_id", parent: "artifacts", onDelete: "c", nullable: false },
   { table: "audit_events", column: "approval_id", parent: "approvals", onDelete: "n", nullable: true },
-  { table: "pii_scan_jobs", column: "scan_run_id", parent: "pii_scan_runs", onDelete: "c", nullable: false },
   { table: "resource_activations", column: "message_id", parent: "messages", onDelete: "n", nullable: true },
   { table: "tool_events", column: "approval_id", parent: "approvals", onDelete: "n", nullable: true },
   { table: "tool_events", column: "message_id", parent: "messages", onDelete: "n", nullable: true },
@@ -286,19 +283,9 @@ describe.skipIf(!adminDatabaseUrl())("foreign-key referencing indexes", () => {
       auditEvent: { tenant_id: tenant, session_id: target.session, approval_id: null }
     });
 
-    // CASCADE from runtime_sessions, artifacts and pii_scan_runs.
-    const scanRun = await seedPiiScanRun({ tenantId: tenant, userId: user, sessionId: target.session });
-    const siblingScanRun = await seedPiiScanRun({ tenantId: tenant, userId: user, sessionId: target.session });
-    const scanJob = await seedPiiScanJob({ tenantId: tenant, userId: user, sessionId: target.session, scanRunId: scanRun });
-    const siblingScanJob = await seedPiiScanJob({
-      tenantId: tenant,
-      userId: user,
-      sessionId: target.session,
-      scanRunId: siblingScanRun
-    });
+    // CASCADE from runtime_sessions and artifacts.
     await db.query("DELETE FROM runtime_sessions WHERE runtime_id = $1", [target.runtime]);
     await db.query("DELETE FROM artifacts WHERE artifact_id = $1", [target.artifact]);
-    await db.query("DELETE FROM pii_scan_runs WHERE scan_run_id = $1", [scanRun]);
     expect(await readReferences(target)).toEqual({
       toolEvent: null,
       toolContext: null,
@@ -307,15 +294,9 @@ describe.skipIf(!adminDatabaseUrl())("foreign-key referencing indexes", () => {
       auditEvent: { tenant_id: tenant, session_id: target.session, approval_id: null },
       downloadToken: null
     });
-    expect((await db.query("SELECT 1 FROM pii_scan_jobs WHERE job_id = $1", [scanJob])).rowCount).toBe(0);
-    expect((await db.query("SELECT scan_run_id FROM pii_scan_jobs WHERE job_id = $1", [siblingScanJob])).rows).toEqual([
-      { scan_run_id: siblingScanRun }
-    ]);
 
     expect(await readReferences(sibling)).toEqual(intactReferences(sibling));
     expect(await readReferences(otherTenantGraph)).toEqual(intactReferences(otherTenantGraph));
-    // Other files sweep queued PII jobs by status; leave none behind.
-    await db.query("DELETE FROM pii_scan_runs WHERE scan_run_id = $1", [siblingScanRun]);
   });
 
   test("migration 089 keeps a valid index built in advance and refuses an invalid or different one", async () => {

@@ -30,7 +30,6 @@ export * from "./schemas/mcp-server.js";
 export * from "./schemas/memory.js";
 export * from "./schemas/message.js";
 export * from "./schemas/model-spending.js";
-export * from "./schemas/pii.js";
 export * from "./schemas/policy.js";
 export * from "./schemas/session.js";
 export * from "./schemas/settings.js";

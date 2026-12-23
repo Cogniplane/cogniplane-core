@@ -6,7 +6,6 @@ import {
   type ArtifactRecord,
   type ArtifactStorage,
   boundIntegrationAccount,
-  isArtifactPiiEligible,
   type ManagedToolDefinition,
   nullableNumberSchema,
   nullableStringSchema,
@@ -552,12 +551,11 @@ export function createSharepointTools(deps: SharepointToolDeps): ManagedToolDefi
           });
 
           // Best-effort: write to sandbox workspace so the agent can read it natively.
-          // Skip files over 10 MB to avoid OOM, and files the PII scan has not cleared.
+          // Skip files over 10 MB to avoid OOM.
           if (
             deps.writeRuntimeFile &&
             deps.storage &&
-            artifact.fileSizeBytes <= 10 * 1024 * 1024 &&
-            isArtifactPiiEligible(artifact)
+            artifact.fileSizeBytes <= 10 * 1024 * 1024
           ) {
             try {
               const handle = await deps.storage.openReadStream(artifact.storageKey);

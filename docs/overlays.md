@@ -25,8 +25,7 @@ Inside `bootstrap(input)`, in this order:
 2. Register the integration descriptor and its live hooks in the app registry
    ([Integration descriptor](#integration-descriptor)).
 3. Register catalog entries and the tool factory ([Managed
-   tools](#managed-tools)) and any PII import scopes ([PII import
-   scopes](#pii-import-scopes)).
+   tools](#managed-tools)).
 4. Return `OverlayHandles`. It holds `attachRoutes(app, controls)`; a value that
    core must read is an optional field that you add to the type
    ([Routes](#routes)).
@@ -112,30 +111,16 @@ input.integrationDescriptors.register({
   prefixes, and do not rename a released path.
 - Add the logo as described in `apps/frontend/public/integrations/README.md`.
 
-## PII import scopes
+## File imports
 
-An overlay that imports files registers each source:
+An overlay that imports files into a chat uses `input.uploadAdmission`. It
+checks access and the file name, stores the file and writes the audit event:
 
 ```ts
-const MYINT_IMPORT_PII_SCOPE = { subjectKind: "myint_import", scopeKey: "myintImports", defaultOn: true } as const;
-input.piiImportScopes.register(MYINT_IMPORT_PII_SCOPE);
 // Check access before you fetch the file; begin returns the ticket.
 const ticket = await input.uploadAdmission.begin({ tenantId, sessionId, userId });
-const result = await input.uploadAdmission.admit(ticket, { ...file, source: MYINT_IMPORT_PII_SCOPE.subjectKind });
-if (result.kind !== "admitted") {
-  // "blocked" (PII policy) or "scan_failed": tell the user; do not report success.
-  throw new MyintImportError(result.kind);
-}
-return result.artifact;
+return input.uploadAdmission.admit(ticket, { artifactName, mimeType, stream });
 ```
-
-- `subjectKind` is the upload source; `scopeKey` is the tenant policy toggle;
-  `defaultOn` applies until a tenant saves a value. All three are stored: do not
-  change them after release.
-- The registry refuses duplicates and core names (`chatPrompts`, `uploads`,
-  `chat_prompt`, `upload`, `skill_corpus`), and freezes after bootstrap.
-- Label the toggle with `registerPiiScopeLabel({ scopeKey, label })`
-  ([Frontend registration](#frontend-registration)).
 
 ## Routes
 
@@ -166,7 +151,6 @@ extension points, all from `apps/frontend/src/overlay-sdk/registration.ts`:
 | `registerSettingsSection` | Account row and `/settings/<id>` page |
 | `registerFileSource` | A source in the file picker |
 | `registerArtifactOrigin` | Origin label of imported artifacts |
-| `registerPiiScopeLabel` | Label of a PII import scope toggle |
 
 ## Host wiring
 

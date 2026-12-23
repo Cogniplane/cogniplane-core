@@ -1,4 +1,3 @@
-import { disabledDraftPii, skipUploadScan } from "../test-helpers/composition-stubs.js";
 import Fastify from "fastify";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -16,7 +15,7 @@ import { collectArtifactObject } from "../services/storage/storage-gc.js";
 import { ProjectMemberStore } from "../services/project-member-store.js";
 import { ProjectStore } from "../services/project-store.js";
 import { SessionStore } from "../services/session-store.js";
-import { ArtifactStore, isArtifactPiiEligible, type ArtifactRecord } from "../services/artifacts/artifact-store.js";
+import { ArtifactStore, type ArtifactRecord } from "../services/artifacts/artifact-store.js";
 import { ProjectFileStore } from "../services/project-file-store.js";
 import { LocalArtifactStorage } from "../services/artifacts/artifact-storage.js";
 import { ArtifactProcessor } from "../services/artifacts/artifact-processor.js";
@@ -24,11 +23,6 @@ import { OfficePreviewer } from "../services/artifacts/office-previewer.js";
 import { PdfPagePreviewer } from "../services/artifacts/pdf-page-previewer.js";
 import { fakePageImage, fakePdfTools } from "../test-helpers/fake-pdf-tools.js";
 import { registerProjectFileRoutes } from "../routes/project-files.js";
-import { piiPolicyReader } from "../services/pii/build-pii-services.js";
-import { PiiProtectionService } from "../services/pii/pii-protection-service.js";
-import { RuleBasedPiiDetector } from "../services/pii/rule-based-pii-detector.js";
-import { TenantOrgSettingsStore } from "../services/tenant-org-settings-store.js";
-import { PII_SAVE_ALLOWED } from "../test-helpers/data-routes.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
 import { Pool, withTenantScope } from "../lib/db.js";
 import {
@@ -38,10 +32,8 @@ import {
   maintenancePool,
   superuserPool,
 } from "./support/database.js";
-import { seedTenant, seedUser, seedMembership, seedTenantGraph } from "./support/fixtures.js";
-import { DEFAULT_PII_PROTECTION, type ProjectFile } from "@cogniplane/shared-types";
-
-const SETTINGS_SECRET = "project-files-integration-secret";
+import { seedTenant, seedUser, seedMembership, seedTenantGraph, setArtifactStatus } from "./support/fixtures.js";
+import type { ProjectFile } from "@cogniplane/shared-types";
 
 async function setup() {
   const tenantId = await seedTenant(),
@@ -55,14 +47,7 @@ async function setup() {
   const root = await mkdtemp(join(tmpdir(), "project-versions-"));
   const storage = new LocalArtifactStorage(root);
   const app = Fastify();
-  // As in app-dependencies.ts: the PII service reads the stored tenant policy
-  // with the privileged pool. The default policy is off.
-  const settings = new TenantOrgSettingsStore(appPool(), SETTINGS_SECRET);
-  const files = new ProjectFileStore(appPool(), app.log, new PiiProtectionService({
-    policyReader: piiPolicyReader(new TenantOrgSettingsStore(maintenancePool(), SETTINGS_SECRET)),
-    ruleDetector: new RuleBasedPiiDetector(),
-    timeoutMs: 5000,
-  }), maintenancePool());
+  const files = new ProjectFileStore(appPool(), app.log, maintenancePool());
   const config = createTestConfig();
   app.decorate("db", appPool());
   app.decorate("config", config);
@@ -143,7 +128,6 @@ async function setup() {
     sessions,
     artifacts,
     files,
-    settings,
     storage,
     processor,
     onPdfTool,
@@ -252,7 +236,7 @@ describe.skipIf(!adminDatabaseUrl())("lost file commit acknowledgement", () => {
           };
         }
       });
-      const files = new ProjectFileStore(fileDb, h.app.log, disabledDraftPii, maintenancePool());
+      const files = new ProjectFileStore(fileDb, h.app.log, maintenancePool());
       const artifacts = new ArtifactStore(fileDb);
       const put = vi.spyOn(storage, "put");
       const publish = async () => {
@@ -265,10 +249,10 @@ describe.skipIf(!adminDatabaseUrl())("lost file commit acknowledgement", () => {
           folderId: null, targetFileId: null, baseVersionId: null, storage, maxBytes: 1000
         });
         if (kind === "upload") {
-          const admission = new UploadAdmission({ piiScanEnqueuer: skipUploadScan, sessions: h.sessions, artifacts, storage });
+          const admission = new UploadAdmission({ sessions: h.sessions, artifacts, storage });
           const ticket = await admission.begin({ ...actor, sessionId });
           return admission.admit(ticket, {
-            artifactName: "upload.txt", mimeType: "text/plain", source: "upload", stream: Readable.from(["bytes"])
+            artifactName: "upload.txt", mimeType: "text/plain", stream: Readable.from(["bytes"])
           });
         }
         return createWriteArtifactTool({ artifacts, storage, artifactMaxBytes: 1000 })[0].handler({
@@ -566,7 +550,7 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
         connectionTimeoutMillis: 1000,
         statement_timeout: 1000,
       });
-      const files = new ProjectFileStore(pool, h.app.log, disabledDraftPii);
+      const files = new ProjectFileStore(pool, h.app.log);
       let markEntered!: () => void;
       const entered = new Promise<void>((resolve) => {
         markEntered = resolve;
@@ -611,9 +595,7 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
         // A one-connection pool catches a pinned connection as well as a held project lock.
         await files.createFolder(h.actor, "Concurrent folder", null);
         if (change === "deleted")
-          await h.artifacts.update(h.actor.tenantId, artifact.artifactId, {
-            status: "deleted",
-          });
+          await setArtifactStatus(artifact.artifactId, "deleted");
         if (change === "metadata")
           await superuserPool().query(
             "UPDATE artifacts SET mime_type='text/markdown' WHERE tenant_id=$1 AND artifact_id=$2",
@@ -865,9 +847,7 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
       saved.version.versionId,
     );
     expect(content.storageKey).not.toBe(source.storageKey);
-    await h.artifacts.update(h.actor.tenantId, source.artifactId, {
-      status: "deleted",
-    });
+    await setArtifactStatus(source.artifactId, "deleted");
     await h.storage.delete(source.storageKey);
     const download = await h.app.inject(
       `${h.url}/files/${saved.fileId}/versions/${saved.version.versionId}/content`,
@@ -944,7 +924,7 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
     });
     const results = await Promise.allSettled([
       h.files.promote(h.actor, first.fileId),
-      new ProjectFileStore(appPool(), h.app.log, disabledDraftPii).promote(
+      new ProjectFileStore(appPool(), h.app.log).promote(
         h.actor,
         second.fileId,
       ),
@@ -1447,42 +1427,31 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
       });
     }
   });
-  test("imports a source file only when the shared eligibility rule allows it, for every status and PII status", async () => {
-    // The library import uses the same rule as chat context and downloads
-    // (artifactPiiEligibleSql). A failed or unknown verdict fails closed.
+  test("imports a source file only when its status is ready", async () => {
     const h = await setup();
-    const statuses: ArtifactRecord["status"][] = ["pending", "processing", "ready", "failed"];
-    const verdicts = [undefined, "pending", "scanning", "scanned", "blocked", "transformed", "failed", "quarantined"];
-    let index = 0;
+    const statuses: ArtifactRecord["status"][] = ["ready", "failed", "deleted"];
     for (const status of statuses) {
-      for (const verdict of verdicts) {
-        const source = await h.source();
-        const detail = verdict ? { pii: { status: verdict } } : {};
-        await superuserPool().query(
-          "UPDATE artifacts SET status = $3, detail_json = $4::jsonb WHERE tenant_id = $1 AND artifact_id = $2",
-          [h.actor.tenantId, source.artifactId, status, JSON.stringify(detail)],
-        );
-        const outcome = await h.files.createFromArtifact(h.actor, {
-          artifactId: source.artifactId,
-          name: `Pair-${index++}.txt`,
-          kind: "published",
-          folderId: null,
-          targetFileId: null,
-          baseVersionId: null,
-        }, h.storage, 10000).then(() => "imported", (error: { code?: string }) => error.code);
-        expect(outcome, `${status} / ${verdict ?? "no verdict"}`).toBe(
-          isArtifactPiiEligible({ status, detail: detail as ArtifactRecord["detail"] })
-            ? "imported"
-            : "project_source_unavailable",
-        );
-      }
+      const source = await h.source();
+      await superuserPool().query(
+        "UPDATE artifacts SET status = $3 WHERE tenant_id = $1 AND artifact_id = $2",
+        [h.actor.tenantId, source.artifactId, status],
+      );
+      const outcome = await h.files.createFromArtifact(h.actor, {
+        artifactId: source.artifactId,
+        name: `Source-${status}.txt`,
+        kind: "published",
+        folderId: null,
+        targetFileId: null,
+        baseVersionId: null,
+      }, h.storage, 10000).then(() => "imported", (error: { code?: string }) => error.code);
+      expect(outcome, status).toBe(status === "ready" ? "imported" : "project_source_unavailable");
     }
   });
   test("rejects unavailable and oversized source files", async () => {
     const h = await setup();
-    for (const status of ["pending", "failed", "deleted"] as const) {
+    for (const status of ["failed", "deleted"] as const) {
       const source = await h.source();
-      await h.artifacts.update(h.actor.tenantId, source.artifactId, { status });
+      await setArtifactStatus(source.artifactId, status);
       const response = await h.app.inject({
         method: "POST",
         url: `${h.url}/files`,
@@ -1494,12 +1463,10 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
       });
       expect(response.statusCode).toBe(404);
     }
-    const blocked = await h.source();
-    await h.artifacts.setPiiDetail(h.actor.tenantId, blocked.artifactId, {
-      status: "blocked",
-    });
+    const failed = await h.source();
+    await setArtifactStatus(failed.artifactId, "failed");
     const input = {
-      artifactId: blocked.artifactId,
+      artifactId: failed.artifactId,
       name: "No.txt",
       kind: "draft" as const,
       folderId: null,
@@ -1782,98 +1749,22 @@ describe.skipIf(!adminDatabaseUrl())("versioned project files", () => {
     expect(download.body).toBe("Fourth");
   });
 
-  test("agent drafts follow the tenant's upload PII policy through the store that the routes use", async () => {
+  test("an agent draft of an unsupported MIME type stores no object and no file", async () => {
     const h = await setup();
     await h.projects.setAgentFileMode(h.actor.tenantId, h.actor.userId, h.actor.projectId, "read-write");
     const put = vi.spyOn(h.storage, "put");
-    const write = (name: string, text: string) =>
-      h.files.createAgentDraftFromContent({
-        actor: h.actor,
-        name,
-        folderId: null,
-        targetFileId: null,
-        baseVersionId: null,
-        mimeType: "text/plain",
-        content: new TextEncoder().encode(text),
-        storage: h.storage,
-        maxBytes: 10_000,
-        createdByType: "agent",
-      });
-
-    // The default policy is off: the service allows the draft.
-    expect(await write("Off.txt", "Contact jane.doe@example.com")).toMatchObject({ kind: "draft" });
-
-    // Block mode without the uploads scope still allows it.
-    await h.settings.setPiiProtection(h.actor.tenantId, {
-      ...DEFAULT_PII_PROTECTION,
-      enabled: true,
-      mode: "block",
-      scopes: { ...DEFAULT_PII_PROTECTION.scopes, uploads: false },
-    }, PII_SAVE_ALLOWED);
-    expect(await write("Out of scope.txt", "Contact jane.doe@example.com")).toMatchObject({ kind: "draft" });
-
-    await h.settings.setPiiProtection(h.actor.tenantId, {
-      ...DEFAULT_PII_PROTECTION,
-      enabled: true,
-      mode: "block",
-      scopes: { ...DEFAULT_PII_PROTECTION.scopes, uploads: true },
-    }, PII_SAVE_ALLOWED);
-    put.mockClear();
-    await expect(write("Blocked.txt", "Contact jane.doe@example.com"))
-      .rejects.toMatchObject({ code: "pii_block", status: 422 });
-    expect(put).not.toHaveBeenCalled();
-    expect(await write("Clean.txt", "Quarterly totals")).toMatchObject({ kind: "draft" });
-
-    // The library route reads through the same store.
-    const list = vi.spyOn(h.files, "list");
-    const library = await h.app.inject(h.url);
-    expect(library.statusCode).toBe(200);
-    expect(list).toHaveBeenCalledOnce();
-    expect(library.json().files.map((file: ProjectFile) => file.name).sort())
-      .toEqual(["Clean.txt", "Off.txt", "Out of scope.txt"]);
-  });
-
-  test("agent drafts enforce the MIME allow-list and PII blocking gate", async () => {
-    const h = await setup();
-    const put = vi.spyOn(h.storage, "put");
-    const evaluateArtifact = vi.fn().mockResolvedValue({
-      action: "block",
-      findings: [],
-      blockReason: "email",
-      providerType: null,
-      providerModel: null
-    });
-    const files = new ProjectFileStore(appPool(), h.app.log, { evaluateArtifact });
-    const input = {
+    await expect(h.files.createAgentDraftFromContent({
       actor: h.actor,
-      name: "Agent.txt",
+      name: "Agent.bin",
       folderId: null,
       targetFileId: null,
       baseVersionId: null,
-      content: new TextEncoder().encode("secret@example.com"),
+      mimeType: "application/octet-stream",
+      content: new TextEncoder().encode("content"),
       storage: h.storage,
       maxBytes: 10000
-    };
-
-    await expect(files.createAgentDraftFromContent({
-      ...input,
-      mimeType: "application/octet-stream"
     })).rejects.toMatchObject({ code: "unsupported_media_type", status: 415 });
-    expect(evaluateArtifact).not.toHaveBeenCalled();
-
-    await h.projects.setAgentFileMode(
-      h.actor.tenantId,
-      h.actor.userId,
-      h.actor.projectId,
-      "read-write",
-    );
-    await expect(files.createAgentDraftFromContent({
-      ...input,
-      mimeType: "text/plain"
-    })).rejects.toMatchObject({ code: "pii_block", status: 422 });
-    expect(evaluateArtifact).toHaveBeenCalledOnce();
     expect(put).not.toHaveBeenCalled();
-    expect((await h.files.list(h.actor)).files).toEqual([]);
     const rows = await superuserPool().query(
       "SELECT file_id FROM project_files WHERE tenant_id = $1 AND project_id = $2",
       [h.actor.tenantId, h.actor.projectId]

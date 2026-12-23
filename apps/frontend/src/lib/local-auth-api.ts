@@ -105,7 +105,7 @@ async function postPublic(path: string, body?: unknown, signal?: AbortSignal): P
   return payload;
 }
 
-/** Which login types this installation offers. Public in every mode. */
+/** What the sign-in pages of this installation offer. Public in every mode. */
 export async function fetchAuthConfig(): Promise<AuthConfigResponse> {
   const response = await fetch(`${API_URL}/auth/config`, { credentials: "include" });
   if (!response.ok) throw new LocalAuthError("config_unavailable", response.status);
@@ -368,7 +368,6 @@ const MESSAGES: Record<string, string> = {
   password_contains_email: "Do not use your email address in your password.",
   email_in_use: "An account with this email address already exists.",
   email_invalid: "Enter a valid email address.",
-  wrong_login_type: "Your organization does not use local accounts.",
   step_up_required: "Confirm your password again, then repeat the action.",
   cannot_manage_owner: "Nobody can change an owner's account here.",
   only_owner_can_manage_admin: "Only an owner can do this for an administrator.",
@@ -381,6 +380,7 @@ const MESSAGES: Record<string, string> = {
   invalid_code: "That code is not correct, or it was already used. Try the next code from your app.",
   sign_in_expired: "This sign-in took too long. Start again.",
   session_changed: "Your account changed. Sign in again.",
+  session_required: "This needs a signed-in session. Sign in again.",
   enrollment_not_started: "The setup took too long. Start again to get a new QR code.",
   mfa_required: "Your organization requires two-step verification, so you cannot turn it off.",
   no_second_factor: "Set up an authenticator app or a passkey first.",

@@ -53,8 +53,8 @@ test("public paths bypass auth (login)", () => {
   );
 });
 
-test("public paths bypass auth (auth/callback)", () => {
-  const res = middleware(makeRequest("/auth/callback?code=abc&state=xyz"));
+test("public paths bypass auth (auth/setup)", () => {
+  const res = middleware(makeRequest("/auth/setup"));
   expect(res.status).toBe(200);
 });
 
@@ -165,7 +165,7 @@ describe("a forged session hint cookie", () => {
   });
 
   it("does not change what a public or static path serves", () => {
-    for (const pathname of ["/login", "/auth/callback", "/favicon.ico", "/api/health"]) {
+    for (const pathname of ["/login", "/auth/setup", "/favicon.ico", "/api/health"]) {
       const without = middleware(makeForgedRequest(pathname, {}));
       const forged = middleware(makeForgedRequest(pathname, { cogniplane_session_hint: "1" }));
       expect(forged.status).toBe(without.status);

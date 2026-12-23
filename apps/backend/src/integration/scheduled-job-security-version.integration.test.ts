@@ -19,6 +19,7 @@ import { describe, expect, test } from "vitest";
 
 import { PasswordHasher } from "../lib/password-hash.js";
 import { registerTenantRoutes } from "../routes/tenant.js";
+import type { LocalAuth } from "../services/auth/local-auth.js";
 import { bootstrapLocalTenant } from "../scripts/local-auth-commands-lib.js";
 import { AuditEventStore } from "../services/audit-event-store.js";
 import { LocalAccountService, type RequestMeta } from "../services/auth/local-account-service.js";
@@ -40,7 +41,7 @@ import type { RuntimeSessionRef } from "../runtime-contracts.js";
 import { createSilentLogger } from "../test-helpers/silent-logger.js";
 import { adminDatabaseUrl, appPool, maintenancePool, superuserPool } from "./support/database.js";
 import { seedMembership, seedScheduledJobRun, seedTenant, seedUser } from "./support/fixtures.js";
-import { withStagedDatabase } from "./support/staged-migrations.js";
+import { insertAccountBefore117, withStagedDatabase } from "./support/staged-migrations.js";
 import { IGNORE_SECURITY_CHANGE } from "../test-helpers/security-change.js";
 import { devDataRoutes } from "../test-helpers/data-routes.js";
 
@@ -344,18 +345,7 @@ describe.skipIf(!adminDatabaseUrl())("scheduled jobs after a security change of 
     expect(await jobRow(jobId)).toMatchObject({ enabled: false, paused_reason: "security_change" });
   });
 
-  test("a WorkOS owner's job has no version and runs; a local owner's job with no version is paused", async () => {
-    const tenantId = await seedTenant();
-    const userId = await seedUser();
-    await seedMembership(tenantId, userId);
-    const workosJob = await saveDueJob({ tenantId, userId }, null);
-    const workos = scopedWorker(tenantId);
-    await workos.tick();
-    expect(workos.turns).toHaveLength(1);
-    expect(await runRows(workosJob)).toEqual([{ status: "completed", error_message: null }]);
-
-    // A row without a version, for example from older code during a rolling
-    // deploy, does not run for a local owner.
+  test("a job with no version does not run and is paused", async () => {
     const owner = await activeLocalOwner();
     const unversioned = await saveDueJob(owner, null);
     const local = scopedWorker(owner.tenantId);
@@ -407,14 +397,19 @@ describe.skipIf(!adminDatabaseUrl())("scheduled jobs after a security change of 
     const memberId = await seedUser();
     await seedMembership(tenantId, ownerId, "owner");
     await seedMembership(tenantId, memberId, "member");
-    const jobId = await saveDueJob({ tenantId, userId: memberId }, null);
+    const jobId = await saveDueJob({ tenantId, userId: memberId }, 0);
     const app = Fastify();
     app.addHook("preHandler", async (request) => {
-      request.auth = { userId: ownerId, tenantId, role: "owner", isAdmin: true };
+      request.auth = { userId: ownerId, tenantId, role: "owner", isAdmin: true, session: { familyId: "owner-family", securityVersion: 0 } };
     });
     await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE,
       db: appPool(),
-      tenantOrgSettings: new TenantOrgSettingsStore(appPool(), "scheduled-job-security-secret-32-chars")
+      tenantOrgSettings: new TenantOrgSettingsStore(appPool(), "scheduled-job-security-secret-32-chars"),
+      localAuth: {
+        stepUp: { consume: async () => ["pwd"] },
+        refreshTokens: { isActive: async () => true },
+        mfa: { hasSecondFactor: async () => false }
+      } as unknown as LocalAuth
     });
     await app.ready();
     try {
@@ -434,20 +429,8 @@ describe.skipIf(!adminDatabaseUrl())("migration 080: scheduled job owner securit
       await migrate((file) => Number.parseInt(file, 10) <= 79);
 
       // A local owner whose last security change was one day ago.
-      const boot = await bootstrapLocalTenant(db, ORIGIN, {
-        tenantName: "Before 080", ownerEmail: `${randomUUID()}@example.test`, ownerName: "Owner"
-      });
-      await db.query(
-        `UPDATE local_identities SET security_version = 3, updated_at = NOW() - INTERVAL '1 day'
-         WHERE tenant_id = $1 AND user_id = $2`,
-        [boot.tenantId, boot.userId]
-      );
-      // A WorkOS owner in another tenant.
-      const workos = { tenantId: randomUUID(), userId: randomUUID() };
-      await db.query("INSERT INTO tenants (tenant_id, tenant_name, slug) VALUES ($1, 'WorkOS', $1)", [workos.tenantId]);
-      await db.query("INSERT INTO users (user_id, email) VALUES ($1, $2)", [workos.userId, `${workos.userId}@example.test`]);
-      await db.query("INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, 'member')",
-        [workos.tenantId, workos.userId]);
+      const boot = await insertAccountBefore117(db, { securityVersion: 3, changedAgo: "1 day" });
+      const other = await insertAccountBefore117(db, { securityVersion: 1, changedAgo: "1 day" });
 
       // `created` and `updated` are offsets from now, as SQL intervals.
       const insertJob = async (owner: { tenantId: string; userId: string }, created: string, updated: string) => {
@@ -486,16 +469,12 @@ describe.skipIf(!adminDatabaseUrl())("migration 080: scheduled job owner securit
       const createdInMargin = await insertJob(boot, "86370 seconds", "86370 seconds");
       // An edit event of another person or another tenant does not count.
       const otherUserEdit = await insertJob(boot, "2 days", "2 days");
-      await editEvent(otherUserEdit, "1 hour", { tenantId: boot.tenantId, userId: workos.userId });
+      await editEvent(otherUserEdit, "1 hour", { tenantId: boot.tenantId, userId: other.userId });
       const otherTenantEdit = await insertJob(boot, "2 days", "2 days");
-      await editEvent(otherTenantEdit, "1 hour", { tenantId: workos.tenantId, userId: boot.userId });
+      await editEvent(otherTenantEdit, "1 hour", { tenantId: other.tenantId, userId: boot.userId });
       // Turned off before the migration (for example by a manager's disable).
       const offBefore = await insertJob(boot, "2 days", "2 days");
       await db.query("UPDATE scheduled_jobs SET enabled = FALSE, next_run_at = NULL WHERE job_id = $1", [offBefore]);
-      // A WorkOS job that is off keeps no pause reason.
-      const workosOff = await insertJob(workos, "2 days", "2 days");
-      await db.query("UPDATE scheduled_jobs SET enabled = FALSE, next_run_at = NULL WHERE job_id = $1", [workosOff]);
-      const workosJob = await insertJob(workos, "2 days", "2 days");
 
       await migrate((file) => Number.parseInt(file, 10) === 80);
 
@@ -504,8 +483,8 @@ describe.skipIf(!adminDatabaseUrl())("migration 080: scheduled job owner securit
       )).rows.map((row) => [row.job_id, row.owner_security_version]));
       expect({
         savedBefore: versions.get(savedBefore), ranAfter: versions.get(ranAfter), editedAfter: versions.get(editedAfter),
-        editedBefore: versions.get(editedBefore), createdAfter: versions.get(createdAfter), workos: versions.get(workosJob)
-      }).toEqual({ savedBefore: null, ranAfter: null, editedAfter: 3, editedBefore: null, createdAfter: 3, workos: null });
+        editedBefore: versions.get(editedBefore), createdAfter: versions.get(createdAfter)
+      }).toEqual({ savedBefore: null, ranAfter: null, editedAfter: 3, editedBefore: null, createdAfter: 3 });
       expect({
         createdInMargin: versions.get(createdInMargin),
         otherUserEdit: versions.get(otherUserEdit),
@@ -514,11 +493,10 @@ describe.skipIf(!adminDatabaseUrl())("migration 080: scheduled job owner securit
       const reasons = new Map((await db.query<{ job_id: string; paused_reason: string | null }>(
         "SELECT job_id, paused_reason FROM scheduled_jobs"
       )).rows.map((row) => [row.job_id, row.paused_reason]));
-      expect({ offBefore: reasons.get(offBefore), workosOff: reasons.get(workosOff), savedBefore: reasons.get(savedBefore) })
-        .toEqual({ offBefore: "security_change", workosOff: null, savedBefore: null });
+      expect({ offBefore: reasons.get(offBefore), savedBefore: reasons.get(savedBefore) })
+        .toEqual({ offBefore: "security_change", savedBefore: null });
 
-      // Jobs saved after the change and WorkOS jobs keep running. The others
-      // are not claimed, so the worker pauses them for a review. The current
+      // Jobs saved after the change keep running. The others are not claimed, so the worker pauses them for a review. The current
       // store needs the later migrations too.
       await migrate((file) => Number.parseInt(file, 10) > 80);
       const migrated = new UserSettingsStore(db, db);
@@ -527,8 +505,8 @@ describe.skipIf(!adminDatabaseUrl())("migration 080: scheduled job owner securit
       expect({
         savedBefore: await claimable(boot, savedBefore), ranAfter: await claimable(boot, ranAfter),
         editedAfter: await claimable(boot, editedAfter), editedBefore: await claimable(boot, editedBefore),
-        createdAfter: await claimable(boot, createdAfter), workos: await claimable(workos, workosJob)
-      }).toEqual({ savedBefore: false, ranAfter: false, editedAfter: true, editedBefore: false, createdAfter: true, workos: true });
+        createdAfter: await claimable(boot, createdAfter)
+      }).toEqual({ savedBefore: false, ranAfter: false, editedAfter: true, editedBefore: false, createdAfter: true });
 
       // A failure disable clears a pause reason that a job left on (older
       // code during a rollback), so the job does not show a security pause.

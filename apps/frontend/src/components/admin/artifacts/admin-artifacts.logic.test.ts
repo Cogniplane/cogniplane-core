@@ -48,19 +48,10 @@ it("does not count the sort order or blank text as a filter", () => {
 });
 
 it.each([
-  [{ status: "ready", pii: null, canDownload: true }, null],
-  [{ status: "ready", pii: { status: "scanned", findingsCount: 2 }, canDownload: true }, null],
-  [{ status: "pending", pii: { status: "pending" }, canDownload: false }, "Download will be available when the file is ready."],
-  [{ status: "processing", pii: null, canDownload: false }, "Download will be available when the file is ready."],
-  [{ status: "failed", pii: null, canDownload: false }, "Download is unavailable for this failed file."],
-  // A block or a failed scan sets a pending upload to failed. The verdict is the reason.
-  [{ status: "failed", pii: { status: "blocked" }, canDownload: false }, "Download is unavailable because the PII policy blocked this file."],
-  [{ status: "failed", pii: { status: "failed" }, canDownload: false }, "Download is unavailable because the PII scan did not complete."],
-  [{ status: "ready", pii: { status: "blocked" }, canDownload: false }, "Download is unavailable because the PII policy blocked this file."],
-  [{ status: "ready", pii: { status: "scanning" }, canDownload: false }, "Download will be available after the PII scan."],
-  [{ status: "ready", pii: { status: "failed" }, canDownload: false }, "Download is unavailable because the PII scan did not complete."],
+  [{ status: "ready", canDownload: true }, null],
+  [{ status: "failed", canDownload: false }, "Download is unavailable for this failed file."],
   // The backend refused for a reason that this client does not know.
-  [{ status: "ready", pii: null, canDownload: false }, "Download is unavailable for this file."]
+  [{ status: "ready", canDownload: false }, "Download is unavailable for this file."]
 ] as const)("explains the download state of %j", (row, expected) => {
   expect(adminArtifactAvailability(row)).toBe(expected);
 });

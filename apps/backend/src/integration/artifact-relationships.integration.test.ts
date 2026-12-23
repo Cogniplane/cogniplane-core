@@ -86,7 +86,7 @@ describe.skipIf(!adminDatabaseUrl())("artifact relationships", () => {
       await setSource(child, artifactId);
       ids.push(child);
     }
-    await superuserPool().query(`UPDATE artifacts SET detail_json = '{"pii":{"status":"blocked"},"text":"private content"}'
+    await superuserPool().query(`UPDATE artifacts SET status = 'failed', detail_json = '{"text":"private content"}'
       WHERE artifact_id = $1`, [artifactId]);
     const store = new ArtifactStore(appPool());
     const first = await store.getRelationships(tenantId, artifactId, userId);
@@ -95,7 +95,7 @@ describe.skipIf(!adminDatabaseUrl())("artifact relationships", () => {
     });
     expect(first?.derived).toHaveLength(ARTIFACT_RELATIONSHIPS_PAGE_SIZE);
     expect(first?.nextCursor).toBe(first!.derived.at(-1)!.artifactId);
-    await superuserPool().query("UPDATE artifacts SET status = 'unknown' WHERE artifact_id = $1", [artifactId]);
+    await superuserPool().query("UPDATE artifacts SET status = 'failed' WHERE artifact_id = $1", [artifactId]);
     const last = await store.getRelationships(tenantId, artifactId, userId, first!.nextCursor!);
     expect(last?.artifact.canReadContent).toBe(false);
     expect(last?.nextCursor).toBeNull();

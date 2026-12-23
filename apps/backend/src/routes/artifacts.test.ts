@@ -1,4 +1,3 @@
-import { skipUploadScan } from "../test-helpers/composition-stubs.js";
 import multipart from "@fastify/multipart";
 import Fastify from "fastify";
 import { describe, test, expect, vi } from "vitest";
@@ -72,7 +71,6 @@ function buildApp(opts: {
   const audit = new InMemoryAuditEventStore();
 
   const stores = {
-    piiScanEnqueuer: skipUploadScan,
     sessions: { async getOwned() { return null; }, async getReadable() { return null; } },
     messages: { async getOwned() { return null; } },
     artifacts: {
@@ -134,7 +132,7 @@ test("GET /downloads/:token streams once, then returns 404 on replay (single-use
     auth: { userId: "user-1", tenantId: "tenant-A", role: "member" }
   });
   await registerArtifactRoutes(app, stores as never);
-  await app.ready();
+  await app.ready;
 
   const first = await app.inject({ method: "GET", url: "/downloads/tok-1" });
   expect(first.statusCode).toBe(200);
@@ -166,7 +164,7 @@ test.each(STORED_KEY_LAYOUTS)("GET /downloads/:token reads a stored key in %s un
     }
   });
   await registerArtifactRoutes(app, stores as never);
-  await app.ready();
+  await app.ready;
 
   const response = await app.inject({ method: "GET", url: "/downloads/tok-1" });
 
@@ -184,7 +182,7 @@ test("GET /downloads/:token takes identity from the token, not from request.auth
     auth: { userId: "someone-else", tenantId: "tenant-B", role: "member" }
   });
   await registerArtifactRoutes(app, stores as never);
-  await app.ready();
+  await app.ready;
 
   const response = await app.inject({ method: "GET", url: "/downloads/tok-1" });
   expect(response.statusCode).toBe(200);
@@ -204,7 +202,7 @@ test("GET /downloads/:token returns 410 when the token has expired — and does 
     auth: { userId: "user-1", tenantId: "tenant-A", role: "member" }
   });
   await registerArtifactRoutes(app, stores as never);
-  await app.ready();
+  await app.ready;
 
   const first = await app.inject({ method: "GET", url: "/downloads/tok-1" });
   expect(first.statusCode).toBe(410);
@@ -233,7 +231,7 @@ test("GET /downloads/:token does NOT consume the token when the storage read fai
     }
   });
   await registerArtifactRoutes(app, stores as never);
-  await app.ready();
+  await app.ready;
 
   const failed = await app.inject({ method: "GET", url: "/downloads/tok-1" });
   expect(failed.statusCode).toBe(500);
@@ -270,7 +268,7 @@ test("GET /downloads/:token sends no file when the audit write fails, keeps the 
   };
   app.setErrorHandler(handleAppError);
   await registerArtifactRoutes(app, stores as never);
-  await app.ready();
+  await app.ready;
 
   const failed = await app.inject({ method: "GET", url: "/downloads/tok-1" });
   expect(failed.statusCode).toBe(500);
@@ -305,7 +303,7 @@ test("GET /downloads/:token destroys the opened stream when the single-use consu
   stores.artifacts.consumeDownloadToken = async () => null;
 
   await registerArtifactRoutes(app, stores as never);
-  await app.ready();
+  await app.ready;
 
   const res = await app.inject({ method: "GET", url: "/downloads/tok-1" });
   expect(res.statusCode).toBe(404);
@@ -331,7 +329,6 @@ function buildBrowseApp(opts: {
   onListForUser?: (tenantId: string, userId: string, listOpts: Record<string, unknown>) => unknown;
 }) {
   const stores = {
-    piiScanEnqueuer: skipUploadScan,
     sessions: { async getOwned() { return null; }, async getReadable() { return null; } },
     messages: { async getOwned() { return null; } },
     artifacts: {
@@ -414,7 +411,7 @@ test("GET /artifacts returns the caller's own artifacts and excludes others' / d
     ]
   });
   await registerArtifactRoutes(app, stores as never);
-  await app.ready();
+  await app.ready;
 
   const res = await app.inject({ method: "GET", url: "/artifacts" });
   expect(res.statusCode).toBe(200);
@@ -436,7 +433,7 @@ test("GET /artifacts forwards parsed filters/sort/limit to the store", async () 
     }
   });
   await registerArtifactRoutes(app, stores as never);
-  await app.ready();
+  await app.ready;
 
   const res = await app.inject({
     method: "GET",
@@ -463,7 +460,7 @@ test("GET /artifacts returns 400 on an invalid sort value", async () => {
     artifacts: []
   });
   await registerArtifactRoutes(app, stores as never);
-  await app.ready();
+  await app.ready;
 
   const res = await app.inject({ method: "GET", url: "/artifacts?sort=bogus" });
   expect(res.statusCode).toBe(400);
@@ -480,7 +477,7 @@ test("GET /artifacts returns 400 when the store rejects a malformed cursor", asy
     }
   });
   await registerArtifactRoutes(app, stores as never);
-  await app.ready();
+  await app.ready;
 
   const res = await app.inject({ method: "GET", url: "/artifacts?cursor=garbage" });
   expect(res.statusCode).toBe(400);
@@ -498,7 +495,7 @@ test("GET /artifacts returns 400 when the store rejects a sort/filter-mismatched
     }
   });
   await registerArtifactRoutes(app, stores as never);
-  await app.ready();
+  await app.ready;
 
   const res = await app.inject({ method: "GET", url: "/artifacts?cursor=valid-but-stale" });
   expect(res.statusCode).toBe(400);
@@ -516,7 +513,7 @@ describe("GET /downloads/:token Content-Disposition", () => {
       auth: { userId: "user-1", tenantId: "tenant-A", role: "member" }
     });
     await registerArtifactRoutes(app, stores as never);
-    await app.ready();
+    await app.ready;
     const response = await app.inject({ method: "GET", url: "/downloads/tok-1" });
     await app.close();
     return response;
@@ -548,15 +545,14 @@ describe("GET /downloads/:token Content-Disposition", () => {
   });
 });
 
-// ── POST /artifacts/:artifactId/download-token (PII eligibility) ─────────────
+// ── POST /artifacts/:artifactId/download-token ───────────────────────────────
 
 describe("POST /artifacts/:artifactId/download-token", () => {
   const artifactId = "0196f7ca-8d4b-7a70-9f3f-111111111111";
 
-  async function issue(artifact: { status: string; detail: Record<string, unknown>; storageKey?: string }) {
+  async function issue(artifact: { status: string; storageKey?: string }) {
     const issued: unknown[] = [];
     const stores = {
-      piiScanEnqueuer: skipUploadScan,
       sessions: { async requireUploadAccess() { return null; }, async getReadable() { return null; } },
       artifacts: {
         async getReadable() {
@@ -586,57 +582,42 @@ describe("POST /artifacts/:artifactId/download-token", () => {
       request.auth = { userId: "user-1", tenantId: "tenant-A", isAdmin: false, role: "member" };
     });
     await registerArtifactRoutes(app, stores as never);
-    await app.ready();
+    await app.ready;
     const response = await app.inject({ method: "POST", url: `/artifacts/${artifactId}/download-token` });
     await app.close();
     return { response, issued };
   }
 
-  test.each(["blocked", "pending", "scanning"])(
-    "refuses a ready artifact whose PII verdict is %s",
-    async (piiStatus) => {
-      // The status column says ready; only the PII verdict says otherwise.
-      const { response, issued } = await issue({ status: "ready", detail: { pii: { status: piiStatus } } });
+  test.each(["failed"])("refuses a %s artifact", async (status) => {
+    const { response, issued } = await issue({ status });
 
-      expect(response.statusCode).toBe(409);
-      expect(response.json().error).toBe("artifact_not_ready");
-      expect(issued).toEqual([]);
-    }
-  );
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toBe("artifact_not_ready");
+    expect(issued).toEqual([]);
+  });
 
-  test.each([
-    ["a detect-only verdict with findings", { pii: { status: "scanned", modeApplied: "detect", findingsCount: 4 } }],
-    ["a transformed verdict", { pii: { status: "transformed" } }],
-    ["no verdict", {}]
-  ])("issues a token for a ready artifact with %s", async (_label, detail) => {
-    const { response, issued } = await issue({ status: "ready", detail });
+  test("issues a token for a ready artifact", async () => {
+    const { response, issued } = await issue({ status: "ready" });
 
     expect(response.statusCode).toBe(200);
     expect(response.json().download.url).toBe("/downloads/tok-new");
     expect(issued).toHaveLength(1);
   });
 
-  test("refuses an artifact that is not ready, whatever its PII verdict", async () => {
-    const { response, issued } = await issue({ status: "pending", detail: { pii: { status: "scanned" } } });
-
-    expect(response.statusCode).toBe(409);
-    expect(issued).toEqual([]);
-  });
-
   test.each(STORED_KEY_LAYOUTS)("copies a stored key in %s to the token unchanged", async (_label, storageKey) => {
-    const { response, issued } = await issue({ status: "ready", detail: {}, storageKey });
+    const { response, issued } = await issue({ status: "ready", storageKey });
 
     expect(response.statusCode).toBe(200);
     expect(issued).toEqual([expect.objectContaining({ tenantId: "tenant-A", storageKey })]);
   });
 });
 
-// ── GET /artifacts/:artifactId/preview-text (PII eligibility) ────────────────
+// ── GET /artifacts/:artifactId/preview-text ──────────────────────────────────
 
 describe("GET /artifacts/:artifactId/preview-text", () => {
   const artifactId = "0196f7ca-8d4b-7a70-9f3f-333333333333";
 
-  type Version = { status: string; detail: Record<string, unknown> };
+  type Version = { status: string } | null;
 
   // `reads` are what getReadable returns on each call: the first read gates the
   // request, the second is the re-check after extraction.
@@ -647,13 +628,12 @@ describe("GET /artifacts/:artifactId/preview-text", () => {
     let extractions = 0;
     let readCount = 0;
     const stores = {
-      piiScanEnqueuer: skipUploadScan,
       sessions: { async requireUploadAccess() { return null; }, async getReadable() { return null; } },
       artifacts: {
         async getReadable() {
           const version = reads[Math.min(readCount, reads.length - 1)] as Version;
           readCount += 1;
-          return { artifactId, mimeType: "application/pdf", ...version };
+          return version ? { artifactId, mimeType: "application/pdf", ...version } : null;
         }
       },
       auditEvents: new InMemoryAuditEventStore(),
@@ -672,58 +652,46 @@ describe("GET /artifacts/:artifactId/preview-text", () => {
       request.auth = { userId: "user-1", tenantId: "tenant-A", isAdmin: false, role: "member" };
     });
     await registerArtifactRoutes(app, stores as never);
-    await app.ready();
+    await app.ready;
     const response = await app.inject({ method: "GET", url: `/artifacts/${artifactId}/preview-text` });
     await app.close();
     return { response, extractions: () => extractions, readCount: () => readCount };
   }
 
-  const ready = (detail: Record<string, unknown>): Version => ({ status: "ready", detail });
+  const ready: Version = { status: "ready" };
 
-  test.each(["blocked", "pending", "scanning"])(
-    "withholds the text of a ready artifact whose PII verdict is %s, without extracting it",
-    async (piiStatus) => {
-      const { response, extractions } = await preview([ready({ pii: { status: piiStatus } })]);
+  test.each(["failed"])("withholds the text of a %s artifact, without extracting it", async (status) => {
+    const { response, extractions } = await preview([{ status }]);
 
-      expect(response.statusCode).toBe(422);
-      expect(response.json().error).toBe("artifact_not_ready");
-      expect(response.body).not.toContain("EXTRACTED TEXT");
-      expect(extractions()).toBe(0);
-    }
-  );
-
-  test("withholds the text when a block lands while it is being extracted", async () => {
-    const { response, extractions } = await preview([
-      ready({}),
-      ready({ pii: { status: "blocked" } })
-    ]);
-
-    expect(extractions()).toBe(1);
     expect(response.statusCode).toBe(422);
     expect(response.json().error).toBe("artifact_not_ready");
     expect(response.body).not.toContain("EXTRACTED TEXT");
+    expect(extractions()).toBe(0);
   });
 
-  test.each([
-    ["a detect-only verdict with findings", { pii: { status: "scanned", modeApplied: "detect", findingsCount: 4 } }],
-    ["no verdict", {}]
-  ])("returns the text of a ready artifact with %s", async (_label, detail) => {
-    const { response } = await preview([ready(detail)]);
+  test("withholds the text when the artifact stops being ready, or access ends, while it is being extracted", async () => {
+    const notReady = await preview([ready, { status: "failed" }]);
+    expect(notReady.extractions()).toBe(1);
+    expect(notReady.response.statusCode).toBe(422);
+    expect(notReady.response.json().error).toBe("artifact_not_ready");
+    expect(notReady.response.body).not.toContain("EXTRACTED TEXT");
+
+    const removed = await preview([ready, null]);
+    expect(removed.extractions()).toBe(1);
+    expect(removed.response.statusCode).toBe(404);
+    expect(removed.response.body).not.toContain("EXTRACTED TEXT");
+  });
+
+  test("returns the text of a ready artifact", async () => {
+    const { response } = await preview([ready]);
 
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ text: "EXTRACTED TEXT" });
   });
 
-  test("still refuses an artifact that is not ready", async () => {
-    const { response, extractions } = await preview([{ status: "pending", detail: {} }]);
-
-    expect(response.statusCode).toBe(422);
-    expect(extractions()).toBe(0);
-  });
-
   test("counts an allowed request once against the shared resource read limit", async () => {
     const consumeRateLimit = vi.fn(async () => null);
-    const { response } = await preview([ready({})], { consumeRateLimit });
+    const { response } = await preview([ready], { consumeRateLimit });
 
     expect(response.statusCode).toBe(200);
     expect(response.headers["cache-control"]).toBe("private, no-store");
@@ -739,7 +707,7 @@ describe("GET /artifacts/:artifactId/preview-text", () => {
       error: "limit_exceeded", limitType: "rate_limit", resource: "resource_read", scope: "user", limit: 20,
       retryAfterMs, resetAt: new Date(0).toISOString(), message: "User resource read rate limit exceeded."
     };
-    const { response, extractions, readCount } = await preview([ready({})], { async consumeRateLimit() { return limited; } });
+    const { response, extractions, readCount } = await preview([ready], { async consumeRateLimit() { return limited; } });
 
     expect(response.statusCode).toBe(429);
     expect(response.headers["retry-after"]).toBe(header);
@@ -756,7 +724,7 @@ describe("GET /artifacts/:artifactId/preview-pages", () => {
   const storageKey = "tenant-A/user-1/session-1/report.pdf";
   const pageImage = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("PAGE IMAGE")]);
 
-  type Version = { status: string; detail: Record<string, unknown>; mimeType?: string } | null;
+  type Version = { status: string; mimeType?: string } | null;
   type Limits = { consumeRateLimit: (input: unknown) => Promise<unknown> };
 
   // `reads` are what getReadable returns on each call: the first read gates the
@@ -769,7 +737,6 @@ describe("GET /artifacts/:artifactId/preview-pages", () => {
     const getInfo = vi.fn(options.pdfPages?.getInfo ?? (async () => ({ pageCount: 3, previewPageCount: 3 })));
     const renderPage = vi.fn(options.pdfPages?.renderPage ?? (async () => pageImage));
     const stores = {
-      piiScanEnqueuer: skipUploadScan,
       sessions: { async requireUploadAccess() { return null; }, async getReadable() { return null; } },
       artifacts: {
         async getReadable() {
@@ -791,17 +758,17 @@ describe("GET /artifacts/:artifactId/preview-pages", () => {
       request.auth = { userId: "user-1", tenantId: "tenant-A", isAdmin: false, role: "member" };
     });
     await registerArtifactRoutes(app, stores as never);
-    await app.ready();
+    await app.ready;
     const response = await app.inject({ method: "GET", url: `/artifacts/${artifactId}/preview-pages${path}` });
     await app.close();
     return { response, getInfo, renderPage, readCount: () => readCount };
   }
 
-  const ready = (detail: Record<string, unknown> = {}): Version => ({ status: "ready", detail });
+  const ready: Version = { status: "ready" };
 
   test("returns the page count of a readable PDF and counts it against the page preview limit", async () => {
     const consumeRateLimit = vi.fn(async () => null);
-    const { response, getInfo, readCount } = await preview("", [ready()], { limits: { consumeRateLimit } });
+    const { response, getInfo, readCount } = await preview("", [ready], { limits: { consumeRateLimit } });
 
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ pageCount: 3, previewPageCount: 3 });
@@ -816,7 +783,7 @@ describe("GET /artifacts/:artifactId/preview-pages", () => {
 
   test("returns one page as a PNG image that is never cached, and counts it against the page preview limit", async () => {
     const consumeRateLimit = vi.fn(async () => null);
-    const { response, renderPage } = await preview("/2", [ready()], { limits: { consumeRateLimit } });
+    const { response, renderPage } = await preview("/2", [ready], { limits: { consumeRateLimit } });
 
     expect(response.statusCode).toBe(200);
     expect(response.headers["content-type"]).toBe("image/png");
@@ -838,51 +805,43 @@ describe("GET /artifacts/:artifactId/preview-pages", () => {
     expect(renderPage).not.toHaveBeenCalled();
   });
 
-  test.each(["blocked", "pending", "scanning", "failed"])(
-    "withholds the pages of a ready artifact whose PII verdict is %s, without a tool run",
-    async (piiStatus) => {
-      for (const path of ["", "/1"]) {
-        const { response, getInfo, renderPage } = await preview(path, [ready({ pii: { status: piiStatus } })]);
+  test.each(["failed"])("withholds the pages of a %s artifact, without a tool run", async (status) => {
+    for (const path of ["", "/1"]) {
+      const { response, getInfo, renderPage } = await preview(path, [{ status }]);
 
-        expect(response.statusCode).toBe(422);
-        expect(response.json().error).toBe("artifact_not_ready");
-        expect(getInfo).not.toHaveBeenCalled();
-        expect(renderPage).not.toHaveBeenCalled();
-      }
+      expect(response.statusCode).toBe(422);
+      expect(response.json().error).toBe("artifact_not_ready");
+      expect(getInfo).not.toHaveBeenCalled();
+      expect(renderPage).not.toHaveBeenCalled();
     }
-  );
+  });
 
-  test("refuses an artifact that is not ready, and a file that is not a PDF", async () => {
-    const pending = await preview("/1", [{ status: "pending", detail: {} }]);
-    expect(pending.response.statusCode).toBe(422);
-    expect(pending.response.json().error).toBe("artifact_not_ready");
-    expect(pending.renderPage).not.toHaveBeenCalled();
-
-    const text = await preview("/1", [{ status: "ready", detail: {}, mimeType: "text/plain" }]);
+  test("refuses a file that is not a PDF", async () => {
+    const text = await preview("/1", [{ status: "ready", mimeType: "text/plain" }]);
     expect(text.response.statusCode).toBe(422);
     expect(text.response.json()).toEqual({ error: "not_a_pdf", message: "Page preview is only available for PDF files." });
     expect(text.renderPage).not.toHaveBeenCalled();
   });
 
-  test("withholds a rendered page when a block lands, or access ends, while the tool runs", async () => {
-    const blocked = await preview("/1", [ready(), ready({ pii: { status: "blocked" } })]);
-    expect(blocked.renderPage).toHaveBeenCalledTimes(1);
-    expect(blocked.response.statusCode).toBe(422);
-    expect(blocked.response.json().error).toBe("artifact_not_ready");
-    expect(blocked.response.rawPayload.includes(Buffer.from("PAGE IMAGE"))).toBe(false);
+  test("withholds a rendered page when the artifact stops being ready, or access ends, while the tool runs", async () => {
+    const notReady = await preview("/1", [ready, { status: "failed" }]);
+    expect(notReady.renderPage).toHaveBeenCalledTimes(1);
+    expect(notReady.response.statusCode).toBe(422);
+    expect(notReady.response.json().error).toBe("artifact_not_ready");
+    expect(notReady.response.rawPayload.includes(Buffer.from("PAGE IMAGE"))).toBe(false);
 
-    const removed = await preview("/1", [ready(), null]);
+    const removed = await preview("/1", [ready, null]);
     expect(removed.response.statusCode).toBe(404);
     expect(removed.response.rawPayload.includes(Buffer.from("PAGE IMAGE"))).toBe(false);
 
-    const count = await preview("", [ready(), null]);
+    const count = await preview("", [ready, null]);
     expect(count.response.statusCode).toBe(404);
     expect(count.response.body).not.toContain("pageCount");
   });
 
   test.each(["0", "201", "-1", "1.5", "abc"])("refuses page number %s before it reads the artifact", async (page) => {
     const consumeRateLimit = vi.fn(async () => null);
-    const { response, renderPage, readCount } = await preview(`/${page}`, [ready()], { limits: { consumeRateLimit } });
+    const { response, renderPage, readCount } = await preview(`/${page}`, [ready], { limits: { consumeRateLimit } });
 
     expect(response.statusCode).toBe(400);
     expect(response.json().error).toBe("invalid_request");
@@ -898,7 +857,7 @@ describe("GET /artifacts/:artifactId/preview-pages", () => {
   ] as const)("answers a %s render with a fixed public error", async (reason, status, code, retryAfter) => {
     const fail = async () => { throw new PdfPreviewError(reason, "pdftoppm /tmp/private/input.pdf"); };
     for (const path of ["", "/1"]) {
-      const { response } = await preview(path, [ready()], { pdfPages: { getInfo: fail, renderPage: fail } });
+      const { response } = await preview(path, [ready], { pdfPages: { getInfo: fail, renderPage: fail } });
 
       expect(response.statusCode).toBe(status);
       expect(response.json().error).toBe(code);
@@ -908,7 +867,7 @@ describe("GET /artifacts/:artifactId/preview-pages", () => {
   });
 
   test("an unexpected storage error stays an opaque 500", async () => {
-    const { response } = await preview("/1", [ready()], {
+    const { response } = await preview("/1", [ready], {
       pdfPages: { renderPage: async () => { throw new Error("bucket secret-host is down"); } }
     });
 
@@ -921,7 +880,7 @@ describe("GET /artifacts/:artifactId/preview-pages", () => {
       error: "limit_exceeded", limitType: "rate_limit", resource: "pdf_page_preview", scope: "user", limit: 120,
       retryAfterMs: 4_200, resetAt: new Date(0).toISOString(), message: "User PDF page preview rate limit exceeded."
     };
-    const { response, renderPage, readCount } = await preview("/1", [ready()], { limits: { async consumeRateLimit() { return limited; } } });
+    const { response, renderPage, readCount } = await preview("/1", [ready], { limits: { async consumeRateLimit() { return limited; } } });
 
     expect(response.statusCode).toBe(429);
     expect(response.headers["retry-after"]).toBe("5");
@@ -939,7 +898,7 @@ describe("GET /artifacts/:artifactId/preview-office", () => {
   const docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
   const officePreview = { kind: "document", truncated: false, blocks: [{ type: "paragraph", text: "SECRET PLAN" }] };
 
-  type Version = { status: string; detail: Record<string, unknown>; mimeType?: string } | null;
+  type Version = { status: string; mimeType?: string } | null;
 
   // `reads` are what getReadable returns on each call: the first read gates the
   // request, the second is the check after the extraction.
@@ -951,7 +910,6 @@ describe("GET /artifacts/:artifactId/preview-office", () => {
     const officePreviewer = { preview: vi.fn(options.officePreview ?? (async () => officePreview)) };
     const consumeRateLimit = vi.fn(options.consumeRateLimit ?? (async () => null));
     const stores = {
-      piiScanEnqueuer: skipUploadScan,
       sessions: { async requireUploadAccess() { return null; }, async getReadable() { return null; } },
       artifacts: {
         async getReadable() {
@@ -973,16 +931,16 @@ describe("GET /artifacts/:artifactId/preview-office", () => {
       request.auth = { userId: "user-1", tenantId: "tenant-A", isAdmin: false, role: "member" };
     });
     await registerArtifactRoutes(app, stores as never);
-    await app.ready();
+    await app.ready;
     const response = await app.inject({ method: "GET", url: `/artifacts/${artifactId}/preview-office` });
     await app.close();
     return { response, officePreviewer, consumeRateLimit, readCount: () => readCount };
   }
 
-  const ready = (detail: Record<string, unknown> = {}): Version => ({ status: "ready", detail });
+  const ready: Version = { status: "ready" };
 
   test("returns the preview of a readable DOCX, never cached, and counts it as a resource read", async () => {
-    const { response, officePreviewer, consumeRateLimit, readCount } = await preview([ready({ pii: { status: "scanned" } })]);
+    const { response, officePreviewer, consumeRateLimit, readCount } = await preview([ready]);
 
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual(officePreview);
@@ -1002,35 +960,32 @@ describe("GET /artifacts/:artifactId/preview-office", () => {
     expect(officePreviewer.preview).not.toHaveBeenCalled();
   });
 
-  test.each(["blocked", "pending", "scanning", "failed"])(
-    "withholds the preview of a ready artifact whose PII verdict is %s, without an extraction",
-    async (piiStatus) => {
-      const { response, officePreviewer } = await preview([ready({ pii: { status: piiStatus } })]);
-      expect(response.statusCode).toBe(422);
-      expect(response.json().error).toBe("artifact_not_ready");
-      expect(officePreviewer.preview).not.toHaveBeenCalled();
-    }
-  );
+  test.each(["failed"])("withholds the preview of a %s artifact, without an extraction", async (status) => {
+    const { response, officePreviewer } = await preview([{ status }]);
+    expect(response.statusCode).toBe(422);
+    expect(response.json().error).toBe("artifact_not_ready");
+    expect(officePreviewer.preview).not.toHaveBeenCalled();
+  });
 
   test.each([
     "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     "application/pdf",
     "text/plain"
   ])("refuses a %s artifact as unsupported", async (mimeType) => {
-    const { response, officePreviewer } = await preview([{ status: "ready", detail: {}, mimeType }]);
+    const { response, officePreviewer } = await preview([{ status: "ready", mimeType }]);
     expect(response.statusCode).toBe(422);
     expect(response.json().error).toBe("office_preview_unsupported");
     expect(officePreviewer.preview).not.toHaveBeenCalled();
   });
 
-  test("withholds the preview when a block lands, or access ends, during the extraction", async () => {
-    const blocked = await preview([ready(), ready({ pii: { status: "blocked" } })]);
-    expect(blocked.officePreviewer.preview).toHaveBeenCalledTimes(1);
-    expect(blocked.response.statusCode).toBe(422);
-    expect(blocked.response.json().error).toBe("artifact_not_ready");
-    expect(blocked.response.body).not.toContain("SECRET PLAN");
+  test("withholds the preview when the artifact stops being ready, or access ends, during the extraction", async () => {
+    const notReady = await preview([ready, { status: "failed" }]);
+    expect(notReady.officePreviewer.preview).toHaveBeenCalledTimes(1);
+    expect(notReady.response.statusCode).toBe(422);
+    expect(notReady.response.json().error).toBe("artifact_not_ready");
+    expect(notReady.response.body).not.toContain("SECRET PLAN");
 
-    const removed = await preview([ready(), null]);
+    const removed = await preview([ready, null]);
     expect(removed.response.statusCode).toBe(404);
     expect(removed.response.body).not.toContain("SECRET PLAN");
   });
@@ -1040,7 +995,7 @@ describe("GET /artifacts/:artifactId/preview-office", () => {
     ["failed", 422, "office_preview_failed", undefined],
     ["busy", 503, "office_preview_busy", "2"]
   ] as const)("answers a %s extraction with a fixed public error", async (reason, status, code, retryAfter) => {
-    const { response } = await preview([ready()], {
+    const { response } = await preview([ready], {
       officePreview: async () => { throw new OfficePreviewError(reason, "extract /tmp/private"); }
     });
     expect(response.statusCode).toBe(status);
@@ -1050,7 +1005,7 @@ describe("GET /artifacts/:artifactId/preview-office", () => {
   });
 
   test("an unexpected storage error stays an opaque 500", async () => {
-    const { response } = await preview([ready()], {
+    const { response } = await preview([ready], {
       officePreview: async () => { throw new Error("bucket secret-host is down"); }
     });
     expect(response.statusCode).toBe(500);
@@ -1062,7 +1017,7 @@ describe("GET /artifacts/:artifactId/preview-office", () => {
       error: "limit_exceeded", limitType: "rate_limit", resource: "resource_read", scope: "user", limit: 120,
       retryAfterMs: 4_200, resetAt: new Date(0).toISOString(), message: "User resource read rate limit exceeded."
     };
-    const { response, officePreviewer, readCount } = await preview([ready()], { consumeRateLimit: async () => limited });
+    const { response, officePreviewer, readCount } = await preview([ready], { consumeRateLimit: async () => limited });
     expect(response.statusCode).toBe(429);
     expect(response.json()).toEqual(limited);
     expect(readCount()).toBe(0);
@@ -1112,7 +1067,7 @@ describe("POST /artifacts upload validation", () => {
       put: [] as string[],
       createUpload: [] as Array<{ artifactName: string }>
     };
-    // A whole stored record, with one field (`scanNote`) that is not public.
+    // A whole stored record, with one field (`internalNote`) that is not public.
     const record = (artifactName: string) => ({
       id: 7,
       artifactId: "artifact-1",
@@ -1126,18 +1081,17 @@ describe("POST /artifacts upload validation", () => {
       storageKey: "tenant-A/artifact-1",
       fileSizeBytes: 5,
       checksumSha256: "sum",
-      status: "pending",
+      status: "failed",
       createdByType: "user",
       createdByRef: "user-1",
       detail: {},
       createdAt: "2026-11-01T10:00:00.000Z",
       updatedAt: "2026-11-01T10:00:00.000Z",
-      scanNote: "internal"
+      internalNote: "internal"
     });
     let lastName = "";
     const auditEvents = new InMemoryAuditEventStore();
     const stores = {
-      piiScanEnqueuer: skipUploadScan,
       sessions: {
         async requireUploadAccess() {
           calls.requireUploadAccess += 1;
@@ -1187,7 +1141,7 @@ describe("POST /artifacts upload validation", () => {
       }
     });
     await registerArtifactRoutes(app, stores as never);
-    await app.ready();
+    await app.ready;
     const upload = (body: Buffer, contentType = `multipart/form-data; boundary=${boundary}`) =>
       app.inject({
         method: "POST",
@@ -1231,7 +1185,7 @@ describe("POST /artifacts upload validation", () => {
         storageKey: "tenant-A/artifact-1",
         fileSizeBytes: 5,
         checksumSha256: "sum",
-        status: "pending",
+        status: "failed",
         createdByType: "user",
         createdByRef: "user-1",
         detail: {},

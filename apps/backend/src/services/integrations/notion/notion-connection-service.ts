@@ -44,8 +44,8 @@ type NotionStatePayload = {
   // SHA-256 of the browser-binding cookie nonce.
   bnh: string;
   // Security version of the session that started the authorization. Absent
-  // for a WorkOS session. The callback has no session, so the connection
-  // stores this value (see services/auth/security-change.ts).
+  // when the request had no session. The callback has no session, so the
+  // connection stores this value (see services/auth/security-change.ts).
   sv?: number;
 };
 

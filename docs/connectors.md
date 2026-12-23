@@ -68,15 +68,14 @@ reconnects; until then the write tools refuse with a reconnect message
 4. Each member connects their account in Settings > Microsoft 365
    (`/settings/microsoft`).
 
-Imported files pass the overlay's PII import scope (`microsoftImports`).
-
 The member routes of the file picker (`GET /integrations/microsoft/sites`,
 `/files` and `/files/search`, and `POST
 /sessions/:sessionId/import-microsoft-file`) need Reads on for the tenant, as
 the read tools do; otherwise they answer 403 `microsoft_integration_disabled`
-(`private/sharepoint-overlay-backend/src/routes/microsoft-files.ts`). Identity and Graph requests stop after 15
-seconds, and an import download after 120 seconds (`private/sharepoint-overlay-backend/src/services/graph-http.ts`).
-A refresh that fails or stops keeps the stored token while it is valid, but only
+(`private/sharepoint-overlay-backend/src/routes/microsoft-files.ts`). Identity
+and Graph requests stop after 15 seconds, and an import download after 120
+seconds (`private/sharepoint-overlay-backend/src/services/graph-http.ts`). A
+refresh that fails or stops keeps the stored token while it is valid, but only
 if the connection is still current: the backend reads it again, and a
 disconnect, a suspension or a reconnect to another account gives no token.
 

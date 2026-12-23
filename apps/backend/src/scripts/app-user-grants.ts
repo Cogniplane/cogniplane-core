@@ -19,9 +19,8 @@ export const APP_USER_GRANTS = {
     "model_spending_calls", "model_spending_reservations", "organization_skill_author_updates",
     "organization_skill_submission_attempts", "organization_skill_submissions",
     "personal_capability_defaults", "pi_durable_documents", "pi_durable_submissions", "pi_durable_tasks",
-    "pii_scan_jobs", "pii_scan_runs",
     "project_folders", "projects", "runtime_sessions", "scheduled_job_runs",
-    "session_executions", "sessions", "tenant_integrations", "tenant_member_removals",
+    "session_executions", "sessions", "tenant_integrations",
     "tenant_model_spending_policy", "tenant_org_settings", "tenant_settings",
     "tool_execution_contexts", "user_settings_sections"
   ],

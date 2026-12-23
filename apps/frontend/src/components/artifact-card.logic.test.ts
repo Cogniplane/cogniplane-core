@@ -31,27 +31,13 @@ describe("findSessionArtifact", () => {
 });
 
 describe("artifactCardPreviewBlock", () => {
-  it("lets a ready, previewable file with a clean or finished scan open", () => {
+  it("lets a ready, previewable file open", () => {
     expect(artifactCardPreviewBlock(artifact())).toBeNull();
-    expect(artifactCardPreviewBlock(artifact({ detail: { pii: { status: "scanned", findingsCount: 0 } } }))).toBeNull();
-    expect(artifactCardPreviewBlock(artifact({ detail: { pii: { status: "transformed" } } }))).toBeNull();
     expect(artifactCardPreviewBlock(artifact({ mimeType: "image/png" }))).toBeNull();
   });
 
-  it.each(["pending", "processing", "failed", "deleted"] as const)("blocks a %s file", (status) => {
+  it.each(["failed", "deleted"] as const)("blocks a %s file", (status) => {
     expect(artifactCardPreviewBlock(artifact({ status }))).toEqual(expect.any(String));
-  });
-
-  it.each(["pending", "scanning", "blocked"] as const)("blocks a ready file while its PII scan is %s", (status) => {
-    expect(artifactCardPreviewBlock(artifact({ detail: { pii: { status } } }))).toMatch(/PII policy/);
-  });
-
-  it("blocks a ready file whose PII scan failed, as the preview route does", () => {
-    expect(artifactCardPreviewBlock(artifact({ detail: { pii: { status: "failed" } } }))).toMatch(/PII scan of this file failed/);
-  });
-
-  it("blocks a ready file with a PII verdict it does not know", () => {
-    expect(artifactCardPreviewBlock(artifact({ detail: { pii: { status: "quarantined" as never } } }))).toMatch(/PII policy/);
   });
 
   it("blocks a type that the preview does not show", () => {

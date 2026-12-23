@@ -18,7 +18,7 @@ import { registerMicrosoftSettingsRoutes } from "./routes/microsoft-settings-rou
 import { registerMicrosoftTenantRoutes } from "./routes/microsoft-tenant-routes.js";
 import { MicrosoftConnectionService } from "./services/microsoft-connection-service.js";
 import { MicrosoftConnectionStore } from "./services/microsoft-connection-store.js";
-import { MICROSOFT_IMPORT_PII_SCOPE, MicrosoftFilesService } from "./services/microsoft-files-service.js";
+import { MicrosoftFilesService } from "./services/microsoft-files-service.js";
 
 // Bootstrap the SharePoint / Microsoft 365 overlay. Implements the core-owned
 // `OverlayBootstrap` contract; the host shim `apps/backend/src/overlays.ts`
@@ -49,9 +49,6 @@ export function bootstrap(input: AttachOverlaysInput): OverlayHandles {
     uploadAdmission: input.uploadAdmission,
     maxImportBytes: input.config.ARTIFACT_MAX_UPLOAD_BYTES
   });
-
-  // Microsoft imports have their own toggle in the tenant PII policy.
-  input.piiImportScopes.register(MICROSOFT_IMPORT_PII_SCOPE);
 
   registerMicrosoftDescriptor(input.integrationDescriptors);
   attachMicrosoftRuntimeWiring(input.integrationDescriptors, {

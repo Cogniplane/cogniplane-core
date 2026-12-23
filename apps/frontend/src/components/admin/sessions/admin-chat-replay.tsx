@@ -1,17 +1,9 @@
 "use client";
 
 import { SafeMarkdown } from "../../safe-markdown";
-import { summarizePiiRun } from "../../../lib/admin-session-pii-utils";
-import {
-  chatReplayStatusClass,
-  indexPiiRuns,
-  piiRunsForMessage
-} from "./admin-chat-replay.logic";
-import type {
-  AdminSessionDetailMessage,
-  AdminSessionDetailPiiRun
-} from "@cogniplane/shared-types";
-import { PILL_BLUE, HINT } from "../../../lib/ui-tokens";
+import { chatReplayStatusClass } from "./admin-chat-replay.logic";
+import type { AdminSessionDetailMessage } from "@cogniplane/shared-types";
+import { HINT } from "../../../lib/ui-tokens";
 
 const MESSAGE_CARD =
   "rounded-lg border border-outline-variant bg-surface-container-lowest p-4 transition-colors";
@@ -29,37 +21,6 @@ function formatTimeOfDay(iso: string): string {
   } catch {
     return iso;
   }
-}
-
-function PiiAnnotation(props: { runs: AdminSessionDetailPiiRun[] }) {
-  return (
-    <div className="mt-2 flex flex-col gap-1.5">
-      {props.runs.map((run) => (
-        <details
-          key={run.scanRunId}
-          className="rounded-lg border border-outline-variant bg-surface-container-low p-2"
-        >
-          <summary className={`${PILL_BLUE} cursor-pointer`}>
-            PII {run.status} — {summarizePiiRun(run)}
-          </summary>
-          <div className="mt-2 text-xs text-on-surface-variant">
-            <p>
-              Mode: {run.mode}
-              {run.providerType ? ` · provider: ${run.providerType}` : ""}
-              {run.actionTaken ? ` · action: ${run.actionTaken}` : ""}
-            </p>
-            {run.summaryText ? <p className="mt-1">{run.summaryText}</p> : null}
-            {run.findings.length > 0 ? (
-              <pre className="mt-1.5 overflow-auto text-[11px]">
-                {JSON.stringify(run.findings, null, 2)}
-              </pre>
-            ) : null}
-            {run.errorMessage ? <p className="mt-1">Error: {run.errorMessage}</p> : null}
-          </div>
-        </details>
-      ))}
-    </div>
-  );
 }
 
 function MetaRight(props: { message: AdminSessionDetailMessage }) {
@@ -92,11 +53,7 @@ function MetaRight(props: { message: AdminSessionDetailMessage }) {
   );
 }
 
-function ReplayMessageCard(props: {
-  message: AdminSessionDetailMessage;
-  piiRuns: AdminSessionDetailPiiRun[];
-}) {
-  const { message, piiRuns } = props;
+function ReplayMessageCard({ message }: { message: AdminSessionDetailMessage }) {
   const role = message.role === "user" ? "user" : "assistant";
   const statusClass = chatReplayStatusClass(message.status);
   const userBg = role === "user" ? "bg-info-surface/40" : "";
@@ -149,18 +106,11 @@ function ReplayMessageCard(props: {
           <p>{message.contentText || "(empty message)"}</p>
         )}
       </div>
-
-      {piiRuns.length > 0 ? <PiiAnnotation runs={piiRuns} /> : null}
     </article>
   );
 }
 
-export function AdminChatReplay(props: {
-  messages: AdminSessionDetailMessage[];
-  piiRuns: AdminSessionDetailPiiRun[];
-}) {
-  const piiIndex = indexPiiRuns(props.piiRuns);
-
+export function AdminChatReplay(props: { messages: AdminSessionDetailMessage[] }) {
   if (props.messages.length === 0) {
     return <p className={HINT}>This session has no messages yet.</p>;
   }
@@ -168,11 +118,7 @@ export function AdminChatReplay(props: {
   return (
     <div className="flex flex-col gap-3">
       {props.messages.map((message) => (
-        <ReplayMessageCard
-          key={message.messageId}
-          message={message}
-          piiRuns={piiRunsForMessage(piiIndex, message)}
-        />
+        <ReplayMessageCard key={message.messageId} message={message} />
       ))}
     </div>
   );

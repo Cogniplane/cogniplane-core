@@ -1,15 +1,10 @@
 import Fastify from "fastify";
 import { describe, expect, onTestFinished, test } from "vitest";
-import { DEFAULT_PII_PROTECTION } from "@cogniplane/shared-types";
 import { withTenantScope } from "../lib/db.js";
 import { deriveSessionAlerts } from "../services/admin-session-alerts.js";
-import { PiiAnalyticsStore } from "../services/pii/pii-analytics-store.js";
-import { registerAdminPiiRoutes } from "../routes/admin/admin-pii-routes.js";
 import { registerAdminSessionRoutes } from "../routes/admin/admin-session-routes.js";
 import { adminDatabaseUrl, appPool, superuserPool } from "./support/database.js";
-import { seedApproval, seedMessage, seedPiiScanRun, seedSession, seedTenantGraph, type TenantFixture } from "./support/fixtures.js";
-import { PiiImportScopeRegistry } from "../services/pii/pii-import-scopes.js";
-import { resolvePiiPolicy } from "../services/pii/pii-policy.js";
+import { seedApproval, seedMessage, seedSession, seedTenantGraph, type TenantFixture } from "./support/fixtures.js";
 
 async function adminApp(owner: TenantFixture) {
   const app = Fastify();
@@ -21,27 +16,12 @@ async function adminApp(owner: TenantFixture) {
   return app;
 }
 
-async function scan(owner: TenantFixture, status: string, findings: unknown[], action: string | null = null) {
-  const id = await seedPiiScanRun(owner);
-  await superuserPool().query(
-    `UPDATE pii_scan_runs SET status = $2, findings_json = $3::jsonb, action_taken = $4,
-     created_at = '2026-09-20T12:00:00Z' WHERE scan_run_id = $1`, [id, status, JSON.stringify(findings), action]
-  );
-  return id;
-}
-
 describe.skipIf(!adminDatabaseUrl())("admin database response boundaries", () => {
-  test("aggregates actual scan, approval, and message statuses for only the requested tenant", async () => {
+  test("aggregates actual approval and message statuses for only the requested tenant", async () => {
     const owner = await seedTenantGraph();
     const foreign = await seedTenantGraph();
     const emptySession = await seedSession(owner.tenantId, owner.userId);
     for (const tenant of [owner, foreign]) {
-      await scan(tenant, "blocked", []);
-      await scan(tenant, "blocked", [{ entityType: "email" }]);
-      await scan(tenant, "transformed", [{ entityType: "email" }]);
-      await scan(tenant, "completed", [{ entityType: "email" }]);
-      await scan(tenant, "completed", []);
-      await scan(tenant, "failed", [{ entityType: "email" }]);
       const rejected = await seedApproval(tenant);
       const approved = await seedApproval(tenant);
       await superuserPool().query("UPDATE approvals SET status = 'rejected' WHERE approval_id = $1", [rejected]);
@@ -53,8 +33,7 @@ describe.skipIf(!adminDatabaseUrl())("admin database response boundaries", () =>
     }
     const ids = [owner.sessionId, foreign.sessionId, emptySession];
     const expected = [
-      { kind: "pii-blocked", count: 2 }, { kind: "pii-transformed", count: 1 },
-      { kind: "pii-detected", count: 1 }, { kind: "approval-rejected", count: 1 },
+      { kind: "approval-rejected", count: 1 },
       { kind: "approval-pending", count: 1 }, { kind: "errored", count: 2 }
     ];
     const actual = await withTenantScope(appPool(), owner.tenantId, client => deriveSessionAlerts(client, owner.tenantId, ids));
@@ -64,41 +43,6 @@ describe.skipIf(!adminDatabaseUrl())("admin database response boundaries", () =>
       .toEqual([[owner.sessionId, expected]]);
     expect([...(await withTenantScope(appPool(), foreign.tenantId, client => deriveSessionAlerts(client, foreign.tenantId, ids))).entries()])
       .toEqual([[foreign.sessionId, expected]]);
-  });
-
-  test("the actual PII metrics response contains counts and never raw finding values", async () => {
-    const owner = await seedTenantGraph();
-    const foreign = await seedTenantGraph();
-    const secret = "private-metrics-sentinel@example.test";
-    await scan(owner, "completed", [
-      { entityType: "email", confidence: "high", value: secret, start: 0, end: 44 },
-      { entityType: "email", confidence: "low", value: "second-private-sentinel@example.test", start: 45, end: 79 }
-    ], "report");
-    await scan(foreign, "blocked", [{ entityType: "phone", confidence: "high", value: "foreign-private-sentinel" }], "block");
-    const app = await adminApp(owner);
-    await registerAdminPiiRoutes(app, {
-      piiAnalytics: new PiiAnalyticsStore(appPool()),
-      piiProtection: { getPolicy: async () => resolvePiiPolicy(DEFAULT_PII_PROTECTION, new PiiImportScopeRegistry()) },
-      piiCircuitBreaker: { snapshot: async () => ({ state: "closed", failureCount: 0, openedAt: null, willRetryAt: null }) }
-    });
-    const response = await app.inject({ method: "GET", url: "/admin/pii/metrics?range=custom&from=2026-09-20T00:00:00Z&to=2026-09-21T00:00:00Z" });
-    expect(response.statusCode).toBe(200);
-    const body = response.json();
-    expect(body.kpis).toMatchObject({ scans: { current: 1 }, findings: { current: 2 }, blocked: { current: 0 } });
-    expect(body.byEntityType).toEqual([{ entityType: "email", count: 2 }]);
-    expect(body.byConfidence).toEqual([{ entityType: "email", high: 1, medium: 0, low: 1 }]);
-    expect(body.bySubjectType).toEqual([{ subjectType: "message", count: 1 }]);
-    expect(body.timeSeries.reduce((total: number, point: { report: number }) => total + point.report, 0)).toBe(1);
-    expect(response.body).not.toContain(secret);
-    expect(response.body).not.toContain("private-sentinel");
-    function assertNoFindingDetails(value: unknown): void {
-      if (!value || typeof value !== "object") return;
-      for (const [key, child] of Object.entries(value)) {
-        expect(["value", "findings_json", "rawText", "start", "end"]).not.toContain(key);
-        assertNoFindingDetails(child);
-      }
-    }
-    assertNoFindingDetails(body);
   });
 
   test("admin session pages preserve timestamp ties and microseconds while applying filters", async () => {

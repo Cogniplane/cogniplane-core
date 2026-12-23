@@ -155,7 +155,7 @@ describe.skipIf(!adminDatabaseUrl())("person access explanation", () => {
     expect(missing.items.find(row => row.id === id)?.gates.at(-1)?.reason).toBe("member_not_connected");
     const record = (await f.stores.mcpServers.getAdminMcpServer(f.tenantId, id))!;
     await f.stores.memberMcpCredentials.save(f.tenantId, f.userId, id,
-      { version: 0, serverVersion: record.version, secret: "private-member-secret", accountLabel: "Private account" }, null);
+      { version: 0, serverVersion: record.version, secret: "private-member-secret", accountLabel: "Private account" }, 0);
     expect((await parity(f)).items.find(row => row.id === id)?.status).toBe("included");
     await superuserPool().query("UPDATE admin_mcp_servers SET credential_binding_id=$3 WHERE tenant_id=$1 AND server_id=$2", [f.tenantId, id, randomUUID()]);
     expect((await parity(f)).items.find(row => row.id === id)?.gates.at(-1)?.reason).toBe("member_must_reconnect");
@@ -238,7 +238,7 @@ describe.skipIf(!adminDatabaseUrl())("person access explanation", () => {
     const connectable = await server(f.tenantId, f.userId, { name: "My notes", personal: true });
     await f.stores.tenantSettings.upsert(f.tenantId, { enabledMcpServerIds: [shared, blocked, connectable] });
     await f.stores.memberMcpCredentials.save(f.tenantId, f.userId, blocked,
-      { version: 0, serverVersion: 1, secret: "member-test-secret", accountLabel: "Old account" }, null);
+      { version: 0, serverVersion: 1, secret: "member-test-secret", accountLabel: "Old account" }, 0);
     await superuserPool().query("UPDATE admin_mcp_servers SET enabled=false WHERE tenant_id=$1 AND server_id=$2",
       [f.tenantId, blocked]);
 

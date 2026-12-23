@@ -74,26 +74,13 @@ async function member(tenantId: string): Promise<string> {
   return userId;
 }
 
-/** A local account of a tenant that signs in locally, at `securityVersion`. */
-async function localMember(securityVersion: number): Promise<{ tenantId: string; userId: string }> {
-  const tenantId = `tenant_${randomUUID()}`;
-  const userId = `user_${randomUUID()}`;
+/** A member with an active account at `securityVersion`. */
+async function accountMember(securityVersion: number): Promise<{ tenantId: string; userId: string }> {
+  const tenantId = await tenant();
+  const userId = await member(tenantId);
   await superuserPool().query(
-    "INSERT INTO tenants (tenant_id, tenant_name, slug, login_type) VALUES ($1, $1, $1, 'local')",
-    [tenantId]
-  );
-  testTenantIds.push(tenantId);
-  await superuserPool().query(
-    "INSERT INTO users (user_id, email, auth_source) VALUES ($1, $2, 'local')",
-    [userId, `${userId}@example.test`]
-  );
-  await superuserPool().query(
-    "INSERT INTO local_identities (tenant_id, user_id, status, security_version) VALUES ($1, $2, 'active', $3)",
+    "UPDATE local_identities SET security_version = $3 WHERE tenant_id = $1 AND user_id = $2",
     [tenantId, userId, securityVersion]
-  );
-  await superuserPool().query(
-    "INSERT INTO tenant_memberships (tenant_id, user_id, role, user_auth_source) VALUES ($1, $2, 'member', 'local')",
-    [tenantId, userId]
   );
   return { tenantId, userId };
 }
@@ -113,7 +100,7 @@ async function seedJob(input: {
         enabled, next_run_at, last_run_at, owner_security_version)
      VALUES ($1, $2, $3, 'fairness job', '0 0 1 1 *', 'UTC', '{"prompt":"Check the queue."}',
              TRUE, $4, $5, $6)`,
-    [jobId, input.tenantId, input.userId, input.nextRunAt, input.lastRunAt, input.ownerSecurityVersion ?? null]
+    [jobId, input.tenantId, input.userId, input.nextRunAt, input.lastRunAt, input.ownerSecurityVersion === undefined ? 0 : input.ownerSecurityVersion]
   );
   return jobId;
 }
@@ -479,7 +466,7 @@ describe.skipIf(!adminDatabaseUrl())("scheduler worker fairness", () => {
     const busyMember = await member(busyTenant);
     const backlog = await seedBacklog(busyTenant, busyMember, 3, 3);
     // Saved at version 1. The owner's account is now at version 2.
-    const changed = await localMember(2);
+    const changed = await accountMember(2);
     const changedJob = await seedJob({
       tenantId: changed.tenantId, userId: changed.userId,
       lastRunAt: minutesAgo(24 * 60), nextRunAt: minutesAgo(1), ownerSecurityVersion: 1

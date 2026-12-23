@@ -45,7 +45,7 @@ async function createApp(options: { readsEnabled?: boolean; isAdmin?: boolean } 
   const app = Fastify();
   app.decorate("db", new FakeDatabase() as unknown as Pool);
   app.addHook("preHandler", async (request) => {
-    // `x-security-version`: a local session with that version.
+    // `x-security-version`: a session with that version.
     const securityVersion = request.headers["x-security-version"]?.toString();
     request.auth = {
       userId: request.headers["x-user-id"]?.toString() || "user-1",
@@ -53,7 +53,7 @@ async function createApp(options: { readsEnabled?: boolean; isAdmin?: boolean } 
       isAdmin: options.isAdmin ?? false,
       role: options.isAdmin ? "admin" as const : "member" as const,
       ...(securityVersion === undefined ? {} : {
-        session: { authSource: "local" as const, securityVersion: Number(securityVersion) }
+        session: { securityVersion: Number(securityVersion) }
       })
     };
   });

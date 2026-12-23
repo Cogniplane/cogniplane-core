@@ -64,7 +64,7 @@ export function useArtifactBatch() {
         // A lost response can follow a committed delete. Refresh those lists too.
         void cache.invalidateQueries({ queryKey: queryKeys.artifacts.all });
         for (const id of new Set(selected.map(file => file.sessionId))) {
-          void cache.invalidateQueries({ queryKey: queryKeys.sessions.artifacts(id) });
+          void cache.invalidateQueries({ queryKey: queryKeys.sessions.detail(id) });
         }
         void cache.invalidateQueries({ queryKey: queryKeys.projects.all });
       }

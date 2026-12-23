@@ -9,17 +9,13 @@ export const PASSWORD_MAX_LENGTH = 128;
 /** Longest input the backend reads as a password; longer is refused before hashing. */
 export const PASSWORD_INPUT_MAX_LENGTH = 1024;
 
-export const LoginTypeSchema = z.enum(["workos", "local"]);
-export type LoginType = z.infer<typeof LoginTypeSchema>;
-
 export const LocalAccountStatusSchema = z.enum(["pending_setup", "active", "disabled", "removed"]);
 export type LocalAccountStatus = z.infer<typeof LocalAccountStatusSchema>;
 
 /** GET /auth/config — public in every mode. */
 export const AuthConfigResponseSchema = z.object({
   mode: z.enum(["jwt", "dev-headers"]),
-  loginTypes: z.array(LoginTypeSchema),
-  /** Self-service "forgot password" by email: local login with SMTP set. */
+  /** Self-service "forgot password" by email; needs SMTP. */
   passwordRecovery: z.boolean(),
   passkeys: z.boolean()
 });
@@ -106,8 +102,8 @@ export type ForgotPasswordRequest = z.infer<typeof ForgotPasswordRequestSchema>;
  * actions from `tenant.provider_key` to `integration.overlay_settings` are
  * tenant settings that change where the tenant's data goes;
  * `integration.overlay_settings` belongs to a route that an optional overlay
- * adds. The `policy.*` and `tenant.pii_settings` actions are changes that
- * make a control weaker; the `skill.*` actions release a skill to users, and
+ * adds. The `policy.*` actions are changes that make a
+ * control weaker; the `skill.*` actions release a skill to users, and
  * `tenant.skill_marketplace` sets where skills are imported from.
  */
 export const StepUpActionSchema = z.enum([
@@ -140,7 +136,6 @@ export const StepUpActionSchema = z.enum([
   "policy.rule_update",
   "policy.rule_delete",
   "policy.rule_order",
-  "tenant.pii_settings",
   "tenant.skill_marketplace",
   "skill.revision_activate",
   "skill.publish",
@@ -295,7 +290,6 @@ export type StepUpResponse = z.infer<typeof StepUpResponseSchema>;
 
 /** GET /me/security. */
 export const MySecurityResponseSchema = z.object({
-  loginType: LoginTypeSchema,
   passwordChangedAt: z.string().nullable(),
   totpEnabled: z.boolean().default(false),
   passkeyCount: z.number().int().default(0),

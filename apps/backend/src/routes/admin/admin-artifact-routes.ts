@@ -16,7 +16,7 @@ import { artifactIdParams } from "../../lib/route-schemas.js";
 import { parseRequestInput } from "../../lib/route-validation.js";
 import { serialize } from "../../lib/serialize-response.js";
 import { toAdminArtifactRow } from "../../services/artifacts/artifact-response.js";
-import { ArtifactCursorError, isArtifactPiiEligible, type ArtifactStore } from "../../services/artifacts/artifact-store.js";
+import { ArtifactCursorError, type ArtifactStore } from "../../services/artifacts/artifact-store.js";
 import { AuditEventStore } from "../../services/audit-event-store.js";
 import { adminAuditEvent, withAdmin } from "../../lib/admin-guard.js";
 
@@ -89,7 +89,7 @@ export async function registerAdminArtifactRoutes(
           `
             SELECT a.artifact_id, a.session_id, a.user_id, a.artifact_type,
               a.artifact_name, a.mime_type, a.storage_backend, a.storage_key, a.status,
-              a.detail_json, s.project_id
+              s.project_id
             FROM artifacts a
             JOIN sessions s ON s.tenant_id = a.tenant_id AND s.session_id = a.session_id
             WHERE a.tenant_id = $1 AND a.artifact_id = $2
@@ -103,9 +103,9 @@ export async function registerAdminArtifactRoutes(
           return { kind: "not_found" as const };
         }
 
-        // Same rule as user minting and token redemption: a blocked or
-        // unscanned artifact is not downloadable, even when status is ready.
-        if (!isArtifactPiiEligible({ status: artifact.status, detail: artifact.detail_json ?? {} })) {
+        // Same rule as user minting and token redemption: only a
+        // ready artifact is downloadable.
+        if (artifact.status !== "ready") {
           return { kind: "not_ready" as const };
         }
 

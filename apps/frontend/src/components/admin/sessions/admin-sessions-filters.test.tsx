@@ -17,7 +17,7 @@ afterEach(async () => {
 });
 
 const filtered: SessionsFilterState = {
-  userId: "u1", from: "2026-09-01T00:00:00Z", to: "2026-09-30T23:59:59Z", status: "errored", alert: ["pii-blocked"]
+  userId: "u1", from: "2026-09-01T00:00:00Z", to: "2026-09-30T23:59:59Z", status: "errored", alert: ["approval-rejected"]
 };
 
 function renderFilters(state: SessionsFilterState = EMPTY_FILTER_STATE) {
@@ -44,12 +44,12 @@ it("shows a chip for each active filter and fills the inputs", () => {
   expect(screen.queryByText("No filters applied")).toBeNull();
   expect(screen.getByText("User: u1")).toBeTruthy();
   expect(screen.getByText("Status: errored")).toBeTruthy();
-  expect(screen.getByText("Alert: PII blocked")).toBeTruthy();
+  expect(screen.getByText("Alert: Approval rejected")).toBeTruthy();
   expect((screen.getByLabelText("User") as HTMLInputElement).value).toBe("u1");
   expect((screen.getByLabelText("From") as HTMLInputElement).value).toBe("2026-09-01");
   expect((screen.getByLabelText("To") as HTMLInputElement).value).toBe("2026-09-30");
   expect(screen.getByRole("combobox", { name: "Status" }).textContent).toBe("Errored");
-  expect(screen.getByRole("combobox", { name: "Alert" }).textContent).toBe("PII blocked");
+  expect(screen.getByRole("combobox", { name: "Alert" }).textContent).toBe("Approval rejected");
 });
 
 it("clears all filters", () => {
@@ -112,7 +112,7 @@ it("picks one alert, and All alerts clears it", async () => {
 });
 
 it("locks the alert picker when the URL selected several alerts", () => {
-  renderFilters({ ...EMPTY_FILTER_STATE, alert: ["pii-blocked", "errored"] });
+  renderFilters({ ...EMPTY_FILTER_STATE, alert: ["approval-rejected", "errored"] });
 
   const alert = screen.getByRole("combobox", { name: "Alert" }) as HTMLButtonElement;
   expect(alert.disabled).toBe(true);

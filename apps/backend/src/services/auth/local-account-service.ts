@@ -73,7 +73,6 @@ export type LocalAccountErrorCode =
   | "link_invalid"
   | "email_invalid"
   | "email_in_use"
-  | "wrong_login_type"
   | "member_not_found"
   | "account_state_conflict"
   | "account_not_active"
@@ -104,7 +103,6 @@ const STATUS_BY_CODE: Record<LocalAccountErrorCode, number> = {
   link_invalid: 400,
   email_invalid: 400,
   email_in_use: 409,
-  wrong_login_type: 409,
   member_not_found: 404,
   account_state_conflict: 409,
   account_not_active: 409,
@@ -183,7 +181,6 @@ export type LockedIdentity = {
   role: TenantMembershipRole | null;
   email: string | null;
   display_name: string | null;
-  login_type: string;
 };
 
 export function hashActionToken(rawToken: string): string {
@@ -217,10 +214,9 @@ export async function lockIdentity(client: PoolClient, tenantId: string, userId:
   if (!locked.rowCount) return null;
   const result = await client.query<LockedIdentity>(
     `
-      SELECT li.status, li.security_version, tm.role, u.email, u.display_name, t.login_type
+      SELECT li.status, li.security_version, tm.role, u.email, u.display_name
       FROM local_identities li
       JOIN users u ON u.user_id = li.user_id
-      JOIN tenants t ON t.tenant_id = li.tenant_id
       LEFT JOIN tenant_memberships tm ON tm.tenant_id = li.tenant_id AND tm.user_id = li.user_id
       WHERE li.tenant_id = $1 AND li.user_id = $2
     `,
@@ -450,13 +446,12 @@ export class LocalAccountService {
     const row = await withTenantScope(this.deps.db, account.tenantId, async (client) => {
       const result = await client.query<{
         status: LocalAccountStatus; security_version: number; password_hash: string | null;
-        email: string; display_name: string | null; login_type: string; role: TenantMembershipRole | null;
+        email: string; display_name: string | null; role: TenantMembershipRole | null;
       }>(
         `
-          SELECT li.status, li.security_version, lp.password_hash, u.email, u.display_name, t.login_type, tm.role
+          SELECT li.status, li.security_version, lp.password_hash, u.email, u.display_name, tm.role
           FROM local_identities li
           JOIN users u ON u.user_id = li.user_id
-          JOIN tenants t ON t.tenant_id = li.tenant_id
           LEFT JOIN local_passwords lp ON lp.tenant_id = li.tenant_id AND lp.user_id = li.user_id
           LEFT JOIN tenant_memberships tm ON tm.tenant_id = li.tenant_id AND tm.user_id = li.user_id
           WHERE li.tenant_id = $1 AND li.user_id = $2
@@ -471,7 +466,7 @@ export class LocalAccountService {
       throw new LocalAccountError("invalid_credentials");
     }
     const verification = await this.deps.hasher.verify(row.password_hash, password);
-    const usable = row.status === "active" && row.role !== null && row.login_type === "local";
+    const usable = row.status === "active" && row.role !== null;
     if (!verification.ok || !usable) {
       await withTenantScope(this.deps.db, account.tenantId, (client) =>
         AuditEventStore.createInTransaction(client, auditInput(account.tenantId, account.userId, "auth.login_failed", {
@@ -513,7 +508,7 @@ export class LocalAccountService {
         SELECT li.tenant_id, li.user_id
         FROM users u
         JOIN local_identities li ON li.user_id = u.user_id
-        WHERE u.email_key = lower(btrim($1)) AND u.auth_source = 'local'
+        WHERE u.email_key = lower(btrim($1))
         LIMIT 1
       `,
       [email]
@@ -560,7 +555,7 @@ export class LocalAccountService {
       if (
         !identity || !tokenRow || tokenRow.purpose !== purpose || tokenRow.used_at !== null ||
         tokenRow.expires_at.getTime() <= Date.now() || tokenRow.security_version !== identity.security_version ||
-        identity.status !== expectedStatus || identity.role === null || identity.login_type !== "local"
+        identity.status !== expectedStatus || identity.role === null
       ) {
         throw new LocalAccountError("link_invalid");
       }
@@ -606,7 +601,7 @@ export class LocalAccountService {
     if (!account) return "no_account";
     return withTenantScope(this.deps.db, account.tenantId, async (client) => {
       const identity = await lockIdentity(client, account.tenantId, account.userId);
-      if (!identity || identity.status !== "active" || identity.role === null || identity.login_type !== "local") return "not_active";
+      if (!identity || identity.status !== "active" || identity.role === null) return "not_active";
       if (await mail.linkQueuedWithin(client, account.tenantId, account.userId, ["password_reset_link"], SELF_RESET_COOLDOWN_MS)) {
         return "cooldown";
       }
@@ -716,8 +711,8 @@ export class LocalAccountService {
   /**
    * Creates a local member and its setup link. The caller has checked the
    * manager's rights; they are checked again here. A manager cannot create an
-   * owner (`account_not_active`). An email that any account already holds, of
-   * either login type, is refused: an existing user row is never adopted.
+   * owner (`account_not_active`). An email that any account already holds
+   * is refused: an existing user row is never adopted.
    */
   async createMember(input: CreateMemberInput): Promise<{ userId: string } & LinkDelivery> {
     return withTenantScope(this.deps.db, input.tenantId, (client) => this.createMemberInTransaction(client, input));
@@ -733,11 +728,6 @@ export class LocalAccountService {
     if (!email) throw new LocalAccountError("email_invalid");
     // First lock of the transaction (member-authority.ts).
     await lockTenantMembership(client, input.tenantId);
-    const tenant = await client.query<{ login_type: string }>(
-      `SELECT login_type FROM tenants WHERE tenant_id = $1 FOR SHARE`,
-      [input.tenantId]
-    );
-    if (tenant.rows[0]?.login_type !== "local") throw new LocalAccountError("wrong_login_type");
     // A manager's rights as committed now; the operator commands pass no actor.
     // The new account is pending_setup, so a manager cannot make it an owner
     // (ownerRoleRefusal). Only the operator's bootstrap creates a pending owner.
@@ -749,14 +739,14 @@ export class LocalAccountService {
       if (refusal) throw new LocalAccountError(refusal);
     }
 
-    // Same lock key as WorkOS provisioning, so the two cannot race for one email.
+    // Two creations cannot race for one email.
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('users:email_key:' || lower(btrim($1))))`, [email]);
     const taken = await client.query(`SELECT 1 FROM users WHERE email_key = lower(btrim($1)) LIMIT 1`, [email]);
     if (taken.rowCount) throw new LocalAccountError("email_in_use");
 
     const userId = uuidv7();
     await client.query(
-      `INSERT INTO users (user_id, email, display_name, auth_source) VALUES ($1, $2, $3, 'local')`,
+      `INSERT INTO users (user_id, email, display_name) VALUES ($1, $2, $3)`,
       [userId, email, input.displayName]
     );
     await client.query(
@@ -764,7 +754,7 @@ export class LocalAccountService {
       [input.tenantId, userId, NEW_ACCOUNT_STATUS]
     );
     await client.query(
-      `INSERT INTO tenant_memberships (tenant_id, user_id, role, user_auth_source) VALUES ($1, $2, $3, 'local')`,
+      `INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, $3)`,
       [input.tenantId, userId, input.role]
     );
     const issued = await this.issueLink(client, {

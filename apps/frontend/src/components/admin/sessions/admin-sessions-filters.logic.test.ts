@@ -71,13 +71,13 @@ describe("activeFilterChips", () => {
   test("renders single-alert label by name; multi as count", () => {
     const single = activeFilterChips({
       ...EMPTY_FILTER_STATE,
-      alert: ["pii-blocked"]
+      alert: ["approval-rejected"]
     });
-    expect(single).toContain("Alert: PII blocked");
+    expect(single).toContain("Alert: Approval rejected");
 
     const multi = activeFilterChips({
       ...EMPTY_FILTER_STATE,
-      alert: ["pii-blocked", "errored"]
+      alert: ["approval-rejected", "errored"]
     });
     expect(multi).toContain("Alerts: 2");
   });
@@ -108,14 +108,14 @@ describe("filterStateToParams", () => {
       from: "2026-05-01T00:00:00Z",
       to: "2026-05-09T23:59:59Z",
       status: "active",
-      alert: ["pii-blocked", "errored"]
+      alert: ["approval-rejected", "errored"]
     });
     expect(params).toEqual({
       userId: "alice",
       from: "2026-05-01T00:00:00Z",
       to: "2026-05-09T23:59:59Z",
       status: "active",
-      alert: ["pii-blocked", "errored"]
+      alert: ["approval-rejected", "errored"]
     });
   });
 
@@ -144,13 +144,13 @@ describe("URL state", () => {
     from: "2026-09-01T00:00:00Z",
     to: "2026-09-30T23:59:59Z",
     status: "errored",
-    alert: ["pii-blocked", "approval-pending"]
+    alert: ["approval-rejected", "approval-pending"]
   };
 
   test("writes only the fields that are set, alerts as one comma list", () => {
     expect(stateToSearchString({ ...EMPTY_FILTER_STATE, status: "active" })).toBe("status=active");
     expect(stateToSearchString(EMPTY_FILTER_STATE)).toBe("");
-    expect(new URLSearchParams(stateToSearchString(state)).get("alert")).toBe("pii-blocked,approval-pending");
+    expect(new URLSearchParams(stateToSearchString(state)).get("alert")).toBe("approval-rejected,approval-pending");
   });
 
   test("returns the same filters after a visit to a session's detail page", () => {
@@ -161,13 +161,13 @@ describe("URL state", () => {
   });
 
   test("drops an unknown status and unknown or blank alert tokens", () => {
-    const parsed = parseStateFromSearchParams(new URLSearchParams("status=deleted&alert=errored, ,bogus, pii-detected"));
+    const parsed = parseStateFromSearchParams(new URLSearchParams("status=deleted&alert=errored, ,bogus, approval-pending"));
 
-    expect(parsed).toEqual({ ...EMPTY_FILTER_STATE, alert: ["errored", "pii-detected"] });
+    expect(parsed).toEqual({ ...EMPTY_FILTER_STATE, alert: ["errored", "approval-pending"] });
   });
 
   test("tells a filtered URL from one with only unrelated parameters", () => {
-    expect(searchParamsHaveAnyFilter(new URLSearchParams("tab=pii"))).toBe(false);
+    expect(searchParamsHaveAnyFilter(new URLSearchParams("tab=audit"))).toBe(false);
     expect(searchParamsHaveAnyFilter(new URLSearchParams("alert="))).toBe(true);
   });
 });

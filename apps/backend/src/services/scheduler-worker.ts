@@ -14,9 +14,6 @@ import { bindTurnToolContext, TurnExecutionLease } from "./turn-execution.js";
 import type { AuditEventInput, AuditEventStore } from "./audit-event-store.js";
 import { computeNextCronRunAt } from "../lib/cron.js";
 import type { MessageStore } from "./message-store.js";
-import { gateChatPrompt, type ChatPromptGateStores } from "./pii/chat-prompt-pii.js";
-import type { PiiScanJobHandler } from "./pii/pii-scan-job-handler.js";
-import type { PiiScanJobRecord, PiiScanJobStore } from "./pii/pii-scan-job-store.js";
 import type { ArtifactStorage } from "./artifacts/artifact-storage.js";
 import type { DatasetSnapshotRetention } from "./applications/dataset-snapshot-retention.js";
 import type { StorageGc } from "./storage/storage-gc.js";
@@ -63,17 +60,6 @@ class TurnLimitRefusal extends Error {
 }
 
 /**
- * The PII check could not decide. A permanent error fails every run, so it
- * counts toward the auto-disable; an outage does not.
- */
-class PiiCheckUnavailable extends Error {
-  readonly statusCode = 400;
-  constructor(message: string, readonly permanent: boolean) {
-    super(message);
-  }
-}
-
-/**
  * The run error of an interrupted scheduled turn. The owner reads it in the
  * job's run list, so a backend stop says why (TurnStopReason).
  */
@@ -103,11 +89,6 @@ export const PROJECT_STOP_RUN_ERRORS: Record<ProjectJobStop, string> = {
 /** The run error of a project job on a worker that has no project stores. It never runs as a personal job. */
 export const PROJECT_SCHEDULES_UNAVAILABLE_RUN_ERROR =
   "The run did not start because project schedules are not available on this server.";
-
-/** The run error when the PII policy blocks the instructions of the job's project. */
-export const PROJECT_INSTRUCTIONS_BLOCKED_RUN_ERROR =
-  "The run did not start because the project instructions were blocked by organization policy. " +
-  "A project owner must edit them.";
 
 /** The run error when MAX_RUNNING_TURNS_PER_USER or MAX_RUNNING_TURNS_PER_TENANT refused the turn. */
 export const RUNNING_TURN_LIMIT_RUN_ERROR =
@@ -186,23 +167,6 @@ export type SchedulerWorkerDeps = {
   resolveRuntime: (tenantId: string) => Promise<SchedulerRuntimeResolution>;
   turnAdmission: ScheduledTurnAdmission;
   auditEvents: Pick<AuditEventStore, "create">;
-  /**
-   * Chat-prompt PII policy for scheduled prompts, the same gate interactive
-   * messages use. Absent when PII protection is not configured.
-   */
-  piiProtection?: ChatPromptGateStores["piiProtection"];
-  piiScanRuns?: ChatPromptGateStores["piiScanRuns"];
-  /**
-   * Optional PII scan subsystem. When both are provided, each worker tick also
-   * drains up to `maxConcurrentPiiJobs` queued `pii_scan_jobs` in parallel with
-   * scheduled cron jobs. Kept optional so bootstrap paths and tests that don't
-   * care about PII don't have to wire it.
-   */
-  piiScanJobs?: Pick<
-    PiiScanJobStore,
-    "claimDueJobs" | "sweepStaleClaims" | "listUnfinishedFailures" | "listStalledUploads" | "recoverStalledUpload"
-  >;
-  piiScanJobHandler?: Pick<PiiScanJobHandler, "execute" | "finishFailedJob">;
   /** Best-effort retention sweep for project files and their stored objects. */
   projectFiles?: Pick<ProjectFileStore, "cleanupExpired">;
   projectFileStorage?: Pick<ArtifactStorage, "delete">;
@@ -212,8 +176,8 @@ export type SchedulerWorkerDeps = {
   sessionStorage?: Pick<ArtifactStorage, "delete">;
   /**
    * Retries the storage cleanup queues (artifact objects and skill bundles)
-   * on every tick. Independent of the retention settings: a PII rejection or
-   * a skill revision cleanup queues objects while those are off.
+   * on every tick. Independent of the retention settings: a skill revision
+   * cleanup queues objects while those are off.
    */
   storageGc?: Pick<StorageGc, "drain">;
   /** Retention of replaced dataset snapshots. It queues the files for `storageGc`. */
@@ -242,15 +206,13 @@ export type SchedulerRuntimeAdapter = Pick<
 
 export type SchedulerWorkerOptions = {
   /**
-   * When false, the worker still ticks but skips the cron half entirely (no
-   * `listDueJobs`, no scheduled-turn execution) — it exists solely to drain the
-   * async PII scan queue. This is how the PII async path stays alive when
-   * `SCHEDULER_ENABLED=false`. Defaults to true (cron half active) when omitted.
+   * When false, the worker still ticks but skips the cron half (no
+   * `listDueJobs`, no scheduled-turn execution). The retention and storage
+   * cleanup jobs still run. Defaults to true when omitted.
    */
   schedulingEnabled?: boolean;
   maxConcurrentJobs: number;
   jobTimeoutMs: number;
-  maxConcurrentPiiJobs?: number;
   /**
    * Auto-disable a job once it has failed this many times in a row (reset on any
    * success). Undefined/0 disables the poison guard. The job's running count
@@ -289,7 +251,6 @@ type ScheduledTurnHandle = {
 /** What a project job's turn gets from its project, read at each run. */
 type ProjectTurn = {
   projectId: string;
-  /** After the PII check: the text that goes to the model. */
   instructions: ProjectInstructionsSnapshot;
   approvalMode: ProjectApprovalMode;
   agentFileMode: ProjectAgentFileMode;
@@ -318,40 +279,22 @@ const STALE_RUN_SWEEP_BUFFER_MS = 60_000;
 const STALE_RUN_SWEEP_BATCH_SIZE = 100;
 
 const DATASET_SNAPSHOT_CLEANUP_INTERVAL_MS = 60 * 60_000;
-// Failed PII scan jobs whose scan run each tick closes. Later ticks take the rest.
-const UNFINISHED_PII_FAILURE_BATCH = 50;
-// Stalled uploads that each tick closes. Later ticks take the rest.
-const STALLED_UPLOAD_BATCH = 50;
-/**
- * How often a started worker fills free PII scan slots, apart from the tick.
- * Without it, a slot that frees waits for the next tick
- * (SCHEDULER_POLL_INTERVAL_MS, 30 seconds by default), and a replica with two
- * slots scans at most four files a minute. The recovery steps stay on the
- * tick. A claim reserves its slots before it queries, so a claim that waits
- * for the database makes the next intervals return without a query.
- */
-export const PII_CLAIM_INTERVAL_MS = 2_000;
-// The interval claim logs a failure at most this often; the tick logs each one.
-const PII_CLAIM_ERROR_LOG_INTERVAL_MS = 60_000;
 
 export class SchedulerWorker {
   private interval: ReturnType<typeof setInterval> | null = null;
-  private piiInterval: ReturnType<typeof setInterval> | null = null;
-  private lastPiiClaimErrorLogAt = Number.NEGATIVE_INFINITY;
   private activeCount = 0;
-  private activePiiCount = 0;
   private projectCleanupInFlight = false;
   private sessionCleanupInFlight = false;
   private scheduledSessionCleanupInFlight = false;
   private storageGcInFlight = false;
   private datasetSnapshotCleanupInFlight = false;
   private nextDatasetSnapshotCleanupAt = 0;
-  // Set by stop(): no new job or PII scan is claimed after it.
+  // Set by stop(): no new job is claimed after it.
   private stopping = false;
   // Set by refuseNewTurns(): a claimed job still preparing fails instead of
   // starting a turn on a runtime that is closing.
   private turnsRefused = false;
-  // Every tick, job, PII scan and background cleanup still running. drain()
+  // Every tick, job and background cleanup still running. drain()
   // waits for them, so shutdown does not close the database pools under a
   // job's outcome write. A job is tracked apart from its tick, because the
   // tick or the job's timeout wrapper can settle before the job does.
@@ -372,12 +315,6 @@ export class SchedulerWorker {
       });
     }, intervalMs);
     this.interval.unref();
-    if (this.deps.piiScanJobs && this.deps.piiScanJobHandler) {
-      this.piiInterval = setInterval(() => {
-        void this.track(this.claimPiiScanJobs("interval"));
-      }, PII_CLAIM_INTERVAL_MS);
-      this.piiInterval.unref();
-    }
   }
 
   stop(): void {
@@ -385,10 +322,6 @@ export class SchedulerWorker {
     if (this.interval) {
       clearInterval(this.interval);
       this.interval = null;
-    }
-    if (this.piiInterval) {
-      clearInterval(this.piiInterval);
-      this.piiInterval = null;
     }
   }
 
@@ -513,8 +446,6 @@ export class SchedulerWorker {
         );
       }
     }
-
-    await this.drainPiiScanJobs(executions);
 
     await Promise.allSettled(executions);
   }
@@ -773,137 +704,6 @@ export class SchedulerWorker {
     }
   }
 
-  // A failed job must not leave its upload or message pending forever.
-  private async finishFailedPiiScanJobs(
-    piiScanJobs: Pick<PiiScanJobStore, "listUnfinishedFailures">,
-    handler: Pick<PiiScanJobHandler, "finishFailedJob">
-  ): Promise<void> {
-    let jobs: PiiScanJobRecord[];
-    try {
-      jobs = await piiScanJobs.listUnfinishedFailures(UNFINISHED_PII_FAILURE_BATCH);
-    } catch (error) {
-      this.deps.logger.error({ error }, "Failed to list failed PII scan jobs with open scan runs");
-      return;
-    }
-    for (const job of jobs) {
-      try {
-        await handler.finishFailedJob(job);
-      } catch (error) {
-        this.deps.logger.error({ error, jobId: job.jobId }, "Failed to close the scan run of a failed PII scan job");
-      }
-    }
-  }
-
-  /**
-   * An upload stays `pending` when the process stops, or a write fails,
-   * between its row and its scan state. No job finds such an upload, so close
-   * it here: a recorded decision gets a new job (claimed below in this tick),
-   * any other upload fails. Same cutoff as the stale-claim sweep, which is
-   * longer than a synchronous scan can run (config.ts).
-   */
-  private async recoverStalledUploads(
-    piiScanJobs: Pick<PiiScanJobStore, "listStalledUploads" | "recoverStalledUpload">,
-    staleAfterMs: number
-  ): Promise<void> {
-    let stalled;
-    try {
-      stalled = await piiScanJobs.listStalledUploads(staleAfterMs, STALLED_UPLOAD_BATCH);
-    } catch (error) {
-      this.deps.logger.error({ error }, "Failed to list stalled uploads");
-      return;
-    }
-    for (const upload of stalled) {
-      try {
-        const outcome = await piiScanJobs.recoverStalledUpload(upload.tenantId, upload.artifactId, staleAfterMs);
-        if (outcome !== "skipped") {
-          this.deps.logger.warn({ ...upload, outcome }, "Recovered an upload left pending without a scan job");
-        }
-      } catch (error) {
-        this.deps.logger.error({ error, ...upload }, "Failed to recover a stalled upload");
-      }
-    }
-  }
-
-  private async drainPiiScanJobs(executions: Promise<void>[]): Promise<void> {
-    const { piiScanJobs, piiScanJobHandler } = this.deps;
-    if (!piiScanJobs || !piiScanJobHandler) {
-      return;
-    }
-
-    // Recover jobs stranded in `claimed` by a crashed worker before claiming new
-    // ones — symmetric with sweepStaleJobRuns for scheduled runs. Same cutoff as
-    // that sweep (job timeout + settle grace + buffer) so a job that is merely
-    // still running is never yanked out from under its handler.
-    const staleAfterMs =
-      this.options.jobTimeoutMs +
-      (this.options.abortSettleGraceMs ?? ABORT_SETTLE_GRACE_MS) +
-      STALE_RUN_SWEEP_BUFFER_MS;
-    try {
-      const swept = await piiScanJobs.sweepStaleClaims(staleAfterMs);
-      if (swept > 0) {
-        this.deps.logger.warn({ swept }, "Recovered PII scan jobs orphaned by a crash/restart");
-      }
-    } catch (error) {
-      this.deps.logger.error({ error }, "Failed to sweep stale PII scan job claims");
-    }
-    await this.recoverStalledUploads(piiScanJobs, staleAfterMs);
-    await this.finishFailedPiiScanJobs(piiScanJobs, piiScanJobHandler);
-    executions.push(...await this.claimPiiScanJobs("tick"));
-  }
-
-  /**
-   * Claims PII scan jobs for the free slots and starts them. Returns the
-   * started jobs, which are also tracked for drain(). The tick and the PII
-   * interval call it; the claim order gives tenants turns (claimDueJobs).
-   */
-  private async claimPiiScanJobs(source: "tick" | "interval"): Promise<Promise<void>[]> {
-    const { piiScanJobs, piiScanJobHandler } = this.deps;
-    if (!piiScanJobs || !piiScanJobHandler) return [];
-    const limit = this.options.maxConcurrentPiiJobs ?? this.options.maxConcurrentJobs;
-    const available = limit - this.activePiiCount;
-    if (this.stopping || available <= 0) {
-      return [];
-    }
-
-    // Reserve the full headroom synchronously BEFORE the claim await (same
-    // overlapping-tick hazard as the cron half: two ticks computing the same
-    // `available` would over-admit). The DB claim is atomic, so jobs never
-    // double-run — only the concurrency cap was at stake. Unused reservations
-    // are released once the claim returns.
-    this.activePiiCount += available;
-
-    let claimed: PiiScanJobRecord[];
-    try {
-      claimed = await piiScanJobs.claimDueJobs(available);
-    } catch (error) {
-      this.activePiiCount -= available;
-      const now = Date.now();
-      if (source === "tick" || now - this.lastPiiClaimErrorLogAt >= PII_CLAIM_ERROR_LOG_INTERVAL_MS) {
-        this.lastPiiClaimErrorLogAt = now;
-        this.deps.logger.error({ error }, "SchedulerWorker failed to claim PII scan jobs");
-      }
-      return [];
-    }
-
-    this.activePiiCount -= available - claimed.length;
-
-    return claimed.map((job) =>
-      this.track(piiScanJobHandler.execute(job))
-        .catch((error) => {
-          // `PiiScanJobHandler.execute` already records failure state; this
-          // catch is a last-resort guard so a raised error doesn't crash the
-          // worker tick or leave `activePiiCount` imbalanced.
-          this.deps.logger.error(
-            { error, jobId: job.jobId },
-            "PiiScanJobHandler.execute rejected unexpectedly"
-          );
-        })
-        .finally(() => {
-          this.activePiiCount -= 1;
-        })
-    );
-  }
-
   private async executeJobWithTimeout(job: ClaimedScheduledJob): Promise<void> {
     // The claim wrote the pending run, and `executeJob` completes it. On
     // timeout we abort the runtime session. That ends the AG-UI turn and
@@ -995,9 +795,8 @@ export class SchedulerWorker {
     // final transcript exactly as the interactive writer does.
     let transcript: TurnTranscript | null = null;
     let failure: TurnOutcome | undefined;
-    // False when the failure is not the job's fault: a PII provider outage
-    // (counting it would disable every job during a long outage), a turn
-    // limit, an owner security change. See also the shutdown and timeout rules
+    // False when the failure is not the job's fault: a turn limit or an owner
+    // security change. See also the shutdown and timeout rules
     // after the turn.
     let countsTowardDisable = true;
     // Set when the runtime turn starts. A timeout before it is slow
@@ -1024,8 +823,7 @@ export class SchedulerWorker {
       if (this.turnsRefused) throw jobOwnerError(SCHEDULER_STOPPED_RUN_ERROR);
     };
     // The claim compared the owner's security version, but the account can
-    // change while the run prepares (for example during the PII check). Check
-    // again before the runtime loads the owner's tools and credentials, and
+    // change while the run prepares. Check again before the runtime loads the owner's tools and credentials, and
     // before the turn starts. On a change, refuse the run and pause the job.
     const admitTurn = async () => {
       const current = await this.deps.settings.getOwnerSecurityVersion(job.tenantId, job.userId);
@@ -1084,59 +882,17 @@ export class SchedulerWorker {
       // Expose the adapter so the timeout watchdog aborts via the owning runtime.
       turn.adapter = runtime;
 
-      // The lease, before the PII check and the quota: one turn per session on
+      // The lease, before the quota: one turn per session on
       // all replicas, and the running-turn caps count this turn.
       stopIfTimedOut();
       const execution = await this.admitScheduledTurn(job, sessionId, runtime, turn, stopIfTimedOut);
 
-      // Apply the current policy at every run: it can change after the job was
-      // saved. Nothing is saved or sent to the model before this check.
-      const pii = await gateChatPrompt(
-        {
-          piiProtection: this.deps.piiProtection,
-          piiScanRuns: this.deps.piiScanRuns,
-          auditEvents: this.deps.auditEvents,
-          logger: this.deps.logger
-        },
-        { tenantId: job.tenantId, sessionId, userId: job.userId, rawText: scheduledJobPrompt(job.input) }
-      );
-      if (pii.kind === "unavailable") {
-        throw new PiiCheckUnavailable(
-          pii.permanent
-            ? `The scheduled prompt could not be checked for sensitive data: ${pii.error.message}`
-            : "PII protection was unavailable, so the prompt was not sent. The job runs again at its next scheduled time.",
-          pii.permanent
-        );
-      }
-      if (pii.kind === "block") {
-        // Same record as an interactive block: the raw prompt is not saved.
-        await this.deps.messages.create({
-          tenantId: job.tenantId,
-          sessionId,
-          userId: job.userId,
-          role: "system",
-          status: "completed",
-          content: "Message blocked by organization policy.",
-          detail: {
-            pii: {
-              status: "blocked",
-              modeApplied: "block",
-              ...(pii.policyRevision !== undefined ? { policyRevision: pii.policyRevision } : {}),
-              blockReason: pii.blockReason,
-              ...(pii.scanRunId ? { scanRunId: pii.scanRunId } : {})
-            }
-          }
-        });
-        throw jobOwnerError(`The scheduled prompt was blocked by organization policy (${pii.blockReason}).`);
-      }
-      const prompt = pii.runtimePrompt;
+      const prompt = scheduledJobPrompt(job.input);
 
       // The project's current settings, instructions and files, as an
       // interactive project turn reads them at each message.
-      const projectTurn = job.projectId ? await this.prepareProjectTurn(job, job.projectId, sessionId) : null;
+      const projectTurn = job.projectId ? await this.prepareProjectTurn(job, job.projectId) : null;
 
-      // After the PII check, as for an interactive turn: a blocked prompt does
-      // not spend the quota.
       await this.consumeTurnQuota(job);
 
       await this.deps.messages.create({
@@ -1145,8 +901,7 @@ export class SchedulerWorker {
         userId: job.userId,
         role: "user",
         status: "completed",
-        content: pii.persistedText,
-        ...(pii.userDetail ? { detail: pii.userDetail } : {})
+        content: prompt
       });
 
       const assistantMessage = await this.deps.messages.create({
@@ -1240,7 +995,6 @@ export class SchedulerWorker {
       }
     } catch (error) {
       if (error instanceof TurnLimitRefusal) countsTowardDisable = false;
-      if (error instanceof PiiCheckUnavailable) countsTowardDisable = error.permanent;
       // The project session insert and the lease refuse a creator without
       // editor access, and an archived project.
       if (job.projectId && error instanceof ProjectAccessError) {
@@ -1258,7 +1012,7 @@ export class SchedulerWorker {
     }
 
     // A timeout before the turn started is slow preparation (session, lease,
-    // PII check, runtime start), not the job's fault.
+    // runtime start), not the job's fault.
     if (turn.timedOut && !turnStarted) countsTowardDisable = false;
     let outcome: TurnOutcome = timeoutFailure() ?? failure ?? { status: "error", message: GENERIC_TURN_FAILURE };
     let responseText = "";
@@ -1360,13 +1114,12 @@ export class SchedulerWorker {
   /**
    * Reads what an interactive project turn reads for each message
    * (routes/messages.ts): the project's approval mode and agent file mode, its
-   * instructions after the PII check, and the file snapshot of the turn. No
+   * instructions, and the file snapshot of the turn. No
    * file is selected: a schedule has no file selection.
    */
   private async prepareProjectTurn(
     job: ClaimedScheduledJob,
-    projectId: string,
-    sessionId: string
+    projectId: string
   ): Promise<ProjectTurn> {
     const projectTurns = this.deps.projectTurns;
     if (!projectTurns) throw jobOwnerError(PROJECT_SCHEDULES_UNAVAILABLE_RUN_ERROR);
@@ -1374,33 +1127,9 @@ export class SchedulerWorker {
     const project = await projectTurns.projects.getReadable(job.tenantId, job.userId, projectId);
     if (!project) throw new ProjectAccessError("project_not_found", "This project is unavailable.", 404);
 
-    let instructions: ProjectInstructionsSnapshot = {
+    const instructions: ProjectInstructionsSnapshot = {
       projectId, revision: project.instructionsRevision, instructions: project.instructions
     };
-    if (instructions.instructions) {
-      const pii = await gateChatPrompt(
-        {
-          piiProtection: this.deps.piiProtection,
-          piiScanRuns: this.deps.piiScanRuns,
-          auditEvents: this.deps.auditEvents,
-          logger: this.deps.logger
-        },
-        {
-          tenantId: job.tenantId, sessionId, userId: job.userId, rawText: instructions.instructions,
-          projectInstructions: { projectId, revision: instructions.revision }
-        }
-      );
-      if (pii.kind === "unavailable") {
-        throw new PiiCheckUnavailable(
-          pii.permanent
-            ? `The project instructions could not be checked for sensitive data: ${pii.error.message}`
-            : "PII protection was unavailable, so the prompt was not sent. The job runs again at its next scheduled time.",
-          pii.permanent
-        );
-      }
-      if (pii.kind === "block") throw jobOwnerError(PROJECT_INSTRUCTIONS_BLOCKED_RUN_ERROR);
-      instructions = { ...instructions, instructions: pii.runtimePrompt };
-    }
 
     const snapshot = await projectTurns.files.captureRuntimeSnapshot(actor, []);
     return {

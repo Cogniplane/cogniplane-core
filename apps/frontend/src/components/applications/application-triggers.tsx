@@ -320,7 +320,6 @@ export function ApplicationTriggers({
                   <span className="min-w-0 break-words text-on-surface-variant">
                     <span className="text-on-surface">{eventText(event)}</span> · {triggerName(event.triggerId)} ·{" "}
                     {new Date(event.receivedAt).toLocaleString()}
-                    {event.piiAction === "transform" ? " · Personal data removed" : event.piiAction === "report" ? " · Personal data found" : ""}
                   </span>
                   {event.kind === "webhook" ? (
                     <Button size="sm" variant="ghost" aria-expanded={payload?.eventId === event.eventId} onClick={() => void togglePayload(event.eventId)}>

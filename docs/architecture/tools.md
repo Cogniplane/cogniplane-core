@@ -91,9 +91,9 @@ Rules:
    ([revocation](local-accounts.md#security-version-and-revocation)). Every
    lookup (`get`, `liveness`, `extend`, `findLatestActiveBySession`) also
    requires that the owner is still a member of the tenant, for interactive and
-   scheduled contexts and for both login types. A member removal therefore
-   stops the member's turns at their next tool call or model start on every
-   replica, with the reason `security_change` ([roles](auth.md#roles)).
+   scheduled contexts. A member removal therefore stops the member's turns at
+   their next tool call or model start on every replica, with the reason
+   `security_change` ([roles](auth.md#roles)).
    - A context of an interactive or a scheduled turn names the execution of
      its turn (`executionId`). Each lookup refuses it when that execution does
      not hold an active lease with the same user and runtime: after a stop, a
@@ -226,9 +226,9 @@ A personal connection (GitHub, Notion, Jira, Microsoft 365 from the overlay, or
 a saved MCP credential) acts as its owner. A stolen access token could connect
 the attacker's account, so:
 
-- Each connection stores `owner_security_version` (migration `083`; null for
-  WorkOS sessions). The signed OAuth state carries the version (`sv`); the
-  callback refuses with `session_changed` when it is no longer current.
+- Each connection stores `owner_security_version` (migration `083`). The signed
+  OAuth state carries the version (`sv`); the callback refuses with
+  `session_changed` when it is no longer current.
 - `ownerSecurityVersionSql` (`services/auth/security-change.ts`) is the one
   check: a store does not return a connection for use when the version differs.
   The connection is suspended, not deleted.

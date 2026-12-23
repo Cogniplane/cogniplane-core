@@ -91,8 +91,7 @@ export function buildLocalAuth(input: {
  * app or a passkey), the proof must have used one (strong step-up): a stolen
  * password and session must not change credentials. Returns the proof's
  * methods. Writes a 403 `step_up_required` or `strong_step_up_required`,
- * with the action, and returns null otherwise. A session that is not local
- * (WorkOS) always gets `step_up_required`. See docs/architecture/local-accounts.md.
+ * with the action, and returns null otherwise. See docs/architecture/local-accounts.md.
  */
 export async function requireStepUp(
   request: FastifyRequest,
@@ -115,8 +114,7 @@ export async function requireStepUpForAction(
 ): Promise<AuthMethod[] | null> {
   const session = request.auth.session;
   const familyId = session?.familyId;
-  const securityVersion = session?.securityVersion;
-  if (session?.authSource !== "local" || !familyId || securityVersion === undefined) {
+  if (!familyId) {
     reply.code(403).send({ error: "step_up_required", action });
     return null;
   }
@@ -124,7 +122,7 @@ export async function requireStepUpForAction(
     userId: request.auth.userId,
     tenantId: request.auth.tenantId,
     familyId,
-    securityVersion,
+    securityVersion: session.securityVersion,
     action
   });
   if (!amr || !(await localAuth.refreshTokens.isActive(familyId))) {

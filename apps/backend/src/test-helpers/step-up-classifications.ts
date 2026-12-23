@@ -1,6 +1,4 @@
 // Reviewed exceptions for the full-app census. Enforcement stays in services/auth/step-up-routes.ts.
-// Canonical data routes require proof for local sessions. WorkOS changes use
-// owner notices until WorkOS can supply fresh proof.
 /** Project skill routes that need no step-up, and why. */
 const PROJECT_SKILL_NO_STEP_UP: Record<string, string> = {
   "POST /projects/:projectId/skills": "makes a draft; nothing runs for anyone until a release",
@@ -52,7 +50,6 @@ const ADMIN_NO_STEP_UP: Record<string, string> = {
 const NO_STEP_UP: Record<string, string> = {
   // Public sign-in steps: each needs a password, a link, a sign-in flow, or a
   // passkey answer. An access token adds nothing.
-  "POST /auth/callback": "WorkOS sign-in result; needs the WorkOS code and the browser's state cookie",
   "POST /auth/refresh": "rotates the refresh cookie of its own family; grants nothing new",
   "POST /auth/logout": "ends this session",
   "POST /auth/local/login": "needs the password",
@@ -110,8 +107,18 @@ export const CORE_NO_STEP_UP: Record<string, string> = {
   "DELETE /sessions/:sessionId": "moves own session to trash and stops its runtime",
   "PATCH /messages/:messageId/feedback": "saves feedback on an accessible message; not a credential or agent instruction",
   "POST /approvals/:approvalId/decision": "owner-bound approval coordinator checks pending interrupt and one-use decision; approves the current action, creates no reusable credential",
-  "POST /artifacts": "session-owned upload admission and PII checks; saves content in that session",
+  "POST /artifacts": "session-owned upload admission; saves content in that session",
   "POST /artifacts/:artifactId/download-token": "short-lived signed download of an owned artifact; bearer link remains valid until expiry by design",
+  "POST /me/github-connection/authorize": "starts external OAuth; the saved connection keeps the owner's security version, so a revocation suspends it",
+  "POST /me/github-connection/confirm": "reactivates own suspended connection using a provider-attested login",
+  "PUT /me/github-connection/repositories": "saves own selected repositories; the owner's security version gates use",
+  "POST /me/notion-connection/authorize": "starts external OAuth; the saved connection keeps the owner's security version, so a revocation suspends it",
+  "POST /me/notion-connection/confirm": "reactivates own suspended connection using a provider-attested email",
+  "POST /me/jira-connection/authorize": "issues a Pipedream connect URL for the caller's own external identity",
+  "PUT /me/jira-connection": "saves a verified account and site selection with the owner's security version, so a revocation suspends it",
+  "PUT /me/mcp-connections/:serverId/credentials": "saves own secret with the owner's security version, so a revocation suspends it",
+  "POST /me/scheduled-jobs": "saves own future execution with the owner's security version, so a revocation pauses it",
+  "PUT /me/scheduled-jobs/:jobId": "edits own future execution with the owner's security version, so a revocation pauses it",
   "POST /me/scheduled-jobs/preview": "parses schedule for preview; does not save a job",
   "POST /messages": "owns session and passes runtime admission, policy and tool checks; starts a current turn, not a reusable credential",
   "POST /projects/:projectId/sessions": "project editor creates a session in the accessible project; project access still applies on later use",
@@ -149,16 +156,6 @@ export const SURVIVING_REVOCATION: Record<string, { reason: string; bead: string
   "PUT /projects/:projectId/members/:userId": { reason: "project owner can grant persistent membership to another current tenant member; self-removal also uses this route", bead: "fff0" },
   "POST /datasets/:datasetId/grants": { reason: "dataset owner or owner/admin can grant persistent dataset read or owner access to another current tenant member; no fresh proof", bead: "fff0" },
   "PUT /projects/:projectId/sharing": { reason: "project owner can share existing sessions and files with the organization after audience confirmation, without fresh proof", bead: "fff0" },
-  "POST /me/github-connection/authorize": { reason: "starts external OAuth; callback saves a connection bound to local security version, but WorkOS has no revocation marker", bead: "q4w0.21" },
-  "POST /me/github-connection/confirm": { reason: "reactivates own suspended connection using provider-attested login; WorkOS lacks account revocation", bead: "q4w0.21" },
-  "PUT /me/github-connection/repositories": { reason: "persists own selected repositories; local owner version gates use, WorkOS lacks revocation marker", bead: "q4w0.21" },
-  "POST /me/notion-connection/authorize": { reason: "starts OAuth; saved connection checks local owner version, WorkOS has no marker", bead: "q4w0.21" },
-  "POST /me/notion-connection/confirm": { reason: "reactivates own connection with provider-attested email; WorkOS lacks account revocation", bead: "q4w0.21" },
-  "POST /me/jira-connection/authorize": { reason: "issues Pipedream connect URL for own external identity; WorkOS has no account revocation marker", bead: "q4w0.21" },
-  "PUT /me/jira-connection": { reason: "persists verified account/site selection and local owner version; WorkOS has no version", bead: "q4w0.21" },
-  "PUT /me/mcp-connections/:serverId/credentials": { reason: "saves supplied secret under own scope and version; local version suspends later use, WorkOS lacks marker", bead: "q4w0.21" },
-  "POST /me/scheduled-jobs": { reason: "saves future execution with local owner version; WorkOS jobs lack account revocation", bead: "q4w0.21" },
-  "PUT /me/scheduled-jobs/:jobId": { reason: "edits own future execution and saver version; WorkOS jobs lack account revocation", bead: "q4w0.21" },
   "POST /projects": { reason: "creates persistent project and creator ownership with default execution settings", bead: "fff0" },
   "POST /me/skills": { reason: "creates own persistent skill draft, not shared with others", bead: "fff0" },
   "PUT /me/skills/:skillId": { reason: "saves own persistent skill draft at expected version", bead: "fff0" },
@@ -183,10 +180,10 @@ export const SURVIVING_REVOCATION: Record<string, { reason: string; bead: string
 
 // Optional distribution routes. The census checks these only when the real overlay attaches routes.
 export const OVERLAY_CLASSIFICATIONS: Record<string, string> = {
-  "PUT /tenant/settings/microsoft": "step-up integration.overlay_settings via DataRouteControl; WorkOS proof gap q4w0.20",
+  "PUT /tenant/settings/microsoft": "step-up integration.overlay_settings via DataRouteControl",
   "DELETE /tenant/settings/microsoft": "removes tenant app settings and disables integration",
   "DELETE /me/microsoft-connection": "removes own external connection",
-  "POST /me/microsoft-connection/authorize": "OAuth connection saves local owner version; WorkOS revocation risk q4w0.21",
-  "POST /me/microsoft-connection/confirm": "provider-attested email reactivates own suspended connection; WorkOS revocation risk q4w0.21",
-  "POST /sessions/:sessionId/import-microsoft-file": "imports into owned session through upload and PII admission"
+  "POST /me/microsoft-connection/authorize": "OAuth connection keeps the owner's security version, so a revocation suspends it",
+  "POST /me/microsoft-connection/confirm": "provider-attested email reactivates own suspended connection",
+  "POST /sessions/:sessionId/import-microsoft-file": "imports into owned session through upload admission"
 };

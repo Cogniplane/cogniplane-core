@@ -484,7 +484,7 @@ describe("ChatShell session host boundary", () => {
 
   it("gives the chat's ArtifactCards the session's artifacts and the shared preview, and keeps the agent when the list refreshes", async () => {
     const artifact = (status: Artifact["status"]) => ({ artifactId: "a-1", sessionId: "session-1", status } as Artifact);
-    shellState.artifacts = [artifact("pending")];
+    shellState.artifacts = [artifact("failed")];
     const view = render(<ChatShell />);
     await waitFor(() => expect(agents.instances).toHaveLength(1));
     act(() => agents.instances[0].subscriber?.onToolCallResultEvent?.({

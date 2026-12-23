@@ -82,8 +82,8 @@ export function buildBootstrapServices(input: {
   const pdfPagePreviewer = PdfPagePreviewer.fromAppConfig({ config, logger, storage: artifactStorage });
   const officePreviewer = new OfficePreviewer({ logger, storage: artifactStorage });
 
-  // Request stores use the RLS pool. Provider-key resolution and background PII
-  // policy reads use the privileged pool because they run outside request scope.
+  // Request stores use the RLS pool. Provider-key resolution uses the
+  // privileged pool because it also runs outside request scope.
   const tenantOrgSettings = new TenantOrgSettingsStore(db, config.DATA_ENCRYPTION_SECRET);
   const tenantOrgSettingsPrivileged = new TenantOrgSettingsStore(
     privilegedDb,

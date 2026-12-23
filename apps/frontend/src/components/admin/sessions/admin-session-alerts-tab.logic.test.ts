@@ -2,34 +2,14 @@ import { describe, expect, test } from "vitest";
 
 import type {
   AdminSessionDetailApproval,
-  AdminSessionDetailMessage,
-  AdminSessionDetailPiiRun
+  AdminSessionDetailMessage
 } from "@cogniplane/shared-types";
 
 import {
   buildAlertItems,
   buildApprovalAlertItem,
-  buildErrorAlertItem,
-  buildPiiAlertItem
+  buildErrorAlertItem
 } from "./admin-session-alerts-tab.logic";
-
-function makePiiRun(partial: Partial<AdminSessionDetailPiiRun> & { scanRunId: string }): AdminSessionDetailPiiRun {
-  return {
-    scanRunId: partial.scanRunId,
-    subjectType: partial.subjectType ?? "message",
-    subjectId: partial.subjectId ?? "msg-1",
-    status: partial.status ?? "blocked",
-    mode: partial.mode ?? "block",
-    providerType: partial.providerType ?? null,
-    providerModel: partial.providerModel ?? null,
-    actionTaken: partial.actionTaken ?? null,
-    findings: partial.findings ?? [],
-    summaryText: partial.summaryText ?? null,
-    errorMessage: partial.errorMessage ?? null,
-    createdAt: partial.createdAt ?? "2026-05-09T12:00:00Z",
-    completedAt: partial.completedAt ?? null
-  } as AdminSessionDetailPiiRun;
-}
 
 function makeApproval(
   partial: Partial<AdminSessionDetailApproval> & { approvalId: string }
@@ -62,42 +42,6 @@ function makeMessage(
     createdAt: partial.createdAt ?? "2026-05-09T12:00:00Z"
   } as AdminSessionDetailMessage;
 }
-
-
-describe("buildPiiAlertItem", () => {
-  test("prefers messageIdByScanRunId match over subjectId", () => {
-    const run = makePiiRun({ scanRunId: "scan-1", subjectType: "message", subjectId: "subj-1" });
-    const map = new Map([["scan-1", "msg-via-scan"]]);
-    const item = buildPiiAlertItem(run, map);
-    expect(item.jumpToMessageId).toBe("msg-via-scan");
-    expect(item.summary).toContain("on message msg-via-");
-  });
-
-  test("falls back to subjectId for message-type runs without map entry", () => {
-    const run = makePiiRun({ scanRunId: "scan-1", subjectType: "message", subjectId: "subj-1" });
-    const item = buildPiiAlertItem(run, new Map());
-    expect(item.jumpToMessageId).toBe("subj-1");
-  });
-
-  test("artifact subjects render 'on artifact' label and no jump target", () => {
-    const run = makePiiRun({ scanRunId: "scan-1", subjectType: "artifact", subjectId: "art-1" });
-    const item = buildPiiAlertItem(run, new Map());
-    expect(item.jumpToMessageId).toBeNull();
-    expect(item.summary).toContain("on artifact art-1");
-  });
-
-  test("color follows status: blocked=red, transformed=green, else gray", () => {
-    expect(
-      buildPiiAlertItem(makePiiRun({ scanRunId: "a", status: "blocked" }), new Map()).iconColor
-    ).toBe("red");
-    expect(
-      buildPiiAlertItem(makePiiRun({ scanRunId: "b", status: "transformed" }), new Map()).iconColor
-    ).toBe("green");
-    expect(
-      buildPiiAlertItem(makePiiRun({ scanRunId: "c", status: "completed" }), new Map()).iconColor
-    ).toBe("gray");
-  });
-});
 
 describe("buildApprovalAlertItem", () => {
   test("color follows status: rejected=red, pending=blue, else gray", () => {
@@ -140,12 +84,9 @@ describe("buildAlertItems", () => {
       ],
       approvals: [
         makeApproval({ approvalId: "a1", createdAt: "2026-05-09T10:00:00Z" })
-      ],
-      piiRuns: [
-        makePiiRun({ scanRunId: "s1", createdAt: "2026-05-09T12:00:00Z" })
       ]
     });
-    expect(items.map((i) => i.kind)).toEqual(["approval", "error", "pii"]);
+    expect(items.map((i) => i.kind)).toEqual(["approval", "error"]);
   });
 
   test("only failed/error message statuses produce error items", () => {
@@ -155,25 +96,8 @@ describe("buildAlertItems", () => {
         makeMessage({ messageId: "m2", status: "failed" }),
         makeMessage({ messageId: "m3", status: "error" })
       ],
-      approvals: [],
-      piiRuns: []
+      approvals: []
     });
     expect(items.length).toBe(2);
-  });
-
-  test("uses scan-run-id map to resolve message link for PII alerts", () => {
-    const items = buildAlertItems({
-      messages: [
-        makeMessage({
-          messageId: "msg-1",
-          status: "completed",
-          detailJson: { pii: { scanRunId: "scan-1" } }
-        })
-      ],
-      approvals: [],
-      piiRuns: [makePiiRun({ scanRunId: "scan-1", subjectType: "message", subjectId: "old-subj" })]
-    });
-    const piiItem = items.find((i) => i.kind === "pii")!;
-    expect(piiItem.jumpToMessageId).toBe("msg-1");
   });
 });

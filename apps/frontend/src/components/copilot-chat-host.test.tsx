@@ -2563,7 +2563,7 @@ describe("CopilotChatHost generative UI", () => {
     const FILE = {
       artifactId: FILE_ID, sessionId: "s-1", artifactName: "Panel report.csv", mimeType: "text/csv",
       fileSizeBytes: 2048, status: "ready", storageKey: "tenant/private/report.csv",
-      detail: { pii: { status: "scanned", findingsCount: 0 } }
+      detail: {}
     } as Artifact;
     const panelSurface = (surfaceId: string, operations: object[], status = "ready", rejected: object[] = []) => ({
       ...toolSurface(surfaceId, operations, status), target: PANEL, rejected
@@ -2883,7 +2883,7 @@ describe("CopilotChatHost generative UI", () => {
     const stored = (overrides: Partial<Artifact>): Artifact => ({
       artifactId: CSV_ID, sessionId: "s-1", artifactName: "Stored report.csv", mimeType: "text/csv",
       fileSizeBytes: 2048, status: "ready", storageKey: "tenant/private/report.csv",
-      detail: { pii: { status: "scanned", findingsCount: 0 } }, ...overrides
+      detail: {}, ...overrides
     }) as Artifact;
     const card = (id: string, artifactId: string, extra: object = {}) => ({ id, component: "ArtifactCard", artifactId, ...extra });
     const article = (name: string) => screen.findByRole("article", { name });
@@ -2934,7 +2934,6 @@ describe("CopilotChatHost generative UI", () => {
       const csv = await article("Stored report.csv");
       const png = await article("Chart.png");
       expect(csv.textContent).toContain("Ready · 2.0 KB · text/csv");
-      expect(csv.textContent).toContain("PII: clean");
       expect(png.textContent).toContain("Ready · 3.0 MB · image/png");
       expect(pageText()).not.toMatch(/a2ui|createSurface|tenant\/private/);
       // To render the cards loads no file and starts no run.
@@ -2971,12 +2970,12 @@ describe("CopilotChatHost generative UI", () => {
       const onOpenPreview = vi.fn();
       // A stale list that still holds a file of another session.
       render(hostElement({ artifactInventory: {
-        artifacts: [stored({ status: "pending" }), stored({ artifactId: OTHER_ID, sessionId: "s-2", artifactName: "Other session.csv" })],
+        artifacts: [stored({ status: "failed" }), stored({ artifactId: OTHER_ID, sessionId: "s-2", artifactName: "Other session.csv" })],
         onOpenPreview
       } }));
 
-      const pending = await article("Stored report.csv");
-      expect(pending.textContent).toContain("Pending · 2.0 KB · text/csv");
+      const failed = await article("Stored report.csv");
+      expect(failed.textContent).toContain("Failed · 2.0 KB · text/csv");
       expect(screen.getAllByRole("article")).toHaveLength(1);
       expect(screen.getAllByRole("note").map((note) => note.textContent))
         .toEqual(["This file is not available in this chat.", "This file is not available in this chat."]);
@@ -2984,7 +2983,7 @@ describe("CopilotChatHost generative UI", () => {
       expect(pageText()).not.toMatch(/Claimed\.exe|evil\.test|Other session/);
       expect(document.querySelectorAll("a, img, iframe")).toHaveLength(0);
       expect(screen.queryByRole("button", { name: "Preview" })).toBeNull();
-      fireEvent.click(pending);
+      fireEvent.click(failed);
       expect(open).not.toHaveBeenCalled();
       expect(onOpenPreview).not.toHaveBeenCalled();
       expect(server.calls).toEqual(["GET /sessions/s-1/connect"]);
@@ -3000,9 +2999,9 @@ describe("CopilotChatHost generative UI", () => {
       ) }]));
       server.messageReplies = [quietReply("a2")];
       const onOpenPreview = vi.fn();
-      const view = render(hostElement({ artifactInventory: { artifacts: [stored({ status: "processing" })], onOpenPreview } }));
+      const view = render(hostElement({ artifactInventory: { artifacts: [stored({ status: "failed" })], onOpenPreview } }));
       await article("Stored report.csv");
-      expect(screen.getByText("Preview is available when the file is ready.")).toBeTruthy();
+      expect(screen.getByText("Preview is not available for this file.")).toBeTruthy();
       fireEvent.change(await screen.findByLabelText("Seats"), { target: { value: "7" } });
 
       view.rerender(hostElement({ artifactInventory: { artifacts: [stored({})], onOpenPreview } }));

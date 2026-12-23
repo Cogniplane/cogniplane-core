@@ -5,10 +5,9 @@ import { escapeHtml, FOOTER, formatWhen, headerSafe } from "./security-notices.j
 
 // The text of the owner notice for a change of a data setting: a tenant
 // setting that changes where the tenant's data goes, a change that makes a
-// control weaker (Policy Center rules, PII protection), or a skill release
+// control weaker (Policy Center rules), or a skill release
 // (docs/architecture/sensitive-changes.md). Every owner of the tenant gets
-// it, also for a change that an owner made. For a WorkOS tenant it is the
-// only check, so its text is fixed:
+// it, also for a change that an owner made. Its text is fixed:
 // - The subject and the first sentence never change.
 // - Text that a person can choose (the organization name, an MCP server id,
 //   a display name) appears only after a label, cleaned to one short line,
@@ -53,7 +52,6 @@ export type DataSettingChange =
   // The current name is in the notice's "Organization" field.
   | { setting: "organization_name"; previousName: string }
   | PolicyRuleChange
-  | { setting: "pii_protection"; fields: string[] }
   | SkillReleaseChange
   | { setting: "skill_marketplace" }
   | { setting: "application_release"; applicationId: string; releaseId: string; action: "approved" | "rolled_back" | "mandate_revoked" }
@@ -139,8 +137,6 @@ export function describeChange(change: DataSettingChange): Field[] {
         ...(change.ruleId === null ? [] : [["Rule ID", headerSafe(change.ruleId)] as Field]),
         ["Change", `${POLICY_RULE_CHANGES[change.change]} Some tool calls now get a less strict result.`]
       ];
-    case "pii_protection":
-      return [["Setting", "PII protection"], ["Weaker fields", change.fields.map((field) => headerSafe(field)).join(", ")]];
     case "skill_release":
       return [
         ["Setting", "Skill release"],
@@ -206,7 +202,7 @@ function changeFields(item: NoticeChange): Field[] {
 }
 
 const AFTER = [
-  "These settings control where Cogniplane sends the data of your organization, how Cogniplane protects that data, and which skills the agents of your users get.",
+  "These settings control where Cogniplane sends the data of your organization, which tool calls your organization allows, and which skills the agents of your users get.",
   "If you know about these changes, you do not need to do anything.",
   "If you do not know about them, examine the audit log now and change the settings back. Somebody else can have access to an administrator account. A new password or \"Sign out everywhere\" does not undo a setting change.",
   `You get at most one email about these changes in ${OWNER_NOTICE_WINDOW_MINUTES} minutes. The audit log has every change.`,

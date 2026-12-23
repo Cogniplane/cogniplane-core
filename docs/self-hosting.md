@@ -8,18 +8,17 @@ decisions to make.
 
 | Component | Requirement |
 |---|---|
-| Backend | The [Node.js version](getting-started.md#prerequisites) and Poppler `pdftotext`, `pdfinfo` and `pdftoppm` (PDF text and [page previews](architecture/projects-and-files.md#pdf-page-preview)); on Linux also `prlimit` (util-linux), or set `PDF_PREVIEW_MEMORY_LIMIT_MB=0`. The backend image includes them. For PDF OCR, also Tesseract with its language data; the image includes English. Keeps only caches and running turns in memory |
+| Backend | The [Node.js version](getting-started.md#prerequisites) and Poppler `pdftotext`, `pdfinfo` and `pdftoppm` (PDF text and [page previews](architecture/projects-and-files.md#pdf-page-preview)); on Linux also `prlimit` (util-linux), or set `PDF_PREVIEW_MEMORY_LIMIT_MB=0`. The backend image includes them. Keeps only caches and running turns in memory |
 | Frontend | Next.js; any Next.js host. This repository builds for Cloudflare Workers (`pnpm --filter @cogniplane/frontend cf:build`) |
 | PostgreSQL | 17 (the version CI and Compose use), with RLS. All durable state except stored files |
 | Redis | Required with `AUTH_MODE=jwt` ([startup rules](configuration.md#startup-rules)). One dedicated database per environment ([contents](architecture/data.md#redis)) |
 | File storage | Artifacts and skill bundles: an S3-compatible bucket, or local disk on a persistent volume ([storage](#other-backend-settings)) |
 | E2B | Account and template for code execution |
-| WorkOS | Only for SSO tenants |
-| SMTP relay | Optional; email for local accounts and owner notices |
+| SMTP relay | Optional; account emails and owner notices |
 | Model provider | At least one platform key, or tenant keys |
 
-The backend makes outbound calls to model providers, E2B, WorkOS, SMTP and proxy
-MCP servers. Proxy MCP URLs must be reachable from the backend; put upstream
+The backend makes outbound calls to model providers, E2B, SMTP and proxy MCP
+servers. Proxy MCP URLs must be reachable from the backend; put upstream
 credentials in the server's authentication fields, never in the URL.
 
 ## E2B template
@@ -61,7 +60,6 @@ The roles and their grants are in [database roles](database-roles.md).
 ```bash
 NODE_ENV=production                  # production startup checks; the backend image sets it
 AUTH_MODE=jwt
-AUTH_LOGIN_TYPES=workos,local        # one or both
 JWT_SECRET=<32+ random bytes>
 JWT_KEY_ID=v1
 DATA_ENCRYPTION_SECRET=<32+ random bytes>
@@ -69,16 +67,8 @@ REDIS_URL=rediss://...
 API_ORIGIN=https://app.example.com   # the frontend origin; exactly one origin
 ```
 
-- Create `local` tenants with `auth:bootstrap`; WorkOS creates `workos` tenants
-  at first sign-in ([modes](architecture/auth.md#modes-and-sign-in-types)).
-- WorkOS: set `WORKOS_API_KEY`, `WORKOS_CLIENT_ID`, and `WORKOS_REDIRECT_URI` to
-  the frontend page `https://<frontend>/auth/callback`, not the backend; that
-  page sends the code to `POST /auth/callback`.
-  The first person to sign in must have the WorkOS organization role `admin`;
-  they become the local owner. Enable Directory Sync when IdP removals must
-  reach WorkOS. Revocation timing and the blocked sensitive writes are in
-  [auth](architecture/auth.md#request-authentication) and
-  [sensitive changes](architecture/sensitive-changes.md#step-up).
+- Create each tenant and its owner with `auth:bootstrap` ([operator
+  commands](architecture/local-accounts.md#operator-commands)).
 - Passkeys: set `WEBAUTHN_RP_ID` to the frontend host name or a parent domain.
   Choose it once ([local
   accounts](architecture/local-accounts.md#second-factors-and-passkeys)).
@@ -121,12 +111,6 @@ API_ORIGIN=https://app.example.com   # the frontend origin; exactly one origin
 - Model providers: set at least one platform key, or let tenants add keys
   ([model providers](architecture/models.md#model-providers)). Provider terms
   apply to each key owner.
-- PII: `PII_PROVIDER_ENABLED`, `PII_LLM_*`; `PII_RETENTION_KEK` when a tenant
-  keeps reversible findings; `PII_PDF_OCR_*` to scan the page images of PDFs.
-  OCR uses CPU on the backend and can make a block-mode PDF upload wait up to
-  `PII_PROVIDER_TIMEOUT_MS + PII_PDF_OCR_TIMEOUT_MS`. Another OCR language
-  needs its `tesseract-ocr-<lang>` package in the image. See
-  [PII](architecture/pii.md#pdf-ocr).
 - Workers: `SCHEDULER_*`. Many replicas can run them.
 - Spending defaults: `MODEL_SPENDING_*` ([model
   spending](architecture/model-spending.md)).

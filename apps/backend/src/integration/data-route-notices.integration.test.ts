@@ -1,7 +1,6 @@
 // The owner notice of a data route (a tenant setting that changes where the
 // tenant's data goes), against a real Postgres with the production roles:
-// every owner with an address gets one, WorkOS owners too (migration 082 moved
-// the outbox key to tenant_memberships); it commits with the change and rolls
+// every owner with an address gets one; it commits with the change and rolls
 // back with it; it never carries the value. Migration 082 itself: rows of
 // accounts that are no longer members go, and a removed member's rows follow
 // the membership.
@@ -19,10 +18,9 @@ import { registerAdminPolicyRoutes } from "../routes/admin/admin-policy-routes.j
 import { PolicyDecisionStore } from "../services/policy/policy-decision-store.js";
 import { PolicyRuleStore } from "../services/policy/policy-rule-store.js";
 import { PolicyService } from "../services/policy/policy-service.js";
-import { weakerPiiFields } from "../services/pii/pii-weakening.js";
-import { ALLOW_WEAKER, PII_SAVE_ALLOWED } from "../test-helpers/data-routes.js";
-import { DEFAULT_PII_PROTECTION } from "@cogniplane/shared-types";
+import { ALLOW_WEAKER } from "../test-helpers/data-routes.js";
 import { AuditEventStore } from "../services/audit-event-store.js";
+import type { LocalAuth } from "../services/auth/local-auth.js";
 import { DataRouteControl } from "../services/data-route-control.js";
 import { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 import { type IntegrationStateRecord, IntegrationStateStore } from "../services/integrations/integration-state-store.js";
@@ -32,6 +30,7 @@ import { type DataSettingChange, OWNER_NOTICE_MAX_CHANGES, SETTING_CHANGE_SUBJEC
 import { TenantOrgSettingsStore } from "../services/tenant-org-settings-store.js";
 import { IGNORE_SECURITY_CHANGE } from "../test-helpers/security-change.js";
 import { adminDatabaseUrl, appPool, superuserPool } from "./support/database.js";
+import { seedMembership } from "./support/fixtures.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
 import { withStagedDatabase } from "./support/staged-migrations.js";
 
@@ -41,8 +40,8 @@ const WEB_SEARCH: DataSettingChange = { setting: "tenant_settings", fields: ["We
 
 type Person = { userId: string; email: string | null; name: string; role: "owner" | "admin" | "member" };
 
-/** A WorkOS tenant: two owners with an address, one owner without, an admin, and a member. */
-async function workosTenant() {
+/** A tenant: two owners with an address, one owner without, an admin, and a member. */
+async function seedOrganization() {
   const tenantId = `tenant-${randomUUID()}`;
   const people: Person[] = [
     { userId: `owner-a-${randomUUID()}`, email: `${randomUUID()}@example.test`, name: "Olive Owner", role: "owner" },
@@ -54,10 +53,9 @@ async function workosTenant() {
   const db = superuserPool();
   await db.query(`INSERT INTO tenants (tenant_id, tenant_name, slug) VALUES ($1, 'Acme Data', $1)`, [tenantId]);
   for (const person of people) {
-    await db.query(`INSERT INTO users (user_id, email, display_name, auth_source) VALUES ($1, $2, $3, 'workos')`,
+    await db.query(`INSERT INTO users (user_id, email, display_name) VALUES ($1, $2, $3)`,
       [person.userId, person.email, person.name]);
-    await db.query(`INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, $3)`,
-      [tenantId, person.userId, person.role]);
+    await seedMembership(tenantId, person.userId, person.role);
   }
   return { tenantId, people, owner: people[0]!, admin: people[3]! };
 }
@@ -75,8 +73,20 @@ async function noticesOf(tenantId: string): Promise<Array<{ userId: string; mail
   }));
 }
 
+const SESSION = { familyId: "family-1", securityVersion: 1 };
+
+/** A step-up token that the account has not used. The real token store: services/auth/step-up-store.test.ts. */
+const STEP_UP = { "x-step-up": "step-up-token" };
+
 function control(): DataRouteControl {
-  return new DataRouteControl({ authMode: "jwt", ownerNotices: new MailOutbox({ secret: SECRET }) });
+  return new DataRouteControl({
+    authMode: "jwt", ownerNotices: new MailOutbox({ secret: SECRET }),
+    localAuth: {
+      stepUp: { consume: async (token: unknown) => (token === STEP_UP["x-step-up"] ? ["pwd"] : null) },
+      refreshTokens: { isActive: async () => true },
+      mfa: { hasSecondFactor: async () => false }
+    } as unknown as LocalAuth
+  });
 }
 
 /** What ownerNotice reads from a request: the caller. */
@@ -92,14 +102,14 @@ describe.skipIf(!adminDatabaseUrl())("data route owner notices", () => {
     await superuserPool().query(`DELETE FROM email_outbox`);
   });
 
-  test("a WorkOS key change is refused; a store transaction emails every owner without the key", async () => {
-    const t = await workosTenant();
+  test("a key change without step-up is refused; with step-up it emails every owner, without the key", async () => {
+    const t = await seedOrganization();
     const app = Fastify();
     await app.register(cookie);
     app.addHook("preHandler", async (request) => {
       request.auth = {
         userId: t.owner.userId, tenantId: t.tenantId, role: "owner", isAdmin: true, email: t.owner.email!,
-        session: { authSource: "workos", familyId: "family-1" }
+        session: SESSION
       };
     });
     await registerTenantRoutes(app, {
@@ -111,22 +121,18 @@ describe.skipIf(!adminDatabaseUrl())("data route owner notices", () => {
     });
     await app.ready();
     try {
-      const res = await app.inject({ method: "PUT", url: "/tenant/settings", payload: { provider: "openai", apiKey: PROVIDER_KEY } });
-      expect(res.statusCode, res.body).toBe(403);
-      expect(res.json().error).toBe("workos_step_up_unavailable");
+      const save = (headers: Record<string, string>) => app.inject({
+        method: "PUT", url: "/tenant/settings", headers, payload: { provider: "openai", apiKey: PROVIDER_KEY }
+      });
+      const refused = await save({});
+      expect(refused.statusCode, refused.body).toBe(403);
+      expect(refused.json().error).toBe("step_up_required");
       expect(await noticesOf(t.tenantId)).toEqual([]);
+      const saved = await save(STEP_UP);
+      expect(saved.statusCode, saved.body).toBe(200);
     } finally {
       await app.close();
     }
-
-    // The store-level notice remains atomic. This call is not a session write.
-    await new TenantOrgSettingsStore(appPool(), SECRET).setApiKey(t.tenantId, "openai", PROVIDER_KEY, {
-      tenantId: t.tenantId, sessionId: null, userId: t.owner.userId, type: "tenant.provider_key.updated",
-      payload: { provider: "openai", keySet: true },
-      alsoInTransaction: control().ownerNotice(requestOf(t.tenantId, t.owner.userId), {
-        setting: "provider_key", provider: "openai", removed: false
-      })
-    });
 
     const notices = await noticesOf(t.tenantId);
     const owners = t.people.filter((person) => person.role === "owner" && person.email);
@@ -156,7 +162,7 @@ describe.skipIf(!adminDatabaseUrl())("data route owner notices", () => {
   });
 
   test("the notice rolls back with the change", async () => {
-    const t = await workosTenant();
+    const t = await seedOrganization();
     await expect(withTenantScope(appPool(), t.tenantId, async (client) => {
       await AuditEventStore.createInTransaction(client, {
         tenantId: t.tenantId, sessionId: null, userId: t.admin.userId, type: "tenant.integration.updated", payload: {},
@@ -170,7 +176,7 @@ describe.skipIf(!adminDatabaseUrl())("data route owner notices", () => {
   });
 
   test("an integration change commits its audit event and the notice in the store's transaction", async () => {
-    const t = await workosTenant();
+    const t = await seedOrganization();
     await new IntegrationStateStore(appPool()).upsert(t.tenantId, "github", { readsEnabled: true, updatedBy: t.admin.userId }, (saved) => ({
       tenantId: t.tenantId, sessionId: null, userId: t.admin.userId, type: "tenant.integration.updated",
       payload: { integrationId: saved.integrationId, readsEnabled: saved.readsEnabled },
@@ -189,10 +195,8 @@ describe.skipIf(!adminDatabaseUrl())("data route owner notices", () => {
     expect(audit.rows).toEqual([{ payload: { integrationId: "github", readsEnabled: true } }]);
   });
 
-  // WorkOS sessions cannot weaken controls. Store-level changes still queue
-  // their notices in the same transaction.
-  test("WorkOS cannot weaken policy; a store deletion queues the owner notice", async () => {
-    const t = await workosTenant();
+  test("a weaker policy needs step-up, and its deletion queues the owner notice", async () => {
+    const t = await seedOrganization();
     const rules = new PolicyRuleStore(appPool());
     const decisions = new PolicyDecisionStore(appPool());
     const block = await rules.create(t.tenantId,
@@ -201,7 +205,7 @@ describe.skipIf(!adminDatabaseUrl())("data route owner notices", () => {
     app.decorate("db", appPool());
     app.addHook("preHandler", async (request) => {
       request.auth = { userId: t.admin.userId, tenantId: t.tenantId, role: "admin", isAdmin: true,
-        session: { authSource: "workos", familyId: "family-1" } };
+        session: SESSION };
     });
     await registerAdminPolicyRoutes(app, {
       policyRules: rules, policyDecisions: decisions,
@@ -216,23 +220,17 @@ describe.skipIf(!adminDatabaseUrl())("data route owner notices", () => {
       expect((await app.inject({ method: "POST", url: "/admin/policy/rules", payload: { name: "Block deletes", effect: "block", conditions: { toolNames: ["delete_customers"] } } })).statusCode).toBe(200);
       expect(await noticesOf(t.tenantId)).toEqual([]);
       // Weaker: the export block rule removed.
-      expect((await app.inject({ method: "DELETE", url: `/admin/policy/rules/${block.ruleId}` })).statusCode).toBe(403);
+      const remove = (headers: Record<string, string>) =>
+        app.inject({ method: "DELETE", url: `/admin/policy/rules/${block.ruleId}`, headers });
+      expect((await remove({})).statusCode).toBe(403);
       expect(await rules.get(t.tenantId, block.ruleId)).not.toBeNull();
       expect(await noticesOf(t.tenantId)).toEqual([]);
+      const removed = await remove(STEP_UP);
+      expect(removed.statusCode, removed.body).toBeLessThan(300);
+      expect(await rules.get(t.tenantId, block.ruleId)).toBeNull();
     } finally {
       await app.close();
     }
-
-    await rules.delete(t.tenantId, block.ruleId, {
-      allowWeaker: true,
-      audit: (rule, weaker) => ({
-        tenantId: t.tenantId, sessionId: null, userId: t.admin.userId, type: "admin.policy_rule.deleted",
-        payload: { ruleId: rule.ruleId, weaker },
-        alsoInTransaction: control().ownerNotice(requestOf(t.tenantId, t.admin.userId), {
-          setting: "policy_rules", change: "rule_removed", ruleId: rule.ruleId, ruleName: rule.name
-        })
-      })
-    });
 
     const notices = await noticesOf(t.tenantId);
     expect(notices).toHaveLength(2);
@@ -253,18 +251,17 @@ describe.skipIf(!adminDatabaseUrl())("data route owner notices", () => {
   // it classifies the change: no step-up prompt, no change, no audit event, no
   // owner notice and no cache drop. A save from the current revision works.
   test("a Policy Center save from an older revision answers 409 and writes nothing", async () => {
-    const t = await workosTenant();
+    const t = await seedOrganization();
     const rules = new PolicyRuleStore(appPool());
     const decisions = new PolicyDecisionStore(appPool());
     const policyService = new PolicyService({ rules, decisions });
     const invalidate = vi.spyOn(policyService, "invalidate");
     const loaded = await rules.create(t.tenantId,
       { name: "Allow exports", effect: "allow", enabled: false, conditions: { toolNames: ["export_customers"] } }, t.admin.userId, ALLOW_WEAKER);
-    let session: NonNullable<FastifyRequest["auth"]["session"]> = { authSource: "workos", familyId: "family-1" };
     const app = Fastify();
     app.decorate("db", appPool());
     app.addHook("preHandler", async (request) => {
-      request.auth = { userId: t.admin.userId, tenantId: t.tenantId, role: "admin", isAdmin: true, session };
+      request.auth = { userId: t.admin.userId, tenantId: t.tenantId, role: "admin", isAdmin: true, session: SESSION };
     });
     await registerAdminPolicyRoutes(app, { policyRules: rules, policyDecisions: decisions, policyService, dataRoutes: control() });
     await app.ready();
@@ -280,14 +277,10 @@ describe.skipIf(!adminDatabaseUrl())("data route owner notices", () => {
       expect(stricter.json().rule).toMatchObject({ enabled: true, effect: "block", revision: 2 });
       invalidate.mockClear();
 
-      // A local session would need step-up for a weaker change. The stale save is refused first.
-      session = { authSource: "local", familyId: "family-1" };
-      const fromLocal = await patch(staleForm);
-      expect(fromLocal.statusCode, fromLocal.body).toBe(409);
-      expect(fromLocal.json()).toEqual({ error: "policy_rule_conflict", message: expect.any(String) });
-      // A stale WorkOS save is also refused before the fresh-proof check.
-      session = { authSource: "workos", familyId: "family-1" };
-      expect((await patch(staleForm)).statusCode).toBe(409);
+      // A weaker change needs step-up. The stale save is refused before that check.
+      const stale = await patch(staleForm);
+      expect(stale.statusCode, stale.body).toBe(409);
+      expect(stale.json()).toEqual({ error: "policy_rule_conflict", message: expect.any(String) });
       expect(invalidate).not.toHaveBeenCalled();
       // No revision: the body is refused.
       const { expectedRevision: _omitted, ...withoutRevision } = staleForm;
@@ -314,8 +307,8 @@ describe.skipIf(!adminDatabaseUrl())("data route owner notices", () => {
   });
 
   test("a Policy Center save cannot reach a rule of another tenant", async () => {
-    const t = await workosTenant();
-    const other = await workosTenant();
+    const t = await seedOrganization();
+    const other = await seedOrganization();
     const rules = new PolicyRuleStore(appPool());
     const decisions = new PolicyDecisionStore(appPool());
     const theirs = await rules.create(other.tenantId, { name: "Block exports", effect: "block" }, other.admin.userId, ALLOW_WEAKER);
@@ -323,7 +316,7 @@ describe.skipIf(!adminDatabaseUrl())("data route owner notices", () => {
     app.decorate("db", appPool());
     app.addHook("preHandler", async (request) => {
       request.auth = { userId: t.admin.userId, tenantId: t.tenantId, role: "admin", isAdmin: true,
-        session: { authSource: "workos", familyId: "family-1" } };
+        session: SESSION };
     });
     await registerAdminPolicyRoutes(app, {
       policyRules: rules, policyDecisions: decisions,
@@ -343,57 +336,14 @@ describe.skipIf(!adminDatabaseUrl())("data route owner notices", () => {
     expect(await noticesOf(other.tenantId)).toEqual([]);
   });
 
-  test("WorkOS cannot weaken PII protection; a store save queues only the weaker field names", async () => {
-    const t = await workosTenant();
-    const settings = new TenantOrgSettingsStore(appPool(), SECRET);
-    const on = { ...DEFAULT_PII_PROTECTION, enabled: true, mode: "block" as const, provider: { type: "openai-compatible" as const, model: "pii-model-secret-name" } };
-    await settings.setPiiProtection(t.tenantId, on, PII_SAVE_ALLOWED);
-    const app = Fastify();
-    app.addHook("preHandler", async (request) => {
-      request.auth = { userId: t.admin.userId, tenantId: t.tenantId, role: "admin", isAdmin: true,
-        session: { authSource: "workos", familyId: "family-1" } };
-    });
-    await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), db: appPool(), tenantOrgSettings: settings, afterSecurityChange: IGNORE_SECURITY_CHANGE, dataRoutes: control() });
-    await app.ready();
-    try {
-      // The same policy again: not weaker.
-      expect((await app.inject({ method: "PUT", url: "/tenant/settings/pii", payload: { ...on, expectedRevision: 1 } })).statusCode).toBe(200);
-      expect(await noticesOf(t.tenantId)).toEqual([]);
-      // Uploads no longer scanned.
-      const res = await app.inject({ method: "PUT", url: "/tenant/settings/pii",
-        payload: { ...on, scopes: { chatPrompts: true, uploads: false }, expectedRevision: 2 } });
-      expect(res.statusCode, res.body).toBe(403);
-      expect(await noticesOf(t.tenantId)).toEqual([]);
-    } finally {
-      await app.close();
-    }
-
-    await settings.setPiiProtection(t.tenantId, { ...on, scopes: { chatPrompts: true, uploads: false } }, {
-      expectedRevision: 2, allowWeaker: true,
-      weakerFields: (stored, next) => weakerPiiFields(stored, next, { list: () => [] }),
-      audit: (stored, revision, weakerFields) => ({
-        tenantId: t.tenantId, sessionId: null, userId: t.admin.userId, type: "tenant.pii_protection.updated",
-        payload: { piiProtection: stored, revision, checked: true, weakerFields },
-        alsoInTransaction: control().ownerNotice(requestOf(t.tenantId, t.admin.userId), {
-          setting: "pii_protection", fields: weakerFields
-        })
-      })
-    });
-
-    const notices = await noticesOf(t.tenantId);
-    expect(notices).toHaveLength(2);
-    expect(notices[0]!.mail.text.split("\n")).toContain("Weaker fields: Scanned content: Uploads");
-    expect(notices[0]!.mail.text).not.toContain("pii-model-secret-name");
-  });
-
   test("a row belongs to a member: none for a non-member, and a removed member's rows go with the membership", async () => {
-    const t = await workosTenant();
+    const t = await seedOrganization();
     await withTenantScope(appPool(), t.tenantId, (client) =>
       new MailOutbox({ secret: SECRET }).queueOwnerNotice(client, t.tenantId, { actorUserId: t.owner.userId, change: WEB_SEARCH }));
     expect(await noticesOf(t.tenantId)).toHaveLength(2);
 
     const outsider = `outsider-${randomUUID()}`;
-    await superuserPool().query(`INSERT INTO users (user_id, email, auth_source) VALUES ($1, 'outsider@example.test', 'workos')`, [outsider]);
+    await superuserPool().query(`INSERT INTO users (user_id, email) VALUES ($1, 'outsider@example.test')`, [outsider]);
     await expect(superuserPool().query(
       `INSERT INTO email_outbox (tenant_id, email_id, user_id, kind, status, expires_at)
        VALUES ($1, $2, $3, 'tenant_setting_changed', 'sent', now() + interval '1 day')`,
@@ -433,7 +383,7 @@ describe.skipIf(!adminDatabaseUrl())("owner notices are combined", () => {
   });
 
   test("100 changes queue at most one notice per owner; it lists the first changes and says there are more", async () => {
-    const t = await workosTenant();
+    const t = await seedOrganization();
     for (let i = 0; i < 100; i += 1) {
       expect(await change(t.tenantId, t.owner.userId, serverChange(i))).toBe(2);
     }
@@ -451,7 +401,7 @@ describe.skipIf(!adminDatabaseUrl())("owner notices are combined", () => {
   });
 
   test("after the notice of the window went out, later changes wait in one follow-up until the window ends", async () => {
-    const t = await workosTenant();
+    const t = await seedOrganization();
     await change(t.tenantId, t.owner.userId, serverChange(0));
     // The worker sent the first notice.
     await superuserPool().query(
@@ -474,7 +424,7 @@ describe.skipIf(!adminDatabaseUrl())("owner notices are combined", () => {
   });
 
   test("after the window, a change goes out at once in a new notice", async () => {
-    const t = await workosTenant();
+    const t = await seedOrganization();
     await change(t.tenantId, t.owner.userId, serverChange(0));
     // The window starts at the send: the notice went out 16 minutes ago.
     await superuserPool().query(
@@ -489,7 +439,7 @@ describe.skipIf(!adminDatabaseUrl())("owner notices are combined", () => {
   });
 
   test("two changes at the same time still give one notice per owner", async () => {
-    const t = await workosTenant();
+    const t = await seedOrganization();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const firstChange = withTenantScope(appPool(), t.tenantId, async (client) => {
@@ -510,7 +460,7 @@ describe.skipIf(!adminDatabaseUrl())("owner notices are combined", () => {
   });
 
   test("a tenant whose owners have no address: the notice reaches nobody", async () => {
-    const t = await workosTenant();
+    const t = await seedOrganization();
     await superuserPool().query(`UPDATE users SET email = NULL WHERE user_id = ANY($1::text[])`,
       [t.people.filter((person) => person.role === "owner").map((person) => person.userId)]);
     expect(await change(t.tenantId, t.admin.userId, WEB_SEARCH)).toBe(0);
@@ -529,7 +479,7 @@ describe.skipIf(!adminDatabaseUrl())("owner notice windows", () => {
   });
 
   test("a change just after the follow-up was sent waits a full window after that send", async () => {
-    const t = await workosTenant();
+    const t = await seedOrganization();
     await change(t.tenantId, t.owner.userId, serverChange(0));
     // The first notice went out 20 minutes ago; its follow-up was due 5
     // minutes ago and went out one minute ago.
@@ -556,7 +506,7 @@ describe.skipIf(!adminDatabaseUrl())("owner notice windows", () => {
     ["whose send failed and waits for a retry", "attempts = 1, next_attempt_at = now() + interval '2 minutes'"],
     ["that expired", "expires_at = now() - interval '1 minute'"]
   ])("a notice %s takes no more changes; they go into a new notice", async (_case, update) => {
-    const t = await workosTenant();
+    const t = await seedOrganization();
     await change(t.tenantId, t.owner.userId, serverChange(0));
     await superuserPool().query(`UPDATE email_outbox SET ${update} WHERE tenant_id = $1`, [t.tenantId]);
 
@@ -578,12 +528,12 @@ describe.skipIf(!adminDatabaseUrl())("organization rename", () => {
   });
 
   test("a rename writes the audit event and emails the owners, with both names in labelled fields", async () => {
-    const t = await workosTenant();
+    const t = await seedOrganization();
     const app = Fastify();
     app.addHook("preHandler", async (request) => {
       request.auth = {
         userId: t.owner.userId, tenantId: t.tenantId, role: "owner", isAdmin: true, email: t.owner.email!,
-        session: { authSource: "workos", familyId: "family-1" }
+        session: SESSION
       };
     });
     await registerTenantRoutes(app, {
@@ -644,7 +594,7 @@ describe.skipIf(!adminDatabaseUrl())("integration save race", () => {
     ["the old values again", { readsEnabled: true, config: { siteUrl: "https://old.example.com", clientSecret: "" } }]
   ])("%s does not undo an owner's change made after its read", async (_case, payload) => {
     await superuserPool().query(`DELETE FROM email_outbox`);
-    const t = await workosTenant();
+    const t = await seedOrganization();
     const store = new StoreWithChangeAfterRead(appPool());
     await store.applyChanges(t.tenantId, INTEGRATION, {
       readsEnabled: true, configChanges: { siteUrl: "https://old.example.com", clientSecret: encrypt("old-secret", SECRET) }, updatedBy: t.owner.userId
@@ -662,7 +612,7 @@ describe.skipIf(!adminDatabaseUrl())("integration save race", () => {
     app.addHook("preHandler", async (request) => {
       request.auth = {
         userId: t.admin.userId, tenantId: t.tenantId, role: "admin", isAdmin: true, email: t.admin.email!,
-        session: { authSource: "workos", familyId: "family-1" }
+        session: SESSION
       };
     });
     await registerAdminIntegrationsRoutes(app, {
@@ -695,7 +645,7 @@ describe.skipIf(!adminDatabaseUrl())("integration save race", () => {
   // applyChanges merges onto the row as it is when it holds the row lock: a
   // change that another transaction commits meanwhile stays.
   test("a write waits for the row and keeps a settings key that another transaction changed meanwhile", async () => {
-    const t = await workosTenant();
+    const t = await seedOrganization();
     const store = new IntegrationStateStore(appPool());
     await store.applyChanges(t.tenantId, INTEGRATION, { configChanges: { siteUrl: "https://old.example.com" }, updatedBy: t.owner.userId });
 

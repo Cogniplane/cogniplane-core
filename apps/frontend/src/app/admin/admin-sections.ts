@@ -9,7 +9,6 @@ export const ADMIN_LIVE_SECTIONS = [
   { id: "users", label: "People", group: "Governance" },
   { id: "project-owners", label: "Project owners", group: "Governance" },
   { id: "policy", label: "Policies", group: "Governance" },
-  { id: "privacy", label: "Privacy", group: "Governance" },
   { id: "history", label: "History", group: "Activity" },
   { id: "sessions", label: "Sessions", group: "Activity" },
   { id: "artifacts", label: "Files", group: "Activity" },
@@ -26,7 +25,6 @@ export const ADMIN_NAVIGATION_ITEMS: readonly (NavigationItem & { group?: string
 const ADMIN_SECTION_ALIASES: Record<string, AdminSectionId> = {
   mcp: "connections",
   integrations: "connections",
-  pii: "privacy",
   organization: "overview"
 };
 

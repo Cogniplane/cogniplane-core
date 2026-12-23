@@ -1,6 +1,6 @@
 // What the composer shows of the generated-view values that the next message
-// sends. The input is the preview of DeepAgentsBrowserAgent, which runs the
-// same code as the request. This file only turns it into rows to read. It
+// sends. The input is `previewEarlierRecords`, which runs the same code as the
+// request. This file only turns it into rows to read. It
 // never decides what is sent.
 
 import { GENERATIVE_UI_PANEL_TARGET } from "@cogniplane/shared-types";
@@ -22,11 +22,9 @@ export type InputContext = {
   views: InputContextView[];
   /** Views left out to stay in the size limit. */
   tooLarge: number;
-  /** Views left out because organization policy blocked them. */
-  blocked: number;
 };
 
-export const NO_INPUT_CONTEXT: InputContext = { views: [], tooLarge: 0, blocked: 0 };
+export const NO_INPUT_CONTEXT: InputContext = { views: [], tooLarge: 0 };
 
 function pathLabel(path: string): string {
   const words = path.split("/").slice(1).map((segment) => segment.replaceAll("~1", "/").replaceAll("~0", "~"));
@@ -58,7 +56,6 @@ function rowsOf(path: string, value: unknown, cut: boolean): InputContextRow[] {
 export function inputContextOf(preview: {
   records: readonly EarlierRecordPreview[];
   tooLarge: number;
-  blocked: number;
 }): InputContext {
   const withValues = preview.records.filter((record) =>
     Object.keys(record.userValues ?? {}).length > 0 || (record.omittedValues?.length ?? 0) > 0);
@@ -80,15 +77,14 @@ export function inputContextOf(preview: {
       name: (counts.get(place) ?? 0) > 1 ? `View ${number} in the ${place}` : `View in the ${place}`,
       rows
     })),
-    tooLarge: preview.tooLarge,
-    blocked: preview.blocked
+    tooLarge: preview.tooLarge
   };
 }
 
 export function inputContextSummary(context: InputContext): string {
   const count = context.views.length;
   const parts = count > 0 ? [`Your entries in ${count} generated ${count === 1 ? "view" : "views"} go with your next message`] : [];
-  const left = context.tooLarge + context.blocked;
+  const left = context.tooLarge;
   if (left > 0) parts.push(`${left} ${left === 1 ? "view is" : "views are"} left out`);
   return parts.join(". ");
 }

@@ -22,7 +22,6 @@ import type { TenantOrgSettingsStore } from "../services/tenant-org-settings-sto
 import type { TenantSettingsRecord } from "../services/tenant-settings-store.js";
 import { FakePool } from "../test-helpers/fake-pool.js";
 import { guardedAuthRedis } from "../test-helpers/redis-write-guard.js";
-import { createFakeWorkOS } from "../test-helpers/fake-workos.js";
 import { InMemoryAuditEventStore } from "../test-helpers/in-memory-audit-events.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
 import { registerAdminRoutes, type AdminRouteFeatures } from "./admin.js";
@@ -34,39 +33,33 @@ import { registerApplicationRoutes } from "./applications.js";
 import { ApplicationDomainError } from "../services/applications/application-store.js";
 import { registerTenantRoutes } from "./tenant.js";
 import { IGNORE_SECURITY_CHANGE } from "../test-helpers/security-change.js";
-import { DEFAULT_PII_PROTECTION, type PiiProtectionSettings, type PolicyRule } from "@cogniplane/shared-types";
+import type { PolicyRule } from "@cogniplane/shared-types";
 
 // The list of step-up routes (services/auth/step-up-routes.ts), checked
-// against the real route plugins: auth (session, WorkOS, local accounts,
+// against the real route plugins: auth (session, local accounts,
 // passkeys, email recovery), tenant (members, local member actions, the
-// provider key, PII protection, the skill marketplace), admin (tenant
+// provider key, the skill marketplace), admin (tenant
 // settings, MCP servers, integrations, Policy Center rules, skill release,
 // and the rest of the admin console), skill submissions, and project skills
 // (a project skill release gives instructions to the project's editors). The
 // service dependencies
 // are fakes that record each call; the step-up store, refresh families,
 // challenges, and flows are the real classes on a fake Redis. The data
-// routes use the real DataRouteControl, and the fakes of the Policy Center
-// and PII stores classify a change with the real policy-weakening.ts and
-// pii-weakening.ts.
+// routes use the real DataRouteControl, and the fake of the Policy Center
+// store classifies a change with the real policy-weakening.ts.
 //
 // 1. Every route in the list refuses a request that carries only a valid
-//    access token of a live local session (no X-Step-Up): 403
+//    access token of a live session (no X-Step-Up): 403
 //    step_up_required with the action, a step-up check for the route's
 //    action, and no write.
 // 2. Every data route (and every route that can make a control weaker or
 //    releases a skill) succeeds with a step-up token for its action, and
-//    queues the owner notice in the change's transaction. A WorkOS session
-//    makes the change with no step-up, and the notice is queued too.
+//    queues the owner notice in the change's transaction.
 // Full application registration and reviewed exceptions are checked in
 // full-app-step-up-census.test.ts.
 
 const CONFIG = createTestConfig({
   AUTH_MODE: "jwt",
-  AUTH_LOGIN_TYPES: ["workos", "local"],
-  WORKOS_API_KEY: "test-workos-api-key",
-  WORKOS_CLIENT_ID: "test-client-id",
-  WORKOS_REDIRECT_URI: "https://test.example/auth/callback",
   SMTP_URL: "smtps://smtp.example.test",
   MAIL_FROM: "no-reply@example.test"
 });
@@ -108,13 +101,10 @@ const BLOCK_RULE: PolicyRule = {
 };
 const ALLOW_RULE: PolicyRule = { ...BLOCK_RULE, ruleId: "pol_census_allow", name: "Allow the rest", priority: 20, effect: "allow", conditions: {} };
 
-/** The stored PII policy: on, in block mode. */
-const PII_ON: PiiProtectionSettings = { ...DEFAULT_PII_PROTECTION, enabled: true, mode: "block" };
-
 /**
  * One request per listed route, in the state where it needs step-up: the
- * caller is an owner of a local tenant with a second factor, the target is a
- * local member, and the MFA rule becomes weaker. The type makes a case
+ * caller is an owner with a second factor, the target is a member with an
+ * account, and the MFA rule becomes weaker. The type makes a case
  * necessary for every route in the list.
  */
 const CASES: Record<StepUpRoute, Case> = {
@@ -159,8 +149,6 @@ const CASES: Record<StepUpRoute, Case> = {
   "PATCH /admin/policy/rules/:ruleId": { url: `/admin/policy/rules/${BLOCK_RULE.ruleId}`, payload: { enabled: false, expectedRevision: 1 } },
   "DELETE /admin/policy/rules/:ruleId": { url: `/admin/policy/rules/${BLOCK_RULE.ruleId}` },
   "PUT /admin/policy/rules/order": { url: "/admin/policy/rules/order", payload: { ruleIds: [ALLOW_RULE.ruleId, BLOCK_RULE.ruleId] } },
-  // PII protection turned off, with the stored revision.
-  "PUT /tenant/settings/pii": { url: "/tenant/settings/pii", payload: { ...DEFAULT_PII_PROTECTION, expectedRevision: 4 } },
   "PUT /tenant/settings/marketplace": { url: "/tenant/settings/marketplace", payload: { skillMarketplaceManifestUrl: MARKETPLACE_URL } },
   "POST /admin/skills/:skillId/revisions/:skillRevisionId/activate": {
     url: `/admin/skills/${SKILL_ID}/revisions/7/activate`, payload: { audience: "members", expectedSnapshot: SNAPSHOT }
@@ -223,7 +211,6 @@ const DATA_ROUTES: Partial<Record<StepUpRoute, DataSettingChange>> = {
   "PATCH /admin/policy/rules/:ruleId": { setting: "policy_rules", change: "rule_changed", ruleId: BLOCK_RULE.ruleId, ruleName: "Block exports" },
   "DELETE /admin/policy/rules/:ruleId": { setting: "policy_rules", change: "rule_removed", ruleId: BLOCK_RULE.ruleId, ruleName: "Block exports" },
   "PUT /admin/policy/rules/order": { setting: "policy_rules", change: "order_changed", ruleId: null, ruleName: null },
-  "PUT /tenant/settings/pii": { setting: "pii_protection", fields: ["Protection", "Mode"] },
   "PUT /tenant/settings/marketplace": { setting: "skill_marketplace" },
   "POST /admin/skills/:skillId/revisions/:skillRevisionId/activate": {
     setting: "skill_release", skillId: SKILL_ID, change: "revision_activated", audience: "members"
@@ -263,9 +250,9 @@ function isAccountRoute(route: string): boolean {
 /**
  * Service calls that only read. Any other call is a change. A store write
  * that classifies the change in its transaction and refuses it
- * (WeakerChangeError: the Policy Center and PII stores) changes nothing,
- * because the transaction rolls back; the fakes of those stores record a
- * write only when it commits.
+ * (WeakerChangeError: the Policy Center store) changes nothing, because the
+ * transaction rolls back; the fake of that store records a write only when it
+ * commits.
  * `mcpAdmin.listMcpServers`: the MCP routes find the server before the
  * step-up check (a missing server answers 404 and spends no token).
  * `dynamicConfig.getOrCreateTenantSettings`: the tenant settings route
@@ -280,8 +267,8 @@ const READS = new Set([
   "applicationTriggers.getTrigger"
 ]);
 
-/** SQL that may run before the step-up check: the target's login path, and the idempotent user row of every admin route. */
-const READ_SQL = ["SELECT user_auth_source FROM tenant_memberships", "INSERT INTO users"];
+/** SQL that may run before the step-up check: the idempotent user row of every admin route. */
+const READ_SQL = ["INSERT INTO users"];
 
 /** Wraps each method so that a call records `name.method`. */
 function recorded<T extends Record<string, (...args: never[]) => unknown>>(calls: string[], name: string, methods: T): T {
@@ -510,7 +497,7 @@ function adminStores(calls: string[], writes: Array<{ method: string; args: unkn
     integrationRegistry: { getIntegrationsForAdmin: async () => [INTEGRATION_VIEW], isReadyToEnable: async () => true }
   };
   type Features = Required<AdminRouteFeatures>;
-  type Flat = Features["skills"] & Features["users"] & Features["runtime"] & Features["pii"] & Features["models"] &
+  type Flat = Features["skills"] & Features["users"] & Features["runtime"] & Features["models"] &
     Features["policy"] & Features["integrations"] & Features["mcpServers"] & Omit<Features["tenantSettings"], "listCustomModels">;
   const flat = new Proxy({}, {
     get: (_target, key) => {
@@ -521,7 +508,7 @@ function adminStores(calls: string[], writes: Array<{ method: string; args: unkn
   return {
     history: recordingStore(calls, "history"),
     artifacts: { artifacts: recordingStore(calls, "artifacts") },
-    skills: flat, users: flat, runtime: flat, pii: flat, models: flat, policy: flat, integrations: flat, mcpServers: flat,
+    skills: flat, users: flat, runtime: flat, models: flat, policy: flat, integrations: flat, mcpServers: flat,
     personAccess: recordingStore(calls, "personAccess"),
     modelSpending: recordingStore(calls, "modelSpending"),
     tenantSettings: {
@@ -538,7 +525,7 @@ function adminStores(calls: string[], writes: Array<{ method: string; args: unkn
 
 type QueuedNotice = { client: unknown; tenantId: string; actorUserId: string; change: DataSettingChange };
 
-async function buildApp(options: { authSource?: "local" | "workos" } = {}) {
+async function buildApp(options: { signedIn?: boolean } = {}) {
   const calls: string[] = [];
   const notices: QueuedNotice[] = [];
   const writes: Array<{ method: string; args: unknown[] }> = [];
@@ -606,10 +593,9 @@ async function buildApp(options: { authSource?: "local" | "workos" } = {}) {
     }
   });
 
-  // Only the target's login path may be read before the step-up check, and
-  // the user row that every admin route makes sure of.
+  // Only the user row that every admin route makes sure of may be written
+  // before the step-up check.
   const pool = new FakePool();
-  pool.onQuery("SELECT user_auth_source FROM tenant_memberships", () => ({ rows: [{ user_auth_source: "local" }], rowCount: 1 }));
   pool.onQuery("INSERT INTO users", () => ({ rows: [], rowCount: 0 }));
 
   const app = Fastify();
@@ -622,9 +608,9 @@ async function buildApp(options: { authSource?: "local" | "workos" } = {}) {
   app.addHook("preHandler", async (request) => {
     request.auth = {
       userId: IDENTITY.userId, tenantId: IDENTITY.tenantId, role: "owner", isAdmin: true, email: IDENTITY.email,
-      session: options.authSource === "workos"
-        ? { authSource: "workos", familyId: "family-1", amr: ["workos"] }
-        : { authSource: "local", familyId: "family-1", securityVersion: IDENTITY.securityVersion, amr: ["pwd"] }
+      session: options.signedIn === false
+        ? undefined
+        : { familyId: "family-1", securityVersion: IDENTITY.securityVersion, amr: ["pwd"] }
     };
   });
   await registerAuthRoutes(app, {
@@ -634,26 +620,15 @@ async function buildApp(options: { authSource?: "local" | "workos" } = {}) {
     localAuth,
     config: CONFIG,
     auditEvents: new InMemoryAuditEventStore() as never,
-    authStates: new PrivilegedAuthStateLookup(pool.asPool()),
-    workosAuth: { client: createFakeWorkOS().workos, memberships: { revalidate: vi.fn() } }
+    authStates: new PrivilegedAuthStateLookup(pool.asPool())
   });
   await registerTenantRoutes(app, { integrationDescriptors, afterSecurityChange: IGNORE_SECURITY_CHANGE,
     db: pool.asPool(),
     tenantOrgSettings: recordingStore<TenantOrgSettingsStore>(calls, "tenantOrgSettings", {
       setApiKey: (...args) => commitChange(args, undefined),
       setMarketplaceUrl: (...args) => commitChange(args, undefined),
-      // As the store: the save is classified against the stored policy (on,
-      // in block mode) and refused when weaker unless allowed; only a save
-      // that commits is recorded.
-      setPiiProtection: async (_tenantId, policy, options) => {
-        const save = options as Parameters<TenantOrgSettingsStore["setPiiProtection"]>[2];
-        const weaker = save.weakerFields(PII_ON, policy as PiiProtectionSettings);
-        if (weaker.length > 0 && !save.allowWeaker) throw new WeakerChangeError();
-        calls.push("tenantOrgSettings.setPiiProtection");
-        return commitChange([save.audit?.(policy as PiiProtectionSettings, 5, weaker)], { stored: policy, revision: 5 });
-      },
       get: async () => ({ providerKeys: { openai: true } })
-    }, ["setPiiProtection"]),
+    }),
     localAuth,
     dataRoutes
   });
@@ -728,13 +703,10 @@ async function buildApp(options: { authSource?: "local" | "workos" } = {}) {
           string,
           string,
           string,
-          { verifyLocalOrWorkOsStepUp: () => Promise<string>; ownerNotice?: (change: DataSettingChange) => ((client: unknown) => Promise<void>) | undefined }
+          { verifyStepUp: () => Promise<boolean>; ownerNotice?: (change: DataSettingChange) => ((client: unknown) => Promise<void>) | undefined }
         ];
-        const res = await actor.verifyLocalOrWorkOsStepUp();
-        if (res === "workos_blocked") {
-          throw new ApplicationDomainError(403, "workos_step_up_unavailable", "WorkOS step-up unavailable.");
-        }
-        if (res !== "ok") throw new Error("step-up check should have replied already");
+        // As the store: the refusal is already written when the check fails.
+        if (!(await actor.verifyStepUp())) throw new ApplicationDomainError(403, "step_up_required", "Step-up required.");
         calls.push("applications.approveRelease");
         await actor.ownerNotice?.({ setting: "application_release", applicationId, releaseId, action: "approved" })?.(CHANGE_TRANSACTION);
         return {
@@ -837,13 +809,13 @@ describe("step-up routes", () => {
     expect(notices).toEqual([]);
   });
 
-  test.each(DATA_ROUTE_KEYS)("%s from a WorkOS session refuses the change without fresh proof", async (route) => {
-    const { app, consume, notices, writes } = await buildApp({ authSource: "workos" });
+  test.each(DATA_ROUTE_KEYS)("%s refuses a caller without a sign-in session", async (route) => {
+    const { app, consume, notices, writes } = await buildApp({ signedIn: false });
 
     const res = await send(app, route);
 
     expect(res.statusCode, res.body).toBe(403);
-    expect(res.json()).toMatchObject({ error: "workos_step_up_unavailable" });
+    expect(res.json()).toEqual({ error: "step_up_required", action: STEP_UP_ROUTES[route] });
     expect(consume).not.toHaveBeenCalled();
     expect(notices).toEqual([]);
     expect(writes).toEqual([]);
@@ -978,16 +950,6 @@ describe("step-up routes", () => {
     expect((await send(app, route, token)).statusCode).toBeLessThan(300);
   });
 
-  test("a PII save that makes the protection no weaker needs no step-up and sends no notice", async () => {
-    const { app, calls, consume, notices } = await buildApp();
-    // The stored policy again, with protection on in block mode.
-    const res = await app.inject({ method: "PUT", url: "/tenant/settings/pii", headers: { origin: ORIGIN }, payload: { ...PII_ON, expectedRevision: 4 } });
-    expect(res.statusCode, res.body).toBe(200);
-    expect(consume).not.toHaveBeenCalled();
-    expect(notices).toEqual([]);
-    expect(calls).toContain("tenantOrgSettings.setPiiProtection");
-  });
-
   test("removing the skill marketplace address needs no step-up and sends no notice", async () => {
     const { app, calls, consume, notices } = await buildApp();
     const res = await app.inject({
@@ -997,22 +959,6 @@ describe("step-up routes", () => {
     expect(consume).not.toHaveBeenCalled();
     expect(notices).toEqual([]);
     expect(calls).toContain("tenantOrgSettings.setMarketplaceUrl");
-  });
-
-  // Turning the PII protection off sends the field names, never a value.
-  test("the PII notice names the weaker fields only", async () => {
-    const { app, stepUp, notices } = await buildApp();
-    const { token } = await stepUp.create({
-      userId: IDENTITY.userId, tenantId: IDENTITY.tenantId, familyId: "family-1",
-      securityVersion: IDENTITY.securityVersion, action: "tenant.pii_settings"
-    }, ["pwd", "otp"]);
-    const payload = { ...PII_ON, scopes: { chatPrompts: true, uploads: false }, provider: { type: "openai-compatible", model: "census-model-v2" } };
-    const res = await app.inject({ method: "PUT", url: "/tenant/settings/pii", headers: { origin: ORIGIN, "x-step-up": token }, payload });
-    expect(res.statusCode, res.body).toBe(200);
-    expect(notices.map((notice) => notice.change)).toEqual([
-      { setting: "pii_protection", fields: ["Scanned content: Uploads", "Detection model"] }
-    ]);
-    expect(JSON.stringify(notices)).not.toContain("census-model-v2");
   });
 
   test("every route in the list that does not act on an account is a data route with a notice", () => {

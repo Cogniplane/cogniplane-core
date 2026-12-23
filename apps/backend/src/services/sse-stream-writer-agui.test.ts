@@ -715,44 +715,9 @@ test("remaps tool + reasoning offsets to redacted positions when the narration h
   expect(messages.toolResultLog.at(-1)?.textOffset).toBe(28);
 });
 
-test("emits a user_message_replaced CUSTOM event when a PII transform replacement is present (F8)", async () => {
-  const { input, reply } = runInput(
-    [
-      { type: EventType.RUN_STARTED, threadId: "t", runId: "r" } as BaseEvent,
-      { type: EventType.TEXT_MESSAGE_START, messageId: "m", role: "assistant" } as BaseEvent,
-      { type: EventType.TEXT_MESSAGE_CONTENT, messageId: "m", delta: "ok" } as BaseEvent,
-      { type: EventType.TEXT_MESSAGE_END, messageId: "m" } as BaseEvent,
-      { type: EventType.RUN_FINISHED, threadId: "t", runId: "r" } as BaseEvent
-    ],
-    { userMessageReplacement: { messageId: "u-1", text: "my card is [REDACTED]", scanRunId: "scan-9" } }
-  );
-
-  await streamAssistantReplyAGUI(input);
-
-  const emittedEvents = reply.writes.flatMap((write) =>
-    write
-      .split("\n")
-      .filter((line) => line.startsWith("data: "))
-      .map((line) => JSON.parse(line.slice("data: ".length)) as BaseEvent)
-  );
-  expect(emittedEvents.slice(0, 2).map((event) => event.type)).toEqual([
-    EventType.RUN_STARTED,
-    EventType.CUSTOM
-  ]);
-  await expect(
-    firstValueFrom(rxFrom(emittedEvents).pipe(verifyEvents(false), toArray()))
-  ).resolves.toHaveLength(emittedEvents.length);
-
-  const frame = emittedEvents.find(
-    (event) => event.type === EventType.CUSTOM && event.name === "user_message_replaced"
-  );
-  expect(frame).toBeTruthy();
-  expect(frame?.value).toEqual({ messageId: "u-1", text: "my card is [REDACTED]", scanRunId: "scan-9" });
-});
-
-test("emits the PII replacement before RUN_ERROR when setup fails before RUN_STARTED", async () => {
+test("emits the saved user message before RUN_ERROR when setup fails before RUN_STARTED", async () => {
   const { input, reply } = runInput([], {
-    userMessageReplacement: { messageId: "u-1", text: "my card is [REDACTED]", scanRunId: "scan-9" },
+    persistedUserMessage: { messageId: "u-1", text: "What happened?" },
     runtimeAdapter: {
       async createSession() {
         throw new Error("session build failed");
@@ -776,18 +741,18 @@ test("emits the PII replacement before RUN_ERROR when setup fails before RUN_STA
     EventType.RUN_ERROR
   ]);
   expect(emittedEvents[2]).toMatchObject({
-    name: "user_message_replaced",
-    value: { messageId: "u-1", text: "my card is [REDACTED]", scanRunId: "scan-9" }
+    name: "user_message_persisted",
+    value: { messageId: "u-1", text: "What happened?" }
   });
   await expect(
     firstValueFrom(rxFrom(emittedEvents).pipe(verifyEvents(false), toArray()))
   ).resolves.toHaveLength(emittedEvents.length);
 });
 
-test("emits the PII replacement before an adapter RUN_ERROR that precedes RUN_STARTED", async () => {
+test("emits the saved user message before an adapter RUN_ERROR that precedes RUN_STARTED", async () => {
   const { input, reply, messages } = runInput(
     [{ type: EventType.RUN_ERROR, message: "provider key missing" } as BaseEvent],
-    { userMessageReplacement: { messageId: "u-1", text: "email [REDACTED]" } }
+    { persistedUserMessage: { messageId: "u-1", text: "What happened?" } }
   );
 
   await streamAssistantReplyAGUI(input);
@@ -808,18 +773,6 @@ test("emits the PII replacement before an adapter RUN_ERROR that precedes RUN_ST
     firstValueFrom(rxFrom(emittedEvents).pipe(verifyEvents(false), toArray()))
   ).resolves.toHaveLength(emittedEvents.length);
   expect(messages.contentLog.at(-1)).toEqual({ status: "error", content: "provider key missing" });
-});
-
-test("emits NO user_message_replaced event when there is no replacement (F8)", async () => {
-  const { input, reply } = runInput([
-    { type: EventType.TEXT_MESSAGE_START, messageId: "m", role: "assistant" } as BaseEvent,
-    { type: EventType.RUN_FINISHED, threadId: "t", runId: "r" } as BaseEvent
-  ]);
-
-  await streamAssistantReplyAGUI(input);
-
-  const hasReplacement = reply.writes.some((w) => w.includes("user_message_replaced"));
-  expect(hasReplacement).toBe(false);
 });
 
 test.each([

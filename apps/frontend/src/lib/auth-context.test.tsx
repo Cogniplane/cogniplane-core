@@ -526,63 +526,6 @@ describe("AuthProvider — a late answer for an older session", () => {
   });
 });
 
-describe("AuthProvider.login — never navigate to /undefined", () => {
-  // jsdom refuses a real cross-document navigation, so capture the assignment
-  // instead. `href` is the only member login() touches.
-  let navigatedTo: string | null = null;
-
-  beforeEach(() => {
-    navigatedTo = null;
-    Object.defineProperty(window, "location", {
-      configurable: true,
-      value: {
-        set href(value: string) {
-          navigatedTo = value;
-        },
-        get href() {
-          return navigatedTo ?? "http://localhost:3000/";
-        },
-        protocol: "http:"
-      }
-    });
-  });
-
-  it("navigates to the authorization URL the backend returns", async () => {
-    const { getAuth, fetchMock } = await renderSignedIn();
-    fetchMock.mockResolvedValue(jsonResponse(200, { url: "https://workos.example/authorize" }));
-
-    await act(async () => {
-      await getAuth().login();
-    });
-
-    expect(navigatedTo).toBe("https://workos.example/authorize");
-  });
-
-  it("throws instead of navigating when the backend fails", async () => {
-    const { getAuth, fetchMock } = await renderSignedIn();
-    fetchMock.mockResolvedValue(textResponse(502, "<html>Bad gateway</html>"));
-
-    await expect(getAuth().login()).rejects.toThrow(/unavailable/i);
-    expect(navigatedTo).toBeNull();
-  });
-
-  it("throws instead of navigating when a 200 body is not JSON", async () => {
-    const { getAuth, fetchMock } = await renderSignedIn();
-    fetchMock.mockResolvedValue(textResponse(200, "<html>proxy interstitial</html>"));
-
-    await expect(getAuth().login()).rejects.toThrow(/unavailable/i);
-    expect(navigatedTo).toBeNull();
-  });
-
-  it("throws instead of navigating to /undefined when the url is missing", async () => {
-    const { getAuth, fetchMock } = await renderSignedIn();
-    fetchMock.mockResolvedValue(jsonResponse(200, {}));
-
-    await expect(getAuth().login()).rejects.toThrow(/unavailable/i);
-    expect(navigatedTo).toBeNull();
-  });
-});
-
 // The backend refuses form posts on auth mutations (backend
 // lib/browser-auth-origin.ts), so refresh and logout must send a JSON body.
 describe("AuthProvider — refresh and logout are JSON posts", () => {

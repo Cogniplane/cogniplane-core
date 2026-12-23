@@ -1,11 +1,11 @@
 import { test, expect } from "vitest";
 
-import { isMailEnabled, isPasswordRecoveryEnabled, loadConfig } from "./config.js";
+import { isMailEnabled, loadConfig } from "./config.js";
 
 // E2B is required at boot, and the packaged default template id is a
 // placeholder. Any config that is expected to BOOT must carry a real
 // E2B_API_KEY and E2B_TEMPLATE_ID. `devConfig` is the dev-headers equivalent of
-// `workosConfig` for bare-call tests that assert on a successful load rather
+// `jwtConfig` for bare-call tests that assert on a successful load rather
 // than an early validation throw.
 function devConfig(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return {
@@ -17,19 +17,16 @@ function devConfig(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 
 test("MCP private addresses require an explicit operator opt-in", () => {
   expect(loadConfig(devConfig()).MCP_UPSTREAM_ALLOW_PRIVATE_ADDRESSES).toBe(false);
-  expect(loadConfig(workosConfig({ NODE_ENV: "production" })).MCP_UPSTREAM_ALLOW_PRIVATE_ADDRESSES).toBe(false);
-  expect(loadConfig(workosConfig({ NODE_ENV: "production", MCP_UPSTREAM_ALLOW_PRIVATE_ADDRESSES: "true" }))
+  expect(loadConfig(jwtConfig({ NODE_ENV: "production" })).MCP_UPSTREAM_ALLOW_PRIVATE_ADDRESSES).toBe(false);
+  expect(loadConfig(jwtConfig({ NODE_ENV: "production", MCP_UPSTREAM_ALLOW_PRIVATE_ADDRESSES: "true" }))
     .MCP_UPSTREAM_ALLOW_PRIVATE_ADDRESSES).toBe(true);
 });
 
-function workosConfig(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+function jwtConfig(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return {
-    AUTH_MODE: "workos",
+    AUTH_MODE: "jwt",
     DATABASE_URL: "postgres://app_user:pw@localhost:5432/cogniplane",
     MAINTENANCE_DATABASE_URL: "postgres://maintenance_user:pw@localhost:5432/cogniplane",
-    WORKOS_API_KEY: "sk_test_123",
-    WORKOS_CLIENT_ID: "client_123",
-    WORKOS_REDIRECT_URI: "http://localhost:3000/auth/callback",
     JWT_SECRET: "test-jwt-secret-must-be-at-least-32chars!",
     DATA_ENCRYPTION_SECRET: "test-encryption-secret-must-be-at-least-32chars!",
     REDIS_URL: "redis://localhost:6379",
@@ -39,52 +36,40 @@ function workosConfig(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   };
 }
 
-test("loadConfig requires Redis when WorkOS auth is enabled", () => {
+test("loadConfig requires Redis in jwt mode", () => {
   expect(() =>
-          loadConfig(workosConfig({ REDIS_URL: undefined }))).toThrow(/REDIS_URL is required when AUTH_MODE=jwt/);
+          loadConfig(jwtConfig({ REDIS_URL: undefined }))).toThrow(/REDIS_URL is required when AUTH_MODE=jwt/);
 });
 
-test("loadConfig requires explicit non-default data encryption secret in WorkOS mode", () => {
-  expect(() => loadConfig(workosConfig({ DATA_ENCRYPTION_SECRET: undefined }))).toThrow(/DATA_ENCRYPTION_SECRET must be explicitly set to a non-default value when AUTH_MODE=jwt/);
+test("loadConfig requires explicit non-default data encryption secret in jwt mode", () => {
+  expect(() => loadConfig(jwtConfig({ DATA_ENCRYPTION_SECRET: undefined }))).toThrow(/DATA_ENCRYPTION_SECRET must be explicitly set to a non-default value when AUTH_MODE=jwt/);
 });
 
-test("loadConfig rejects the default data encryption secret in WorkOS mode", () => {
+test("loadConfig rejects the default data encryption secret in jwt mode", () => {
   expect(() =>
           loadConfig(
-            workosConfig({
+            jwtConfig({
               DATA_ENCRYPTION_SECRET: "local-dev-data-encryption-secret-change-in-production!!"
             })
           )).toThrow(/DATA_ENCRYPTION_SECRET must be explicitly set to a non-default value when AUTH_MODE=jwt/);
 });
 
-test("loadConfig rejects WorkOS mode without WORKOS_API_KEY", () => {
-  expect(() => loadConfig(workosConfig({ WORKOS_API_KEY: undefined }))).toThrow(/WORKOS_API_KEY is required when WorkOS login is enabled/);
+test("loadConfig rejects jwt mode without MAINTENANCE_DATABASE_URL", () => {
+  expect(() => loadConfig(jwtConfig({ MAINTENANCE_DATABASE_URL: undefined }))).toThrow(/MAINTENANCE_DATABASE_URL is required when AUTH_MODE=jwt/);
 });
 
-test("loadConfig rejects WorkOS mode without WORKOS_CLIENT_ID", () => {
-  expect(() => loadConfig(workosConfig({ WORKOS_CLIENT_ID: undefined }))).toThrow(/WORKOS_CLIENT_ID is required when WorkOS login is enabled/);
-});
-
-test("loadConfig rejects WorkOS mode without WORKOS_REDIRECT_URI", () => {
-  expect(() => loadConfig(workosConfig({ WORKOS_REDIRECT_URI: undefined }))).toThrow(/WORKOS_REDIRECT_URI is required when WorkOS login is enabled/);
-});
-
-test("loadConfig rejects WorkOS mode without MAINTENANCE_DATABASE_URL", () => {
-  expect(() => loadConfig(workosConfig({ MAINTENANCE_DATABASE_URL: undefined }))).toThrow(/MAINTENANCE_DATABASE_URL is required when AUTH_MODE=jwt/);
-});
-
-test("loadConfig rejects WorkOS mode when MAINTENANCE_DATABASE_URL equals DATABASE_URL", () => {
+test("loadConfig rejects jwt mode when MAINTENANCE_DATABASE_URL equals DATABASE_URL", () => {
   const same = "postgres://app_user:pw@localhost:5432/cogniplane";
   expect(() =>
           loadConfig(
-            workosConfig({ DATABASE_URL: same, MAINTENANCE_DATABASE_URL: same })
+            jwtConfig({ DATABASE_URL: same, MAINTENANCE_DATABASE_URL: same })
           )).toThrow(/MAINTENANCE_DATABASE_URL must use a separate maintenance role/);
 });
 
-test("loadConfig rejects WorkOS mode when JWT_SECRET is left at the default", () => {
+test("loadConfig rejects jwt mode when JWT_SECRET is left at the default", () => {
   expect(() =>
           loadConfig(
-            workosConfig({ JWT_SECRET: "local-dev-jwt-secret-change-in-production!!" })
+            jwtConfig({ JWT_SECRET: "local-dev-jwt-secret-change-in-production!!" })
           )).toThrow(/JWT_SECRET must be changed from the default/);
 });
 
@@ -125,52 +110,16 @@ test("loadConfig rejects ARTIFACT_STORAGE_BACKEND=bucket without ARTIFACT_BUCKET
   expect(() => loadConfig({ ARTIFACT_STORAGE_BACKEND: "bucket" })).toThrow(/ARTIFACT_BUCKET_NAME is required when ARTIFACT_STORAGE_BACKEND=bucket/);
 });
 
-test("loadConfig accepts AUTH_MODE=jwt with WorkOS login, the same as the workos alias", () => {
-  const config = loadConfig(workosConfig({ AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: " WorkOS , workos " }));
-  expect(config.AUTH_MODE).toBe("jwt");
-  expect(config.AUTH_LOGIN_TYPES).toEqual(["workos"]);
-  // WorkOS is the default login type for jwt mode.
-  expect(loadConfig(workosConfig({ AUTH_MODE: "jwt" })).AUTH_LOGIN_TYPES).toEqual(["workos"]);
-  // Production accepts jwt mode too.
-  expect(loadConfig(workosConfig({ AUTH_MODE: "jwt", NODE_ENV: "production" })).AUTH_MODE).toBe("jwt");
+test("loadConfig fails closed on an unknown auth mode", () => {
+  for (const mode of ["saml", "JWT", ""]) {
+    expect(() => loadConfig(jwtConfig({ AUTH_MODE: mode }))).toThrow(/AUTH_MODE/);
+  }
 });
 
-test("loadConfig fails closed on login types it cannot serve", () => {
-  expect(() => loadConfig(workosConfig({ AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: "saml" }))).toThrow(
-    /AUTH_LOGIN_TYPES contains an unknown login type "saml"/
-  );
-  expect(() => loadConfig(workosConfig({ AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: " , " }))).toThrow(
-    /AUTH_LOGIN_TYPES must list at least one login type/
-  );
-  // The alias means WorkOS only; it cannot be combined with another list.
-  expect(() => loadConfig(workosConfig({ AUTH_LOGIN_TYPES: "workos,local" }))).toThrow(
-    /AUTH_MODE=workos means AUTH_LOGIN_TYPES=workos/
-  );
-  // dev-headers has no login, so a list there is a mistake.
-  expect(() => loadConfig(devConfig({ AUTH_LOGIN_TYPES: "workos" }))).toThrow(
-    /AUTH_LOGIN_TYPES is only valid with AUTH_MODE=jwt/
-  );
-});
-
-test("loadConfig enables local login next to WorkOS, or alone without WorkOS keys", () => {
-  expect(loadConfig(workosConfig({ AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: "workos,local" })).AUTH_LOGIN_TYPES)
-    .toEqual(["workos", "local"]);
-  const localOnly = loadConfig(workosConfig({
-    AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: "local",
-    WORKOS_API_KEY: undefined, WORKOS_CLIENT_ID: undefined, WORKOS_REDIRECT_URI: undefined
-  }));
-  expect(localOnly.AUTH_LOGIN_TYPES).toEqual(["local"]);
+test("loadConfig limits concurrent password hashes to 2 by default, and the limit can be raised", () => {
   // Below the 4 threads of the default libuv pool, which fs and dns.lookup share.
-  expect(localOnly.LOCAL_AUTH_HASH_CONCURRENCY).toBe(2);
-  const raised = loadConfig(workosConfig({
-    AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: "local", LOCAL_AUTH_HASH_CONCURRENCY: "6",
-    WORKOS_API_KEY: undefined, WORKOS_CLIENT_ID: undefined, WORKOS_REDIRECT_URI: undefined
-  }));
-  expect(raised.LOCAL_AUTH_HASH_CONCURRENCY).toBe(6);
-});
-
-test("loadConfig resolves dev-headers to no login types", () => {
-  expect(loadConfig(devConfig()).AUTH_LOGIN_TYPES).toEqual([]);
+  expect(loadConfig(jwtConfig()).LOCAL_AUTH_HASH_CONCURRENCY).toBe(2);
+  expect(loadConfig(jwtConfig({ LOCAL_AUTH_HASH_CONCURRENCY: "6" })).LOCAL_AUTH_HASH_CONCURRENCY).toBe(6);
 });
 
 test("loadConfig reads the shared resource read limits, accepts 0 and rejects a negative value", () => {
@@ -214,10 +163,9 @@ test("loadConfig rejects SKILL_BUNDLE_STORAGE_BACKEND=bucket without SKILL_BUNDL
   expect(() => loadConfig({ SKILL_BUNDLE_STORAGE_BACKEND: "bucket" })).toThrow(/SKILL_BUNDLE_BUCKET_NAME is required when SKILL_BUNDLE_STORAGE_BACKEND=bucket/);
 });
 
-test("loadConfig accepts WorkOS mode with explicit non-default data encryption secret", () => {
-  const config = loadConfig(workosConfig());
+test("loadConfig accepts jwt mode with explicit non-default data encryption secret", () => {
+  const config = loadConfig(jwtConfig());
   expect(config.AUTH_MODE).toBe("jwt");
-  expect(config.AUTH_LOGIN_TYPES).toEqual(["workos"]);
   expect(config.DATA_ENCRYPTION_SECRET).toBe("test-encryption-secret-must-be-at-least-32chars!");
 });
 
@@ -250,12 +198,12 @@ test("loadConfig defaults dev-headers to the IPv4 loopback listener", () => {
   expect(loadConfig(devConfig()).API_HOST).toBe("127.0.0.1");
 });
 
-test("loadConfig defaults workos to the dual-stack all-interfaces listener", () => {
+test("loadConfig defaults jwt mode to the dual-stack all-interfaces listener", () => {
   // Networked deployments (ECS behind an ALB) rely on this default: a loopback
   // default would make the container unreachable and fail ELB health checks.
-  expect(loadConfig(workosConfig()).API_HOST).toBe("::");
+  expect(loadConfig(jwtConfig()).API_HOST).toBe("::");
   // An explicit value still wins over the auth-mode default.
-  expect(loadConfig(workosConfig({ API_HOST: "0.0.0.0" })).API_HOST).toBe("0.0.0.0");
+  expect(loadConfig(jwtConfig({ API_HOST: "0.0.0.0" })).API_HOST).toBe("0.0.0.0");
 });
 
 test("loadConfig allows loopback listeners in dev-headers mode", () => {
@@ -320,15 +268,14 @@ test("loadConfig accepts versioned/platform pdftotext names, rejects unrelated b
   );
 });
 
-test("loadConfig pins the basenames of the PDF OCR tools", () => {
+test("loadConfig pins the basenames of the PDF preview tools", () => {
   const config = loadConfig(devConfig({
     PDFINFO_BINARY_PATH: "/usr/bin/pdfinfo",
-    PDFTOPPM_BINARY_PATH: "/opt/poppler/pdftoppm-24.02",
-    TESSERACT_BINARY_PATH: "/usr/local/bin/tesseract"
+    PDFTOPPM_BINARY_PATH: "/opt/poppler/pdftoppm-24.02"
   }));
-  expect([config.PDFINFO_BINARY_PATH, config.PDFTOPPM_BINARY_PATH, config.TESSERACT_BINARY_PATH])
-    .toEqual(["/usr/bin/pdfinfo", "/opt/poppler/pdftoppm-24.02", "/usr/local/bin/tesseract"]);
-  expect(() => loadConfig(devConfig({ TESSERACT_BINARY_PATH: "/usr/bin/sh" }))).toThrow(/must point at a tesseract binary/);
+  expect([config.PDFINFO_BINARY_PATH, config.PDFTOPPM_BINARY_PATH])
+    .toEqual(["/usr/bin/pdfinfo", "/opt/poppler/pdftoppm-24.02"]);
+  expect(() => loadConfig(devConfig({ PDFINFO_BINARY_PATH: "/usr/bin/sh" }))).toThrow(/must point at a pdfinfo binary/);
   expect(() => loadConfig(devConfig({ PDFTOPPM_BINARY_PATH: "/tmp/pdfinfo" }))).toThrow(/must point at a pdftoppm binary/);
 });
 
@@ -351,55 +298,10 @@ test("loadConfig reads the PDF page preview settings and pins the prlimit basena
     .toThrow(/PDF_PAGE_PREVIEW_LIMIT_PER_TENANT_PER_WINDOW/);
 });
 
-test("loadConfig keeps PDF OCR off by default and checks its settings", () => {
-  const config = loadConfig(devConfig());
-  expect(config).toMatchObject({
-    PII_PDF_OCR_ENABLED: false, PII_PDF_OCR_MAX_PAGES: 20, PII_PDF_OCR_TIMEOUT_MS: 30_000,
-    PII_PDF_OCR_MAX_CONCURRENT: 2, PII_PDF_OCR_LANGUAGES: "eng"
-  });
-  expect(loadConfig(devConfig({ PII_PDF_OCR_LANGUAGES: "eng+fra+chi_sim" })).PII_PDF_OCR_LANGUAGES).toBe("eng+fra+chi_sim");
-  for (const languages of ["", "eng fra", "eng;rm", "-l", "eng+"]) {
-    expect(() => loadConfig(devConfig({ PII_PDF_OCR_LANGUAGES: languages }))).toThrow();
-  }
-});
-
-test("loadConfig requires the PDF OCR budget to fit inside the PII job timeout", () => {
-  expect(() => loadConfig(devConfig({
-    PII_PDF_OCR_ENABLED: "true", PII_PDF_OCR_TIMEOUT_MS: "296000", SCHEDULER_JOB_TIMEOUT_MS: "300000"
-  }))).toThrow(/PII_PDF_OCR_TIMEOUT_MS/);
-  expect(loadConfig(devConfig({ PII_PDF_OCR_ENABLED: "true" })).PII_PDF_OCR_ENABLED).toBe(true);
-});
-
-test("loadConfig accepts AUTH_MODE=workos when NODE_ENV=production", () => {
-  const config = loadConfig(workosConfig({ NODE_ENV: "production", API_HOST: "0.0.0.0" }));
+test("loadConfig accepts AUTH_MODE=jwt when NODE_ENV=production", () => {
+  const config = loadConfig(jwtConfig({ NODE_ENV: "production", API_HOST: "0.0.0.0" }));
   expect(config.AUTH_MODE).toBe("jwt");
   expect(config.API_HOST).toBe("0.0.0.0");
-});
-
-test("loadConfig boots when PII provider is disabled and no API key is set", () => {
-  const config = loadConfig(devConfig());
-  expect(config.PII_PROVIDER_ENABLED).toBe(false);
-  expect(config.PII_LLM_API_KEY).toBe(undefined);
-  expect(config.PII_PROVIDER_TIMEOUT_MS).toBe(5000);
-  expect(config.PII_LLM_BASE_URL).toBe("https://openrouter.ai/api/v1");
-  expect(config.PII_LLM_MODEL).toBe("google/gemini-3.5-flash-lite");
-});
-
-test("loadConfig requires a PII model API key when PII provider is enabled", () => {
-  expect(() => loadConfig(devConfig({ PII_PROVIDER_ENABLED: "true" }))).toThrow(/PII_LLM_API_KEY is required when PII_PROVIDER_ENABLED=true/);
-});
-
-test("loadConfig accepts PII provider config when enabled with an API key", () => {
-  const config = loadConfig(devConfig({
-    PII_PROVIDER_ENABLED: "true",
-    PII_LLM_API_KEY: "sk-or-test-123",
-    PII_LLM_MODEL: "google/gemma-4-E2B-it-qat-w4a16-ct",
-    PII_PROVIDER_TIMEOUT_MS: "7500"
-  }));
-  expect(config.PII_PROVIDER_ENABLED).toBe(true);
-  expect(config.PII_LLM_API_KEY).toBe("sk-or-test-123");
-  expect(config.PII_LLM_MODEL).toBe("google/gemma-4-E2B-it-qat-w4a16-ct");
-  expect(config.PII_PROVIDER_TIMEOUT_MS).toBe(7500);
 });
 
 // The agent runtime executes shell and file tools only inside E2B, so E2B config is
@@ -472,23 +374,23 @@ test("loadConfig requires E2B_API_KEY (the runtime executes inside E2B)", () => 
   );
 });
 
-test("loadConfig skipRuntimeChecks bypasses E2B/PII validation for the migration runner", () => {
+test("loadConfig skipRuntimeChecks bypasses E2B validation for the migration runner", () => {
   // The migration runner only needs a DATABASE_URL — it must load with no E2B
-  // key/template and no PII key, since those aren't present in the CI/deploy
-  // step that runs `pnpm db:migrate`.
+  // key/template, since those aren't present in the CI/deploy step that runs
+  // `pnpm db:migrate`.
   const config = loadConfig(
-    { E2B_API_KEY: undefined, E2B_TEMPLATE_ID: undefined, PII_PROVIDER_ENABLED: "true" },
+    { E2B_API_KEY: undefined, E2B_TEMPLATE_ID: undefined },
     undefined,
     { skipRuntimeChecks: true }
   );
   expect(config.DATABASE_URL).toBeDefined();
 });
 
-test("loadConfig skipRuntimeChecks still enforces DB-backed (workos) validations", () => {
+test("loadConfig skipRuntimeChecks still enforces DB-backed (jwt) validations", () => {
   // skipRuntimeChecks only relaxes runtime-serving checks; production auth
   // posture must still fail closed even on the migration path.
   expect(() =>
-    loadConfig(workosConfig({ REDIS_URL: undefined }), undefined, { skipRuntimeChecks: true })
+    loadConfig(jwtConfig({ REDIS_URL: undefined }), undefined, { skipRuntimeChecks: true })
   ).toThrow(/REDIS_URL is required when AUTH_MODE=jwt/);
 });
 
@@ -570,7 +472,7 @@ test("loadConfig requires all Notion OAuth fields when any is set", () => {
   );
 });
 
-test("loadConfig warns when JWT_SECRET is the default and AUTH_MODE != workos", () => {
+test("loadConfig warns when JWT_SECRET is the default and AUTH_MODE != jwt", () => {
   const warnings: Array<{ meta: object; msg: string }> = [];
   const config = loadConfig(
     devConfig({
@@ -661,16 +563,16 @@ test("loadConfig refuses the v1 upstream signing override, which upstreams held"
 });
 
 
-test("runtime WorkOS config does not require migration credentials", () => {
-  expect(loadConfig(workosConfig({ MIGRATION_DATABASE_URL: undefined })).MAINTENANCE_DATABASE_URL).toBeDefined();
+test("runtime jwt config does not require migration credentials", () => {
+  expect(loadConfig(jwtConfig({ MIGRATION_DATABASE_URL: undefined })).MAINTENANCE_DATABASE_URL).toBeDefined();
 });
 
 test("migration config does not require runtime maintenance credentials", () => {
-  expect(loadConfig(workosConfig({ MAINTENANCE_DATABASE_URL: undefined }), undefined, { skipRuntimeChecks: true }).MAINTENANCE_DATABASE_URL).toBeUndefined();
+  expect(loadConfig(jwtConfig({ MAINTENANCE_DATABASE_URL: undefined }), undefined, { skipRuntimeChecks: true }).MAINTENANCE_DATABASE_URL).toBeUndefined();
 });
 
 test("migration credentials cannot replace missing runtime maintenance credentials", () => {
-  expect(() => loadConfig(workosConfig({
+  expect(() => loadConfig(jwtConfig({
     MAINTENANCE_DATABASE_URL: undefined,
     MIGRATION_DATABASE_URL: "postgres://postgres:pw@localhost:5432/cogniplane"
   }))).toThrow("MAINTENANCE_DATABASE_URL is required");
@@ -703,43 +605,36 @@ test("the sandbox network check limits default to 20 s and 5 s, can be set, and 
   }
 });
 
-test("WEBAUTHN_RP_ID needs local login and must match the frontend host", () => {
-  const local = { AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: "local", API_ORIGIN: "https://app.example.test" };
-  expect(loadConfig(workosConfig({ ...local, WEBAUTHN_RP_ID: "app.example.test" })).WEBAUTHN_RP_ID).toBe("app.example.test");
+test("WEBAUTHN_RP_ID needs jwt mode and must match the frontend host", () => {
+  const frontend = { API_ORIGIN: "https://app.example.test" };
+  expect(loadConfig(jwtConfig({ ...frontend, WEBAUTHN_RP_ID: "app.example.test" })).WEBAUTHN_RP_ID).toBe("app.example.test");
   // A parent domain is valid WebAuthn; the name defaults.
-  const parent = loadConfig(workosConfig({ ...local, WEBAUTHN_RP_ID: "Example.Test" }));
+  const parent = loadConfig(jwtConfig({ ...frontend, WEBAUTHN_RP_ID: "Example.Test" }));
   expect(parent.WEBAUTHN_RP_ID).toBe("example.test");
   expect(parent.WEBAUTHN_RP_NAME).toBe("Cogniplane");
-  expect(() => loadConfig(workosConfig({ ...local, WEBAUTHN_RP_ID: "other.test" }))).toThrow(/WEBAUTHN_RP_ID must equal the hostname of API_ORIGIN/);
+  expect(() => loadConfig(jwtConfig({ ...frontend, WEBAUTHN_RP_ID: "other.test" }))).toThrow(/WEBAUTHN_RP_ID must equal the hostname of API_ORIGIN/);
   // A suffix that is not a domain boundary is not a parent.
-  expect(() => loadConfig(workosConfig({ ...local, WEBAUTHN_RP_ID: "ample.test" }))).toThrow(/WEBAUTHN_RP_ID must equal/);
-  expect(() => loadConfig(workosConfig({ AUTH_MODE: "jwt", WEBAUTHN_RP_ID: "app.example.test", API_ORIGIN: "https://app.example.test" })))
-    .toThrow(/WEBAUTHN_RP_ID needs local login/);
+  expect(() => loadConfig(jwtConfig({ ...frontend, WEBAUTHN_RP_ID: "ample.test" }))).toThrow(/WEBAUTHN_RP_ID must equal/);
+  expect(() => loadConfig(devConfig({ ...frontend, WEBAUTHN_RP_ID: "app.example.test" }))).toThrow(/WEBAUTHN_RP_ID needs AUTH_MODE=jwt/);
 });
 
 test("SMTP_URL and MAIL_FROM: both or neither, jwt mode, TLS unless a development opt-in", () => {
-  const local = { AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: "local", API_ORIGIN: "https://app.example.test" };
+  const frontend = { API_ORIGIN: "https://app.example.test" };
   const mail = { SMTP_URL: "smtps://user:secret-pass@smtp.example.test", MAIL_FROM: "Cogniplane <no-reply@example.test>" };
-  const on = loadConfig(workosConfig({ ...local, ...mail }));
+  const on = loadConfig(jwtConfig({ ...frontend, ...mail }));
   expect(isMailEnabled(on)).toBe(true);
   expect(on.SMTP_ALLOW_PLAINTEXT).toBe(false);
-  expect(isMailEnabled(loadConfig(workosConfig(local)))).toBe(false);
+  expect(isMailEnabled(loadConfig(jwtConfig(frontend)))).toBe(false);
 
-  expect(() => loadConfig(workosConfig({ ...local, SMTP_URL: mail.SMTP_URL }))).toThrow(/SMTP_URL and MAIL_FROM must be set together/);
-  expect(() => loadConfig(workosConfig({ ...local, MAIL_FROM: mail.MAIL_FROM }))).toThrow(/SMTP_URL and MAIL_FROM must be set together/);
-  // Any login type: WorkOS owners get the notice of a data setting change.
-  // Password recovery still needs local login.
-  const workosOnly = loadConfig(workosConfig({ AUTH_MODE: "jwt", ...mail }));
-  expect(isMailEnabled(workosOnly)).toBe(true);
-  expect(isPasswordRecoveryEnabled(workosOnly)).toBe(false);
-  expect(isPasswordRecoveryEnabled(on)).toBe(true);
+  expect(() => loadConfig(jwtConfig({ ...frontend, SMTP_URL: mail.SMTP_URL }))).toThrow(/SMTP_URL and MAIL_FROM must be set together/);
+  expect(() => loadConfig(jwtConfig({ ...frontend, MAIL_FROM: mail.MAIL_FROM }))).toThrow(/SMTP_URL and MAIL_FROM must be set together/);
   expect(() => loadConfig(devConfig(mail))).toThrow(/SMTP_URL needs AUTH_MODE=jwt/);
-  expect(() => loadConfig(workosConfig({ ...local, ...mail, SMTP_URL: "http://smtp.example.test" }))).toThrow(/smtps:\/\/ or smtp:\/\//);
-  expect(() => loadConfig(workosConfig({ ...local, ...mail, MAIL_FROM: "not an address" }))).toThrow(/MAIL_FROM must be an email address/);
+  expect(() => loadConfig(jwtConfig({ ...frontend, ...mail, SMTP_URL: "http://smtp.example.test" }))).toThrow(/smtps:\/\/ or smtp:\/\//);
+  expect(() => loadConfig(jwtConfig({ ...frontend, ...mail, MAIL_FROM: "not an address" }))).toThrow(/MAIL_FROM must be an email address/);
   // The error never repeats the URL: it can hold the password.
   let message = "";
   try {
-    loadConfig(workosConfig({ ...local, ...mail, SMTP_URL: "smtp://user:secret-pass@smtp.example.test/path" }));
+    loadConfig(jwtConfig({ ...frontend, ...mail, SMTP_URL: "smtp://user:secret-pass@smtp.example.test/path" }));
   } catch (error) {
     message = (error as Error).message;
   }
@@ -747,7 +642,7 @@ test("SMTP_URL and MAIL_FROM: both or neither, jwt mode, TLS unless a developmen
   expect(message).not.toContain("secret-pass");
 
   // Plaintext SMTP is a development opt-in, refused in production.
-  const plain = { ...local, SMTP_URL: "smtp://localhost:1025", MAIL_FROM: "dev@example.test", SMTP_ALLOW_PLAINTEXT: "true" };
-  expect(loadConfig(workosConfig(plain)).SMTP_ALLOW_PLAINTEXT).toBe(true);
-  expect(() => loadConfig(workosConfig({ ...plain, NODE_ENV: "production" }))).toThrow(/SMTP_ALLOW_PLAINTEXT is for development only/);
+  const plain = { ...frontend, SMTP_URL: "smtp://localhost:1025", MAIL_FROM: "dev@example.test", SMTP_ALLOW_PLAINTEXT: "true" };
+  expect(loadConfig(jwtConfig(plain)).SMTP_ALLOW_PLAINTEXT).toBe(true);
+  expect(() => loadConfig(jwtConfig({ ...plain, NODE_ENV: "production" }))).toThrow(/SMTP_ALLOW_PLAINTEXT is for development only/);
 });

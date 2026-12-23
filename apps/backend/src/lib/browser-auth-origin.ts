@@ -3,8 +3,8 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 import { isCorsOriginAllowed } from "./cors.js";
 
 /**
- * CSRF guard for browser auth mutations: session creation (`/auth/callback`),
- * refresh, and logout. The refresh cookie is `SameSite=None`, because the
+ * CSRF guard for browser auth mutations: sign-in, refresh, and
+ * logout. The refresh cookie is `SameSite=None`, because the
  * frontend and backend are on different sites, so the browser attaches it to
  * cross-site requests. CORS stops a hostile page from reading the response,
  * not from sending the request.

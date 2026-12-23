@@ -5,7 +5,6 @@ import type { AuditEventStore } from "../audit-event-store.js";
 import type { DynamicConfigService } from "../dynamic-config-service.js";
 import type { MemoryStore } from "../memory-store.js";
 import type { MessageStore } from "../message-store.js";
-import type { PiiProtectionService } from "../pii/pii-protection-service.js";
 import type { SessionStore } from "../session-store.js";
 import type { ManagedToolDefinition } from "./types.js";
 import type { ProjectFileStore } from "../project-file-store.js";
@@ -26,8 +25,6 @@ export type ManagedToolFactoryDeps = {
   artifacts: Pick<ArtifactStore, "create" | "createGenerated" | "getReadable" | "listBySession" | "findLatestReadableDerived">;
   storage: Pick<ArtifactStorage, "put" | "openReadStream" | "delete">;
   auditEvents: Pick<AuditEventStore, "create">;
-  /** Optional — forwarded to tools that aggregate cross-session content. */
-  piiProtection?: PiiProtectionService;
   readRuntimeFile?: (sessionId: string, runtimeId: string, filePath: string) => Promise<Uint8Array>;
   /** Optional — size probe so oversized files are rejected before buffering. */
   statRuntimeFile?: (

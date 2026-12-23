@@ -40,10 +40,8 @@ ENV NODE_ENV=production
 
 # PDF previews invoke pdftotext, pdfinfo and pdftoppm at request time. Page
 # previews run the tools under prlimit, which the base image has (util-linux).
-# PDF OCR for the PII scan (PII_PDF_OCR_ENABLED) uses pdfinfo, pdftoppm and
-# tesseract.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-eng \
+  && apt-get install -y --no-install-recommends poppler-utils \
   && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /opt/backend/node_modules apps/backend/node_modules

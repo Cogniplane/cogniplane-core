@@ -20,7 +20,6 @@ export const HISTORY_EVENTS = {
   "admin.custom_model.created": entry("models", "Custom model added", ["modelId", "provider", "contextWindow"]),
   "admin.custom_model.deleted": entry("models", "Custom model removed", ["modelId"]),
   "tenant.marketplace_url.updated": entry("skills", "Skill marketplace changed"),
-  "tenant.pii_protection.updated": entry("policies", "Privacy protection changed"),
   "admin.mcp_server.created": entry("connections", "Connection added", ["serverId", "version", "credentialScope", "enabled", "audience"]),
   "admin.mcp_server.updated": entry("connections", "Connection updated", ["serverId", "version", "credentialScope", "enabled", "audience"]),
   "admin.mcp_server.disabled": entry("connections", "Connection disabled", ["serverId", "version"]),

@@ -4,13 +4,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const auth = vi.hoisted(() => ({
   user: { displayName: "Ada Lovelace", email: "ada@example.com", role: "member", tenantSlug: "acme" } as Record<string, unknown>,
-  login: vi.fn(),
   logout: vi.fn()
 }));
 vi.mock("../lib/auth-context", () => ({ useAuth: () => auth }));
-vi.mock("../hooks/use-organizations", () => ({
-  useOrganizations: () => [{ id: "acme", name: "Acme" }, { id: "globex", name: "Globex" }]
-}));
 vi.mock("./keyboard-shortcuts-dialog", () => ({ openKeyboardShortcuts: vi.fn() }));
 vi.mock("sonner", () => ({ toast: { warning: vi.fn() } }));
 
@@ -35,19 +31,14 @@ it("hides the Admin destination from members; AuthGuard still guards the route",
   expect(accountMenuLinks(["admin"], undefined)).toEqual([]);
 });
 
-it("shows the person, their destinations, other organizations, shortcuts, and log out", async () => {
+it("shows the person, their destinations, shortcuts, and log out", async () => {
   auth.user = { ...auth.user, role: "owner" };
   render(<AccountMenu destinations={["artifacts", "settings", "admin"]} />);
   await openMenu();
   expect(screen.getByText("Ada Lovelace")).toBeTruthy();
   expect(screen.getByText("ada@example.com")).toBeTruthy();
   expect(screen.getByRole("menuitem", { name: /^Admin/ }).getAttribute("href")).toBe("/admin");
-  expect(screen.queryByRole("menuitem", { name: /Switch to Acme/ })).toBeNull();
 
-  fireEvent.click(screen.getByRole("menuitem", { name: /Switch to Globex/ }));
-  expect(auth.login).toHaveBeenCalledWith({ organization: "globex" });
-
-  await openMenu();
   fireEvent.click(screen.getByRole("menuitem", { name: /Keyboard shortcuts/ }));
   await waitFor(() => expect(openKeyboardShortcuts).toHaveBeenCalledOnce());
 

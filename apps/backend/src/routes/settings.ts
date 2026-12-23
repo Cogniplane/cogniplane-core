@@ -26,8 +26,6 @@ import type { AppDependencies } from "../app-dependencies.js";
 import type { IntegrationRegistryService } from "../services/integrations/integration-registry-service.js";
 import type { AuditEventStore } from "../services/audit-event-store.js";
 import type { RequestLimitsInterface } from "../services/request-limits.js";
-import { PiiProtectionServiceError, type PiiProtectionService } from "../services/pii/pii-protection-service.js";
-import { scheduledJobPrompt } from "../services/scheduler-worker.js";
 import { requestSecurityVersion } from "../services/auth/security-change.js";
 import { ProjectAccessError } from "../services/project-access.js";
 import {
@@ -36,7 +34,6 @@ import {
   SCHEDULED_JOB_LIST_MAX_LIMIT,
   userSettingsSectionKeys,
   type ScheduledJobOwnerSession,
-  type ScheduledJobRecord,
   type UserSettingsStore
 } from "../services/user-settings-store.js";
 
@@ -147,8 +144,8 @@ function resolveScheduledJobPersistenceInput(
 // The security version of the session that saves the job. The scheduler
 // pauses the job after a later security change of the account (password
 // change or reset, sign out everywhere), so a job that a stolen access token
-// saved stops acting as the owner. requestSecurityVersion has the rule for a
-// WorkOS session (null) and for AUTH_MODE=dev-headers (the version now).
+// saved stops acting as the owner. requestSecurityVersion has the rule for
+// AUTH_MODE=dev-headers (the version now).
 async function scheduledJobOwnerSession(
   request: FastifyRequest,
   stores: Pick<SettingsRouteStores, "settings" | "config">
@@ -159,44 +156,13 @@ async function scheduledJobOwnerSession(
   };
 }
 
-// Tell the owner at save time that the policy blocks the prompt. This is a
-// convenience only: the worker checks again at every run, because the policy
-// can change. An outage does not stop the save for the same reason.
-async function rejectBlockedScheduledPrompt(
-  reply: FastifyReply,
-  piiProtection: SettingsRouteStores["piiProtection"],
-  tenantId: string,
-  job: { enabled: boolean; input: ScheduledJobRecord["input"] }
-): Promise<unknown | null> {
-  // A disabled job does not run, and the owner must be able to disable a
-  // job whose prompt a new policy blocks.
-  if (!piiProtection || !job.enabled) return null;
-  try {
-    const decision = await piiProtection.evaluateText({
-      tenantId,
-      text: scheduledJobPrompt(job.input),
-      subject: { kind: "chat_prompt" }
-    });
-    if (decision.action !== "block") return null;
-    reply.code(422);
-    return apiError(
-      "pii_block",
-      `The prompt is blocked by organization policy (${decision.blockReason}). Edit it before you save the job.`
-    );
-  } catch (error) {
-    if (error instanceof PiiProtectionServiceError) return null;
-    throw error;
-  }
-}
-
 export function buildSettingsRouteStores(deps: AppDependencies, extras: { config: AppConfig }) {
   return {
     settings: deps.userSettings,
     auditEvents: deps.auditEvents,
     config: extras.config,
     integrationRegistry: deps.integrationRegistry,
-    limits: deps.limits,
-    piiProtection: deps.piiProtection
+    limits: deps.limits
   };
 }
 
@@ -217,8 +183,6 @@ export type SettingsRouteStores = {
   config: AppConfig;
   integrationRegistry: Pick<IntegrationRegistryService, "getIntegrationsForUser">;
   limits: RequestLimitsInterface;
-  // The save-time check records nothing, so it needs only the decision.
-  piiProtection?: Pick<PiiProtectionService, "evaluateText">;
 };
 
 export async function registerSettingsRoutes(
@@ -369,10 +333,6 @@ export async function registerSettingsRoutes(
     if (!persistenceInputResult.ok) {
       return persistenceInputResult.response;
     }
-    const blocked = await rejectBlockedScheduledPrompt(
-      reply, stores.piiProtection, tenantId, persistenceInputResult.value
-    );
-    if (blocked) return blocked;
 
     // Total-active-job cap: only ENABLED jobs fire turns, so a request creating a
     // disabled job must NOT be blocked even when the user is already at the cap.
@@ -441,10 +401,6 @@ export async function registerSettingsRoutes(
         "A scheduled job cannot move to another project or out of its project. Create a new job."
       );
     }
-    const blocked = await rejectBlockedScheduledPrompt(
-      reply, stores.piiProtection, tenantId, persistenceInputResult.value
-    );
-    if (blocked) return blocked;
 
     // Enabling a previously-disabled job is what makes it start firing turns,
     // so treat the disabled→enabled transition exactly like creating an

@@ -1,9 +1,6 @@
 import type { PoolClient } from "pg";
 
 export type AdminSessionAlertKind =
-  | "pii-blocked"
-  | "pii-transformed"
-  | "pii-detected"
   | "approval-rejected"
   | "approval-pending"
   | "errored";
@@ -14,12 +11,9 @@ export type AdminSessionAlert = {
 };
 
 const BADGE_ORDER: Record<AdminSessionAlertKind, number> = {
-  "pii-blocked": 0,
-  "pii-transformed": 1,
-  "pii-detected": 2,
-  "approval-rejected": 3,
-  "approval-pending": 4,
-  errored: 5
+  "approval-rejected": 0,
+  "approval-pending": 1,
+  errored: 2
 };
 
 function pushBadge(
@@ -44,33 +38,7 @@ export async function deriveSessionAlerts(
     return result;
   }
 
-  const [piiResult, approvalResult, errorResult] = await Promise.all([
-    client.query(
-      `
-        SELECT source_session_id, kind, SUM(count)::int AS count
-        FROM (
-          SELECT
-            source_session_id,
-            CASE
-              WHEN status = 'blocked'     THEN 'pii-blocked'
-              WHEN status = 'transformed' THEN 'pii-transformed'
-              WHEN status = 'completed' AND jsonb_array_length(findings_json) > 0 THEN 'pii-detected'
-            END AS kind,
-            COUNT(*)::int AS count
-          FROM pii_scan_runs
-          WHERE tenant_id = $1
-            AND source_session_id = ANY($2::text[])
-            AND (
-              status IN ('blocked', 'transformed')
-              OR (status = 'completed' AND jsonb_array_length(findings_json) > 0)
-            )
-          GROUP BY source_session_id, status, (jsonb_array_length(findings_json) > 0)
-        ) buckets
-        WHERE kind IS NOT NULL
-        GROUP BY source_session_id, kind
-      `,
-      [tenantId, sessionIds]
-    ),
+  const [approvalResult, errorResult] = await Promise.all([
     client.query(
       `
         SELECT session_id, kind, SUM(count)::int AS count
@@ -105,16 +73,6 @@ export async function deriveSessionAlerts(
       [tenantId, sessionIds]
     )
   ]);
-
-  for (const row of piiResult.rows) {
-    if (!row.kind) continue;
-    pushBadge(
-      result,
-      String(row.source_session_id),
-      row.kind as AdminSessionAlertKind,
-      Number(row.count ?? 0)
-    );
-  }
 
   for (const row of approvalResult.rows) {
     if (!row.kind) continue;

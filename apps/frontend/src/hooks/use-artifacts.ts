@@ -5,7 +5,6 @@ import { useState, useMemo, useCallback } from "react";
 import { uploadArtifact } from "../lib/artifact-api";
 import { ApiError } from "../lib/api-client";
 import type { Artifact } from "@cogniplane/shared-types";
-import { isArtifactEligibleForChatContext } from "../lib/artifact-eligibility";
 import { useArtifactActions } from "./use-artifact-actions";
 
 function compareArtifactsByRecency(left: Artifact, right: Artifact): number {
@@ -14,13 +13,17 @@ function compareArtifactsByRecency(left: Artifact, right: Artifact): number {
   );
 }
 
+function isReady(artifact: Artifact): boolean {
+  return artifact.status === "ready";
+}
+
 function getAutoScopedArtifactIds(artifacts: Artifact[]): string[] {
-  const eligible = artifacts.filter(isArtifactEligibleForChatContext);
-  const eligibleUploads = eligible
+  const ready = artifacts.filter(isReady);
+  const readyUploads = ready
     .filter((artifact) => artifact.artifactType === "upload")
     .sort(compareArtifactsByRecency);
-  if (eligibleUploads.length) return [eligibleUploads[0].artifactId];
-  if (eligible.length === 1) return [eligible[0].artifactId];
+  if (readyUploads.length) return [readyUploads[0].artifactId];
+  if (ready.length === 1) return [ready[0].artifactId];
   return [];
 }
 
@@ -58,15 +61,10 @@ export function useArtifacts(input: {
 
   const visibleSelectedArtifactIds = useMemo(() => {
     const candidateIds = manualSelectedIds ?? getAutoScopedArtifactIds(artifacts);
-    // Always gate the final list on eligibility. A freshly flagged
-    // (pending/blocked) artifact then cannot leak into the message request, even
-    // if the user selected it in manual mode.
-    const eligibleById = new Set(
-      artifacts
-        .filter(isArtifactEligibleForChatContext)
-        .map((artifact) => artifact.artifactId)
-    );
-    return candidateIds.filter((id) => eligibleById.has(id));
+    // Only ready files go into the message request, also when the user selected
+    // another file in manual mode.
+    const readyIds = new Set(artifacts.filter(isReady).map((artifact) => artifact.artifactId));
+    return candidateIds.filter((id) => readyIds.has(id));
   }, [manualSelectedIds, artifacts]);
 
   const toggleArtifactSelection = useCallback((artifactId: string) => {
@@ -92,8 +90,8 @@ export function useArtifacts(input: {
       await uploadArtifact({ sessionId: selectedSessionId, file });
       await onRefresh();
     } catch (error) {
-      // A 4xx message is written for the user, for example why PII protection
-      // refused the file. Other failures keep the generic text.
+      // A 4xx message is written for the user, for example that the file is
+      // too large. Other failures keep the generic text.
       onError(error instanceof ApiError && error.status >= 400 && error.status < 500
         ? error.message
         : "Failed to upload artifact.");

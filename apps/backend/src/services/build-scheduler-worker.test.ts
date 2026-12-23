@@ -4,12 +4,9 @@ import { createTestConfig } from "../test-helpers/test-config.js";
 import { createSilentLogger } from "../test-helpers/silent-logger.js";
 import { buildSchedulerWorker } from "./build-scheduler-worker.js";
 import type { SchedulerWorkerDeps } from "./scheduler-worker.js";
-import type { PiiScanJobHandler } from "./pii/pii-scan-job-handler.js";
-import type { PiiScanJobStore } from "./pii/pii-scan-job-store.js";
 
-// The worker must exist when either the cron scheduler or the async PII scan
-// drain is active. The cron half has its own gate, so PII scans still drain
-// when SCHEDULER_ENABLED=false.
+// The worker must exist when any of its workloads is active. The cron scheduler
+// has its own gate, so the other workloads run when SCHEDULER_ENABLED=false.
 
 type SchedulerWorkerInput = Parameters<typeof buildSchedulerWorker>[1];
 
@@ -41,80 +38,16 @@ function makeInput(overrides?: Partial<SchedulerWorkerInput>) {
   return { input, listDueJobs };
 }
 
-function makePiiSubsystem() {
-  const claimDueJobs = vi.fn(async () => []);
-  const execute = vi.fn(async () => {});
-  return {
-    piiScanJobs: { claimDueJobs } as unknown as PiiScanJobStore,
-    piiScanJobHandler: { execute } as unknown as PiiScanJobHandler,
-    claimDueJobs,
-    execute
-  };
-}
-
-test("returns null when scheduler is disabled and PII provider is disabled", () => {
-  const config = createTestConfig({ SCHEDULER_ENABLED: false, PII_PROVIDER_ENABLED: false });
+test("returns null when scheduler is disabled and no other workload has its stores", () => {
+  const config = createTestConfig({ SCHEDULER_ENABLED: false });
   const { input } = makeInput();
   expect(buildSchedulerWorker(config, input)).toBeNull();
 });
 
-test("builds a worker when scheduler is enabled (PII provider off)", () => {
-  const config = createTestConfig({ SCHEDULER_ENABLED: true, PII_PROVIDER_ENABLED: false });
+test("builds a worker when scheduler is enabled", () => {
+  const config = createTestConfig({ SCHEDULER_ENABLED: true });
   const { input } = makeInput();
   expect(buildSchedulerWorker(config, input)).not.toBeNull();
-});
-
-test("builds a worker when scheduler is disabled but the PII drain is enabled", () => {
-  const config = createTestConfig({ SCHEDULER_ENABLED: false, PII_PROVIDER_ENABLED: true });
-  const pii = makePiiSubsystem();
-  const { input } = makeInput({
-    piiScanJobs: pii.piiScanJobs,
-    piiScanJobHandler: pii.piiScanJobHandler
-  });
-  expect(buildSchedulerWorker(config, input)).not.toBeNull();
-});
-
-test("runs the PII drain without the remote provider", async () => {
-  // Rules-only detect still queues artifact scans. Without a drain, those
-  // uploads stay pending forever.
-  const config = createTestConfig({ SCHEDULER_ENABLED: false, PII_PROVIDER_ENABLED: false });
-  const pii = makePiiSubsystem();
-  const { input } = makeInput({
-    piiScanJobs: pii.piiScanJobs,
-    piiScanJobHandler: pii.piiScanJobHandler
-  });
-
-  const worker = buildSchedulerWorker(config, input);
-  expect(worker).not.toBeNull();
-  await worker!.tick();
-
-  expect(pii.claimDueJobs).toHaveBeenCalledTimes(1);
-});
-
-test("a partially-wired PII subsystem does not enable the drain", () => {
-  // Only one of the two halves present — not enough to drive the drain.
-  const config = createTestConfig({ SCHEDULER_ENABLED: false, PII_PROVIDER_ENABLED: true });
-  const pii = makePiiSubsystem();
-  const { input } = makeInput({ piiScanJobs: pii.piiScanJobs });
-  expect(buildSchedulerWorker(config, input)).toBeNull();
-});
-
-test("scheduler-disabled PII-only worker skips the cron half on tick", async () => {
-  const config = createTestConfig({ SCHEDULER_ENABLED: false, PII_PROVIDER_ENABLED: true });
-  const pii = makePiiSubsystem();
-  const { input, listDueJobs } = makeInput({
-    piiScanJobs: pii.piiScanJobs,
-    piiScanJobHandler: pii.piiScanJobHandler
-  });
-
-  const worker = buildSchedulerWorker(config, input);
-  expect(worker).not.toBeNull();
-  await worker!.tick();
-
-  // Cron half is gated off: no due-job query at all.
-  expect(listDueJobs).not.toHaveBeenCalled();
-  // PII half still drains.
-  expect(pii.claimDueJobs).toHaveBeenCalledTimes(1);
 });
 
 // The session store serves both session retention jobs. Each job has its own
@@ -135,7 +68,6 @@ function makeSessionRetention() {
 
 const ONLY_SESSION_RETENTION = {
   SCHEDULER_ENABLED: false,
-  PII_PROVIDER_ENABLED: false,
   PROJECT_FILE_RETENTION_ENABLED: false
 } as const;
 
@@ -250,7 +182,7 @@ test("scheduled turns get the lease store, the quota and the turn limits of inte
 });
 
 test("the storage cleanup queues alone keep the worker, with every other workload off", async () => {
-  // A PII rejection or a skill revision cleanup queues object deletes while
+  // A skill revision cleanup queues bundle deletes while
   // retention and the scheduler are off; a failed delete must still be retried.
   const config = createTestConfig({
     ...ONLY_SESSION_RETENTION,

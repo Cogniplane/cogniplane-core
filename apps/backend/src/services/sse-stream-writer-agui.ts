@@ -144,17 +144,11 @@ export type StreamAssistantReplyAGUIInput = {
   artifactProcessor?: Pick<ArtifactProcessor, "extractArtifactText">;
   storage?: ArtifactStorage;
   selectedArtifactIds?: string[];
-  // When the PII detector rewrote the user's message in transform mode, the
-  // backend persisted+sent the transformed text but the client's optimistic
-  // bubble still shows the original. Emitted as a `user_message_replaced` CUSTOM
-  // event at turn start so the frontend can patch that bubble live (reload
-  // already self-heals — toAguiInitialMessages reads the transformed DB text).
-  userMessageReplacement?: { messageId: string; text: string; scanRunId?: string };
   turnContext?: PolicyTurnContext;
   /**
    * The requester's security version that admitted the turn (the session's).
-   * Null for a WorkOS user. The turn's tool context keeps it, so the gateway
-   * refuses its tool calls after a security change of the account.
+   * The turn's tool context keeps it, so the gateway refuses its tool calls
+   * after a security change of the account, and when it is null.
    */
   ownerSecurityVersion: number | null;
   toolContextTtlMs?: number;
@@ -236,18 +230,11 @@ export async function streamAssistantReplyAGUI(input: StreamAssistantReplyAGUIIn
   let transcript: TurnTranscript | null = null;
   // AG-UI permits RUN_ERROR as the first event, but no event may follow it. Keep
   // the pending custom events at function scope so setup failures can emit
-  // turn identity and any PII replacement before the terminal error.
+  // the turn identity before the terminal error.
   let runStartedWritten = false;
   let turnStartedEvent: BaseEvent | undefined;
   let userMessageEvent = input.persistedUserMessage
     ? customEvent("user_message_persisted", input.persistedUserMessage)
-    : undefined;
-  let userMessageReplacementEvent = input.userMessageReplacement
-    ? customEvent("user_message_replaced", {
-          messageId: input.userMessageReplacement.messageId,
-          text: input.userMessageReplacement.text,
-          scanRunId: input.userMessageReplacement.scanRunId ?? null
-      })
     : undefined;
   // Tells the user which selected images the model did not get. Set by the
   // artifact step of the turn, which runs before the runtime starts the run.
@@ -270,7 +257,7 @@ export async function streamAssistantReplyAGUI(input: StreamAssistantReplyAGUIIn
     }
   };
   const writePendingTurnEvents = async (): Promise<void> => {
-    if (!userMessageEvent && !userMessageReplacementEvent && !turnStartedEvent && !imageNoticeEvent) return;
+    if (!userMessageEvent && !turnStartedEvent && !imageNoticeEvent) return;
     if (!runStartedWritten) {
       await writeEvent(
         {
@@ -288,10 +275,6 @@ export async function streamAssistantReplyAGUI(input: StreamAssistantReplyAGUIIn
     if (userMessageEvent) {
       await writeEvent(userMessageEvent);
       userMessageEvent = undefined;
-    }
-    if (userMessageReplacementEvent) {
-      await writeEvent(userMessageReplacementEvent);
-      userMessageReplacementEvent = undefined;
     }
     if (imageNoticeEvent) {
       const notice = imageNoticeEvent;
@@ -487,7 +470,7 @@ export async function streamAssistantReplyAGUI(input: StreamAssistantReplyAGUIIn
         turn.apply(event, { saveProgress: true });
         // RUN_ERROR is terminal in AG-UI. If the adapter failed before its
         // RUN_STARTED event, emit a synthetic start and pending custom events
-        // first so the client receives the turn identity and any PII correction.
+        // first so the client receives the turn identity.
         if (event.type === EventType.RUN_ERROR) {
           await writePendingTurnEvents();
         }

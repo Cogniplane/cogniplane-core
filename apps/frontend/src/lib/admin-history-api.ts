@@ -1,23 +1,14 @@
-import { AdminHistoryDetailResponseSchema, AdminHistoryListResponseSchema, type AdminHistoryEvent, type AdminHistoryListQuery } from "@cogniplane/shared-types";
+import { AdminHistoryDetailResponseSchema, AdminHistoryListResponseSchema, type AdminHistoryListQuery } from "@cogniplane/shared-types";
 import { requestJson } from "./api-client";
 
 export type HistoryFilters = Pick<AdminHistoryListQuery, "category" | "type" | "section">;
-function normalizeDestination(event: AdminHistoryEvent): AdminHistoryEvent {
-  // Older projections derive this target from the policies category.
-  if (event.type === "tenant.pii_protection.updated" && event.target?.href === "/admin/policy") {
-    return { ...event, target: { label: "Open privacy", href: "/admin/privacy" } };
-  }
-  return event;
-}
 export async function listAdminHistory(filters: HistoryFilters & { limit?: number; cursor?: string } = {}, signal?: AbortSignal) {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(filters)) if (value !== undefined) params.set(key, String(value));
   const path = `/admin/history${params.size ? `?${params}` : ""}`;
-  const response = await requestJson(path, AdminHistoryListResponseSchema, { signal });
-  return { ...response, items: response.items.map(normalizeDestination) };
+  return await requestJson(path, AdminHistoryListResponseSchema, { signal });
 }
 export async function getAdminHistoryEvent(eventId: string, compareTo?: string, signal?: AbortSignal) {
   const path = `/admin/history/${encodeURIComponent(eventId)}${compareTo ? `?${new URLSearchParams({ compareTo })}` : ""}`;
-  const response = await requestJson(path, AdminHistoryDetailResponseSchema, { signal });
-  return { ...response, event: normalizeDestination(response.event) };
+  return await requestJson(path, AdminHistoryDetailResponseSchema, { signal });
 }

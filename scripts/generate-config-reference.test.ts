@@ -18,7 +18,7 @@ it("names every variable in at least one document", async () => {
 
 it("documents schema defaults without reading deployment values", async () => {
   vi.stubEnv("DATABASE_URL", "postgres://do-not-copy-this-secret@private-host/db");
-  vi.stubEnv("PII_RETENTION_KEK", "do-not-copy-this-key");
+  vi.stubEnv("DATA_ENCRYPTION_SECRET", "do-not-copy-this-key");
   const table = renderConfigTable(await readFile(configPath, "utf8"));
   expect(table).not.toContain("do-not-copy");
   expect(table).toContain('`"<system-temp>/cogniplane-core-artifacts"`');

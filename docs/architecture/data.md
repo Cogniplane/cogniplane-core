@@ -2,9 +2,9 @@
 
 Scope: tenant isolation, database pools, tenant settings, user settings,
 retention and deletion, stored objects and their cleanup queues, foreign-key
-indexes, persistence, audit, usage, rate limits. Projects and artifacts are in [projects and
-files](projects-and-files.md). PII is in [PII protection](pii.md).
-The SQL in `apps/backend/db/migrations/` is authoritative for the schema.
+indexes, persistence, audit, usage, rate limits. Projects and artifacts are in
+[projects and files](projects-and-files.md). The SQL in
+`apps/backend/db/migrations/` is authoritative for the schema.
 
 ## Tenant isolation
 
@@ -242,10 +242,9 @@ Artifact storage keys and skill bundle URIs live in two backends.
 every column that holds one, with its role:
 
 - `live`: the row keeps its object. Artifacts count unless their status is
-  `deleted` or a PII rejection released them (`storage_released_at`); a dataset
-  snapshot counts until retention releases it (`storage_released_at`); every
-  project file version counts; every skill revision counts, also of the
-  `system` tenant.
+  `deleted`; a dataset snapshot counts until retention releases it
+  (`storage_released_at`); every project file version counts; every skill
+  revision counts, also of the `system` tenant.
 - `derived`: `artifact_download_tokens.storage_key` copies an artifact key and
   cascades with the artifact.
 - `queue`: `session_storage_gc`, `project_file_storage_gc`,
@@ -255,13 +254,12 @@ every column that holds one, with its role:
 
 Rules:
 
-- A change that drops the last pointer to an object writes the queue row in
-  the same transaction. This applies to session purge, artifact deletion, project file deletion
-  or retention, dataset snapshot retention, PII rejection
-  (`ArtifactStore.rejectStoredObject`) and skill
-  revision cleanup (`SkillRevisionStore.deleteSkillRevision`). The object delete runs after the
-  commit. A storage error or a process stop keeps the row, with backoff up to
-  one hour.
+- A change that drops the last pointer to an object writes the queue row in the
+  same transaction. This applies to session purge, artifact deletion, project
+  file deletion or retention, dataset snapshot retention and skill revision
+  cleanup (`SkillRevisionStore.deleteSkillRevision`). The object delete runs
+  after the commit. A storage error or a process stop keeps the row, with
+  backoff up to one hour.
 - Before a delete, the collector (`services/storage/storage-gc.ts`) checks the
   live columns of every tenant on the maintenance pool: one object can have
   references in more than one tenant. A referenced object stays and its queue
@@ -294,7 +292,6 @@ table, and PostgreSQL 18 reads the index once for each tenant (skip scan).
   | `runtime_sessions` | CASCADE | `runtime_id` of `approvals`, `tool_events`, `tool_execution_contexts` |
   | `approvals` | SET NULL | `approval_id` of `tool_events`, `audit_events` |
   | `artifacts` | CASCADE | `artifact_id` of `artifact_download_tokens` |
-  | `pii_scan_runs` | CASCADE | `scan_run_id` of `pii_scan_jobs` |
 
 - A nullable column has a partial index (`WHERE <column> IS NOT NULL`). The
   action query compares with a strict operator, so the planner can use it.
@@ -352,8 +349,8 @@ The admin session list and detail (`routes/admin/admin-session-routes.ts`,
   with the same timestamp are neither skipped nor repeated. A row that commits
   with a `created_at` before the cursor is not in the later pages: reload the
   session to read it.
-- Not paged: approvals, PII scan runs, audit events and artifacts of the
-  session. The detail returns all of them.
+- Not paged: approvals, audit events and artifacts of the session. The detail
+  returns all of them.
 - A page of tool results or tool events sorts the rows of the session
   (measured: 4 to 5 ms for a session with 6,000 tool results or 4,000 tool
   events). The cost follows the number of rows of one session, not of the
@@ -476,8 +473,7 @@ after the rollout, run `apps/backend/db/deferred/project-artifact-activity.sql`
   table is tenant-owned and must have RLS.
 - `pi_durable_*` tables in `public` hold per-session durable runtime state under RLS ([runtime](runtime.md#durable-storage-and-wake-worker)).
 - `platform_events` is global, without RLS (`services/platform-event-store.ts`).
-  It holds tenant-agnostic events, such as PII breaker transitions; write no
-  tenant data to it.
+  It holds tenant-agnostic events; write no tenant data to it.
 - `001_init.sql` is the consolidated baseline; `002_seed_system_data.sql` seeds
   the `system` tenant. Migration rules:
   [development](../development.md#conventions).
@@ -546,7 +542,6 @@ environment its own Redis database: `tenant:delete --flush-redis` flushes it
 | Sign-in flows, step-up tokens, passkey challenges, login throttle | `services/auth/` (`login-flow-store.ts`, `step-up-store.ts`, `passkey-challenge-store.ts`, `login-throttle.ts`) | Started flows and step-ups must restart; throttle counts reset |
 | Integration OAuth states | `services/integrations/integration-oauth-state-store.ts` | A connect in progress fails; the member retries |
 | Rate limit and quota counters | `services/redis-request-limits.ts` | Counters reset |
-| PII provider circuit breaker | `services/pii/pii-circuit-breaker.ts` | The breaker closes |
 | Turn event streams and stop signals | `services/turn-coordination-bus.ts` | Another replica cannot replay a running turn. A stop still takes effect: the database fences the turn at once, and the owner replica aborts it at its next heartbeat ([reconnect and stop](runtime.md#reconnect-and-stop)) |
 | Policy rule cache invalidation (pub/sub) | `services/policy/policy-cache-invalidation.ts` | Other replicas keep cached rules until `ruleCacheTtlMs` |
 
@@ -601,19 +596,17 @@ Scheduled turns count only through the lease.
   until its route ends (`lib/tenant-in-flight-limiter.ts`).
 - Heavy admin reports run with a 10-second statement limit for their own
   transaction (`withAdminAggregateScope`, `lib/db.ts`): the session list and
-  detail, the file index, token usage, message feedback, history and the PII
-  dashboard.
+  detail, the file index, token usage, message feedback and history.
 - A refusal returns `LimitExceededErrorPayload` with `retryAfterMs` and
   `resetAt`. Auth routes also send `Retry-After` in seconds
   (`services/rate-limit-reply.ts`).
 - Auth limits. The sign-in and refresh limits count one subject per request
   and have no tenant scope: sign-in has no verified tenant, and a tenant-wide
   refresh count would let one tenant's traffic refuse all of its members.
-  - Sign-in, per client IP (`AUTH_SIGN_IN_LIMIT_PER_IP_PER_WINDOW`): WorkOS
-    login and callback, the public local steps, and local step-up and password
-    change. The local routes answer 503 when the limiter fails; the WorkOS
-    routes continue. The per-email throttle of local accounts is separate
-    ([local accounts](local-accounts.md)).
+  - Sign-in, per client IP (`AUTH_SIGN_IN_LIMIT_PER_IP_PER_WINDOW`): the public
+    sign-in steps, step-up and password change. These routes answer 503 when the
+    limiter fails. The per-email throttle is separate ([local
+    accounts](local-accounts.md)).
   - Refresh and sign-out (`AUTH_REFRESH_LIMIT_PER_FAMILY_PER_WINDOW`): per
     refresh family, read from the token after its signature check. A request
     without a valid refresh token counts per client IP. Thus sign-in traffic,

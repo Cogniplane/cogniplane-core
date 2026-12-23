@@ -7,10 +7,9 @@ import { ownerSecurityVersionSql } from "./security-change.js";
 
 /**
  * SQL condition: the owner of the context can still act in its tenant. The
- * owner is still a member of the tenant, and, for a local account, the
- * account has the version that admitted the turn (ownerSecurityVersionSql).
- * It applies to every context, interactive or scheduled, for both login
- * types. A member removal deletes the membership, so every context of the
+ * owner is still a member of the tenant, and the account has the version that
+ * admitted the turn (ownerSecurityVersionSql). It applies to every context,
+ * interactive or scheduled. A member removal deletes the membership, so every context of the
  * member stops matching in the commit of the removal, on every replica. The
  * stop call after the commit reaches only the runtimes of one process
  * (services/auth/security-change.ts). `context` must be a constant table name
@@ -99,8 +98,8 @@ export class ToolExecutionContextStore {
     metadata?: Record<string, unknown>;
     /**
      * The owner's security version that admitted the turn: the session's
-     * for an interactive turn, the job's for a scheduled turn. Null for a
-     * WorkOS owner. A different version later refuses every lookup.
+     * for an interactive turn, the job's for a scheduled turn. A null
+     * or different version refuses every lookup.
      */
     ownerSecurityVersion: number | null;
     ttlMs: number;
@@ -232,8 +231,8 @@ export class ToolExecutionContextStore {
   }
 
   /**
-   * The security version of the user's local account now, or null for a
-   * WorkOS user. Only for AUTH_MODE=dev-headers, which has no session to
+   * The security version of the user's account now, or null for a user with
+   * no account in the tenant. Only for AUTH_MODE=dev-headers, which has no session to
    * take the version from (requestSecurityVersion).
    */
   async currentOwnerSecurityVersion(tenantId: string, userId: string): Promise<number | null> {

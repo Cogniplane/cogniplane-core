@@ -30,13 +30,13 @@ class InMemoryGithubConnectionStore {
     if (this.failAudit) throw new Error("audit insert failed");
     this.audits.push(event);
   }
-  // The stored owner_security_version, and the owner's current local version
-  // (null: a WorkOS owner). Same rule as ownerSecurityVersionSql.
-  ownerSecurityVersion: number | null = null;
-  currentSecurityVersion: number | null = null;
+  // The stored owner_security_version (null never matches) and the owner's
+  // current version. Same rule as ownerSecurityVersionSql.
+  ownerSecurityVersion: number | null = 0;
+  currentSecurityVersion = 0;
 
   private suspended(): boolean {
-    return this.currentSecurityVersion !== null && this.ownerSecurityVersion !== this.currentSecurityVersion;
+    return this.ownerSecurityVersion !== this.currentSecurityVersion;
   }
 
   async get(): Promise<GithubConnectionRecord | null> {
@@ -167,7 +167,7 @@ test.each(["none", "runtime", "runtime_sync", "audit"])("authorizes a user despi
   const { url: authorizeUrl, browserBinding } = await service.getAuthorizationUrl({
     tenantId: "tenant-1",
     userId: "user-1",
-    ownerSecurityVersion: null
+    ownerSecurityVersion: 0
   });
   const authState = new URL(authorizeUrl).searchParams.get("state");
   expect(authState).toBeTruthy();
@@ -364,7 +364,7 @@ test("getAuthorizationUrl throws when GitHub OAuth is not configured", async () 
   const store = new InMemoryGithubConnectionStore();
   const service = new GithubConnectionService(config, store, new InMemoryAuditEventStore());
 
-  await expect(() => service.getAuthorizationUrl({ tenantId: "tenant-1", userId: "user-1", ownerSecurityVersion: null })).rejects.toThrow(GithubConnectionNotConfiguredError);
+  await expect(() => service.getAuthorizationUrl({ tenantId: "tenant-1", userId: "user-1", ownerSecurityVersion: 0 })).rejects.toThrow(GithubConnectionNotConfiguredError);
 });
 
 test("completeAuthorization consumes GitHub OAuth state before token exchange", async () => {
@@ -374,7 +374,7 @@ test("completeAuthorization consumes GitHub OAuth state before token exchange", 
   const { url, browserBinding } = await service.getAuthorizationUrl({
     tenantId: "tenant-1",
     userId: "user-1",
-    ownerSecurityVersion: null
+    ownerSecurityVersion: 0
   });
   const state = new URL(url).searchParams.get("state")!;
   const browserNonce = browserBinding.value;
@@ -406,8 +406,8 @@ test("completeAuthorization rejects a state from another browser without storing
   const store = new InMemoryGithubConnectionStore();
   const service = new GithubConnectionService(config, store);
   // The attacker starts the flow; the victim's browser has no cookie or its own.
-  const attacker = await service.getAuthorizationUrl({ tenantId: "tenant-a", userId: "attacker", ownerSecurityVersion: null });
-  const victim = await service.getAuthorizationUrl({ tenantId: "tenant-v", userId: "victim", ownerSecurityVersion: null });
+  const attacker = await service.getAuthorizationUrl({ tenantId: "tenant-a", userId: "attacker", ownerSecurityVersion: 0 });
+  const victim = await service.getAuthorizationUrl({ tenantId: "tenant-v", userId: "victim", ownerSecurityVersion: 0 });
   const state = new URL(attacker.url).searchParams.get("state")!;
   let exchangeCalls = 0;
   const fake = createFakeFetch(() => {
@@ -798,7 +798,7 @@ test("a connection that an older session saved is suspended until a current sess
 // started before a security change must not overwrite the owner's connection.
 test.each([
   ["a version older than the owner's current one", 3],
-  ["no version for a local owner", null]
+  ["no version", null]
 ])("a callback with %s writes nothing and reports session_changed", async (_label, startedAt) => {
   const config = createOAuthConfig();
   const store = new InMemoryGithubConnectionStore();

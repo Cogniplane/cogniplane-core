@@ -1,6 +1,7 @@
 import type { AdminUser } from "@cogniplane/shared-types";
 
 import { ApiError } from "../../../lib/api-client";
+import { DEV_MODE } from "../../../lib/dev-mode";
 
 export type MemberRole = AdminUser["role"];
 export type Actor = { userId: string; role: MemberRole };
@@ -38,7 +39,11 @@ export function roleChoices(actor: Actor, target: Pick<AdminUser, "userId" | "ro
   return ROLES.filter((role) => role !== target.role);
 }
 
+/** Accounts change only with a fresh proof of identity, and development mode has no sign-in. */
+export const DEV_MODE_LOCK = "Not available in development mode: it has no sign-in to confirm the change.";
+
 export function roleLockReason(actor: Actor, target: Pick<AdminUser, "userId" | "role">): string | null {
+  if (DEV_MODE) return DEV_MODE_LOCK;
   if (actor.userId === target.userId) return "You cannot change your own role.";
   if (target.role === "owner") return "An owner keeps the owner role. No one can demote an owner.";
   if (actor.role !== "owner") return "Only owners can change roles.";
@@ -46,6 +51,7 @@ export function roleLockReason(actor: Actor, target: Pick<AdminUser, "userId" | 
 }
 
 export function removeLockReason(actor: Actor, target: Pick<AdminUser, "userId" | "role">): string | null {
+  if (DEV_MODE) return DEV_MODE_LOCK;
   if (actor.userId === target.userId) return "You cannot remove yourself.";
   if (target.role === "owner") return "Owners cannot be removed.";
   if (actor.role !== "owner" && actor.role !== "admin") return "Only owners and admins can remove people.";

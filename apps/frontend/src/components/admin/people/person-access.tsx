@@ -24,10 +24,8 @@ import {
   type Actor,
   type MemberRole
 } from "./person-access.logic";
-import { accountStatusOf } from "./local-account.logic";
 import { PersonSignIn } from "./person-sign-in";
 import { StepUpDialog } from "./step-up-dialog";
-import { RemoveMemberDialog } from "./remove-member-dialog";
 import { RoleChangeDialog } from "./role-change-dialog";
 
 const ROW = "flex flex-col gap-2 py-4";
@@ -41,7 +39,6 @@ export function PersonAccess({ person, actor }: { person: AdminUser; actor: Acto
   const [roleOpen, setRoleOpen] = useState(false);
   // A new key per opening starts the role dialog at its first step.
   const [roleDialogKey, setRoleDialogKey] = useState(0);
-  const [removeOpen, setRemoveOpen] = useState(false);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const roleButtonRef = useRef<HTMLButtonElement>(null);
   const removeButtonRef = useRef<HTMLButtonElement>(null);
@@ -73,8 +70,8 @@ export function PersonAccess({ person, actor }: { person: AdminUser; actor: Acto
   });
 
   const role = useMutation({
-    mutationFn: ({ next, stepUpToken }: { next: MemberRole; stepUpToken?: string }) =>
-      stepUpToken ? changeMemberRole(person.userId, next, stepUpToken) : changeMemberRole(person.userId, next),
+    mutationFn: ({ next, stepUpToken }: { next: MemberRole; stepUpToken: string }) =>
+      changeMemberRole(person.userId, next, stepUpToken),
     onMutate: () => setStatus(""),
     onSuccess: async (_result, { next }) => {
       await refreshPeople();
@@ -84,28 +81,22 @@ export function PersonAccess({ person, actor }: { person: AdminUser; actor: Acto
     onError: (error) => { if (isMemberGone(error)) void refreshPeople(); }
   });
 
-  // A local account needs the manager's proof again before a role change or
-  // removal.
-  const isLocalAccount = accountStatusOf(person) !== null;
-  const [localRemoveOpen, setLocalRemoveOpen] = useState(false);
+  // A role change and a removal need the manager's proof again.
+  const [removeOpen, setRemoveOpen] = useState(false);
   // The role that waits for the manager's proof, after the role dialog.
-  const [localRole, setLocalRole] = useState<MemberRole | null>(null);
-  const [localRoleOpen, setLocalRoleOpen] = useState(false);
+  const [nextRole, setNextRole] = useState<MemberRole | null>(null);
+  const [roleProofOpen, setRoleProofOpen] = useState(false);
 
   const confirmRole = (next: MemberRole) => {
-    if (!isLocalAccount) {
-      role.mutate({ next });
-      return;
-    }
-    setLocalRole(next);
+    setNextRole(next);
     setRoleOpen(false);
-    setLocalRoleOpen(true);
+    setRoleProofOpen(true);
   };
 
-  const changeLocalRole = async (stepUpToken: string) => {
-    if (!localRole) return;
+  const changeRole = async (stepUpToken: string) => {
+    if (!nextRole) return;
     try {
-      await role.mutateAsync({ next: localRole, stepUpToken });
+      await role.mutateAsync({ next: nextRole, stepUpToken });
     } catch (caught) {
       // A refused proof stays in the step-up dialog, to try again. Other
       // refusals show in the role dialog, at the step the manager left.
@@ -113,14 +104,6 @@ export function PersonAccess({ person, actor }: { person: AdminUser; actor: Acto
       setRoleOpen(true);
     }
   };
-
-  const removal = useMutation({
-    mutationFn: () => removeMember(person.userId),
-    onSuccess: () => finishRemoval(`${name} was removed from the organization.`),
-    onError: (error) => {
-      if (isMemberGone(error)) finishRemoval(`${name} is no longer a member of the organization.`);
-    }
-  });
 
   function finishRemoval(message: string) {
     queryClient.removeQueries({ queryKey: queryKeys.admin.memberMonthUsage(person.userId) });
@@ -188,11 +171,7 @@ export function PersonAccess({ person, actor }: { person: AdminUser; actor: Acto
               variant="ghost"
               size="sm"
               className="-ml-3 text-danger hover:bg-danger-surface hover:text-danger"
-              onClick={() => {
-                removal.reset();
-                if (isLocalAccount) setLocalRemoveOpen(true);
-                else setRemoveOpen(true);
-              }}
+              onClick={() => setRemoveOpen(true)}
             >
               Remove from organization…
             </Button>
@@ -214,35 +193,34 @@ export function PersonAccess({ person, actor }: { person: AdminUser; actor: Acto
         onConfirm={confirmRole}
       />
       <StepUpDialog
-        open={localRoleOpen}
-        onOpenChange={setLocalRoleOpen}
+        open={roleProofOpen}
+        onOpenChange={setRoleProofOpen}
+        onCloseAutoFocus={handleRoleDialogCloseFocus}
         action="member.role_change"
-        title={localRole === "owner" ? `Make ${name} an owner?` : `Change ${name} to ${ROLE_INFO[localRole ?? "member"].label.toLowerCase()}?`}
-        description={`${ROLE_INFO[person.role].label} to ${ROLE_INFO[localRole ?? "member"].label.toLowerCase()}.${localRole === "owner" ? " You cannot undo this." : ""}`}
-        confirmLabel={localRole === "owner" ? "Make owner" : `Change to ${ROLE_INFO[localRole ?? "member"].label.toLowerCase()}`}
-        run={changeLocalRole}
+        title={nextRole === "owner" ? `Make ${name} an owner?` : `Change ${name} to ${ROLE_INFO[nextRole ?? "member"].label.toLowerCase()}?`}
+        description={`${ROLE_INFO[person.role].label} to ${ROLE_INFO[nextRole ?? "member"].label.toLowerCase()}.${nextRole === "owner" ? " You cannot undo this." : ""}`}
+        confirmLabel={nextRole === "owner" ? "Make owner" : `Change to ${ROLE_INFO[nextRole ?? "member"].label.toLowerCase()}`}
+        run={changeRole}
       />
       <StepUpDialog
-        open={localRemoveOpen}
-        onOpenChange={setLocalRemoveOpen}
+        open={removeOpen}
+        onOpenChange={setRemoveOpen}
+        onCloseAutoFocus={handleRemoveDialogCloseFocus}
         action="member.remove"
         title={`Remove ${name} from the organization?`}
         description={`${REMOVAL_EFFECTS.join(" ")} Their account ends for good. ${REMOVAL_LIMITS}`}
         confirmLabel="Remove from organization"
         destructive
         run={async (token) => {
-          await removeMember(person.userId, token);
+          try {
+            await removeMember(person.userId, token);
+          } catch (caught) {
+            if (!isMemberGone(caught)) throw caught;
+            finishRemoval(`${name} is no longer a member of the organization.`);
+            return;
+          }
           finishRemoval(`${name} was removed from the organization.`);
         }}
-      />
-      <RemoveMemberDialog
-        open={removeOpen}
-        onOpenChange={setRemoveOpen}
-        onCloseAutoFocus={handleRemoveDialogCloseFocus}
-        name={name}
-        pending={removal.isPending}
-        error={removal.error && !isMemberGone(removal.error) ? memberActionError(removal.error, "Could not remove this person.") : null}
-        onConfirm={() => removal.mutate()}
       />
     </aside>
   );

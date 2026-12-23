@@ -7,7 +7,6 @@ import type { AttachOverlaysInput } from "../../../../apps/backend/src/overlay-c
 import {
   apiError,
   parseRequestInput,
-  PERMANENT_PII_ERROR_CODES,
   ProjectAccessError,
   type RequestLimitsInterface,
   serialize,
@@ -23,8 +22,6 @@ import {
   MicrosoftConnectionRequiredError,
   MicrosoftFilesService,
   MicrosoftGraphRequestError,
-  MicrosoftImportBlockedError,
-  MicrosoftImportPiiScanError,
   MicrosoftImportTooLargeError,
   MicrosoftUnsupportedImportError
 } from "../services/microsoft-files-service.js";
@@ -95,23 +92,6 @@ export function replyForMicrosoftError(reply: import("fastify").FastifyReply, er
       message: error.message,
       detail: error.detail
     };
-  }
-
-  if (error instanceof MicrosoftImportBlockedError) {
-    reply.code(422);
-    return {
-      error: "pii_block",
-      message: error.message,
-      blockReason: error.blockReason,
-      scanRunId: error.scanRunId
-    };
-  }
-
-  if (error instanceof MicrosoftImportPiiScanError) {
-    // A permanent rejection (an unscannable type, an unreadable PDF) is the
-    // file's fault, as for a direct upload. Only a provider failure is a 503.
-    reply.code(PERMANENT_PII_ERROR_CODES.has(error.code) ? 422 : 503);
-    return { error: error.code, message: error.message };
   }
 
   throw error;

@@ -57,7 +57,7 @@ export async function registerProjectFileRoutes(
   app: FastifyInstance,
   stores: ProjectFileRouteStores,
 ) {
-  // Use the app's store: it has the PII service and the maintenance pool.
+  // Use the app's store: it has the maintenance pool.
   const files = stores.projectFiles;
   // Scope the error handler to this plugin; existing project routes keep theirs.
   await app.register(async (routes) => {

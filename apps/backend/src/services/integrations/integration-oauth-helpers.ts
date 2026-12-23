@@ -107,7 +107,7 @@ export function createOAuthBrowserBinding(
         // Authorize is a credentialed fetch from the frontend origin. When the
         // frontend and the API are different sites, the browser stores a cookie
         // from that response only with SameSite=None, which requires Secure
-        // (same as the refresh and WorkOS flow cookies). The provider then
+        // (same as the refresh cookie). The provider then
         // sends the browser to the callback with a top-level GET, which carries
         // the cookie. Plain-http local dev is same-site on localhost, so Lax is
         // sufficient there and Secure is not possible.

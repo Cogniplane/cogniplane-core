@@ -3,7 +3,6 @@
 // Overlay source files import from `overlay-sdk.ts`, not from this file.
 // `overlay-sdk.test.ts` enforces both rules.
 
-export { skipUploadScan } from "./composition-stubs.js";
 export { createTestConfig } from "./test-config.js";
 export { devDataRoutes } from "./data-routes.js";
 export { FakeRefreshTokenRedis } from "./fake-refresh-token-redis.js";
@@ -22,7 +21,6 @@ export {
   ManagedToolFactoryRegistry,
   type ManagedToolFactoryDeps
 } from "../services/managed-tools/factory.js";
-export { PiiImportScopeRegistry } from "../services/pii/pii-import-scopes.js";
 export type { LimitExceededErrorPayload } from "../services/request-limits.js";
 export type { ToolExecutionContext } from "../services/auth/tool-execution-context-store.js";
 

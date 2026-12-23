@@ -148,7 +148,7 @@ function setup(scenario: Scenario = {}) {
     .onQuery("FROM policy_rule", many(scenario.rules ?? []))
     .onQuery("policy_enforcement_mode", one({ policy_enforcement_mode: "enforce" }))
     .onQuery("SET decided_by_user_id = $3", () => ({ rows: [], rowCount: scenario.approvedRows ?? 1 }))
-    .onQuery("m.user_id = ANY($2::text[]) AND (li.status", one({ user_id: "u-reader" }))
+    .onQuery("m.user_id = ANY($2::text[]) AND li.status = 'active'", one({ user_id: "u-reader" }))
     .onQuery("m.role IN ('owner', 'admin')", one({ user_id: "u-manager" }))
     .onQuery("u.display_name", one({ user_id: "u-reader", display_name: "Reader", email: "reader@example.test" }))
     .onQuery("INSERT INTO application_run_actions", one({ expires_at: NOW }))

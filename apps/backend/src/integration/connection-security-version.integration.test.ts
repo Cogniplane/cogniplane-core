@@ -4,7 +4,7 @@
 // (migration 083). After a security change of the owner's local account, the
 // read for use does not return the connection (it is suspended). The owner's
 // read shows it as suspended. Only a confirm from a current session restores
-// it. WorkOS owners are not compared.
+// it.
 //
 // These tests run the production store SQL and LocalAccountService against
 // real Postgres under RLS. The Microsoft store is in the private overlay; its
@@ -31,8 +31,8 @@ import { MemberMcpCredentialStore } from "../services/member-mcp-credential-stor
 import { McpServerStore } from "../services/mcp-server-store.js";
 import { TenantSettingsStore } from "../services/tenant-settings-store.js";
 import { adminDatabaseUrl, appPool, maintenancePool, superuserPool } from "./support/database.js";
-import { seedMembership, seedTenant, seedUser } from "./support/fixtures.js";
-import { withStagedDatabase } from "./support/staged-migrations.js";
+import { seedUser } from "./support/fixtures.js";
+import { insertAccountBefore117, withStagedDatabase } from "./support/staged-migrations.js";
 
 const META: RequestMeta = { ipAddress: "203.0.113.9", userAgent: "integration" };
 const ORIGIN = "https://app.test";
@@ -90,14 +90,6 @@ const McpConnectionBeforeSchema = z.object({
 const CapabilityOptionBeforeSchema = z.object({
   connectionStatus: STATUS_BEFORE.optional(), accountLabel: z.string().nullable().optional()
 });
-
-/** A WorkOS member: no local identity. */
-async function workosMember(): Promise<{ tenantId: string; userId: string }> {
-  const tenantId = await seedTenant();
-  const userId = await seedUser();
-  await seedMembership(tenantId, userId, "member");
-  return { tenantId, userId };
-}
 
 function oauthFields(githubUserId: string) {
   return {
@@ -308,24 +300,15 @@ describe.skipIf(!adminDatabaseUrl())("personal connections after a security chan
     expect((await github.get(owner.tenantId, owner.userId))?.githubUserId).toBe("mine");
     expect((await notion.get(owner.tenantId, owner.userId))?.notionUserId).toBe("n-mine");
 
-    // A WorkOS member has no version: only NULL passes.
-    const member = await workosMember();
-    await expect(github.upsert({ tenantId: member.tenantId, userId: member.userId, ...oauthFields("w"), ownerSecurityVersion: 1 }))
-      .rejects.toBeInstanceOf(OwnerSecurityVersionChangedError);
+    // A person without an account in the tenant has no version: nothing passes.
+    const stranger = { tenantId: owner.tenantId, userId: await seedUser() };
+    for (const ownerSecurityVersion of [0, 1, null]) {
+      await expect(github.upsert({ ...stranger, ...oauthFields("w"), ownerSecurityVersion }))
+        .rejects.toBeInstanceOf(OwnerSecurityVersionChangedError);
+    }
   });
 
-  test("a WorkOS owner has no security version: connections without one stay usable", async () => {
-    const member = await workosMember();
-    const github = new GithubConnectionStore(appPool());
-    await github.upsert({ tenantId: member.tenantId, userId: member.userId, ...oauthFields("w-1"), ownerSecurityVersion: null });
-    expect((await github.get(member.tenantId, member.userId))?.githubUserId).toBe("w-1");
-    expect(await github.getForOwner(member.tenantId, member.userId)).toMatchObject({ suspended: false });
-    const notion = new NotionConnectionStore(appPool());
-    await notion.upsert({ tenantId: member.tenantId, userId: member.userId, ...notionFields("w-n", null), ownerSecurityVersion: null });
-    expect(await notion.get(member.tenantId, member.userId)).not.toBeNull();
-  });
-
-  test("a local owner's connection with no stored version is suspended", async () => {
+  test("a connection with no stored version is suspended", async () => {
     const owner = await activeLocalOwner();
     const github = new GithubConnectionStore(appPool());
     await github.upsert({ tenantId: owner.tenantId, userId: owner.userId, ...oauthFields("x"), ownerSecurityVersion: 1 });
@@ -343,12 +326,7 @@ describe.skipIf(!adminDatabaseUrl())("migration 083: connection owner security v
   test("runs again on a database that applied the earlier 081 file", async () => {
     await withStagedDatabase(async ({ db, migrate }) => {
       await migrate((file) => Number.parseInt(file, 10) <= 82);
-      const boot = await bootstrapLocalTenant(db, ORIGIN, {
-        tenantName: "Applied 081", ownerEmail: `${randomUUID()}@example.test`, ownerName: "Owner"
-      });
-      await db.query(
-        `UPDATE local_identities SET security_version = 3, updated_at = NOW() - INTERVAL '1 day'
-         WHERE tenant_id = $1 AND user_id = $2`, [boot.tenantId, boot.userId]);
+      const boot = await insertAccountBefore117(db, { securityVersion: 3, changedAgo: "1 day" });
       // Connected after the change, so the backfill alone would store 3.
       await db.query(
         `INSERT INTO user_github_connections (tenant_id, user_id, github_user_id, github_login, access_token_encrypted, created_at, updated_at)
@@ -370,21 +348,8 @@ describe.skipIf(!adminDatabaseUrl())("migration 083: connection owner security v
       await migrate((file) => Number.parseInt(file, 10) <= 82);
 
       // Local owners whose last security change was one day ago, at version 3.
-      const localOwner = async () => {
-        const boot = await bootstrapLocalTenant(db, ORIGIN, {
-          tenantName: "Before 083", ownerEmail: `${randomUUID()}@example.test`, ownerName: "Owner"
-        });
-        await db.query(
-          `UPDATE local_identities SET security_version = 3, updated_at = NOW() - INTERVAL '1 day'
-           WHERE tenant_id = $1 AND user_id = $2`, [boot.tenantId, boot.userId]);
-        return { tenantId: boot.tenantId, userId: boot.userId };
-      };
-      // A WorkOS member in another tenant.
-      const workos = { tenantId: randomUUID(), userId: randomUUID() };
-      await db.query("INSERT INTO tenants (tenant_id, tenant_name, slug) VALUES ($1, 'WorkOS', $1)", [workos.tenantId]);
-      await db.query("INSERT INTO users (user_id, email) VALUES ($1, $2)", [workos.userId, `${workos.userId}@example.test`]);
-      await db.query("INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, 'member')",
-        [workos.tenantId, workos.userId]);
+      const localOwner = () => insertAccountBefore117(db, { securityVersion: 3, changedAgo: "1 day" });
+      const someoneElse = await localOwner();
 
       type Person = { tenantId: string; userId: string };
       // `created` and `updated` are offsets from now, as SQL intervals.
@@ -422,11 +387,10 @@ describe.skipIf(!adminDatabaseUrl())("migration 083: connection owner security v
       const ghInOAuthMargin = await localOwner(); await github(ghInOAuthMargin, "86100 seconds", "86100 seconds");
       // An event of another member does not count.
       const ghOtherEvent = await localOwner(); await github(ghOtherEvent, "2 days", "2 days");
-      await event({ tenantId: ghOtherEvent.tenantId, userId: workos.userId }, "user.github.connected", "1 hour");
+      await event({ tenantId: ghOtherEvent.tenantId, userId: someoneElse.userId }, "user.github.connected", "1 hour");
       // Another event type does not count.
       const ghOtherType = await localOwner(); await github(ghOtherType, "2 days", "2 days");
       await event(ghOtherType, "user.github.repositories_updated", "1 hour");
-      await github(workos, "2 days", "2 days");
 
       const notionBefore = await localOwner(); await notion(notionBefore, "2 days");
       const notionReconnected = await localOwner(); await notion(notionReconnected, "2 days");
@@ -449,7 +413,6 @@ describe.skipIf(!adminDatabaseUrl())("migration 083: connection owner security v
       await mcp(mcpOwner, "saved-after", "1 hour", "enc");
       await mcp(mcpOwner, "removed-after", "1 hour", null);
       await mcp(mcpOwner, "in-margin", "86370 seconds", "enc");
-      await mcp(workos, "workos", "2 days", "enc");
 
       await migrate((file) => Number.parseInt(file, 10) === 83);
 
@@ -462,11 +425,10 @@ describe.skipIf(!adminDatabaseUrl())("migration 083: connection owner security v
         ghCreatedAfter: await versionOf("user_github_connections", ghCreatedAfter),
         ghInOAuthMargin: await versionOf("user_github_connections", ghInOAuthMargin),
         ghOtherEvent: await versionOf("user_github_connections", ghOtherEvent),
-        ghOtherType: await versionOf("user_github_connections", ghOtherType),
-        ghWorkos: await versionOf("user_github_connections", workos)
+        ghOtherType: await versionOf("user_github_connections", ghOtherType)
       }).toEqual({
         ghUsedAfter: null, ghReconnected: 3, ghCreatedAfter: 3, ghInOAuthMargin: null,
-        ghOtherEvent: null, ghOtherType: null, ghWorkos: null
+        ghOtherEvent: null, ghOtherType: null
       });
       expect({
         notionBefore: await versionOf("user_notion_connections", notionBefore),
@@ -485,16 +447,14 @@ describe.skipIf(!adminDatabaseUrl())("migration 083: connection owner security v
         savedBefore: await versionOf("member_mcp_credentials", mcpOwner, "AND server_id = 'saved-before'"),
         savedAfter: await versionOf("member_mcp_credentials", mcpOwner, "AND server_id = 'saved-after'"),
         removedAfter: await versionOf("member_mcp_credentials", mcpOwner, "AND server_id = 'removed-after'"),
-        inMargin: await versionOf("member_mcp_credentials", mcpOwner, "AND server_id = 'in-margin'"),
-        workos: await versionOf("member_mcp_credentials", workos)
-      }).toEqual({ savedBefore: null, savedAfter: 3, removedAfter: null, inMargin: null, workos: null });
+        inMargin: await versionOf("member_mcp_credentials", mcpOwner, "AND server_id = 'in-margin'")
+      }).toEqual({ savedBefore: null, savedAfter: 3, removedAfter: null, inMargin: null });
 
-      // The production read: connections with no version of a local owner
-      // are suspended; the WorkOS connection and the kept ones are not.
+      // The production read: connections with no version are
+      // suspended; the kept ones are not.
       const githubStore = new GithubConnectionStore(db);
       expect(await githubStore.get(ghUsedAfter.tenantId, ghUsedAfter.userId)).toBeNull();
       expect(await githubStore.get(ghReconnected.tenantId, ghReconnected.userId)).not.toBeNull();
-      expect(await githubStore.get(workos.tenantId, workos.userId)).not.toBeNull();
     });
   });
 });

@@ -9,8 +9,6 @@ import { parseRequestInput } from "../lib/route-validation.js";
 import { serialize } from "../lib/serialize-response.js";
 import type { ApplicationTriggerStore } from "../services/applications/application-trigger-store.js";
 import { parseWebhookHeaders, verifyWebhook } from "../services/applications/webhook-signature.js";
-import { type PiiProtectionService, PiiProtectionServiceError } from "../services/pii/pii-protection-service.js";
-import { PERMANENT_PII_ERROR_CODES } from "../services/pii/pii-scan-job-handler.js";
 import { clientIpKey, enforceRateLimit } from "../services/rate-limit-reply.js";
 import type { RequestLimitsInterface } from "../services/request-limits.js";
 
@@ -20,7 +18,7 @@ import type { RequestLimitsInterface } from "../services/request-limits.js";
 //   1. IP rate limit, headers, endpoint and signature. An unknown endpoint and
 //      a bad signature get the same answer.
 //   2. Rate limit of the endpoint and the tenant, then the duplicate check.
-//   3. Credentials are removed, then the PII gate, then the event is stored. Only then the sender gets a 202.
+//   3. Credentials are removed, then the event is stored. Only then the sender gets a 202.
 // Any other answer tells the sender to deliver again.
 
 export const WEBHOOK_BODY_LIMIT_BYTES = 256 * 1024;
@@ -30,11 +28,7 @@ const pathId = z.string().min(1).max(200).regex(/^\P{Cc}+$/u);
 const webhookParams = z.object({ tenantId: pathId, triggerId: pathId });
 
 export type ApplicationWebhookRouteDeps = {
-  triggers: Pick<
-    ApplicationTriggerStore,
-    "getWebhookEndpoint" | "hasEvent" | "storeWebhookEvent" | "recordBlockedWebhook"
-  >;
-  piiProtection: Pick<PiiProtectionService, "evaluateText"> | undefined;
+  triggers: Pick<ApplicationTriggerStore, "getWebhookEndpoint" | "hasEvent" | "storeWebhookEvent">;
   limits: Pick<RequestLimitsInterface, "consumeRateLimit"> | undefined;
 };
 
@@ -107,33 +101,9 @@ export async function registerApplicationWebhookRoutes(
       if (!endpoint.applicationActive) {
         return reply.code(409).send(apiError("application_not_active", "The application cannot run now."));
       }
-      const text = readPayload(body);
-      if (text === null) return reply.code(400).send(apiError("invalid_webhook_payload", "The payload must be JSON text."));
-
-      let payloadText = text;
-      let piiAction: "allow" | "report" | "transform" = "allow";
-      try {
-        const decision = await deps.piiProtection?.evaluateText({ tenantId, text, subject: { kind: "upload" } });
-        if (decision?.action === "block") {
-          await deps.triggers.recordBlockedWebhook({
-            tenantId,
-            applicationId: endpoint.applicationId,
-            triggerId,
-            findingsCount: decision.findings.length
-          });
-          return reply
-            .code(422)
-            .send(apiError("pii_blocked", "The payload has personal data that the organization does not accept."));
-        }
-        if (decision?.action === "transform") payloadText = decision.transformedText;
-        if (decision) piiAction = decision.action;
-      } catch (error) {
-        if (!(error instanceof PiiProtectionServiceError)) throw error;
-        request.log.warn({ code: error.code, triggerId }, "webhook PII check failed");
-        const permanent = PERMANENT_PII_ERROR_CODES.has(error.code);
-        return reply
-          .code(permanent ? 422 : 503)
-          .send(apiError("pii_check_failed", "The payload could not be checked for personal data."));
+      const payloadText = readPayload(body);
+      if (payloadText === null) {
+        return reply.code(400).send(apiError("invalid_webhook_payload", "The payload must be JSON text."));
       }
 
       const outcome = await deps.triggers.storeWebhookEvent({
@@ -142,8 +112,7 @@ export async function registerApplicationWebhookRoutes(
         webhookId: headers.webhookId,
         signedWith,
         payloadText,
-        payloadBytes: body.byteLength,
-        piiAction
+        payloadBytes: body.byteLength
       });
       switch (outcome) {
         case "stored":

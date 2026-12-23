@@ -43,33 +43,6 @@ describe("toAguiMessages", () => {
     ]);
   });
 
-  test("renders a PII-blocked system row as an assistant bubble (history matches the live AG-UI block)", () => {
-    const seeded = toAguiMessages([
-      makeMessage({
-        messageId: "blk-1",
-        role: "system",
-        content: "Message blocked by organization policy.",
-        detail: { pii: { status: "blocked", modeApplied: "block", blockReason: "email" } }
-      })
-    ]);
-    expect(seeded).toEqual([
-      { id: "blk-1", role: "assistant", content: "Message blocked by organization policy." }
-    ]);
-  });
-
-  test("does NOT render a non-blocked system row (e.g. titling) as a bubble", () => {
-    const seeded = toAguiMessages([
-      makeMessage({ messageId: "s1", role: "system", content: "Chat titled" }),
-      makeMessage({
-        messageId: "s2",
-        role: "system",
-        content: "some note",
-        detail: { pii: { status: "detected" } }
-      })
-    ]);
-    expect(seeded).toEqual([]);
-  });
-
   test("interleaves reasoning segments with text and tool cards by offset (F5)", () => {
     // Live: think → "hello" → tool → think → "bye". Reload must reproduce that
     // order, not one reasoning block up top.

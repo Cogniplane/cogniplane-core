@@ -116,13 +116,6 @@ export const MessageSchema = z.object({
   // Set on an interrupted turn that the backend stopped. Absent otherwise.
   stopReason: TurnStopReasonSchema.nullable().optional(),
   projectInstructions: ProjectInstructionsSnapshotSchema.nullable().optional(),
-  // Frontend-only field (passthrough): when the user's message was rewritten
-  // by the PII detector before the runtime saw it, the SSE stream surfaces a
-  // `user_message_replaced` custom event carrying the scan_run_id. The
-  // optimistic user message stamps this id so the activity timeline can show
-  // a "this was redacted" banner. The backend does not currently persist or
-  // return this value on session reload.
-  piiScanRunId: z.string().nullable().default(null),
   createdAt: IsoDateSchema,
   updatedAt: IsoDateSchema
 }).passthrough();
@@ -176,7 +169,7 @@ export const GENERATIVE_UI_PANEL_TARGET = "side-panel";
 export const GENERATIVE_UI_TARGETS = ["chat", GENERATIVE_UI_PANEL_TARGET] as const;
 export type GenerativeUiTarget = (typeof GENERATIVE_UI_TARGETS)[number];
 // The props that the model sets on the ArtifactCard component of that catalog.
-// Only the id: the browser reads the name, status, size, type and PII label of
+// Only the id: the browser reads the name, status, size and type of
 // the file from the session's artifact list, never from the model.
 export const ArtifactCardPropsSchema = z.object({ artifactId: z.string().uuid() });
 // The props of the Checklist component of that catalog. The model sets the

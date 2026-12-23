@@ -32,12 +32,10 @@ link here instead of repeating these rules.
 
 - Auth: `AUTH_MODE=jwt` requires `REDIS_URL`, distinct application and
   maintenance database URLs, an application role under RLS, and non-default
-  `JWT_SECRET` and `DATA_ENCRYPTION_SECRET`. `AUTH_LOGIN_TYPES` defaults to
-  `workos`; WorkOS login requires `WORKOS_API_KEY`, `WORKOS_CLIENT_ID` and
-  `WORKOS_REDIRECT_URI`. `AUTH_MODE=workos` means `jwt` with WorkOS login.
-  `JWT_VERIFICATION_KEYS` must not redefine `JWT_KEY_ID` with another secret.
-- `local` login requires Node 24.7 or later (`crypto.argon2`).
-- `WEBAUTHN_RP_ID` requires `local` login and must be the host name of
+  `JWT_SECRET` and `DATA_ENCRYPTION_SECRET`. `JWT_VERIFICATION_KEYS` must not
+  redefine `JWT_KEY_ID` with another secret.
+- `AUTH_MODE=jwt` requires Node 24.7 or later (`crypto.argon2`).
+- `WEBAUTHN_RP_ID` requires `AUTH_MODE=jwt` and must be the host name of
   `API_ORIGIN` or a parent domain of it.
 - `SMTP_URL` and `MAIL_FROM` are set together, only with `AUTH_MODE=jwt`.
   `SMTP_ALLOW_PLAINTEXT` is refused unless `NODE_ENV` is unset, `development`,
@@ -71,15 +69,10 @@ link here instead of repeating these rules.
   the watchdog off.
 - `SESSION_EXECUTION_LEASE_MS` must exceed twice
   `SESSION_EXECUTION_HEARTBEAT_MS`.
-- `UTILITY_LLM_ENABLED` requires its base URL and model. `PII_PROVIDER_ENABLED`
-  requires `PII_LLM_API_KEY`. `PII_RETENTION_KEK` is 64 hex characters.
+- `UTILITY_LLM_ENABLED` requires its base URL and model.
 - `PDFTOTEXT_BINARY_PATH` must name `pdftotext`, `pdftotext.*` or `pdftotext-*`.
-  `PDFINFO_BINARY_PATH`, `PDFTOPPM_BINARY_PATH` and `TESSERACT_BINARY_PATH`
-  follow the same rule with their own tool names.
-- With `PII_PDF_OCR_ENABLED`, `PII_PROVIDER_TIMEOUT_MS + PII_PDF_OCR_TIMEOUT_MS`
-  must be less than `SCHEDULER_JOB_TIMEOUT_MS`, and the boot stops when the OCR
-  tools do not run or tesseract does not have each language in
-  `PII_PDF_OCR_LANGUAGES` ([PDF OCR](architecture/pii.md#pdf-ocr)).
+  `PDFINFO_BINARY_PATH` and `PDFTOPPM_BINARY_PATH` follow the same rule with
+  their own tool names.
 - `TRUST_PROXY` is `false`, `true`, or a list of IPs and CIDRs; hop counts are
   refused.
 
@@ -103,7 +96,7 @@ from build arguments). Frontend variables are in `apps/frontend/.env.example`
 | `DATABASE_URL` | string, minimum 1 | `"postgres://app_user:app_user_password@localhost:5432/cogniplane"` | [database-roles](database-roles.md), [self-hosting](self-hosting.md) |
 | `MODEL_SPENDING_MONTHLY_LIMIT_USD` | number, minimum 0, maximum 1_000_000 | `unset` | [model-spending](architecture/model-spending.md), [self-hosting](self-hosting.md) |
 | `MODEL_SPENDING_TURN_RESERVATION_USD` | number, minimum 0.000001, maximum 1_000_000 | `1` | [model-spending](architecture/model-spending.md), [self-hosting](self-hosting.md) |
-| `LOCAL_DEV_USER_ID` | string, minimum 1 | `"local-dev-user"` | [startup rules](#startup-rules) |
+| `LOCAL_DEV_USER_ID` | string, minimum 1 | `"local-dev-user"` | [startup rules](#startup-rules), [auth](architecture/auth.md) |
 | `ADMIN_USER_IDS` | string | `unset` | [startup rules](#startup-rules), [getting-started](getting-started.md) |
 | `ANTHROPIC_API_KEY` | string, minimum 1 | `unset` | [models](architecture/models.md), [docker-deploy](docker-deploy.md) |
 | `OPENAI_API_KEY` | string, minimum 1 | `unset` | [models](architecture/models.md), [getting-started](getting-started.md) |
@@ -160,7 +153,6 @@ from build arguments). Frontend variables are in `apps/frontend/.env.example`
 | `PRLIMIT_BINARY_PATH` | string, minimum 1, additional validation in source | `"prlimit"` | [projects-and-files](architecture/projects-and-files.md) |
 | `PDF_PREVIEW_MAX_CONCURRENT` | number, integer, > 0, maximum 64 | `2` | [projects-and-files](architecture/projects-and-files.md) |
 | `PDF_PREVIEW_MEMORY_LIMIT_MB` | number, integer, minimum 0, maximum 1024 * 1024 | `1024` | [projects-and-files](architecture/projects-and-files.md), [self-hosting](self-hosting.md) |
-| `TESSERACT_BINARY_PATH` | string, minimum 1, additional validation in source | `"tesseract"` | [startup rules](#startup-rules) |
 | `RATE_LIMIT_WINDOW_MS` | number, integer, > 0 | `60000` | [data](architecture/data.md) |
 | `SESSION_CREATE_LIMIT_PER_USER_PER_WINDOW` | number, integer, minimum 0 | `10` | [data](architecture/data.md) |
 | `SESSION_CREATE_LIMIT_PER_TENANT_PER_WINDOW` | number, integer, minimum 0 | `50` | [data](architecture/data.md) |
@@ -183,8 +175,6 @@ from build arguments). Frontend variables are in `apps/frontend/.env.example`
 | `AUTH_REFRESH_LIMIT_PER_FAMILY_PER_WINDOW` | number, integer, minimum 0 | `60` | [data](architecture/data.md) |
 | `ADMIN_QUERY_LIMIT_PER_USER_PER_WINDOW` | number, integer, minimum 0 | `300` | [data](architecture/data.md) |
 | `ADMIN_QUERY_LIMIT_PER_TENANT_PER_WINDOW` | number, integer, minimum 0 | `1000` | [data](architecture/data.md) |
-| `AUTH_ORGANIZATIONS_LIMIT_PER_USER_PER_WINDOW` | number, integer, minimum 0 | `20` | [data](architecture/data.md) |
-| `AUTH_ORGANIZATIONS_LIMIT_PER_TENANT_PER_WINDOW` | number, integer, minimum 0 | `100` | [data](architecture/data.md) |
 | `RESOURCE_READ_LIMIT_PER_USER_PER_WINDOW` | number, integer, minimum 0 | `20` | [data](architecture/data.md) |
 | `RESOURCE_READ_LIMIT_PER_TENANT_PER_WINDOW` | number, integer, minimum 0 | `100` | [data](architecture/data.md) |
 | `PDF_PAGE_PREVIEW_LIMIT_PER_USER_PER_WINDOW` | number, integer, minimum 0 | `120` | [data](architecture/data.md) |
@@ -202,16 +192,14 @@ from build arguments). Frontend variables are in `apps/frontend/.env.example`
 | `SCHEDULER_ENABLED` | boolean | `true` | [runtime](architecture/runtime.md), [self-hosting](self-hosting.md) |
 | `SCHEDULER_POLL_INTERVAL_MS` | number, integer, > 0 | `30000` | [runtime](architecture/runtime.md), [self-hosting](self-hosting.md) |
 | `SCHEDULER_MAX_CONCURRENT_JOBS` | number, integer, > 0 | `2` | [runtime](architecture/runtime.md), [self-hosting](self-hosting.md) |
-| `SCHEDULER_JOB_TIMEOUT_MS` | number, integer, > 0 | `300000` | [startup rules](#startup-rules), [pii](architecture/pii.md) |
+| `SCHEDULER_JOB_TIMEOUT_MS` | number, integer, > 0 | `300000` | [runtime](architecture/runtime.md), [tools](architecture/tools.md) |
 | `SCHEDULER_MAX_CONSECUTIVE_FAILURES` | number, integer, > 0 | `5` | [runtime](architecture/runtime.md), [self-hosting](self-hosting.md) |
 | `APPLICATION_WORKER_ENABLED` | boolean | `false` | [applications](architecture/applications.md), [decisions](decisions.md) |
 | `APPLICATION_WORKER_POLL_INTERVAL_MS` | number, integer, > 0 | `5000` | [applications](architecture/applications.md) |
 | `APPLICATION_APPROVER_COOLING_OFF_MS` | number, integer, minimum 0 | `86400000` | [applications](architecture/applications.md) |
 | `APPLICATION_LOCAL_EXECUTOR_ENABLED` | boolean | `false` | [applications](architecture/applications.md), [decisions](decisions.md) |
 | `APPLICATION_LOCAL_EXECUTOR_PYTHON` | string, minimum 1 | `"python3"` | [applications](architecture/applications.md) |
-| `PII_SCAN_MAX_CONCURRENT_JOBS` | number, integer, > 0 | `2` | [pii](architecture/pii.md) |
-| `AUTH_MODE` | one of ["jwt", "workos", "dev-headers"] | `"dev-headers"` | [startup rules](#startup-rules), [auth](architecture/auth.md) |
-| `AUTH_LOGIN_TYPES` | string | `unset` | [startup rules](#startup-rules), [auth](architecture/auth.md) |
+| `AUTH_MODE` | one of ["jwt", "dev-headers"] | `"dev-headers"` | [startup rules](#startup-rules), [auth](architecture/auth.md) |
 | `LOCAL_AUTH_HASH_CONCURRENCY` | number, integer, minimum 1, maximum 64 | `2` | [local-accounts](architecture/local-accounts.md) |
 | `WEBAUTHN_RP_ID` | string, minimum 1 | `unset` | [startup rules](#startup-rules), [local-accounts](architecture/local-accounts.md) |
 | `WEBAUTHN_RP_NAME` | string, minimum 1, maximum 64 | `"Cogniplane"` | [local-accounts](architecture/local-accounts.md) |
@@ -227,9 +215,6 @@ from build arguments). Frontend variables are in `apps/frontend/.env.example`
 | `MCP_UPSTREAM_TIMEOUT_MS` | number, integer, > 0 | `30000` | [tools](architecture/tools.md) |
 | `MCP_UPSTREAM_MAX_RESPONSE_BYTES` | number, integer, > 0 | `4194304` | [tools](architecture/tools.md) |
 | `MCP_CONNECTION_TEST_TIMEOUT_MS` | number, integer, > 0, maximum 30_000 | `8000` | [tools](architecture/tools.md) |
-| `WORKOS_API_KEY` | string, minimum 1 | `unset` | [startup rules](#startup-rules), [operations](operations.md) |
-| `WORKOS_CLIENT_ID` | string, minimum 1 | `unset` | [startup rules](#startup-rules), [self-hosting](self-hosting.md) |
-| `WORKOS_REDIRECT_URI` | string, URL | `unset` | [startup rules](#startup-rules), [self-hosting](self-hosting.md) |
 | `GITHUB_OAUTH_CLIENT_ID` | string, minimum 1 | `unset` | [connectors](connectors.md) |
 | `GITHUB_OAUTH_CLIENT_SECRET` | string, minimum 1 | `unset` | [connectors](connectors.md) |
 | `GITHUB_OAUTH_REDIRECT_URI` | string, URL | `unset` | [connectors](connectors.md) |
@@ -252,23 +237,3 @@ from build arguments). Frontend variables are in `apps/frontend/.env.example`
 | `DEEP_AGENTS_EXECUTE_TIMEOUT_MS` | number, integer, > 0 | `120000` | [sandbox](architecture/sandbox.md) |
 | `E2B_NETWORK_CONFIRM_TIMEOUT_MS` | number, integer, > 0 | `20000` | [sandbox](architecture/sandbox.md) |
 | `E2B_NETWORK_REQUEST_TIMEOUT_MS` | number, integer, > 0 | `5000` | [sandbox](architecture/sandbox.md) |
-| `PII_PROVIDER_ENABLED` | boolean | `false` | [startup rules](#startup-rules), [pii](architecture/pii.md) |
-| `PII_LLM_BASE_URL` | string, URL | `"https://openrouter.ai/api/v1"` | [pii](architecture/pii.md), [self-hosting](self-hosting.md) |
-| `PII_LLM_API_KEY` | string, minimum 1 | `unset` | [startup rules](#startup-rules), [pii](architecture/pii.md) |
-| `PII_LLM_MODEL` | string, minimum 1 | `"google/gemini-3.5-flash-lite"` | [pii](architecture/pii.md), [self-hosting](self-hosting.md) |
-| `PII_LLM_WIRE_FORMAT` | one of ["openai", "ollama"] | `"openai"` | [pii](architecture/pii.md), [self-hosting](self-hosting.md) |
-| `PII_LLM_DISABLE_THINKING` | boolean | `false` | [pii](architecture/pii.md), [self-hosting](self-hosting.md) |
-| `PII_PROVIDER_TIMEOUT_MS` | number, integer, > 0 | `5000` | [pii](architecture/pii.md) |
-| `PII_PDF_OCR_ENABLED` | boolean | `false` | [startup rules](#startup-rules), [pii](architecture/pii.md) |
-| `PII_PDF_OCR_MAX_PAGES` | number, integer, > 0, maximum 1000 | `20` | [pii](architecture/pii.md), [self-hosting](self-hosting.md) |
-| `PII_PDF_OCR_TIMEOUT_MS` | number, integer, > 0 | `30000` | [pii](architecture/pii.md), [self-hosting](self-hosting.md) |
-| `PII_PDF_OCR_MAX_CONCURRENT` | number, integer, > 0, maximum 64 | `2` | [pii](architecture/pii.md), [self-hosting](self-hosting.md) |
-| `PII_PDF_OCR_LANGUAGES` | string, matches /^[a-z][a-z0-9_]*(\+[a-z][a-z0-9_]*)*$/ | `"eng"` | [startup rules](#startup-rules), [pii](architecture/pii.md) |
-| `PII_ARTIFACT_MAX_BYTES` | number, integer, > 0 | `5242880` | [pii](architecture/pii.md) |
-| `PII_CSV_PREVIEW_ROWS` | number, integer, > 0 | `10` | [pii](architecture/pii.md) |
-| `PII_CSV_PREVIEW_MAX_BYTES` | number, integer, > 0 | `4096` | [pii](architecture/pii.md) |
-| `PII_BREAKER_ENABLED` | boolean | `true` | [pii](architecture/pii.md) |
-| `PII_BREAKER_FAILURE_THRESHOLD` | number, integer, > 0 | `5` | [pii](architecture/pii.md) |
-| `PII_BREAKER_WINDOW_MS` | number, integer, > 0 | `60000` | [pii](architecture/pii.md) |
-| `PII_BREAKER_COOLDOWN_MS` | number, integer, > 0 | `30000` | [pii](architecture/pii.md) |
-| `PII_RETENTION_KEK` | string, matches /^[0-9a-fA-F]{64}$/ | `unset` | [startup rules](#startup-rules), [pii](architecture/pii.md) |

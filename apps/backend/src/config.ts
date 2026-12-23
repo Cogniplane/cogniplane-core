@@ -37,7 +37,7 @@ const booleanFromEnvSchema = z.preprocess((value) => {
 
 export const envSchema = z.object({
   // No flat default: the effective default depends on AUTH_MODE and is resolved
-  // in loadConfig (dev-headers → IPv4 loopback; workos → dual-stack all-interfaces).
+  // in loadConfig (dev-headers → IPv4 loopback; jwt → dual-stack all-interfaces).
   // A flat loopback default would silently break networked deployments — an ALB
   // health check can't reach 127.0.0.1 inside an awsvpc task → rollback.
   API_HOST: z.string().optional(),
@@ -89,10 +89,9 @@ export const envSchema = z.object({
   // Optional operator-run endpoint for small background LLM jobs (for example,
   // session titling). When enabled, these jobs try the local endpoint first, then
   // fall back to the provider APIs. Raw user prompts stay in-perimeter, and titles
-  // still work for tenants without provider keys. Wire-format semantics
-  // match PII_LLM_WIRE_FORMAT: "ollama" hits <base>/api/chat (host root, no
-  // /v1) and honors UTILITY_LLM_DISABLE_THINKING; "openai" hits
-  // <base>/chat/completions (base ends in /v1).
+  // still work for tenants without provider keys. Wire format: "ollama" hits
+  // <base>/api/chat (host root, no /v1) and honors UTILITY_LLM_DISABLE_THINKING;
+  // "openai" hits <base>/chat/completions (base ends in /v1).
   UTILITY_LLM_ENABLED: booleanFromEnvSchema.default(false),
   UTILITY_LLM_BASE_URL: z.string().url().optional(),
   UTILITY_LLM_API_KEY: z.string().trim().min(1).optional(),
@@ -196,7 +195,7 @@ export const envSchema = z.object({
       message:
         "PDFTOTEXT_BINARY_PATH must point at a pdftotext binary (e.g. pdftotext, pdftotext.exe, pdftotext-24.02)"
     }),
-  // PDF OCR for the PII scan runs these tools (execFile, fixed argv) against
+  // PDF page previews run these tools (execFile, fixed argv) against
   // uploaded PDFs, so their basenames are pinned the same way.
   PDFINFO_BINARY_PATH: z
     .string()
@@ -227,13 +226,6 @@ export const envSchema = z.object({
   // Address space limit of one pdfinfo or pdftoppm run of a page preview, in
   // MiB. Applies on Linux only (prlimit). 0 turns the limit off.
   PDF_PREVIEW_MEMORY_LIMIT_MB: z.coerce.number().int().min(0).max(1024 * 1024).default(1024),
-  TESSERACT_BINARY_PATH: z
-    .string()
-    .min(1)
-    .default("tesseract")
-    .refine((value) => /^tesseract([.-]|$)/.test(path.basename(value)), {
-      message: "TESSERACT_BINARY_PATH must point at a tesseract binary (e.g. tesseract, tesseract.exe)"
-    }),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
   SESSION_CREATE_LIMIT_PER_USER_PER_WINDOW: z.coerce.number().int().min(0).default(10),
   SESSION_CREATE_LIMIT_PER_TENANT_PER_WINDOW: z.coerce.number().int().min(0).default(50),
@@ -241,7 +233,7 @@ export const envSchema = z.object({
   MESSAGE_LIMIT_PER_TENANT_PER_WINDOW: z.coerce.number().int().min(0).default(100),
   MAX_RUNNING_TURNS_PER_USER: z.coerce.number().int().positive().default(5),
   MAX_RUNNING_TURNS_PER_TENANT: z.coerce.number().int().positive().default(50),
-  // Artifact upload (multipart POST /artifacts) — real storage + scan cost.
+  // Artifact upload (multipart POST /artifacts): storage cost.
   ARTIFACT_UPLOAD_LIMIT_PER_USER_PER_WINDOW: z.coerce.number().int().min(0).default(20),
   ARTIFACT_UPLOAD_LIMIT_PER_TENANT_PER_WINDOW: z.coerce.number().int().min(0).default(100),
   // Agent project-draft creation (project_write_file and conflict drafts).
@@ -265,8 +257,7 @@ export const envSchema = z.object({
   // and tenant subject) to throttle probing of forged state values.
   OAUTH_CALLBACK_LIMIT_PER_USER_PER_WINDOW: z.coerce.number().int().min(0).default(20),
   OAUTH_CALLBACK_LIMIT_PER_TENANT_PER_WINDOW: z.coerce.number().int().min(0).default(100),
-  // Sign-in steps per client IP: WorkOS login and callback, local password,
-  // link, second-factor, enrolment and passkey steps, and the local step-up
+  // Sign-in steps per client IP: password, link, second-factor, enrolment and passkey steps, and the local step-up
   // and password change. The per-email throttle of local accounts is separate.
   AUTH_SIGN_IN_LIMIT_PER_IP_PER_WINDOW: z.coerce.number().int().min(0).default(20),
   // POST /auth/refresh and /auth/logout per refresh family (one sign-in, shared
@@ -278,11 +269,6 @@ export const envSchema = z.object({
   // enough for normal dashboard use (many panels load in parallel).
   ADMIN_QUERY_LIMIT_PER_USER_PER_WINDOW: z.coerce.number().int().min(0).default(300),
   ADMIN_QUERY_LIMIT_PER_TENANT_PER_WINDOW: z.coerce.number().int().min(0).default(1000),
-  // GET /auth/organizations makes one WorkOS API call per membership. Left
-  // unlimited, an authenticated user can amplify backend→WorkOS traffic until
-  // WorkOS throttles the whole deployment.
-  AUTH_ORGANIZATIONS_LIMIT_PER_USER_PER_WINDOW: z.coerce.number().int().min(0).default(20),
-  AUTH_ORGANIZATIONS_LIMIT_PER_TENANT_PER_WINDOW: z.coerce.number().int().min(0).default(100),
   // One budget for the member reads that do heavy work on each call: the two
   // PDF text previews run pdftotext, and the MCP App resource route compiles
   // the runtime config, checks policy and can call the upstream server. The
@@ -330,19 +316,9 @@ export const envSchema = z.object({
   APPLICATION_APPROVER_COOLING_OFF_MS: z.coerce.number().int().min(0).default(24 * 60 * 60 * 1000),
   APPLICATION_LOCAL_EXECUTOR_ENABLED: booleanFromEnvSchema.default(false),
   APPLICATION_LOCAL_EXECUTOR_PYTHON: z.string().trim().min(1).default("python3"),
-  // Max queued `pii_scan_jobs` that one worker runs at the same time. Independent
-  // of SCHEDULER_MAX_CONCURRENT_JOBS so PII async scans and cron jobs don't
-  // share a single budget. The worker's PII drain runs whenever the async PII
-  // path is wired, even when SCHEDULER_ENABLED=false.
-  PII_SCAN_MAX_CONCURRENT_JOBS: z.coerce.number().int().positive().default(2),
-  // `jwt` authenticates every request with a backend-issued token; the login
-  // types it offers are in AUTH_LOGIN_TYPES. `workos` is an alias and
-  // means `jwt` with AUTH_LOGIN_TYPES=workos. loadConfig resolves it, so the
-  // rest of the backend sees only `jwt` or `dev-headers`.
-  AUTH_MODE: z.enum(["jwt", "workos", "dev-headers"]).default("dev-headers"),
-  // Comma-separated login types that AUTH_MODE=jwt enables: `workos`, `local`.
-  // Each tenant has one login type, fixed at creation (tenants.login_type).
-  AUTH_LOGIN_TYPES: z.string().trim().optional(),
+  // `jwt` authenticates every request with a token that a local sign-in issued.
+  // `dev-headers` trusts request headers, for development only.
+  AUTH_MODE: z.enum(["jwt", "dev-headers"]).default("dev-headers"),
   // Password hashes that one backend process computes at the same time. Each
   // Argon2id hash holds 19 MiB for about 30 ms on a libuv thread; a request
   // past the limit gets a retryable 503 instead of a queue that grows. The
@@ -358,7 +334,7 @@ export const envSchema = z.object({
   WEBAUTHN_RP_NAME: z.string().trim().min(1).max(64).default("Cogniplane"),
   // Email: security notices and links for local accounts (password changed,
   // second factor added or removed, manager reset), and the notice to every
-  // owner of a data setting change (any login type). Set both or neither;
+  // owner of a data setting change. Set both or neither;
   // without them no email is sent. Needs AUTH_MODE=jwt. smtps://user:password@host:465 (TLS from the
   // start) or smtp://user:password@host:587 (STARTTLS is required).
   SMTP_URL: z.string().trim().min(1).optional(),
@@ -399,9 +375,6 @@ export const envSchema = z.object({
   MCP_UPSTREAM_MAX_RESPONSE_BYTES: z.coerce.number().int().positive().default(4 * 1024 * 1024),
   // One budget for every page and redirect in an admin connection check.
   MCP_CONNECTION_TEST_TIMEOUT_MS: z.coerce.number().int().positive().max(30_000).default(8_000),
-  WORKOS_API_KEY: z.string().trim().min(1).optional(),
-  WORKOS_CLIENT_ID: z.string().trim().min(1).optional(),
-  WORKOS_REDIRECT_URI: z.string().url().optional(),
   GITHUB_OAUTH_CLIENT_ID: z.string().trim().min(1).optional(),
   GITHUB_OAUTH_CLIENT_SECRET: z.string().trim().min(1).optional(),
   GITHUB_OAUTH_REDIRECT_URI: z.string().url().optional(),
@@ -454,167 +427,36 @@ export const envSchema = z.object({
   // Timeout of one E2B API request inside that check. The E2B SDK default is 60 s,
   // which four reads in a row would multiply to minutes. A request never gets more
   // time than the check has left.
-  E2B_NETWORK_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(5 * 1000),
-  PII_PROVIDER_ENABLED: booleanFromEnvSchema.default(false),
-  // OpenAI-compatible /chat/completions endpoint for the PII detection model.
-  // Two intended deployments share this one contract:
-  //   - Cogniplane Cloud: a Cogniplane-operated, in-VPC Gemma 4 E2B (QAT 4-bit)
-  //     served by vLLM on a g6.xlarge (no third-party inference API, no external
-  //     query logs). This is what backs the "private PII detection (no
-  //     third-party, no logs)" claim. Point this at the in-VPC vLLM service on
-  //     its fixed ENI address, e.g. http://10.x.x.x:8000/v1. The infrastructure
-  //     and its runbook are maintained outside this repository.
-  //   - OSS / dev convenience: any OpenAI-compatible provider (OpenRouter,
-  //     a local Ollama/vLLM, etc.). The operator accepts that provider's
-  //     logging posture.
-  PII_LLM_BASE_URL: z.string().url().default("https://openrouter.ai/api/v1"),
-  PII_LLM_API_KEY: z.string().trim().min(1).optional(),
-  // Default model id. For the in-VPC vLLM deployment this is the served model
-  // name ("google/gemma-4-E2B-it-qat-w4a16-ct"). For OpenRouter dev use, the default below
-  // routes to Google's Vertex AI under ZDR. Operators who want stronger
-  // guarantees should set PII_LLM_MODEL explicitly and verify the provider's
-  // posture (for OpenRouter, https://openrouter.ai/docs/features/privacy-and-logging).
-  PII_LLM_MODEL: z.string().trim().min(1).default("google/gemini-3.5-flash-lite"),
-  // Wire dialect the PII endpoint speaks.
-  //   - "openai" (default): POST <base>/chat/completions. Base URL ends in /v1.
-  //     Works for OpenRouter, vLLM, and Ollama's OpenAI-compat layer.
-  //   - "ollama": POST <base>/api/chat (base URL is the host root, NO /v1).
-  //     The only dialect that honors PII_LLM_DISABLE_THINKING — Ollama's /v1
-  //     layer silently ignores `think:false`. Use this to run a reasoning-tuned
-  //     local Gemma without paying the thought-channel latency.
-  PII_LLM_WIRE_FORMAT: z.enum(["openai", "ollama"]).default("openai"),
-  // Ollama-only: send `think:false` so reasoning-tuned models (e.g. the unsloth
-  // Gemma-4 GGUFs) skip the thought channel. Measured ~40% faster on the
-  // local GPU with no loss of detection recall. Ignored for wire
-  // format "openai".
-  PII_LLM_DISABLE_THINKING: booleanFromEnvSchema.default(false),
-  PII_PROVIDER_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
-  // Local OCR of the pages of an uploaded PDF for the PII scan (pdfinfo,
-  // pdftoppm and tesseract on the backend host; no external service). Off:
-  // the scan reads only the PDF text. On: a PDF evaluation can take
-  // PII_PROVIDER_TIMEOUT_MS + PII_PDF_OCR_TIMEOUT_MS, and block mode rejects
-  // a PDF whose pages OCR did not all read.
-  PII_PDF_OCR_ENABLED: booleanFromEnvSchema.default(false),
-  PII_PDF_OCR_MAX_PAGES: z.coerce.number().int().positive().max(1000).default(20),
-  // Wall-clock budget of the OCR pass of one PDF, with the wait for a slot.
-  PII_PDF_OCR_TIMEOUT_MS: z.coerce.number().int().positive().default(30_000),
-  // OCR passes that run at the same time in one backend process.
-  PII_PDF_OCR_MAX_CONCURRENT: z.coerce.number().int().positive().max(64).default(2),
-  // Tesseract languages, joined with "+". Each one needs its traineddata.
-  PII_PDF_OCR_LANGUAGES: z.string().regex(/^[a-z][a-z0-9_]*(\+[a-z][a-z0-9_]*)*$/, {
-    message: "PII_PDF_OCR_LANGUAGES must be tesseract language codes joined with + (e.g. eng or eng+fra)"
-  }).default("eng"),
-  // Hard cap on artifact bytes the PII service will read into memory before
-  // a scan. Anything larger throws file_too_large (a permanent failure) and
-  // the artifact is marked failed without burning retries.
-  PII_ARTIFACT_MAX_BYTES: z.coerce.number().int().positive().default(5 * 1024 * 1024),
-  // CSVs are scanned in two passes: deterministic rules over the full file,
-  // and an LLM scan of the header + first N rows for PII the rules can't
-  // catch (person names, addresses in cells). The preview is byte-capped to
-  // keep token costs predictable on wide tables.
-  PII_CSV_PREVIEW_ROWS: z.coerce.number().int().positive().default(10),
-  PII_CSV_PREVIEW_MAX_BYTES: z.coerce.number().int().positive().default(4096),
-  // Global circuit breaker around the PII provider. Trips after THRESHOLD
-  // failures within WINDOW_MS, stays open for COOLDOWN_MS, then permits a
-  // single half-open probe before closing or re-opening. State is shared
-  // across backend processes via Redis when REDIS_URL is set; otherwise it
-  // falls back to per-process in-memory state.
-  PII_BREAKER_ENABLED: booleanFromEnvSchema.default(true),
-  PII_BREAKER_FAILURE_THRESHOLD: z.coerce.number().int().positive().default(5),
-  PII_BREAKER_WINDOW_MS: z.coerce.number().int().positive().default(60_000),
-  PII_BREAKER_COOLDOWN_MS: z.coerce.number().int().positive().default(30_000),
-  // Master key-encryption key (KEK) for the `reversible_encrypted` retention
-  // mode. 32 bytes encoded as 64 hex characters (`openssl rand -hex 32`).
-  // Each tenant gets its own data-encryption key (DEK) derived via
-  // HKDF-SHA256(KEK, salt=tenantId). Required when any tenant has
-  // `rawRetention='reversible_encrypted'` configured; otherwise that mode
-  // throws `pii_kek_missing` instead of silently downgrading.
-  PII_RETENTION_KEK: z.string().regex(/^[0-9a-fA-F]{64}$/).optional()
+  E2B_NETWORK_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(5 * 1000)
 });
 
 type ParsedAppConfig = z.infer<typeof envSchema>;
 
 
-export const LOGIN_TYPES = ["workos", "local"] as const;
-export type LoginType = (typeof LOGIN_TYPES)[number];
-export type AuthMode = "jwt" | "dev-headers";
+export type AuthMode = ParsedAppConfig["AUTH_MODE"];
 
-export type AppConfig = Omit<ParsedAppConfig, "ADMIN_USER_IDS" | "AUTH_MODE" | "AUTH_LOGIN_TYPES"> & {
+export type AppConfig = Omit<ParsedAppConfig, "ADMIN_USER_IDS"> & {
   ADMIN_USER_IDS: string[];
-  AUTH_MODE: AuthMode;
-  /** Login types enabled in `jwt` mode. Empty in `dev-headers` mode. */
-  AUTH_LOGIN_TYPES: readonly LoginType[];
 };
 
-export function isLoginTypeEnabled(config: Pick<AppConfig, "AUTH_LOGIN_TYPES">, type: LoginType): boolean {
-  return config.AUTH_LOGIN_TYPES.includes(type);
-}
-
-/** Passkeys need local login and a relying-party id. */
-export function arePasskeysEnabled(config: Pick<AppConfig, "AUTH_LOGIN_TYPES" | "WEBAUTHN_RP_ID">): boolean {
-  return isLoginTypeEnabled(config, "local") && Boolean(config.WEBAUTHN_RP_ID);
+/** Passkeys need `jwt` mode and a relying-party id. */
+export function arePasskeysEnabled(config: Pick<AppConfig, "AUTH_MODE" | "WEBAUTHN_RP_ID">): boolean {
+  return config.AUTH_MODE === "jwt" && Boolean(config.WEBAUTHN_RP_ID);
 }
 
 /**
  * Email needs AUTH_MODE=jwt and both SMTP settings (loadConfig checks them).
- * Any login type: local accounts get security notices and links, and every
- * owner gets the notice of a data setting change.
+ * Accounts get security notices and links, and every owner gets the notice of a
+ * data setting change.
  */
 export function isMailEnabled(config: Pick<AppConfig, "AUTH_MODE" | "SMTP_URL" | "MAIL_FROM">): boolean {
   return config.AUTH_MODE === "jwt" && Boolean(config.SMTP_URL && config.MAIL_FROM);
-}
-
-/** "Forgot password" by email: local login and email. */
-export function isPasswordRecoveryEnabled(
-  config: Pick<AppConfig, "AUTH_MODE" | "AUTH_LOGIN_TYPES" | "SMTP_URL" | "MAIL_FROM">
-): boolean {
-  return isLoginTypeEnabled(config, "local") && isMailEnabled(config);
 }
 
 /** WebAuthn accepts an RP id that equals the page's host or is a parent domain of it. */
 export function isValidRpIdFor(rpId: string, origin: string): boolean {
   const host = new URL(origin).hostname.toLowerCase();
   return host === rpId || host.endsWith(`.${rpId}`);
-}
-
-// Resolves the AUTH_MODE alias and parses AUTH_LOGIN_TYPES. Fails closed: an
-// unknown or empty list, a list in dev-headers mode, or a list that contradicts
-// the `workos` alias stops boot instead of guessing.
-function resolveAuthMode(rawMode: ParsedAppConfig["AUTH_MODE"], rawTypes: string | undefined): {
-  mode: AuthMode;
-  loginTypes: LoginType[];
-} {
-  const listed = rawTypes === undefined || rawTypes === ""
-    ? undefined
-    : [...new Set(rawTypes.split(",").map((entry) => entry.trim().toLowerCase()).filter(Boolean))];
-
-  if (rawMode === "dev-headers") {
-    if (listed) throw new Error("AUTH_LOGIN_TYPES is only valid with AUTH_MODE=jwt.");
-    return { mode: "dev-headers", loginTypes: [] };
-  }
-  if (rawMode === "workos") {
-    if (listed && (listed.length !== 1 || listed[0] !== "workos")) {
-      throw new Error(
-        "AUTH_MODE=workos means AUTH_LOGIN_TYPES=workos. To enable other login types, set AUTH_MODE=jwt and list them in AUTH_LOGIN_TYPES."
-      );
-    }
-    return { mode: "jwt", loginTypes: ["workos"] };
-  }
-
-  const loginTypes = listed ?? ["workos"];
-  if (loginTypes.length === 0) throw new Error("AUTH_LOGIN_TYPES must list at least one login type.");
-  for (const type of loginTypes) {
-    if (!(LOGIN_TYPES as readonly string[]).includes(type)) {
-      throw new Error(`AUTH_LOGIN_TYPES contains an unknown login type ${JSON.stringify(type)}. Allowed: ${LOGIN_TYPES.join(", ")}.`);
-    }
-  }
-  // Local passwords use Node's built-in Argon2id, added in Node 24.7. The
-  // pinned runtime has it; an older self-hosted Node must not start with a
-  // login type it cannot serve.
-  if (loginTypes.includes("local") && typeof (crypto as { argon2?: unknown }).argon2 !== "function") {
-    throw new Error("AUTH_LOGIN_TYPES=local needs Node 24.7 or later (crypto.argon2).");
-  }
-  return { mode: "jwt", loginTypes: loginTypes as LoginType[] };
 }
 
 /**
@@ -630,9 +472,8 @@ export type ConfigLogger = {
 export type LoadConfigOptions = {
   /**
    * Skip validations that only matter when the backend actually serves
-   * runtime traffic (E2B sandbox creation, the MCP gateway URL, PII
-   * detection). The DB migration runner sets this: it needs a valid
-   * DATABASE_URL and nothing else, and must not fail because an E2B key
+   * runtime traffic (E2B sandbox creation, the MCP gateway URL). The DB
+   * migration runner sets this: it needs a valid DATABASE_URL and nothing else, and must not fail because an E2B key
    * or template id isn't present in the CI/deploy step that runs migrations.
    */
   skipRuntimeChecks?: boolean;
@@ -706,8 +547,7 @@ export function loadConfig(
     // Local dev can rely on schema defaults when no .env file exists yet.
   }
   const parsed = envSchema.parse(source);
-  const { mode: authMode, loginTypes } = resolveAuthMode(parsed.AUTH_MODE, parsed.AUTH_LOGIN_TYPES);
-  const workosEnabled = loginTypes.includes("workos");
+  const authMode = parsed.AUTH_MODE;
   if (parsed.MCP_UPSTREAM_SIGNING_SECRET?.trim())
     throw new Error(
       "MCP_UPSTREAM_SIGNING_SECRET is the v1 upstream signing key, which upstreams held. " +
@@ -715,13 +555,6 @@ export function loadConfig(
     );
   if (parsed.SESSION_EXECUTION_HEARTBEAT_MS * 2 >= parsed.SESSION_EXECUTION_LEASE_MS)
     throw new Error("SESSION_EXECUTION_LEASE_MS must exceed twice SESSION_EXECUTION_HEARTBEAT_MS.");
-  // The worker must not treat a PII job that still reads a PDF as stale.
-  if (
-    parsed.PII_PDF_OCR_ENABLED &&
-    parsed.PII_PROVIDER_TIMEOUT_MS + parsed.PII_PDF_OCR_TIMEOUT_MS >= parsed.SCHEDULER_JOB_TIMEOUT_MS
-  ) {
-    throw new Error("PII_PROVIDER_TIMEOUT_MS + PII_PDF_OCR_TIMEOUT_MS must be less than SCHEDULER_JOB_TIMEOUT_MS.");
-  }
 
   // Resolve the API_HOST default by auth mode: dev-headers must stay on the IPv4
   // loopback (its trust boundary), while jwt binds dual-stack so a load
@@ -807,12 +640,11 @@ export function loadConfig(
     );
   }
 
-  if (workosEnabled) {
-    if (!parsed.WORKOS_API_KEY) throw new Error("WORKOS_API_KEY is required when WorkOS login is enabled.");
-    if (!parsed.WORKOS_CLIENT_ID) throw new Error("WORKOS_CLIENT_ID is required when WorkOS login is enabled.");
-    if (!parsed.WORKOS_REDIRECT_URI) throw new Error("WORKOS_REDIRECT_URI is required when WorkOS login is enabled.");
-  }
   if (authMode === "jwt") {
+    // Passwords use Node's built-in Argon2id, added in Node 24.7.
+    if (typeof (crypto as { argon2?: unknown }).argon2 !== "function") {
+      throw new Error("AUTH_MODE=jwt needs Node 24.7 or later (crypto.argon2).");
+    }
     if (!opts.skipRuntimeChecks && !parsed.MAINTENANCE_DATABASE_URL) {
       throw new Error("MAINTENANCE_DATABASE_URL is required when AUTH_MODE=jwt.");
     }
@@ -832,8 +664,8 @@ export function loadConfig(
   // Hostnames compare without case; keep one form.
   const webauthnRpId = parsed.WEBAUTHN_RP_ID?.toLowerCase();
   if (webauthnRpId) {
-    if (!loginTypes.includes("local")) {
-      throw new Error("WEBAUTHN_RP_ID needs local login: add `local` to AUTH_LOGIN_TYPES, or unset it.");
+    if (authMode !== "jwt") {
+      throw new Error("WEBAUTHN_RP_ID needs AUTH_MODE=jwt, or unset it.");
     }
     if (!isValidRpIdFor(webauthnRpId, parsed.API_ORIGIN)) {
       throw new Error("WEBAUTHN_RP_ID must equal the hostname of API_ORIGIN (the frontend) or be a parent domain of it.");
@@ -881,7 +713,7 @@ export function loadConfig(
       `AUTH_MODE=${parsed.AUTH_MODE} is only permitted when NODE_ENV is unset or one of ` +
         `[development, dev, test] (got NODE_ENV=${JSON.stringify(source.NODE_ENV)}). ` +
         "Any other value — including typos like 'prod' or 'Production' — is treated as production " +
-        "and requires AUTH_MODE=jwt (or its alias AUTH_MODE=workos)."
+        "and requires AUTH_MODE=jwt."
     );
   }
 
@@ -935,9 +767,9 @@ export function loadConfig(
   }
 
   logger.warn(
-    { authMode, loginTypes, nodeEnv: source.NODE_ENV ?? "(unset)", devHeadersTrusted: authMode !== "jwt" },
+    { authMode, nodeEnv: source.NODE_ENV ?? "(unset)", devHeadersTrusted: authMode !== "jwt" },
     authMode === "jwt"
-      ? `Auth mode: jwt, login types: ${loginTypes.join(", ")}. Request headers are NOT trusted for identity.`
+      ? "Auth mode: jwt. Request headers are NOT trusted for identity."
       : "Auth mode: dev-headers. X-User-Id / X-Tenant-Id request headers are TRUSTED for identity — DEV ONLY."
   );
 
@@ -1005,11 +837,6 @@ export function loadConfig(
           "then set E2B_TEMPLATE_ID to the printed template id."
       );
     }
-    if (parsed.PII_PROVIDER_ENABLED && !parsed.PII_LLM_API_KEY) {
-      throw new Error(
-        "PII_LLM_API_KEY is required when PII_PROVIDER_ENABLED=true."
-      );
-    }
     const gatewayHostname = new URL(parsed.RUNTIME_GATEWAY_BASE_URL).hostname.toLowerCase();
     const LOOPBACK_GATEWAY_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
     if (!LOOPBACK_GATEWAY_HOSTS.has(gatewayHostname)) {
@@ -1035,8 +862,6 @@ export function loadConfig(
 
   return {
     ...parsed,
-    AUTH_MODE: authMode,
-    AUTH_LOGIN_TYPES: loginTypes,
     WEBAUTHN_RP_ID: webauthnRpId,
     ADMIN_USER_IDS:
       parsed.ADMIN_USER_IDS?.split(",")

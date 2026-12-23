@@ -1,10 +1,7 @@
 import { sessionReadAccessSql, sessionContentReadAccessSql, artifactReadAccessSql } from "../session-access.js";
 import { randomBytes } from "node:crypto";
 import type { PoolClient } from "pg";
-import {
-  ARTIFACT_PII_ELIGIBLE_STATUSES, ARTIFACT_RELATIONSHIPS_PAGE_SIZE, isArtifactPiiEligible,
-  type ArtifactRelationshipsResponse
-} from "@cogniplane/shared-types";
+import { ARTIFACT_RELATIONSHIPS_PAGE_SIZE, type ArtifactRelationshipsResponse } from "@cogniplane/shared-types";
 import { parseArtifactMetadata } from "./artifact-helpers.js";
 import { requireSessionUploadAccess, sessionUploadAccessSql, SessionUploadAccessError } from "../session-upload-access.js";
 import { uuidv7 } from "../../lib/uuid.js";
@@ -15,60 +12,8 @@ import {
 import { withStoredFileTransaction } from "../storage/stored-file-transaction.js";
 import { isoTimestamp, isUtcMicrosText, utcMicrosText } from "../../lib/db-mappers.js";
 import { AuditEventStore, type AuditEventInput } from "../audit-event-store.js";
-import { enqueueSessionStorageGc } from "../storage/storage-gc.js";
 
-// Persisted metadata key shared by copy creation and scan completion.
-export const PROJECT_COPY_SOURCE_KEY = "reusedFromArtifactId";
-export const UPLOAD_SCAN_PENDING_KEY = "awaitingUploadScan";
-
-// The eligibility rule and its list of PII verdicts are in
-// `@cogniplane/shared-types` (schemas/artifact.ts), so the frontend shows the
-// same rule that the backend applies. Chat context, runtime workspaces,
-// downloads (token issue and redemption), previews and project library
-// imports use it. A detect-only verdict (`scanned`, even with findings) stays
-// eligible. A block on a record that is already `ready` leaves `status`
-// unchanged (see `setPiiDetail`) and must still deny.
-export { isArtifactPiiEligible };
-
-// SQL twin of `isArtifactPiiEligible` for an `artifacts` row aliased `alias`,
-// built from the same list. A missing verdict is eligible, as in the TS
-// predicate.
-export function artifactPiiEligibleSql(alias: string): string {
-  const eligible = ARTIFACT_PII_ELIGIBLE_STATUSES.map((status) => `'${status}'`).join(", ");
-  return `(${alias}.status = 'ready'
-    AND COALESCE(${alias}.detail_json->'pii'->>'status' IN (${eligible}), TRUE))`;
-}
-
-export type ArtifactPiiDetail = {
-  status?: "pending" | "scanning" | "scanned" | "blocked" | "transformed" | "failed";
-  /**
-   * Before a terminal success, or on failure, the value is the planned
-   * (queued) mode. After a terminal success, it is the mode that the scan
-   * applied.
-   */
-  modeApplied?: "off" | "detect" | "block" | "transform";
-  /** The PII settings revision that the scan read. Queued, synchronous upload, and chat prompt scans set it. */
-  policyRevision?: number;
-  scanRunId?: string;
-  summaryText?: string;
-  findingsCount?: number;
-  blockReason?: string;
-  /** The scan did not read all of the file's page images (a PDF). See the shared `ArtifactPiiDetailSchema`. */
-  imagesNotScanned?: boolean;
-  /** Set when OCR ran on a PDF. Only `complete` covers the page images. */
-  imageScan?: "complete" | "partial" | "failed";
-  imagePagesScanned?: number;
-  imagePageCount?: number;
-};
-
-// Each PII detail write states the coverage of its own scan, so a write
-// removes the coverage of an earlier scan before it merges.
-const PII_COVERAGE_KEYS = ["imagesNotScanned", "imageScan", "imagePagesScanned", "imagePageCount"] as const;
-
-export type ArtifactDetail = {
-  pii?: ArtifactPiiDetail;
-  [key: string]: unknown;
-};
+export type ArtifactDetail = Record<string, unknown>;
 
 export type ArtifactRecord = {
   id: number;
@@ -85,7 +30,7 @@ export type ArtifactRecord = {
   storageKey: string;
   fileSizeBytes: number;
   checksumSha256: string;
-  status: "pending" | "processing" | "ready" | "failed" | "deleted";
+  status: "ready" | "failed" | "deleted";
   createdByType: "user" | "tool" | "job" | "system";
   createdByRef: string | null;
   detail: ArtifactDetail;
@@ -131,12 +76,8 @@ function mapArtifact(row: Record<string, unknown>): ArtifactRecord {
     fileSizeBytes: Number(row.file_size_bytes ?? 0),
     checksumSha256: String(row.checksum_sha256 ?? ""),
     status:
-      row.status === "processing" ||
-      row.status === "ready" ||
-      row.status === "failed" ||
-      row.status === "deleted"
-        ? row.status
-        : "pending",
+      // An unknown value never makes a file readable.
+      row.status === "ready" || row.status === "deleted" ? row.status : "failed",
     createdByType:
       row.created_by_type === "tool" ||
       row.created_by_type === "job" ||
@@ -210,8 +151,8 @@ const DOWNLOAD_TOKEN_COLUMNS = `
 // check above is its access check, and the session must still be in the
 // token's tenant.
 //
-// The artifact must also be download-eligible NOW, not only when the token was
-// minted: a PII block that lands after issuance denies an outstanding token.
+// The artifact must also be ready now, not only when the token was minted: a
+// deletion after issuance denies an outstanding token.
 const DOWNLOAD_TOKEN_GATING = `
   download.token = $1
   AND EXISTS (SELECT 1 FROM tenant_memberships holder
@@ -232,7 +173,7 @@ const DOWNLOAD_TOKEN_GATING = `
   AND artifact.session_id  = download.session_id
   AND artifact.storage_key = download.storage_key
   AND artifact.storage_backend = download.storage_backend
-  AND ${artifactPiiEligibleSql("artifact")}
+  AND artifact.status = 'ready'
 `.trim();
 
 function mapDownloadToken(row: Record<string, unknown>): ArtifactDownloadTokenRecord {
@@ -267,7 +208,7 @@ export type ArtifactListOptions = {
   q?: string;
   tag?: string;
   artifactType?: ("upload" | "generated")[];
-  status?: ("pending" | "processing" | "ready" | "failed")[];
+  status?: ("ready" | "failed")[];
   mimeClass?: ArtifactMimeClass[];
   sort?: ArtifactSortKey;
   limit?: number;
@@ -646,28 +587,19 @@ export class ArtifactStore {
    * Create an upload and write its audit event in one transaction, under the
    * session/project lock of the access check. When the event cannot be
    * written, no row commits, so the caller can delete the stored bytes.
-   *
-   * `awaitingScan` (the default) creates the row `pending` with the
-   * `awaitingUploadScan` marker; the PII verdict makes it `ready` or `failed`.
-   * When no scan applies, the row is `ready` at once, so no later write can
-   * leave it pending.
    */
   async createUpload(
     input: Omit<Parameters<ArtifactStore["create"]>[0], "artifactType" | "createdByType" | "status"> & {
       expectedProjectId: string | null;
       createdByType?: ArtifactRecord["createdByType"];
-      awaitingScan?: boolean;
     },
     audit: (artifact: ArtifactRecord) => AuditEventInput,
   ): Promise<ArtifactRecord> {
-    const { awaitingScan = true, ...row } = input;
     return withStoredFileTransaction(this.db, input.tenantId, async client => {
-      const projectId = await requireSessionUploadAccess(client, row, true);
-      if (projectId !== row.expectedProjectId) throw new SessionUploadAccessError("session_changed", 409);
+      const projectId = await requireSessionUploadAccess(client, input, true);
+      if (projectId !== input.expectedProjectId) throw new SessionUploadAccessError("session_changed", 409);
       const artifact = await this.insert(client, {
-        ...row, artifactType: "upload", createdByType: row.createdByType ?? "user",
-        status: awaitingScan ? "pending" : "ready",
-        detail: awaitingScan ? { ...row.detail, [UPLOAD_SCAN_PENDING_KEY]: true } : row.detail,
+        ...input, artifactType: "upload", createdByType: input.createdByType ?? "user", status: "ready",
       }, true);
       await AuditEventStore.createInTransaction(client, audit(artifact));
       return artifact;
@@ -805,9 +737,9 @@ export class ArtifactStore {
    * own: a cursor holds a position only, never a tenant or a member, and the
    * tenant predicate and RLS apply to every page.
    *
-   * A row of a project session names its project. Deleted files and derived records are not listed. Files that cannot be
-   * downloaded (pending, processing, failed, held by a PII verdict) are
-   * listed with their state.
+   * A row of a project session names its project. Deleted files and derived
+   * records are not listed. A failed file cannot be downloaded and is listed
+   * with its state.
    */
   async listForAdmin(
     tenantId: string,
@@ -872,7 +804,7 @@ export class ArtifactStore {
          SELECT json_build_object(
                   'artifactId', current.artifact_id, 'artifactName', current.artifact_name,
                   'mimeType', current.mime_type, 'fileSizeBytes', current.file_size_bytes,
-                  'canReadContent', ${artifactPiiEligibleSql("current")}
+                  'canReadContent', current.status = 'ready'
                 ) AS artifact,
                 CASE WHEN source.artifact_id IS NOT NULL THEN json_build_object(
                   'artifactId', source.artifact_id, 'artifactName', source.artifact_name
@@ -910,7 +842,7 @@ export class ArtifactStore {
     });
   }
 
-  async deleteOwned(tenantId: string, artifactId: string, userId: string): Promise<"deleted" | "busy" | "unavailable"> {
+  async deleteOwned(tenantId: string, artifactId: string, userId: string): Promise<"deleted" | "unavailable"> {
     return withTenantScope(this.db, tenantId, async (client) => {
       const values = [tenantId, artifactId, userId];
       const member = await client.query(
@@ -930,7 +862,6 @@ export class ArtifactStore {
       const row = current.rows[0];
       if (!row) return "unavailable";
       if (row.status === "deleted") return "deleted";
-      if (row.status !== "ready" && row.status !== "failed") return "busy";
 
       await client.query(
         `WITH RECURSIVE family(artifact_id) AS (
@@ -997,7 +928,7 @@ export class ArtifactStore {
             tenant_id = $1
             AND source_artifact_id = $2
             AND ${artifactReadAccessSql("artifacts", "$3")}
-            AND ${artifactPiiEligibleSql("artifacts")}
+            AND artifacts.status = 'ready'
             AND mime_type LIKE 'text/%'
           ORDER BY created_at DESC, id DESC
           LIMIT 1
@@ -1005,81 +936,6 @@ export class ArtifactStore {
         [tenantId, sourceArtifactId, userId]
       );
       return derivedRows.rows[0] ? mapArtifact(derivedRows.rows[0]) : null;
-    });
-  }
-
-  // Status is the only mutable column here; `detail_json` is owned exclusively
-  // by setPiiDetail() (which merges, rather than clobbering, the JSONB).
-  async update(
-    tenantId: string,
-    artifactId: string,
-    input: { status: ArtifactRecord["status"] }
-  ): Promise<ArtifactRecord | null> {
-    return withTenantScope(this.db, tenantId, async (client) => {
-      const updatedArtifact = await client.query(
-        `
-          UPDATE artifacts
-          SET status = $3, updated_at = NOW()
-          WHERE tenant_id = $1 AND artifact_id = $2 AND status <> 'deleted'
-          RETURNING ${ARTIFACT_COLUMNS}
-        `,
-        [tenantId, artifactId, input.status]
-      );
-      return updatedArtifact.rows[0] ? mapArtifact(updatedArtifact.rows[0]) : null;
-    });
-  }
-
-  async setPiiDetail(
-    tenantId: string,
-    artifactId: string,
-    pii: ArtifactPiiDetail
-  ): Promise<void> {
-    await withTenantScope(this.db, tenantId, (client) => writeArtifactPiiDetail(client, tenantId, artifactId, pii));
-  }
-
-  /**
-   * A PII rejection that gives up the stored object (a block, or a permanent
-   * scan error), in one tenant transaction:
-   *
-   * - writes the PII detail, and `status` when given;
-   * - marks the row released (`storage_released_at`): the row keeps its
-   *   verdict, but it no longer keeps the object
-   *   (`storage/storage-references.ts`);
-   * - queues the key that the row holds now in `session_storage_gc`, with a
-   *   lease for the caller.
-   *
-   * The caller deletes the object after the commit (`StorageGc`). A failed
-   * delete stays queued for the worker. Returns the queued key, or null when
-   * the row is gone or deleted (session purge owns its objects).
-   */
-  async rejectStoredObject(
-    tenantId: string,
-    artifactId: string,
-    input: { pii: ArtifactPiiDetail; status?: "failed" }
-  ): Promise<{ sessionId: string; storageKey: string } | null> {
-    return withTenantScope(this.db, tenantId, async (client) => {
-      // Read the key in this transaction, not from a job payload: a change of
-      // the row must not queue an object that the row no longer holds.
-      const current = await client.query<{ session_id: string; storage_key: string }>(
-        `SELECT session_id, storage_key FROM artifacts
-         WHERE tenant_id = $1 AND artifact_id = $2 AND status <> 'deleted'
-         FOR UPDATE`,
-        [tenantId, artifactId]
-      );
-      const row = current.rows[0];
-      if (!row) return null;
-      await writeArtifactPiiDetail(client, tenantId, artifactId, input.pii);
-      await client.query(
-        `UPDATE artifacts
-         SET status = COALESCE($3, status),
-             storage_released_at = COALESCE(storage_released_at, NOW()),
-             updated_at = NOW()
-         WHERE tenant_id = $1 AND artifact_id = $2`,
-        [tenantId, artifactId, input.status ?? null]
-      );
-      const released = { sessionId: String(row.session_id), storageKey: String(row.storage_key) };
-      await enqueueSessionStorageGc(client, { tenantId, ...released, leased: true });
-      return released;
     });
   }
 
@@ -1197,38 +1053,4 @@ export class ArtifactStore {
       return token;
     });
   }
-}
-
-/**
- * Merges `pii` into an artifact's PII detail in the caller's tenant
- * transaction. Uploads and project copies opt into pending-until-scanned
- * status, so the verdict and the status change commit together.
- */
-export async function writeArtifactPiiDetail(
-  client: PoolClient,
-  tenantId: string,
-  artifactId: string,
-  pii: ArtifactPiiDetail
-): Promise<void> {
-  await client.query(
-    `
-      UPDATE artifacts
-      SET detail_json = jsonb_set(
-            COALESCE(detail_json, '{}'::jsonb),
-            '{pii}',
-            (COALESCE(detail_json->'pii', '{}'::jsonb) - $4::text[]) || $3::jsonb,
-            true
-          ),
-          status = CASE WHEN status = 'pending' AND
-            (detail_json ? '${PROJECT_COPY_SOURCE_KEY}' OR detail_json ? '${UPLOAD_SCAN_PENDING_KEY}')
-            THEN CASE $3::jsonb->>'status'
-              WHEN 'scanned' THEN 'ready' WHEN 'transformed' THEN 'ready'
-              WHEN 'blocked' THEN 'failed' WHEN 'failed' THEN 'failed'
-              ELSE status END
-            ELSE status END,
-          updated_at = NOW()
-      WHERE tenant_id = $1 AND artifact_id = $2 AND status <> 'deleted'
-    `,
-    [tenantId, artifactId, JSON.stringify(pii), PII_COVERAGE_KEYS]
-  );
 }

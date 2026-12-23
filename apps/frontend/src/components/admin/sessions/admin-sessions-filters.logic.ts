@@ -22,9 +22,6 @@ export const EMPTY_FILTER_STATE: SessionsFilterState = {
 };
 
 export const ALERT_LABEL: Record<AdminSessionAlertKind, string> = {
-  "pii-blocked": "PII blocked",
-  "pii-transformed": "PII transformed",
-  "pii-detected": "PII detected",
   "approval-rejected": "Approval rejected",
   "approval-pending": "Approval pending",
   errored: "Errored"

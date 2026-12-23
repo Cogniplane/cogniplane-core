@@ -447,7 +447,7 @@ const catalog = createGenerativeUI({
     ArtifactCard: {
       component: GenerativeArtifactCard,
       description:
-        "A file of this chat, by its artifactId. The app shows the name, status, size, type and PII label "
+        "A file of this chat, by its artifactId. The app shows the name, status, size and type "
         + "from its own records, and a Preview button that the user can click. Use only an artifactId of this "
         + "session. Set no other props.",
       props: ArtifactCardPropsSchema

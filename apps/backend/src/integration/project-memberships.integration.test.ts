@@ -326,7 +326,6 @@ describe.skipIf(!adminDatabaseUrl())("project membership authorization", () => {
       await h.members.setMember(h.actor, editor.userId, "editor");
       const audits = await h.memberAudits();
       const otherTenant = await seedTenant();
-      await seedMembership(otherTenant, h.actor.userId, "owner");
 
       for (const confirmNoOwner of [false, true]) {
         await expect(h.members.setMember(editor, h.actor.userId, null, { confirmNoOwner }))

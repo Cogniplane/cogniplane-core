@@ -1,8 +1,8 @@
 import type { NavigationItem } from "@cogniplane/shared-types";
 import type { ComponentType } from "react";
 
-// `kind: "local-account"` rows render only for a member of a tenant that uses
-// local login (user.loginType === "local").
+// `kind: "local-account"` rows render only when people sign in with an account
+// (not in a development build, lib/dev-mode.ts).
 //
 // `kind: "integration"` rows render only when the matching integration is
 // enabled for the tenant (driven by /me/integrations-availability). The

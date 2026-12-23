@@ -13,9 +13,9 @@ const connection = { serverId: "docs", serverName: "Documents", description: nul
 const input = { scope, serverVersion: 3, version: 1, secret: "private-member-secret", accountLabel: "Work" };
 async function setup() {
   const app = Fastify(); apps.push(app);
-  // A local session at security version 7.
+  // A session at security version 7.
   app.addHook("preHandler", async request => {
-    request.auth = { ...scope, role: "member", isAdmin: false, session: { authSource: "local", securityVersion: 7 } };
+    request.auth = { ...scope, role: "member", isAdmin: false, session: { securityVersion: 7 } };
   });
   const memberMcpCredentials = {
     list: vi.fn(async () => [{ ...connection, secret: "must-not-leak" }]),

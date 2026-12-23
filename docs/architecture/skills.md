@@ -203,8 +203,7 @@ the active and accepted rules again under the skill row lock.
   the `read_skill_corpus` managed tool, which returns a redacted corpus of
   recent sessions plus the current `SKILL.md`; the agent proposes a new version
   with `write_artifact`. The corpus reads only the caller's own normal sessions
-  (`services/skills/skill-improvement-corpus.ts`) and passes the PII check
-  ([PII](pii.md)).
+  (`services/skills/skill-improvement-corpus.ts`).
 
 ### Draft versions in the skill editors
 

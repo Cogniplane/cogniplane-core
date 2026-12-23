@@ -5,7 +5,7 @@
 //   ignored by the reference checks and by tenant deletion.
 // - Tenant deletion must take every tenant locator of the registry.
 // - The queue drain keeps an object that a live row of any tenant uses, and
-//   deletes it when only queue rows, deleted rows or released rows name it.
+//   deletes it when only queue rows or deleted rows name it.
 // - A queue row and the database change that queued it commit together.
 
 import { randomUUID } from "node:crypto";
@@ -275,19 +275,15 @@ describe.skipIf(!adminDatabaseUrl())("storage queue drain", () => {
     const shared = `shared/${randomUUID()}`;
     const unreferenced = `unreferenced/${randomUUID()}`;
     const deletedOnly = `deleted-artifact/${randomUUID()}`;
-    const releasedOnly = `released-artifact/${randomUUID()}`;
     const versionShared = `version/${randomUUID()}`;
     // Live: an artifact and a project file version of the other tenant.
     await superuserPool().query("UPDATE artifacts SET storage_key = $2 WHERE artifact_id = $1", [other.artifactId, shared]);
     await seedProjectFileVersion(other, await seedProject(other), versionShared);
-    // Not live: an artifact with status 'deleted', and one that a PII rejection released.
+    // Not live: an artifact with status 'deleted'.
     const deletedArtifact = await seedArtifact(other.tenantId, other.userId, other.sessionId);
-    const releasedArtifact = await seedArtifact(other.tenantId, other.userId, other.sessionId);
     await superuserPool().query(
       "UPDATE artifacts SET storage_key = $2, status = 'deleted' WHERE artifact_id = $1", [deletedArtifact, deletedOnly]);
-    await superuserPool().query(
-      "UPDATE artifacts SET storage_key = $2, storage_released_at = NOW() WHERE artifact_id = $1", [releasedArtifact, releasedOnly]);
-    for (const storageKey of [shared, unreferenced, deletedOnly, releasedOnly, versionShared]) {
+    for (const storageKey of [shared, unreferenced, deletedOnly, versionShared]) {
       await superuserPool().query(
         "INSERT INTO session_storage_gc (tenant_id, session_id, storage_key) VALUES ($1, 'purged', $2)",
         [owner.tenantId, storageKey]);
@@ -297,7 +293,7 @@ describe.skipIf(!adminDatabaseUrl())("storage queue drain", () => {
     await storageGc(deleted).drain(10_000);
 
     // The drain reads every tenant, so rows that earlier files left can be in it too.
-    expect(deleted).toEqual(expect.arrayContaining([deletedOnly, releasedOnly, unreferenced]));
+    expect(deleted).toEqual(expect.arrayContaining([deletedOnly, unreferenced]));
     expect(deleted).not.toContain(shared);
     expect(deleted).not.toContain(versionShared);
     expect(await queued("session_storage_gc", owner.tenantId)).toEqual([]);
@@ -397,50 +393,44 @@ describe.skipIf(!adminDatabaseUrl())("a queue row commits with the change that q
     expect(await queued("skill_bundle_storage_gc", fixture.tenantId)).toEqual([storageUri]);
   });
 
-  test("a failed object queue insert rolls back the PII rejection, and the artifact keeps its object", async () => {
+  test("a failed object queue insert rolls back an artifact deletion, and the artifact keeps its object", async () => {
     const fixture = await seedTenantGraph();
     const artifacts = new ArtifactStore(appPool());
     const storageKey = `${fixture.tenantId}/${fixture.artifactId}`;
-    const blocked = { status: "blocked" as const, modeApplied: "block" as const, blockReason: "email" };
+    const state = async () => ({
+      status: (await superuserPool().query<{ status: string }>(
+        "SELECT status FROM artifacts WHERE artifact_id = $1", [fixture.artifactId])).rows[0]!.status,
+      queued: await queued("session_storage_gc", fixture.tenantId)
+    });
 
     await withFailingInsert("session_storage_gc", "storage_key", storageKey, () =>
-      expect(artifacts.rejectStoredObject(fixture.tenantId, fixture.artifactId, { pii: blocked }))
+      expect(artifacts.deleteOwned(fixture.tenantId, fixture.artifactId, fixture.userId))
         .rejects.toThrow("injected queue failure"));
+    expect(await state()).toEqual({ status: "ready", queued: [] });
 
-    const state = async () => (await superuserPool().query<{ pii: unknown; released: boolean }>(
-      `SELECT detail_json->'pii' AS pii, storage_released_at IS NOT NULL AS released FROM artifacts
-       WHERE tenant_id = $1 AND artifact_id = $2`, [fixture.tenantId, fixture.artifactId])).rows[0];
-    expect(await state()).toEqual({ pii: null, released: false });
-    expect(await queued("session_storage_gc", fixture.tenantId)).toEqual([]);
-
-    await expect(artifacts.rejectStoredObject(fixture.tenantId, fixture.artifactId, { pii: blocked }))
-      .resolves.toEqual({ sessionId: fixture.sessionId, storageKey });
-    expect(await state()).toEqual({ pii: blocked, released: true });
-    expect(await queued("session_storage_gc", fixture.tenantId)).toEqual([storageKey]);
-    // The row is leased to the caller that deletes right after the commit.
-    expect((await superuserPool().query<{ due: boolean }>(
-      "SELECT next_attempt_at <= NOW() AS due FROM session_storage_gc WHERE tenant_id = $1", [fixture.tenantId]
-    )).rows).toEqual([{ due: false }]);
+    // Without the fault, the deletion and its queue row commit together.
+    expect(await artifacts.deleteOwned(fixture.tenantId, fixture.artifactId, fixture.userId)).toBe("deleted");
+    expect(await state()).toEqual({ status: "deleted", queued: [storageKey] });
   });
 
-  test("a rejection reads the key in its own transaction, and leaves a deleted artifact alone", async () => {
+  test("an artifact deletion queues the key that the row holds now, once, and only in its own tenant", async () => {
     const fixture = await seedTenantGraph();
+    const other = await seedTenantGraph();
     const artifacts = new ArtifactStore(appPool());
     const replaced = `${fixture.tenantId}/replaced-${randomUUID()}`;
     await superuserPool().query("UPDATE artifacts SET storage_key = $2 WHERE artifact_id = $1", [fixture.artifactId, replaced]);
-    const pii = { status: "failed" as const, summaryText: "unsupported_mime" };
 
-    await expect(artifacts.rejectStoredObject(fixture.tenantId, fixture.artifactId, { pii, status: "failed" }))
-      .resolves.toEqual({ sessionId: fixture.sessionId, storageKey: replaced });
-    expect((await superuserPool().query("SELECT status FROM artifacts WHERE artifact_id = $1", [fixture.artifactId])).rows)
-      .toEqual([{ status: "failed" }]);
+    // Another tenant's scope cannot delete this tenant's artifact.
+    expect(await artifacts.deleteOwned(other.tenantId, fixture.artifactId, fixture.userId)).toBe("unavailable");
+    expect(await artifacts.deleteOwned(other.tenantId, fixture.artifactId, other.userId)).toBe("unavailable");
+    expect(await queued("session_storage_gc", other.tenantId)).toEqual([]);
 
-    const gone = await seedArtifact(fixture.tenantId, fixture.userId, fixture.sessionId);
-    await superuserPool().query("UPDATE artifacts SET status = 'deleted' WHERE artifact_id = $1", [gone]);
-    await expect(artifacts.rejectStoredObject(fixture.tenantId, gone, { pii })).resolves.toBeNull();
+    expect(await artifacts.deleteOwned(fixture.tenantId, fixture.artifactId, fixture.userId)).toBe("deleted");
     expect(await queued("session_storage_gc", fixture.tenantId)).toEqual([replaced]);
-    // Another tenant's scope cannot reject this tenant's artifact.
-    const other = await seedTenantGraph();
-    await expect(artifacts.rejectStoredObject(other.tenantId, fixture.artifactId, { pii })).resolves.toBeNull();
+
+    // A second deletion queues nothing, also after the queue row is gone.
+    await superuserPool().query("DELETE FROM session_storage_gc WHERE tenant_id = $1", [fixture.tenantId]);
+    expect(await artifacts.deleteOwned(fixture.tenantId, fixture.artifactId, fixture.userId)).toBe("deleted");
+    expect(await queued("session_storage_gc", fixture.tenantId)).toEqual([]);
   });
 });

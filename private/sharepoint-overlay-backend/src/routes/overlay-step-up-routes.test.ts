@@ -13,7 +13,6 @@ import {
   ManagedToolFactoryRegistry,
   OVERLAY_STEP_UP_ACTIONS,
   type OverlayStepUpAction,
-  PiiImportScopeRegistry,
   RefreshTokenRotationService,
   StepUpStore
 } from "../../../../apps/backend/src/test-helpers/overlay-testing.js";
@@ -60,7 +59,7 @@ function emptyPool(): Pool {
   return { connect: async () => client, query: async () => ({ rows: [] }) } as unknown as Pool;
 }
 
-async function buildApp(authSource: "local" | "workos" = "local") {
+async function buildApp() {
   const redis = new FakeRefreshTokenRedis();
   const refreshTokens = new RefreshTokenRotationService(redis, 60);
   await refreshTokens.issue({ jti: "jti-1", familyId: "family-1" });
@@ -95,8 +94,7 @@ async function buildApp(authSource: "local" | "workos" = "local") {
     oauthStates: { issue: vi.fn(), consume: vi.fn() },
     runtimeInvalidator: { invalidateRuntimesForIntegration: vi.fn(async () => []), invalidateTenantRuntimes: vi.fn(async () => []) },
     managedToolCatalog: new ManagedToolCatalog(),
-    managedToolFactoryRegistry: new ManagedToolFactoryRegistry(),
-    piiImportScopes: new PiiImportScopeRegistry()
+    managedToolFactoryRegistry: new ManagedToolFactoryRegistry()
   };
 
   const routes: string[] = [];
@@ -111,9 +109,7 @@ async function buildApp(authSource: "local" | "workos" = "local") {
   app.addHook("preHandler", async (request) => {
     request.auth = {
       userId: USER_ID, tenantId: TENANT_ID, isAdmin: true, role: "owner",
-      session: authSource === "workos"
-        ? { authSource: "workos", familyId: "family-1" }
-        : { authSource: "local", familyId: "family-1", securityVersion: 1 }
+      session: { familyId: "family-1", securityVersion: 1 }
     };
   });
   bootstrap(input).attachRoutes(app, { dataRoutes });
@@ -134,8 +130,8 @@ afterEach(async () => {
   else process.env.MICROSOFT_OAUTH_REDIRECT_URI = originalRedirectUri;
 });
 
-async function harness(authSource: "local" | "workos" = "local") {
-  const built = await buildApp(authSource);
+async function harness() {
+  const built = await buildApp();
   apps.push(built.app);
   return built;
 }
@@ -168,15 +164,6 @@ describe("overlay step-up routes", () => {
     expect(applyChanges).toHaveBeenCalledTimes(1);
     expect(notices).toEqual([{ client: CHANGE_TRANSACTION, change: NOTICE }]);
     expect(JSON.stringify(notices)).not.toContain(CONFIG.clientSecret);
-  });
-
-  test("a WorkOS session cannot change the Microsoft app without fresh proof", async () => {
-    const { app, applyChanges, notices } = await harness("workos");
-    const res = await app.inject({ method: "PUT", url: "/tenant/settings/microsoft", payload: CONFIG });
-    expect(res.statusCode, res.body).toBe(403);
-    expect(res.json()).toMatchObject({ error: "workos_step_up_unavailable", action: "integration.overlay_settings" });
-    expect(applyChanges).not.toHaveBeenCalled();
-    expect(notices).toEqual([]);
   });
 
   test("every overlay route is in the step-up list or has a reason to need none, and every overlay action has a route", async () => {

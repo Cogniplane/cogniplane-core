@@ -3,6 +3,8 @@ import { buildApp } from "./app.js";
 // the stage limits that app-bootstrap.ts uses, plus a margin. Container stop
 // timeouts must be longer (compose.yaml: stop_grace_period).
 import { SHUTDOWN_DEADLINE_MS } from "./lib/shutdown-budget.js";
+import { LOCAL_DEV_TENANT_ID } from "./lib/auth.js";
+import { ensureDevAccount } from "./services/auth/dev-account.js";
 
 const app = await buildApp();
 
@@ -61,6 +63,12 @@ process.on("SIGINT", () => {
 });
 
 try {
+  if (app.config.AUTH_MODE === "dev-headers") {
+    const userId = app.config.LOCAL_DEV_USER_ID;
+    await ensureDevAccount(app.db, {
+      tenantId: LOCAL_DEV_TENANT_ID, userId, role: app.config.ADMIN_USER_IDS.includes(userId) ? "owner" : "member"
+    });
+  }
   await app.listen({
     host: app.config.API_HOST,
     port: app.config.API_PORT

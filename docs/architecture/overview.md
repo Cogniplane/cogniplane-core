@@ -25,9 +25,8 @@ that apply to all subsystems are in [security](../security.md).
   sign-in, limits, turn replay ([contents](data.md#redis)).
 - Object storage (local disk, or an S3-compatible bucket) holds artifacts and
   skill bundles.
-- Authentication modes: `jwt` with WorkOS and/or local accounts, and
-  `dev-headers` for local development only
-  ([auth](auth.md#modes-and-sign-in-types)).
+- Authentication modes: `jwt` with local accounts, and `dev-headers` for local
+  development only ([auth](auth.md#modes)).
 
 ## Code map
 
@@ -44,7 +43,7 @@ that apply to all subsystems are in [security](../security.md).
 | `apps/backend/src/services/mcp/`, `managed-tools/`, `policy/` | Gateway helpers, first-party tools, Policy Center |
 | `apps/backend/src/services/auth/`, `lib/auth*.ts`, `lib/jwt.ts` | Authentication, step-up, tool execution contexts |
 | `apps/backend/src/services/integrations/`, `connectors/` | GitHub, Notion, Jira (Pipedream) connectors |
-| `apps/backend/src/services/skills/`, `artifacts/`, `pii/`, `mail/` | Skills, files, PII scans, email outbox |
+| `apps/backend/src/services/skills/`, `artifacts/`, `mail/` | Skills, files, email outbox |
 | `apps/backend/src/services/*-store.ts` | Tenant-scoped persistence |
 | `apps/backend/src/lib/db.ts` | Database pools and `withTenantScope` |
 | `apps/backend/src/scripts/` | Migrations, `auth:bootstrap`, `auth:recover-owner`, `tenant:delete`, dev seed data |
@@ -62,8 +61,7 @@ that apply to all subsystems are in [security](../security.md).
 ## Turn flow
 
 1. `POST /messages` (`routes/messages.ts`) authenticates the request, checks
-   session access, rate limits, quotas and the chat PII policy, and resolves the
-   model.
+   session access, rate limits and quotas, and resolves the model.
 2. The route takes the session execution lease, hijacks the socket and calls
    `streamAssistantReplyAGUI` (`services/sse-stream-writer-agui.ts`). The writer
    creates the per-turn `ToolExecutionContext` and calls
@@ -84,10 +82,12 @@ that apply to all subsystems are in [security](../security.md).
 - Workspace: in the UI, the chat page (`/`); in the sandbox, the session
   directory `/home/user/workspace/<sessionId>/` ("sandbox workspace").
 - Manager: an owner or admin who acts on another member's account.
-- Sign-in: the user action. "Login" appears in code names (`login_type`,
-  `AUTH_LOGIN_TYPES`) and in terms taken from them (login type, local login).
+- Sign-in: the user action. "Login" appears in code names only
+  (`login-flow-store.ts`).
+- Local account: the account that a person signs in with. "Local" means that
+  Cogniplane keeps the password and the second factors.
 - Session: a chat session, unless the text says sign-in session (a refresh token
-  family). "Local session" and "WorkOS session" mean sign-in sessions.
+  family).
 - Connector: a source of tools for the agent: a built-in one (GitHub, Notion,
   Jira), an overlay one (Microsoft 365), or an MCP server that an admin adds.
   Integration: the tenant-level record that an admin enables for a built-in or

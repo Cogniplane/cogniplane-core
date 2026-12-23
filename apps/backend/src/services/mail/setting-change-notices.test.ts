@@ -32,7 +32,6 @@ const ALL: Array<[DataSettingChange, string[]]> = [
     ["Setting: Policy Center rules", "Rule: Allow exports", "Rule ID: pol_1", "Change: A rule was added. Some tool calls now get a less strict result."]],
   [{ setting: "policy_rules", change: "order_changed", ruleId: null, ruleName: null },
     ["Setting: Policy Center rules", "Change: The order of the rules was changed. Some tool calls now get a less strict result."]],
-  [{ setting: "pii_protection", fields: ["Protection", "Mode"] }, ["Setting: PII protection", "Weaker fields: Protection, Mode"]],
   [{ setting: "skill_release", skillId: "notes", change: "published", audience: "members" },
     ["Setting: Skill release", "Skill ID: notes", "Audience: All members", "Change: The skill was released to all members."]],
   [{ setting: "skill_release", skillId: "notes", change: "revision_activated", audience: null },

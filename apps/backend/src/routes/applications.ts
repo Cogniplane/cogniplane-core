@@ -38,10 +38,7 @@ import { isFileTooLargeError } from "../lib/multipart-errors.js";
 import { requireRole } from "../lib/rbac.js";
 import { parseRequestInput } from "../lib/route-validation.js";
 import { serialize } from "../lib/serialize-response.js";
-import {
-  assertPiiSafeTestFixtures,
-  type ApplicationAuthoringService
-} from "../services/applications/application-authoring.js";
+import type { ApplicationAuthoringService } from "../services/applications/application-authoring.js";
 import type { ApplicationStore, ReleaseApprovalActor } from "../services/applications/application-store.js";
 import {
   buildPilotManifest,
@@ -51,10 +48,6 @@ import {
 import type { RuntimeMcpServerRecord } from "../services/admin-config-records.js";
 import type { ApplicationTestRunner } from "../services/applications/application-test-runner.js";
 import type { DatasetIngestionService } from "../services/applications/dataset-ingestion.js";
-import {
-  classifyAndNormalizeDatasetCsv,
-  type DatasetPiiProtectionDep
-} from "../services/applications/dataset-pii.js";
 import type { DatasetStore } from "../services/applications/dataset-store.js";
 import type { ApplicationActionStore } from "../services/applications/application-action-store.js";
 import type { ApplicationTriggerStore } from "../services/applications/application-trigger-store.js";
@@ -127,7 +120,6 @@ export type ApplicationRouteDeps = {
   triggers?: ApplicationTriggerStore;
   actions?: ApplicationActionStore;
   dataRoutes: DataRouteControl;
-  piiProtection?: DatasetPiiProtectionDep;
   config: Pick<
     AppConfig,
     "ARTIFACT_MAX_UPLOAD_BYTES" | "APPLICATION_APPROVER_COOLING_OFF_MS" | "E2B_API_KEY" | "E2B_NETWORK_REQUEST_TIMEOUT_MS"
@@ -163,8 +155,6 @@ export async function registerApplicationRoutes(
   };
 
   const buildApprovalActor = (request: FastifyRequest, reply: FastifyReply): ReleaseApprovalActor => {
-    let stepUpChecked = false;
-    let stepUpResult = false;
     return {
       userId: request.auth.userId,
       role: request.auth.role,
@@ -172,14 +162,7 @@ export async function registerApplicationRoutes(
       coolingOffMs: deps.config.APPLICATION_APPROVER_COOLING_OFF_MS,
       authorizeDatasets: true,
       ownerNotice: (change) => deps.dataRoutes.ownerNotice(request, change),
-      verifyLocalOrWorkOsStepUp: async () => {
-        if (request.auth.session?.authSource === "workos") return "workos_blocked";
-        if (!stepUpChecked) {
-          stepUpChecked = true;
-          stepUpResult = await deps.dataRoutes.requireStepUpForAction(request, reply, "application.release_approve");
-        }
-        return stepUpResult ? "ok" : "step_up_required";
-      }
+      verifyStepUp: () => deps.dataRoutes.requireStepUpForAction(request, reply, "application.release_approve")
     };
   };
 
@@ -295,7 +278,8 @@ export async function registerApplicationRoutes(
         if (!file) {
           return reply.code(400).send(apiError("missing_file", "A CSV file upload is required."));
         }
-        csvBuffer = await file.toBuffer();
+        // The dataset executor reads only valid UTF-8.
+        csvBuffer = Buffer.from((await file.toBuffer()).toString("utf8"), "utf8");
         const rawSnapshotAt = file.fields?.sourceSnapshotAt;
         if (rawSnapshotAt && !Array.isArray(rawSnapshotAt) && "value" in rawSnapshotAt && typeof rawSnapshotAt.value === "string") {
           const dt = new Date(rawSnapshotAt.value);
@@ -305,33 +289,19 @@ export async function registerApplicationRoutes(
         const body = parseRequestInput(reply, JsonCsvUploadSchema, request.body);
         if (!body.ok) return body.response;
         csvBuffer = Buffer.from(body.value.csvText, "utf8");
-        if (csvBuffer.byteLength > deps.config.ARTIFACT_MAX_UPLOAD_BYTES) {
-          return reply.code(413).send(apiError("artifact_too_large", "This file exceeds the upload size limit."));
-        }
         if (body.value.sourceSnapshotAt) sourceSnapshotAt = new Date(body.value.sourceSnapshotAt);
       }
-
-      if (sourceSnapshotAt && sourceSnapshotAt.getTime() > Date.now() + 60_000) {
-        return reply.code(400).send(apiError("invalid_source_snapshot_at", "Source snapshot timestamp cannot be in the future."));
-      }
-
-      const classified = await classifyAndNormalizeDatasetCsv({
-        tenantId: request.auth.tenantId,
-        csvText: csvBuffer.toString("utf8"),
-        piiProtection: deps.piiProtection,
-        enforcePolicy: true
-      });
-      csvBuffer = Buffer.from(classified.silverCsvText, "utf8");
       if (csvBuffer.byteLength > deps.config.ARTIFACT_MAX_UPLOAD_BYTES) {
         return reply.code(413).send(apiError("artifact_too_large", "This file exceeds the upload size limit."));
+      }
+      if (sourceSnapshotAt && sourceSnapshotAt.getTime() > Date.now() + 60_000) {
+        return reply.code(400).send(apiError("invalid_source_snapshot_at", "Source snapshot timestamp cannot be in the future."));
       }
 
       const snapshot = await deps.datasets.uploadCsvSnapshot(request.auth.tenantId, params.value.datasetId, csvBuffer, {
         sourceSnapshotAt,
         uploadedByUserId: request.auth.userId,
-        viewer: viewerOf(request),
-        qualityTier: "silver",
-        piiSummary: classified.piiSummary
+        viewer: viewerOf(request)
       });
       return reply.code(201).send(serialize(DatasetSnapshotSchema, snapshot));
     } catch (error) {
@@ -488,22 +458,14 @@ export async function registerApplicationRoutes(
         );
       }
       if (!dataset.latestSnapshot) {
-        const pilotClassified = await classifyAndNormalizeDatasetCsv({
-          tenantId,
-          csvText: buildSamplePilotCsv(now),
-          piiProtection: deps.piiProtection,
-          enforcePolicy: true
-        });
         await deps.datasets.uploadCsvSnapshot(
           tenantId,
           dataset.datasetId,
-          Buffer.from(pilotClassified.silverCsvText, "utf8"),
+          Buffer.from(buildSamplePilotCsv(now), "utf8"),
           {
             sourceSnapshotAt: new Date(now.getTime() - 3_600_000),
             uploadedByUserId: userId,
-            viewer,
-            qualityTier: "silver",
-            piiSummary: pilotClassified.piiSummary
+            viewer
           }
         );
       }
@@ -869,9 +831,6 @@ export async function registerApplicationRoutes(
     if (!body.ok) return body.response;
     try {
       await assertApplicationDatasetsReadable(request, params.value.applicationId, "test_case_create");
-      await assertPiiSafeTestFixtures(deps.piiProtection, request.auth.tenantId, [
-        { fixtureInputs: body.value.fixtureInputs, expectedRows: body.value.expectedRows }
-      ]);
       const created = await deps.applications.createTestCase(
         request.auth.tenantId,
         params.value.applicationId,
@@ -922,9 +881,6 @@ export async function registerApplicationRoutes(
     if (!body.ok) return body.response;
     try {
       await assertApplicationDatasetsReadable(request, params.value.applicationId, "error_report_convert");
-      await assertPiiSafeTestFixtures(deps.piiProtection, request.auth.tenantId, [
-        { fixtureInputs: body.value.fixtureInputs, expectedRows: body.value.expectedRows }
-      ]);
       const created = await deps.applications.convertErrorReportToTestCase(
         request.auth.tenantId,
         params.value.applicationId,

@@ -44,7 +44,7 @@
 //   demand can wait at the gate while the gate holder refreshes after a 401.
 //   It can also run on after the session change that started it ends.
 // - The queue: the count of admitted changes, the gate, the tail of the FIFO
-//   chain, the controllers that a sign-out can cancel, and the send guard.
+//   chain, and the send guard.
 //
 // The order of statements in this file is part of the contract. Do not add an
 // await between a gate check and the start of the network refresh, and do not
@@ -88,13 +88,12 @@ export class SessionChangeTimeoutError extends Error {
 }
 
 /**
- * The send of a session change. `signal` aborts at the time limit or when a
- * sign-out cancels the change. `refreshNow` refreshes without the gate, for a
- * 401 inside this send.
+ * The send of a session change. `signal` aborts at the time limit.
+ * `refreshNow` refreshes without the gate, for a 401 inside this send.
  */
 export type SessionChangeSend<T> = (signal: AbortSignal, refreshNow: () => Promise<string | null>) => Promise<T>;
 
-export type SessionChangeOptions = { stopRefresh?: boolean; interruptible?: boolean };
+export type SessionChangeOptions = { stopRefresh?: boolean };
 
 /** A closed gate always has the promise that waiters await and its resolver. */
 type Gate =
@@ -134,8 +133,6 @@ const IDLE_DEMAND: RefreshDemand = { phase: "idle" };
 /** A session change from its admission to its release. */
 type Admission = {
   readonly generation: number;
-  /** Set for an interruptible change: a sign-out aborts it. */
-  readonly interrupt: AbortController | null;
   /** Settles the queue position of this change, so that the next one starts. */
   readonly release: () => void;
 };
@@ -163,8 +160,6 @@ export class SessionCoordinator {
   private tail: Promise<void> = Promise.resolve();
   /** True while the synchronous part of a session change's send runs. */
   private sendStarting = false;
-  /** Callback exchanges that a sign-out can cancel. */
-  private readonly interruptible = new Set<AbortController>();
 
   /**
    * Changes at each test reset. Work that started in an older generation can
@@ -229,7 +224,6 @@ export class SessionCoordinator {
     this.queued = 0;
     this.tail = Promise.resolve();
     this.sendStarting = false;
-    this.interruptible.clear();
   }
 
   // ---- The refresh ----
@@ -367,36 +361,23 @@ export class SessionCoordinator {
 
   /**
    * Admits a change before any await, in this order: the send guard, the
-   * gate, the sign-out cancellation, the interrupt, the count and the tail.
-   * Abort listeners run during the cancellation, before this change is in the
-   * count, so a callback admitted later is not cancelled.
+   * gate, the stop of the refresh on the wire, the count and the tail. A
+   * sign-out stops the refresh here and once more at its turn in
+   * changeSession, because the change ahead of it can start another one.
    */
   private admitChange(options: SessionChangeOptions): { admission: Admission; predecessor: Promise<void> } {
     if (this.sendStarting) {
       throw new Error("changeSession was called inside a session change. Use the request that changeSession gives to send.");
     }
     if (this.queued === 0) this.gate = closedGate();
-    if (options.stopRefresh) this.cancelForSignOut();
-    const interrupt = options.interruptible ? new AbortController() : null;
-    if (interrupt) this.interruptible.add(interrupt);
+    if (options.stopRefresh) this.network?.stop.abort();
     this.queued += 1;
     const predecessor = this.tail;
     let release!: () => void;
     this.tail = new Promise<void>((resolve) => {
       release = resolve;
     });
-    return { admission: { generation: this.generation, interrupt, release }, predecessor };
-  }
-
-  /**
-   * The first of the two cancellation points of a sign-out, at its admission:
-   * it aborts the refresh on the wire and every admitted callback. The second
-   * point is its turn in changeSession, where it aborts the refresh on the
-   * wire again. Cancelled changes keep their place in the queue.
-   */
-  private cancelForSignOut(): void {
-    this.network?.stop.abort();
-    for (const interrupt of this.interruptible) interrupt.abort(new Error("Sign-out cancelled the callback"));
+    return { admission: { generation: this.generation, release }, predecessor };
   }
 
   /**
@@ -422,12 +403,11 @@ export class SessionCoordinator {
   }
 
   /**
-   * Releases a change, once for each admission: removes the interrupt, takes
-   * the change out of the count, opens the gate when no change is left, then
-   * lets the next change in the queue start.
+   * Releases a change, once for each admission: takes the change out of the
+   * count, opens the gate when no change is left, then lets the next change in
+   * the queue start.
    */
   private releaseChange(admission: Admission): void {
-    if (admission.interrupt) this.interruptible.delete(admission.interrupt);
     if (admission.generation === this.generation) {
       this.queued -= 1;
       if (this.queued === 0) this.openGate();
@@ -450,8 +430,6 @@ export class SessionCoordinator {
    * after the waits in the queue and for the refresh on the wire.
    */
   private async sendInTimeLimit<T>(admission: Admission, send: SessionChangeSend<T>): Promise<T> {
-    const stop = admission.interrupt?.signal;
-    if (stop?.aborted) throw stop.reason;
     const limit = new AbortController();
     // A send that ends after a test reset gets no refresh of the new generation.
     const refreshNow = () =>
@@ -476,16 +454,9 @@ export class SessionCoordinator {
         reject(error);
       }, SESSION_CHANGE_TIME_LIMIT_MS);
     });
-    let onStop: (() => void) | undefined;
-    const stopped = new Promise<never>((_, reject) => {
-      onStop = () => { limit.abort(stop?.reason); reject(stop?.reason); };
-      if (stop?.aborted) onStop();
-      else stop?.addEventListener("abort", onStop, { once: true });
-    });
     try {
-      return await Promise.race([sending, expired, stopped]);
+      return await Promise.race([sending, expired]);
     } finally {
-      if (onStop) stop?.removeEventListener("abort", onStop);
       clearTimeout(timer);
     }
   }

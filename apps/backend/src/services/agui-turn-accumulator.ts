@@ -58,7 +58,6 @@ export const CUSTOM_EVENT_STORAGE = {
   tool_status: "tool_result",
   tool_mcp_app: "tool_result",
   user_message_persisted: "message_store",
-  user_message_replaced: "message_store",
   session_connection: "transport_only"
 } as const satisfies Record<CogniplaneCustomEvent["name"], CustomEventStorage>;
 
@@ -261,7 +260,6 @@ export class AguiTurnAccumulator {
       case "runtime_notice":
       case "approval_required":
       case "user_message_persisted":
-      case "user_message_replaced":
       case "turn_started":
       case "session_connection":
         return;

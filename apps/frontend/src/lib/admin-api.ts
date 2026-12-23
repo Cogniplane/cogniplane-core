@@ -22,11 +22,6 @@ import {
   AdminUserEnvelopeSchema,
   AdminUsersListResponseSchema,
   DownloadHandleEnvelopeSchema,
-  PiiActivityMetricsSchema,
-  PiiJobsStatsResponseSchema,
-  PiiProviderStatusSchema,
-  PiiRecentResponseSchema,
-  PiiTopResponseSchema,
   PolicyDecisionDetailResponseSchema,
   PolicyDecisionsListResponseSchema,
   PolicyLintResponseSchema,
@@ -44,13 +39,11 @@ import {
   type TenantProviderKeyUpdateRequest,
   TenantMarketplaceManifestUrlUpdateResponseSchema,
   TenantDetailsSchema,
-  TenantPiiProtectionUpdateResponseSchema,
   TenantSettingsEnvelopeSchema
 } from "@cogniplane/shared-types";
 
-import { buildMetricsQuery } from "./admin-pii-utils";
 import { buildArtifactBrowseQuery, type ArtifactBrowseParams } from "./artifact-api";
-import { requestJson, requestEmpty, requestJsonOptionalOn404 } from "./api-client";
+import { requestJson, requestEmpty } from "./api-client";
 
 import type {
   AdminArtifactsListResponse,
@@ -72,15 +65,6 @@ import type {
   AdminSkillReleaseImpact,
   AdminSkillReleaseSnapshot,
   AdminUser,
-  PiiActivityMetrics,
-  PiiJobsStatsResponse,
-  PiiProtectionSettings,
-  PiiProviderStatus,
-  PiiRangePreset,
-  PiiRecentActionToken,
-  PiiRecentResponse,
-  PiiTopGroupBy,
-  PiiTopResponse,
   PolicyDecisionDetail,
   PolicyDecisionFilters,
   PolicyDecisionsListResponse,
@@ -359,19 +343,18 @@ export async function getAdminPersonAccess(
 // may change what (apps/backend/src/routes/tenant.ts); callers show only the
 // permitted actions and map the error codes for the rest.
 /** `stepUpToken`: required to change the role of a local account. */
-export async function changeMemberRole(userId: string, role: AdminUser["role"], stepUpToken?: string): Promise<void> {
+export async function changeMemberRole(userId: string, role: AdminUser["role"], stepUpToken: string): Promise<void> {
   await requestEmpty(`/tenant/members/${encodeURIComponent(userId)}/role`, {
     method: "PUT",
     body: JSON.stringify({ role }),
-    ...(stepUpToken ? { headers: { "X-Step-Up": stepUpToken } } : {})
+    headers: { "X-Step-Up": stepUpToken }
   });
 }
 
-/** `stepUpToken`: required to remove a member of a tenant with local login. */
-export async function removeMember(userId: string, stepUpToken?: string): Promise<void> {
+export async function removeMember(userId: string, stepUpToken: string): Promise<void> {
   await requestEmpty(`/tenant/members/${encodeURIComponent(userId)}`, {
     method: "DELETE",
-    ...(stepUpToken ? { headers: { "X-Step-Up": stepUpToken } } : {})
+    headers: { "X-Step-Up": stepUpToken }
   });
 }
 
@@ -492,70 +475,6 @@ export async function updateTenantMarketplaceManifestUrl(
     body: JSON.stringify({ skillMarketplaceManifestUrl })
   });
 }
-
-// Send the revision that the form loaded. The server then refuses the save with
-// 409 `pii_settings_conflict` when another session saved first. A server older
-// than the revision sends none, so the save then has no revision.
-export async function updateTenantPiiProtection(input: PiiProtectionSettings, expectedRevision?: number) {
-  return await requestJson("/tenant/settings/pii", TenantPiiProtectionUpdateResponseSchema, {
-    method: "PUT",
-    body: JSON.stringify(expectedRevision === undefined ? input : { ...input, expectedRevision })
-  });
-}
-
-export async function getPiiProviderStatus(): Promise<PiiProviderStatus | null> {
-  // 404 means the breaker isn't wired (PII_BREAKER_ENABLED=false). Treat
-  // that as "no status to show" rather than an error so the UI can hide
-  // the indicator instead of bleeding red.
-  return (await requestJsonOptionalOn404("/admin/pii/provider-status", PiiProviderStatusSchema)) ?? null;
-}
-
-export async function getAdminPiiMetrics(input: {
-  range: PiiRangePreset;
-  from?: string;
-  to?: string;
-}): Promise<PiiActivityMetrics | null> {
-  const params = buildMetricsQuery(input.range, input.from, input.to);
-  return (await requestJsonOptionalOn404(`/admin/pii/metrics?${params.toString()}`, PiiActivityMetricsSchema)) ?? null;
-}
-
-export async function getAdminPiiTop(input: {
-  range: PiiRangePreset;
-  from?: string;
-  to?: string;
-  groupBy: PiiTopGroupBy;
-  limit?: number;
-}): Promise<PiiTopResponse | null> {
-  const params = buildMetricsQuery(input.range, input.from, input.to);
-  params.set("groupBy", input.groupBy);
-  if (input.limit !== undefined) params.set("limit", String(input.limit));
-  return (await requestJsonOptionalOn404(`/admin/pii/top?${params.toString()}`, PiiTopResponseSchema)) ?? null;
-}
-
-export async function getAdminPiiJobsStats(input: {
-  range: PiiRangePreset;
-  from?: string;
-  to?: string;
-}): Promise<PiiJobsStatsResponse | null> {
-  const params = buildMetricsQuery(input.range, input.from, input.to);
-  return (await requestJsonOptionalOn404(`/admin/pii/jobs/stats?${params.toString()}`, PiiJobsStatsResponseSchema)) ?? null;
-}
-
-export async function getAdminPiiRecent(input: {
-  range: PiiRangePreset;
-  from?: string;
-  to?: string;
-  actions?: PiiRecentActionToken[];
-  limit?: number;
-}): Promise<PiiRecentResponse | null> {
-  const params = buildMetricsQuery(input.range, input.from, input.to);
-  if (input.actions && input.actions.length > 0) {
-    params.set("actions", input.actions.join(","));
-  }
-  if (input.limit !== undefined) params.set("limit", String(input.limit));
-  return (await requestJsonOptionalOn404(`/admin/pii/recent?${params.toString()}`, PiiRecentResponseSchema)) ?? null;
-}
-
 
 // ── Policy Center ────────────────────────────────────────────────────────────
 

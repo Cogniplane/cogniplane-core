@@ -1,7 +1,7 @@
 // UX-only redirect to /login, NOT an authentication boundary.
 //
 // The real auth checks are:
-//   1. Backend (Fastify) validates the WorkOS JWT on every API call.
+//   1. Backend (Fastify) validates the session JWT on every API call.
 //   2. `auth-guard.tsx` calls `/auth/me` and redirects unauthenticated
 //      clients before rendering protected content.
 //
@@ -19,15 +19,15 @@
 // inside AuthGuard (which has the in-memory access token).
 import { NextResponse, type NextRequest } from "next/server";
 
+import { DEV_MODE } from "./lib/dev-mode";
 import {
   applyFrontendSecurityHeaders,
   buildFrontendContentSecurityPolicy
 } from "./lib/frontend-security-headers";
 import { sandboxSecurityHeaders } from "./lib/mcp-app-sandbox-headers";
 
-const PUBLIC_PATHS = ["/login", "/auth/callback", "/auth/setup", "/auth/reset-password", "/auth/forgot-password"];
+const PUBLIC_PATHS = ["/login", "/auth/setup", "/auth/reset-password", "/auth/forgot-password"];
 const SESSION_HINT_COOKIE = "cogniplane_session_hint";
-const DEV_MODE = Boolean(process.env.NEXT_PUBLIC_DEV_USER_ID);
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001";
 const IS_DEVELOPMENT = process.env.NODE_ENV !== "production";
 

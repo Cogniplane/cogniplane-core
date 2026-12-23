@@ -66,14 +66,14 @@ describe.skipIf(!adminDatabaseUrl())("personal capability defaults", () => {
 
   test("isolates users and organizations, persists empty choices, resets and audits", async () => {
     const tenant = await seedTenant(), otherTenant = await seedTenant();
-    const user = await seedUser(), other = await seedUser();
-    await Promise.all([seedMembership(tenant, user), seedMembership(otherTenant, user), seedMembership(tenant, other)]);
+    const user = await seedUser(), other = await seedUser(), foreigner = await seedUser();
+    await Promise.all([seedMembership(tenant, user), seedMembership(tenant, other), seedMembership(otherTenant, foreigner)]);
     const store = new PersonalCapabilityStore(appPool());
     expect(await store.get(tenant, user)).toEqual({ selection: null, version: 0 });
     const selected = { skillIds: ["pdf"], connectorIds: [] };
     expect(await store.save(tenant, user, { selection: selected, version: 0 }, catalog)).toEqual({ selection: selected, version: 1 });
     expect(await store.get(tenant, other)).toEqual({ selection: null, version: 0 });
-    expect(await store.get(otherTenant, user)).toEqual({ selection: null, version: 0 });
+    expect(await store.get(otherTenant, foreigner)).toEqual({ selection: null, version: 0 });
     await withTenantScope(appPool(), otherTenant, async client => {
       const hidden = await client.query("SELECT * FROM personal_capability_defaults WHERE tenant_id=$1", [tenant]);
       expect(hidden.rows).toEqual([]);

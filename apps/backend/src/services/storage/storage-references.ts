@@ -44,9 +44,7 @@ export const STORAGE_LOCATOR_COLUMNS: readonly StorageLocatorColumn[] = [
     column: "storage_key",
     storage: "artifact_object",
     role: "live",
-    note:
-      "Except a row with status 'deleted', and a row that a PII rejection released " +
-      "(storage_released_at). A released row keeps its verdict, not its object."
+    note: "Except a row with status 'deleted'."
   },
   {
     table: "project_file_versions",
@@ -67,7 +65,7 @@ export const STORAGE_LOCATOR_COLUMNS: readonly StorageLocatorColumn[] = [
     column: "storage_key",
     storage: "artifact_object",
     role: "queue",
-    note: "Session purge, artifact deletion and PII rejection queue keys here."
+    note: "Session purge and artifact deletion queue keys here."
   },
   {
     table: "project_file_storage_gc",
@@ -121,14 +119,6 @@ export const STORAGE_LOCATOR_COLUMNS: readonly StorageLocatorColumn[] = [
 ];
 
 /**
- * True for an artifact row that keeps its object. `alias` names the
- * `artifacts` row.
- */
-export function liveArtifactSql(alias: string): string {
-  return `(${alias}.status <> 'deleted' AND ${alias}.storage_released_at IS NULL)`;
-}
-
-/**
  * True when a live row in any tenant references the artifact object `key` (a
  * SQL expression). Queue rows do not count.
  *
@@ -154,7 +144,7 @@ export function artifactObjectReferencedSql(
       WHERE live_version.storage_key = ${key}${ignored}
     ) OR EXISTS (
       SELECT 1 FROM artifacts live_artifact
-      WHERE live_artifact.storage_key = ${key} AND ${liveArtifactSql("live_artifact")}
+      WHERE live_artifact.storage_key = ${key} AND live_artifact.status <> 'deleted'
     ) OR EXISTS (
       SELECT 1 FROM dataset_snapshots live_snapshot
       WHERE live_snapshot.storage_key = ${key} AND live_snapshot.storage_released_at IS NULL

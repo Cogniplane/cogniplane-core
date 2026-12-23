@@ -292,26 +292,20 @@ function secondaryAction(name: string, fileName = "Brief.txt") {
   if (!details.open) fireEvent.click(within(row).getByText("More actions"));
   return within(row).getByRole("button", { name });
 }
-it("uploads to the project reference session and waits for checks before publishing a participant's file", async () => {
-  const pending: Artifact = { ...source, artifactId: "upload", artifactType: "upload",
-    artifactName: "Report.txt", userId: "another-participant", status: "pending", detail: { pii: { status: "pending" } } };
-  vi.mocked(uploadArtifact).mockResolvedValue(pending);
+it("uploads to the project reference session and publishes a participant's file", async () => {
+  const upload: Artifact = { ...source, artifactId: "upload", artifactType: "upload",
+    artifactName: "Report.txt", userId: "another-participant" };
+  vi.mocked(uploadArtifact).mockResolvedValue(upload);
   vi.mocked(api.saveProjectFile).mockResolvedValue(published);
-  const view = (sources: Artifact[]) => <QueryClientProvider client={client}>
-    <ProjectFiles project={project} initialSources={sources} sourcesUpdatedAt={Date.now()} />
-  </QueryClientProvider>;
-  render(view([]));
+  render(<QueryClientProvider client={client}>
+    <ProjectFiles project={project} initialSources={[]} sourcesUpdatedAt={Date.now()} />
+  </QueryClientProvider>);
   await screen.findByText("Brief.txt");
   fireEvent.click(screen.getByText("Add a file or draft"));
   const file = new File(["Report"], "Report.txt", { type: "text/plain" });
   fireEvent.change(screen.getByLabelText("Upload a file"), { target: { files: [file] } });
   await waitFor(() => expect(uploadArtifact).toHaveBeenCalledWith({ sessionId: "r", file }));
-  await screen.findByText(/The selected file is not ready/);
-  client.setQueryData(queryKeys.projects.artifacts(project.projectId), [pending]);
-  fireEvent.submit(screen.getByRole("form", { name: "Save project file" }));
-  expect(api.saveProjectFile).not.toHaveBeenCalled();
-  client.setQueryData(queryKeys.projects.artifacts(project.projectId),
-    [{ ...pending, status: "ready", detail: { pii: { status: "scanned" } } }]);
+  // The upload is in no reloaded list: a failed reload must not block the save.
   await waitFor(() => expect((screen.getByLabelText("Source file") as HTMLSelectElement).value).toBe("upload"));
   fireEvent.submit(screen.getByRole("form", { name: "Save project file" }));
   await waitFor(() => expect(api.saveProjectFile).toHaveBeenCalledWith("p", expect.objectContaining({

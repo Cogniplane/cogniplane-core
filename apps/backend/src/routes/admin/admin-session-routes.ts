@@ -124,26 +124,7 @@ export async function registerAdminSessionRoutes(app: FastifyInstance): Promise<
                 AND (
                   COALESCE(array_length($9::text[], 1), 0) = 0
                   OR (
-                    ('pii-blocked' = ANY($9::text[]) AND EXISTS (
-                      SELECT 1 FROM pii_scan_runs psr
-                      WHERE psr.tenant_id = $1
-                        AND psr.source_session_id = s.session_id
-                        AND psr.status = 'blocked'
-                    ))
-                    OR ('pii-transformed' = ANY($9::text[]) AND EXISTS (
-                      SELECT 1 FROM pii_scan_runs psr
-                      WHERE psr.tenant_id = $1
-                        AND psr.source_session_id = s.session_id
-                        AND psr.status = 'transformed'
-                    ))
-                    OR ('pii-detected' = ANY($9::text[]) AND EXISTS (
-                      SELECT 1 FROM pii_scan_runs psr
-                      WHERE psr.tenant_id = $1
-                        AND psr.source_session_id = s.session_id
-                        AND psr.status = 'completed'
-                        AND jsonb_array_length(psr.findings_json) > 0
-                    ))
-                    OR ('approval-rejected' = ANY($9::text[]) AND EXISTS (
+                    ('approval-rejected' = ANY($9::text[]) AND EXISTS (
                       SELECT 1 FROM approvals a
                       WHERE a.tenant_id = $1
                         AND a.session_id = s.session_id

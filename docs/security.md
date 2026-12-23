@@ -57,7 +57,7 @@ changes](architecture/sensitive-changes.md)
 
 ### Revocation
 
-A security change of a local account must stop its tokens, running turns, tool
+A security change of an account must stop its tokens, running turns, tool
 contexts, scheduled jobs and personal connections. Its transaction takes the
 sandboxes that the account's chats saved, and the server kills them after the
 commit (limits: [sandbox](architecture/sandbox.md#e2b-sandbox)). [local
@@ -102,8 +102,6 @@ redirect and hide. Every rule is enforced in the backend.
   - The full list is the users of the variable (`git grep DATA_ENCRYPTION_SECRET
     apps private`). Changing it makes all of them unreadable; there is no
     rotation tool.
-- `PII_RETENTION_KEK`, not `DATA_ENCRYPTION_SECRET`, encrypts kept PII findings
-  (reversible retention).
 - `JWT_SECRET` signs tokens: [tokens](architecture/auth.md#tokens-and-cookies),
   [rotation](operations.md#rotate-secrets).
 - Startup rules for secrets: [configuration](configuration.md#startup-rules).
@@ -183,8 +181,6 @@ redirect and hide. Every rule is enforced in the backend.
 - Markdown from the model renders through a sanitizing renderer. Do not add
   `dangerouslySetInnerHTML`; `components/ui/chart.tsx` uses it to write a
   `<style>` element from chart configuration.
-- `app/auth/callback/page.tsx` is `force-dynamic`, so no host serves a static
-  render that skips the token exchange.
 - Generated UI and MCP App widgets are isolated: see [chat
   UI](architecture/chat-ui.md) and [MCP
   Apps](architecture/mcp-apps.md#isolation).
@@ -201,12 +197,6 @@ redirect and hide. Every rule is enforced in the backend.
 
 ## Known limits
 
-- WorkOS protected data/control writes are blocked until fresh provider proof
-  is supported. Provider membership revocation is detected at refresh, subject
-  to IdP synchronization; background work alone does not poll WorkOS. WorkOS
-  accounts have no local security version. See [sensitive
-  changes](architecture/sensitive-changes.md#step-up) and
-  [request authentication](architecture/auth.md#request-authentication).
 - Sandbox network limits are listed in
   [sandbox](architecture/sandbox.md#sandbox-network).
 - A manager who holds a reset link can set a member's password without the

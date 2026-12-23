@@ -33,7 +33,6 @@
     "@fastify/cors": "11.4.3",
     "@fastify/multipart": "10.1.10",
     "@simplewebauthn/server": "14.2.1",
-    "@workos-inc/node": "^12.6.0",
     "cron-parser": "^5.11.0",
     "e2b": "2.67.1",
     "eventsource-parser": "4.1.3",

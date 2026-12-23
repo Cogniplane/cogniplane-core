@@ -22,8 +22,8 @@ import { SecuritySection } from "./security-section";
 import { ApiError } from "../lib/api-client";
 import { queryKeys } from "../lib/query-keys";
 
-const OFF = { loginType: "local", passwordChangedAt: null, totpEnabled: false, passkeyCount: 0, recoveryCodesRemaining: 0, mfaRequired: false };
-const CONFIG = { mode: "jwt", loginTypes: ["local"], passwordRecovery: false, passkeys: true };
+const OFF = { passwordChangedAt: null, totpEnabled: false, passkeyCount: 0, recoveryCodesRemaining: 0, mfaRequired: false };
+const CONFIG = { mode: "jwt", passwordRecovery: false, passkeys: true };
 const PASSKEY = { id: "cred-1", name: "Laptop", createdAt: "2026-10-01T00:00:00.000Z", lastUsedAt: null, backedUp: true };
 const ON = { ...OFF, totpEnabled: true, recoveryCodesRemaining: 9 };
 const ENROLLMENT = { secret: "JBSWY3DPEHPK3PXP", otpauthUri: "otpauth://totp/Cogniplane:a?secret=JBSWY3DPEHPK3PXP" };

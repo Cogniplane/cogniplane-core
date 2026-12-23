@@ -3,78 +3,9 @@ import { z } from "zod";
 import { IsoDateSchema } from "./_helpers.js";
 import { MIME_CLASSES } from "../mime-class.js";
 
-export const ArtifactPiiDetailSchema = z.object({
-  status: z.enum(["pending", "scanning", "scanned", "blocked", "transformed", "failed"]).optional(),
-  /**
-   * Before a terminal success, or on failure, the value is the planned
-   * (queued) mode. After a terminal success, it is the mode that the scan
-   * applied.
-   */
-  modeApplied: z.enum(["off", "detect", "block", "transform"]).optional(),
-  /** The PII settings revision that the scan read. Queued, synchronous upload, and chat prompt scans set it. */
-  policyRevision: z.number().int().nonnegative().optional(),
-  scanRunId: z.string().optional(),
-  summaryText: z.string().optional(),
-  findingsCount: z.number().optional(),
-  blockReason: z.string().optional(),
-  /**
-   * The scan did not read all of the file's page images (a PDF): OCR was
-   * off, stopped at a limit, or failed. Absent when OCR read every page.
-   */
-  imagesNotScanned: z.boolean().optional(),
-  /**
-   * Set when OCR ran on a PDF. `complete`: every page was read. `partial`:
-   * OCR stopped at a page, size, or time limit. `failed`: OCR did not run
-   * to the end. Only `complete` covers the page images.
-   */
-  imageScan: z.enum(["complete", "partial", "failed"]).optional(),
-  /** Pages that OCR read. Set with `imageScan`. */
-  imagePagesScanned: z.number().int().nonnegative().optional(),
-  /** Pages in the PDF. Absent when OCR could not read the page count. */
-  imagePageCount: z.number().int().positive().optional()
-}).passthrough();
-export type ArtifactPiiDetail = z.infer<typeof ArtifactPiiDetailSchema>;
-
-/**
- * The PII verdicts that let an artifact's bytes leave the store. It is an
- * allow-list: a failed scan, and any value that is not in the list, keep the
- * bytes in. PII checks fail closed (docs/decisions.md, D16). The backend
- * builds its SQL check from this list too.
- */
-export const ARTIFACT_PII_ELIGIBLE_STATUSES = ["scanned", "transformed"] as const satisfies readonly NonNullable<
-  ArtifactPiiDetail["status"]
->[];
-
-/**
- * True when this PII verdict lets the bytes leave the store. No verdict (no
- * scan applied) is eligible. JSON null is no verdict, as SQL `->>` reads it.
- */
-export function isArtifactPiiVerdictEligible(piiStatus: unknown): boolean {
-  return piiStatus === undefined || piiStatus === null ||
-    (ARTIFACT_PII_ELIGIBLE_STATUSES as readonly unknown[]).includes(piiStatus);
-}
-
-/**
- * The one rule for chat context, runtime workspaces, previews, downloads and
- * project library imports: the artifact is `ready` and its PII verdict is
- * eligible. The verdict is read from `detail.pii` on its own, never inferred
- * from `status`: a block on a record that is already `ready` leaves `status`
- * unchanged and must still deny. The frontend uses it to show what the backend
- * accepts; the backend is the boundary.
- */
-export function isArtifactPiiEligible(artifact: { status: string; detail?: { pii?: unknown } | null }): boolean {
-  if (artifact.status !== "ready") return false;
-  const pii = artifact.detail?.pii;
-  const piiStatus: unknown = pii && typeof pii === "object" ? (pii as { status?: unknown }).status : undefined;
-  return isArtifactPiiVerdictEligible(piiStatus);
-}
-
-// `detail` is a JSONB bag with one well-known optional `pii` field; everything
-// else is intentionally untyped because individual handlers stash whatever
-// they need (mime hints, processor diagnostics, etc.).
-const ArtifactDetailSchema = z.record(z.string(), z.unknown()).and(
-  z.object({ pii: ArtifactPiiDetailSchema.optional() }).passthrough()
-);
+// `detail` is an untyped JSONB bag: each handler stores what it needs (MIME
+// hints, processor diagnostics).
+const ArtifactDetailSchema = z.record(z.string(), z.unknown());
 
 export const ARTIFACT_MAX_TAGS = 12;
 export const ARTIFACT_MAX_TAG_LENGTH = 40;
@@ -103,7 +34,7 @@ export const ArtifactSchema = z.object({
   storageKey: z.string(),
   fileSizeBytes: z.number(),
   checksumSha256: z.string(),
-  status: z.enum(["pending", "processing", "ready", "failed", "deleted"]),
+  status: z.enum(["ready", "failed", "deleted"]),
   createdByType: z.enum(["user", "tool", "job", "system"]),
   createdByRef: z.string().nullable(),
   detail: ArtifactDetailSchema,
@@ -238,8 +169,6 @@ export const ArtifactBrowseTypeSchema = z.enum(["upload", "generated"]);
 export type ArtifactBrowseType = z.infer<typeof ArtifactBrowseTypeSchema>;
 
 export const ArtifactBrowseStatusSchema = z.enum([
-  "pending",
-  "processing",
   "ready",
   "failed"
 ]);
@@ -285,7 +214,7 @@ export type AdminArtifactListQuery = z.infer<typeof AdminArtifactListQuerySchema
  * `projectName` name the project of the file's session; they are null for a
  * personal chat, and they have a default, so the response of an older backend
  * parses. `canDownload` is the
- * result of the download rule (`isArtifactPiiEligible`) when the page was
+ * result of the download rule (`status` is `ready`) when the page was
  * read; the download route applies the rule again.
  */
 export const AdminArtifactRowSchema = z.object({
@@ -303,7 +232,6 @@ export const AdminArtifactRowSchema = z.object({
   mimeType: z.string(),
   fileSizeBytes: z.number(),
   status: ArtifactBrowseStatusSchema,
-  pii: ArtifactPiiDetailSchema.nullable(),
   canDownload: z.boolean(),
   createdAt: IsoDateSchema,
   updatedAt: IsoDateSchema

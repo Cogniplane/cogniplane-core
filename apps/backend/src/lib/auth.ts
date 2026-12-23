@@ -7,6 +7,9 @@ import { tryAuthenticateRuntimeToken } from "./auth-runtime-token.js";
 import { isPublicAuthPath, isPublicDownloadRequest, isPublicWebhookRequest } from "./auth-public-paths.js";
 import { sanitizeUrl } from "./sanitize-url.js";
 
+/** The tenant of `AUTH_MODE=dev-headers` requests without `X-Tenant-Id`. Migration 002 creates it. */
+export const LOCAL_DEV_TENANT_ID = "local-dev-tenant";
+
 // Constant-time compare of a caller-supplied key against the configured one.
 // Length is compared first because timingSafeEqual throws on a mismatch; key
 // length is not a secret.
@@ -61,7 +64,7 @@ export function localDevAuth(config: AppConfig, oauthCallbackPaths: readonly str
 
     const header = request.headers["x-user-id"]?.toString();
     const userId = header || (isProduction ? undefined : config.LOCAL_DEV_USER_ID);
-    const tenantId = request.headers["x-tenant-id"]?.toString() || (isProduction ? undefined : "local-dev-tenant");
+    const tenantId = request.headers["x-tenant-id"]?.toString() || (isProduction ? undefined : LOCAL_DEV_TENANT_ID);
 
     if (!userId || !tenantId) {
       request.log.warn({ url: sanitizeUrl(request.url), method: request.method, hasUserId: Boolean(header) }, "auth 401: missing X-User-Id or X-Tenant-Id header");

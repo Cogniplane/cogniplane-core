@@ -3,15 +3,14 @@ import type { TokenUsageRecord } from "./message-store.js";
 /**
  * Minimal client for small background LLM jobs (session titling today;
  * summaries/corpus distillation later). Points at an operator-run endpoint —
- * typically the same local Ollama/vLLM box that serves PII detection — so
- * trivial jobs stop shipping raw user prompts to third-party APIs and work
+ * typically a local Ollama/vLLM box — so trivial jobs stop shipping raw user prompts to third-party APIs and work
  * even for tenants with no provider API keys.
  *
  * Deliberately best-effort: every failure path returns null so callers fall
  * back (e.g. the titler falls back to the provider API, then to no title).
  * No circuit breaker — these jobs are not on any request-critical path.
  *
- * Wire formats mirror the PII provider split (openai-compatible-pii-provider):
+ * Wire formats:
  * - `openai`: POST <base>/chat/completions (base URL ends in /v1)
  * - `ollama`: POST <base>/api/chat (base URL is the host root). The only
  *   dialect that honors `think:false` — Ollama's /v1 layer ignores it.

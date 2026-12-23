@@ -1,8 +1,7 @@
 import type { FastifyBaseLogger, FastifyReply, FastifyRequest } from "fastify";
 import type { PoolClient } from "pg";
-import { apiError } from "../lib/http-errors.js";
 
-import type { AuthMode, LoginType } from "../config.js";
+import type { AuthMode } from "../config.js";
 import type { RequestLimitsInterface } from "./request-limits.js";
 import { type LocalAuth, requireStepUpForAction } from "./auth/local-auth.js";
 import { type OverlayStepUpAction, STEP_UP_ROUTES, type StepUpRoute } from "./auth/step-up-routes.js";
@@ -17,13 +16,10 @@ import { WeakerChangeError } from "./weaker-change-error.js";
 // sends every user's prompts and data to another server, and the change
 // stays after the victim's password change or "sign out everywhere". So:
 //
-// 1. Step-up. A local session gives a single-use step-up token for the
-//    route's action, as for the account routes (requireStepUp). WorkOS
-//    sessions are refused until a fresh provider proof is supported. A session's
-//    login path always equals its tenant's login type (auth-admission.ts), so
-//    a local tenant never skips the check. dev-headers mode has no sessions
-//    (development only).
-// 2. Owner notice. Every change, from every kind of session, queues an email
+// 1. Step-up. The session gives a single-use step-up token for the route's
+//    action, as for the account routes (requireStepUp). dev-headers mode has
+//    no sessions (development only).
+// 2. Owner notice. Every change queues an email
 //    to each owner of the tenant, in the change's transaction. A notice does
 //    not replace fresh proof. With email off, the audit event is the record.
 //    The outbox combines the notices of one owner (mail-outbox.ts).
@@ -32,31 +28,22 @@ import { WeakerChangeError } from "./weaker-change-error.js";
 //    limits only /admin/ requests.
 //
 // The same checks protect a change that makes a control weaker for every
-// user (Policy Center rules, PII protection) and a skill release, which
+// user (Policy Center rules) and a skill release, which
 // gives instructions to every user's agent: a stolen token could otherwise
-// open a blocked tool, send unmasked personal data to the model provider, or
-// give the agent instructions that stay after the victim signs out.
-
-/** Logged at startup when WorkOS tenants cannot receive owner notices. */
-export const NO_OWNER_NOTICE_WARNING =
-  "WorkOS login is on and email is off (SMTP_URL, MAIL_FROM): owner notices are unavailable. " +
-  "WorkOS sensitive changes remain blocked because fresh provider proof is not supported.";
+// open a blocked tool, or give the agent instructions that stay after the victim signs out.
 
 export class DataRouteControl {
   constructor(
     private readonly deps: {
       authMode: AuthMode;
-      loginTypes?: readonly LoginType[];
-      /** Set when local login is on. */
+      /** Set in `jwt` mode. */
       localAuth?: Pick<LocalAuth, "stepUp" | "refreshTokens" | "mfa">;
       /** Null when email is off. */
       ownerNotices: OwnerNoticeQueue | null;
       limits?: Pick<RequestLimitsInterface, "consumeRateLimit">;
       logger?: Pick<FastifyBaseLogger, "warn">;
     }
-  ) {
-    if (deps.loginTypes?.includes("workos") && !deps.ownerNotices) deps.logger?.warn(NO_OWNER_NOTICE_WARNING);
-  }
+  ) {}
 
   /**
    * Step-up for a data route in step-up-routes.ts. Writes the refusal (403,
@@ -78,7 +65,7 @@ export class DataRouteControl {
 
   /**
    * A route that needs step-up only when its change makes a control weaker
-   * (Policy Center rules, PII protection). `write` classifies the change in
+   * (Policy Center rules). `write` classifies the change in
    * its own transaction, against the locked data, and throws
    * WeakerChangeError when the change is weaker and `allowWeaker` is false;
    * the transaction rolls back. Then this asks for step-up and calls `write`
@@ -123,13 +110,6 @@ export class DataRouteControl {
   private async check(request: FastifyRequest, reply: FastifyReply, action: StepUpAction): Promise<boolean> {
     if (!(await this.withinRateLimit(request, reply))) return false;
     if (this.deps.authMode === "dev-headers") return true;
-    if (request.auth.session?.authSource === "workos") {
-      reply.code(403).send({
-        ...apiError("workos_step_up_unavailable", "This change requires fresh sign-in proof. WorkOS step-up is not supported."),
-        action
-      });
-      return false;
-    }
     if (!this.deps.localAuth) {
       reply.code(403).send({ error: "step_up_required", action });
       return false;

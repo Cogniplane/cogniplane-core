@@ -26,6 +26,30 @@ export interface StagedDatabase {
   migrate(include: (file: string) => boolean): Promise<void>;
 }
 
+/**
+ * An owner with an account, in the schema of migrations 071 to 116. The
+ * production code writes the current schema only.
+ */
+export async function insertAccountBefore117(
+  db: pg.Pool,
+  account: { securityVersion: number; /** SQL interval before now. */ changedAgo: string }
+): Promise<{ tenantId: string; userId: string }> {
+  const tenantId = randomUUID();
+  const userId = randomUUID();
+  await db.query("INSERT INTO tenants (tenant_id, tenant_name, slug, login_type) VALUES ($1, 'Staged', $1, 'local')", [tenantId]);
+  await db.query("INSERT INTO users (user_id, email, auth_source) VALUES ($1, $2, 'local')", [userId, `${userId}@example.test`]);
+  await db.query(
+    `INSERT INTO local_identities (tenant_id, user_id, status, security_version, updated_at)
+     VALUES ($1, $2, 'active', $3, NOW() - $4::interval)`,
+    [tenantId, userId, account.securityVersion, account.changedAgo]
+  );
+  await db.query(
+    "INSERT INTO tenant_memberships (tenant_id, user_id, role, user_auth_source) VALUES ($1, $2, 'owner', 'local')",
+    [tenantId, userId]
+  );
+  return { tenantId, userId };
+}
+
 /** Runs `work` on a new empty database, then drops the database. */
 export async function withStagedDatabase(work: (staged: StagedDatabase) => Promise<void>): Promise<void> {
   const suffix = randomUUID().replace(/-/g, "");

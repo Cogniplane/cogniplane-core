@@ -4,8 +4,8 @@ import type { StepUpAction } from "./step-up-store.js";
 // every route that grants a sign-in credential, a Cogniplane account, or a
 // tenant role, or ends an account or a factor, every tenant setting that
 // changes where the tenant's data goes (data routes, below), every change
-// that makes a control weaker for every user (Policy Center rules, PII
-// protection), and every skill release. An access token alone must not do
+// that makes a control weaker for every user (Policy Center
+// rules), and every skill release. An access token alone must not do
 // these things. A stolen token can be used until it expires, but what it
 // creates (an account, a factor, a role, a new data destination, a weaker
 // control, a released skill) stays after the victim changes the password or
@@ -24,20 +24,15 @@ import type { StepUpAction } from "./step-up-store.js";
 // Some routes need step-up only in one case. The test sets up that case:
 // - POST /me/security/password: when the account has a second factor.
 //   Without one, the current password in the body is the proof.
-// - PUT /tenant/members/:userId/role and DELETE /tenant/members/:userId: when
-//   the target is a local account (the target's login path decides, not the
-//   caller's session). A WorkOS member needs none: WorkOS owns that sign-in.
 // - PUT /tenant/settings/security: when the rule becomes weaker.
-// - Data routes: local sessions supply fresh proof. WorkOS writes are blocked
-//   until fresh provider proof is supported. dev-headers mode has no sessions.
+// - Data routes: always, except in dev-headers mode, which has no sessions.
 //   Every committed change of a data route also emails all tenant owners.
 // - PUT /admin/tenant-settings: when a field that routes data or a control
 //   changes (routes/admin/data-route-fields.ts). PUT
 //   /admin/integrations/:integrationId: when a setting changes or reads or
 //   writes turn on. Other saves need neither step-up nor a notice.
 // - The Policy Center rule routes: when the change makes the policy weaker
-//   (services/policy/policy-weakening.ts). PUT /tenant/settings/pii: when the
-//   save makes PII protection weaker (services/pii/pii-weakening.ts). Both
+//   (services/policy/policy-weakening.ts). They
 //   classify the change in the write's transaction, against the locked data
 //   (DataRouteControl.writeWithStepUpIfWeaker).
 // - PUT /tenant/settings/marketplace: when the save sets an address.
@@ -81,13 +76,11 @@ export const STEP_UP_ROUTES = {
   "POST /admin/mcp-servers/:serverId/publish": "mcp_server.publish",
   "POST /admin/mcp-servers/:serverId/widget-domains/approve": "mcp_server.widget_domain",
   "PUT /admin/integrations/:integrationId": "integration.update",
-  // Changes that can make a control weaker for every user: Policy Center
-  // rules and PII protection.
+  // Changes that can make a control weaker for every user: Policy Center rules.
   "POST /admin/policy/rules": "policy.rule_create",
   "PATCH /admin/policy/rules/:ruleId": "policy.rule_update",
   "DELETE /admin/policy/rules/:ruleId": "policy.rule_delete",
   "PUT /admin/policy/rules/order": "policy.rule_order",
-  "PUT /tenant/settings/pii": "tenant.pii_settings",
   // Skills: where they are imported from, and the release that gives their
   // instructions to users' agents.
   "PUT /tenant/settings/marketplace": "tenant.skill_marketplace",

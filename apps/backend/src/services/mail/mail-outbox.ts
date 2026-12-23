@@ -21,8 +21,7 @@ import {
 // the message exists if and only if the change it reports commits; the
 // worker (mail-outbox-worker.ts) sends it after that. The message is
 // encrypted until it is sent. A row belongs to a member of the tenant
-// (migration 082): a local account, or a WorkOS owner for the notice of a
-// data setting change. See docs/architecture/email.md.
+// (migration 082). See docs/architecture/email.md.
 
 /** A notice that is still not sent after this is dropped: it is no longer news. */
 export const NOTICE_TTL_MS = 72 * 60 * 60_000;
@@ -123,7 +122,7 @@ export class MailOutbox implements AccountMailQueue, OwnerNoticeQueue, Applicati
 
   /**
    * Queues the notice of a data setting change to every owner of the tenant
-   * with an address: local and WorkOS owners alike, and the actor too when
+   * with an address, and the actor too when
    * the actor is an owner (a stolen owner session is the case to report).
    * Reads the owners and the actor in the caller's transaction, under RLS.
    * Returns how many owners the notice reaches (0: no owner has an address).

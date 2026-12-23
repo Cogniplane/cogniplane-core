@@ -339,14 +339,6 @@ describe("ApplicationReportView", () => {
           version: 2,
           sourceFormat: "csv",
           qualityTier: "silver",
-          piiSummary: {
-            piiDetected: true,
-            entityTypes: ["email"],
-            action: "transform",
-            flaggedColumns: ["assignee"],
-            findingCount: 3,
-            previewStrategy: "head_tail_sampled"
-          },
           rowCount: 15,
           fileSizeBytes: 512,
           checksumSha256: "abc",
@@ -368,7 +360,6 @@ describe("ApplicationReportView", () => {
         rowsUpserted: 2,
         rowsDeleted: 0,
         snapshotId: "snap-2",
-        piiSummary: null,
         errorCode: null,
         errorMessage: null,
         startedAt: "2026-12-20T09:00:00.000Z",
@@ -380,7 +371,7 @@ describe("ApplicationReportView", () => {
     render(<ApplicationsConsole />);
     await waitFor(() => expect(screen.getByText("CRM Tickets")).toBeTruthy());
     expect(screen.getByText(/restricted \(grant required\)/)).toBeTruthy();
-    expect(screen.getByText(/silver · PII tagged/)).toBeTruthy();
+    expect(screen.getByText("silver")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /Sync now/i }));
     await waitFor(() => expect(apiMocks.syncProxyMcpDataset).toHaveBeenCalledWith("ds-proxy-1"));

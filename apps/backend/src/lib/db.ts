@@ -246,7 +246,7 @@ export function createTurnControlDatabase(config: Pick<AppConfig, "DATABASE_URL"
 
 /**
  * The RLS-bypassing pool. It gets the same caps as the app pool for the same
- * reasons: it serves the WorkOS auth hook on every request and both background
+ * reasons: it serves the auth hook on every request and both background
  * workers, so pg's defaults (max 10, wait forever, no statement timeout) would
  * put an unbounded wait on the hottest path in the process. It is built here
  * rather than inline so the two pools cannot drift apart.

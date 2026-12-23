@@ -79,7 +79,7 @@ describe.skipIf(!adminDatabaseUrl())("turn control pool", () => {
       const context = await contexts.create({
         tenantId: b.tenantId, sessionId: b.sessionId, userId: b.userId, runtimeId: b.runtimeId,
         runtimePolicyId: "policy-1", messageId: null, credentialEnvelope: {},
-        metadata: { executionId: turn.executionId, turnContext: "interactive" }, ownerSecurityVersion: null, ttlMs: 120_000
+        metadata: { executionId: turn.executionId, turnContext: "interactive" }, ownerSecurityVersion: 0, ttlMs: 120_000
       });
       expect((await controlDb.query("SELECT count(*)::int AS count FROM session_executions")).rows[0].count).toBe(0);
 

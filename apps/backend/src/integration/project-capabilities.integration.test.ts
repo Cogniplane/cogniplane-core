@@ -19,7 +19,6 @@ describe.skipIf(!adminDatabaseUrl())("project capability persistence", () => {
     }
     const id = project.projectId;
     const foreignTenant = await seedTenant();
-    await seedMembership(foreignTenant, owner);
     expect(await store.getCapabilities(tenantId, owner, id)).toEqual({ selection: null, version: 0, canEdit: true });
     expect((await store.getCapabilities(tenantId, editor, id)).canEdit).toBe(false);
     expect((await store.getCapabilities(tenantId, viewer, id)).canEdit).toBe(false);

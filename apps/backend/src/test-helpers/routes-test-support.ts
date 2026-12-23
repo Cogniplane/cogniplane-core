@@ -1,4 +1,3 @@
-import { skipUploadScan } from "./composition-stubs.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -15,7 +14,7 @@ import type { AppConfig } from "../config.js";
 import type { Pool } from "../lib/db.js";
 import { uuidv7 } from "../lib/uuid.js";
 import { ToolContextUnavailableError, type ToolExecutionContext } from "../services/auth/tool-execution-context-store.js";
-import { type ArtifactDetail, type ArtifactDownloadTokenRecord, type ArtifactPiiDetail, type ArtifactRecord, type ArtifactStore, isArtifactPiiEligible, UPLOAD_SCAN_PENDING_KEY } from "../services/artifacts/artifact-store.js";
+import { type ArtifactDetail, type ArtifactDownloadTokenRecord, type ArtifactRecord, type ArtifactStore } from "../services/artifacts/artifact-store.js";
 import { LocalArtifactStorage } from "../services/artifacts/artifact-storage.js";
 import type { SessionLifecycleAudit, SessionRecord } from "../services/session-store.js";
 import { SessionUploadAccessError } from "../services/session-upload-access.js";
@@ -321,14 +320,6 @@ class InMemoryMessageStore {
     };
     this.messages.push(message);
     return message;
-  }
-
-  async setPiiDetail(_tenantId: string, messageId: string, pii: Record<string, unknown>): Promise<void> {
-    const message = this.messages.find((entry) => entry.messageId === messageId);
-    if (!message) return;
-    const current = (message.detail.pii as Record<string, unknown> | undefined) ?? {};
-    message.detail = { ...message.detail, pii: { ...current, ...pii } };
-    message.updatedAt = new Date().toISOString();
   }
 
   async updateContent(_tenantId: string, messageId: string, userId: string, status: MessageRecord["status"], content: string) {
@@ -655,11 +646,8 @@ class InMemoryArtifactStore {
   ) {}
   async createUpload(...[input, audit]: Parameters<ArtifactStore["createUpload"]>) {
     await this.sessions.requireUploadAccess(input.tenantId, input.sessionId, input.userId);
-    const { awaitingScan = true, ...row } = input;
     const artifact = await this.create({
-      ...row, artifactType: "upload", createdByType: row.createdByType ?? "user",
-      status: awaitingScan ? "pending" : "ready",
-      detail: awaitingScan ? { ...row.detail, [UPLOAD_SCAN_PENDING_KEY]: true } : row.detail
+      ...input, artifactType: "upload", createdByType: input.createdByType ?? "user", status: "ready"
     });
     await this.auditEvents.create(audit(artifact));
     return artifact;
@@ -704,33 +692,13 @@ class InMemoryArtifactStore {
   async getOwned(_tenantId: string, artifactId: string, userId: string) { const artifact = this.artifacts.get(artifactId); return artifact && artifact.userId === userId ? artifact : null; }
   async get(_tenantId: string, artifactId: string) { return this.artifacts.get(artifactId) ?? null; }
   async findLatestReadableDerived(_tenantId: string, sourceArtifactId: string, userId: string) {
-    const candidates = [...this.artifacts.values()].filter((artifact) => artifact.userId === userId && artifact.sourceArtifactId === sourceArtifactId && isArtifactPiiEligible(artifact) && artifact.mimeType.startsWith("text/"));
+    const candidates = [...this.artifacts.values()].filter((artifact) => artifact.userId === userId && artifact.sourceArtifactId === sourceArtifactId && artifact.status === "ready" && artifact.mimeType.startsWith("text/"));
     return candidates[candidates.length - 1] ?? null;
   }
   async update(_tenantId: string, artifactId: string, input: { status?: ArtifactRecord["status"]; detail?: ArtifactDetail }) {
     const artifact = this.artifacts.get(artifactId); if (!artifact) return null;
     const updated: ArtifactRecord = { ...artifact, status: input.status ?? artifact.status, detail: input.detail ?? artifact.detail, updatedAt: new Date().toISOString() };
     this.artifacts.set(artifactId, updated); return updated;
-  }
-  async setPiiDetail(_tenantId: string, artifactId: string, pii: ArtifactPiiDetail) {
-    const artifact = this.artifacts.get(artifactId); if (!artifact) return;
-    // Like the store: each write replaces the coverage of an earlier scan.
-    const { imagesNotScanned: _n, imageScan: _s, imagePagesScanned: _p, imagePageCount: _c, ...current } =
-      (artifact.detail.pii as ArtifactPiiDetail | undefined) ?? {};
-    // Like the store: a marked pending upload takes the status of its verdict.
-    const verdictStatus: Partial<Record<string, ArtifactRecord["status"]>> = {
-      scanned: "ready", transformed: "ready", blocked: "failed", failed: "failed"
-    };
-    const status = artifact.status === "pending" && artifact.detail[UPLOAD_SCAN_PENDING_KEY] && pii.status
-      ? verdictStatus[pii.status] ?? artifact.status
-      : artifact.status;
-    const updated: ArtifactRecord = {
-      ...artifact,
-      status,
-      detail: { ...artifact.detail, pii: { ...current, ...pii } },
-      updatedAt: new Date().toISOString()
-    };
-    this.artifacts.set(artifactId, updated);
   }
   async createDownloadToken(input: { tenantId?: string; artifactId: string; sessionId: string; userId: string; storageBackend: ArtifactRecord["storageBackend"]; storageKey: string; fileName: string; contentType: string; ttlMs: number; }): Promise<ArtifactDownloadTokenRecord> {
     const now = Date.now();
@@ -751,7 +719,7 @@ class InMemoryArtifactStore {
     // must not be deleted, and the artifact must be download-eligible now, an
     // upload included. This fake issues no admin token, so it has no rule for one.
     if (!artifact || !session || (session.projectId && session.status === "deleted") ||
-        !isArtifactPiiEligible(artifact)) {
+        artifact.status !== "ready") {
       return null;
     }
     return downloadToken;
@@ -791,11 +759,6 @@ class NoopPdfPagePreviewer {
   async renderPage() { return Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]); }
 }
 
-type TestAppPiiOptions = {
-  piiProtection?: MessageRouteStores["piiProtection"];
-  piiScanRuns?: MessageRouteStores["piiScanRuns"];
-};
-
 /**
  * The secret the test app's MCP gateway verifies runtime tokens with. Derived
  * from the test config the same way production derives from the real one, so a
@@ -813,7 +776,6 @@ export async function createTestApp(
     /** Extra managed tools registered on `managed-session-context`, for tests
      * that need to control a handler's return value. */
     extraManagedTools?: readonly ManagedToolDefinition[];
-    pii?: TestAppPiiOptions;
     showEffortSelector?: boolean;
     // Override the Policy Center gate at the MCP route. Defaults to a no-rules
     // stub (every action allows). Pass a real PolicyService to exercise policy
@@ -833,7 +795,6 @@ export async function createTestApp(
     proxyUpstreamUrl,
     resolveMcpServer,
     extraManagedTools,
-    pii,
     showEffortSelector,
     policyService: policyServiceOverride,
     activationTracker,
@@ -874,14 +835,14 @@ export async function createTestApp(
   app.addHook("preHandler", async (request) => {
     const userId = request.headers["x-user-id"]?.toString() || "test-user";
     const isAdmin = config.ADMIN_USER_IDS.includes(userId);
-    // A test can act as a local session that carries this security version.
+    // A test can act as a session that carries this security version.
     const sessionVersion = request.headers["x-test-session-security-version"]?.toString();
     request.auth = {
       userId,
       tenantId: request.headers["x-tenant-id"]?.toString() || "test-tenant",
       isAdmin,
       role: isAdmin ? ("owner" as const) : ("member" as const),
-      ...(sessionVersion ? { session: { authSource: "local" as const, familyId: "test-family", securityVersion: Number(sessionVersion) } } : {})
+      ...(sessionVersion ? { session: { familyId: "test-family", securityVersion: Number(sessionVersion) } } : {})
     };
   });
   await registerHealthRoutes(app);
@@ -934,7 +895,6 @@ export async function createTestApp(
     auditEvents
   } satisfies SessionRouteStores);
   await registerArtifactRoutes(app, {
-    piiScanEnqueuer: skipUploadScan,
     sessions,
     artifacts,
     storage: artifactStorage,
@@ -966,8 +926,6 @@ export async function createTestApp(
     getTenantAnthropicApiKey: async () => null,
     activeTurns,
     auditEvents,
-    piiProtection: pii?.piiProtection,
-    piiScanRuns: pii?.piiScanRuns,
   } satisfies MessageRouteStores);
   await registerApprovalRoutes(app, {
     approvals,

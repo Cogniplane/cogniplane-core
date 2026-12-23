@@ -12,8 +12,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // The provider reads this at load. Dev-headers mode would invent an owner.
 vi.hoisted(() => { delete process.env.NEXT_PUBLIC_DEV_USER_ID; });
 const gate = vi.hoisted(() => ({ held: 0 }));
-const navigation = vi.hoisted(() => ({ router: { replace: vi.fn() }, params: new URLSearchParams("code=code-1&state=state-1") }));
-vi.mock("next/navigation", () => ({ useRouter: () => navigation.router, useSearchParams: () => navigation.params }));
 vi.mock("./passkey-browser", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   createPasskey: async () => ({ id: "cred-1", type: "public-key" }),
@@ -37,9 +35,7 @@ vi.mock("./api-client", async (importOriginal) => {
   };
 });
 
-import AuthCallbackPage from "../app/auth/callback/page";
 import { __resetSessionGateForTests, changeSession, getAccessToken, setAccessToken } from "./api-client";
-import { __resetCodeExchangesForTests } from "./auth-callback-exchange";
 import { AuthProvider, useAuth } from "./auth-context";
 import {
   addMyPasskey,
@@ -74,8 +70,6 @@ function answer(call: string): Response {
       return json(401, { error: "missing_refresh_token" });
     case "GET /auth/me":
       return json(200, USER);
-    case "POST /auth/callback":
-      return json(200, { accessToken: "tok-new" });
     case "POST /me/security/passkeys/verify":
       return json(200, { passkey: PASSKEY, ...SESSION, recoveryCodes: ["AAAA"] });
     case "POST /auth/local/enroll/totp/confirm":
@@ -97,8 +91,8 @@ function Probe({ onReady }: { onReady: (value: AuthApi) => void }) {
   return null;
 }
 
-async function signedOutProvider(children: React.ReactNode) {
-  render(<AuthProvider><Probe onReady={(value) => { auth = value; }} />{children}</AuthProvider>);
+async function signedOutProvider() {
+  render(<AuthProvider><Probe onReady={(value) => { auth = value; }} /></AuthProvider>);
   // The boot refresh finds no session.
   await waitFor(() => expect(auth?.isLoading).toBe(false));
 }
@@ -130,32 +124,19 @@ const ROWS: Row[] = [
     name: "logout",
     call: "POST /auth/logout",
     run: async () => {
-      await signedOutProvider(null);
+      await signedOutProvider();
       await act(async () => { await auth!.logout(); });
     },
     token: null
-  },
-  {
-    name: "WorkOS callback",
-    call: "POST /auth/callback",
-    run: async () => {
-      setAccessToken(null);
-      await signedOutProvider(<AuthCallbackPage />);
-      await waitFor(() => expect(navigation.router.replace).toHaveBeenCalledWith("/"));
-    },
-    token: "tok-new"
   }
 ];
 
 beforeEach(() => {
   __resetSessionGateForTests();
-  __resetCodeExchangesForTests();
-  window.sessionStorage.clear();
   setAccessToken("tok-old");
   sent = [];
   auth = null;
   vi.mocked(changeSession).mockClear();
-  navigation.router.replace.mockClear();
   Object.defineProperty(window, "location", { configurable: true, value: { href: "http://localhost:3000/", protocol: "http:" } });
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const call = `${init?.method ?? "GET"} ${new URL(String(input)).pathname}`;
@@ -171,16 +152,14 @@ afterEach(() => {
 });
 
 describe("calls that set or delete the refresh cookie", () => {
-  it("has one row for each of the 15 calls", () => {
-    expect(new Set(ROWS.map((row) => row.call)).size).toBe(15);
+  it("has one row for each of the 14 calls", () => {
+    expect(new Set(ROWS.map((row) => row.call)).size).toBe(14);
   });
 
   it.each(ROWS)("$name holds the session-change gate", async ({ call, run, token }) => {
     await run();
 
     const changes = sent.filter((request) => request.call === call);
-    // Also the WorkOS callback, whose page mounts again when the person is
-    // set: its single-use code is sent once.
     expect(changes).toHaveLength(1);
     expect(changes.every((request) => request.gated && request.signal)).toBe(true);
     expect(changeSession).toHaveBeenCalledTimes(1);

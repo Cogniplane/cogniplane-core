@@ -775,7 +775,7 @@ export class SessionStore {
   /**
    * Deletes the chat that a run of a project schedule created, when the run
    * saved nothing in it: the run was refused before its first message (a
-   * turn limit, an unavailable PII check, a lost project role). Without the
+   * turn limit, a lost project role). Without the
    * delete, each refused slot would leave an empty chat in the project, and
    * scheduled session retention does not delete project chats.
    *

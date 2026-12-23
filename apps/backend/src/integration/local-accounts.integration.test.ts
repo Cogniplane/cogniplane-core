@@ -1,7 +1,7 @@
 import { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 // Local accounts against a real Postgres with the production roles
-// (docs/architecture/auth.md): the one-home-tenant
-// foreign keys, the account lifecycle through LocalAccountService, the
+// (docs/architecture/auth.md): one account
+// for each user and email, the account lifecycle through LocalAccountService, the
 // serialisation of concurrent changes, the maintenance role's read-only
 // access, owner recovery, and tenant deletion.
 
@@ -25,12 +25,13 @@ import { FakeRefreshTokenRedis } from "../test-helpers/fake-refresh-token-redis.
 import { TenantMemberStore } from "../services/tenant-member-store.js";
 import { TenantOrgSettingsStore } from "../services/tenant-org-settings-store.js";
 import { registerTenantRoutes } from "../routes/tenant.js";
+import { ensureDevAccount } from "../services/auth/dev-account.js";
 import { registerLocalMemberRoutes } from "../routes/tenant-local-members.js";
 import type { LocalAuth } from "../services/auth/local-auth.js";
 import { withTenantScope } from "../lib/db.js";
 import { bootstrapLocalTenant, operatorAccountService } from "../scripts/local-auth-commands-lib.js";
 import { adminDatabaseUrl, appPool, maintenancePool, superuserPool } from "./support/database.js";
-import { seedMembership, seedScheduledJob, seedTenant, seedUser } from "./support/fixtures.js";
+import { seedScheduledJob, seedTenant, seedUser } from "./support/fixtures.js";
 import { IGNORE_SECURITY_CHANGE } from "../test-helpers/security-change.js";
 import { withSecurityChange } from "../services/auth/security-change.js";
 import { devDataRoutes } from "../test-helpers/data-routes.js";
@@ -60,43 +61,51 @@ async function codeOf(promise: Promise<unknown>): Promise<string> {
 }
 
 describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
-  describe("one home tenant, kept by foreign keys", () => {
-    test("a local user cannot join a second tenant, also with a NULL login path", async () => {
-      const boot = await localTenant();
-      const other = await seedTenant();
-      for (const source of ["local", "workos", null]) {
-        await expect(superuserPool().query(
-          `INSERT INTO tenant_memberships (tenant_id, user_id, role, user_auth_source) VALUES ($1, $2, 'member', $3)`,
-          [other, boot.userId, source]
-        )).rejects.toMatchObject({ code: source === null ? "23502" : "23503" });
-      }
-    });
-
-    test("two concurrent memberships for one local user: at most one is the home tenant", async () => {
+  describe("one account, in one tenant", () => {
+    test("two concurrent accounts for one user in other tenants are both refused", async () => {
       const boot = await localTenant();
       const others = [await seedTenant(), await seedTenant()];
       const results = await Promise.allSettled(others.map((tenantId) => superuserPool().query(
-        `INSERT INTO tenant_memberships (tenant_id, user_id, role, user_auth_source) VALUES ($1, $2, 'member', 'local')`,
+        `INSERT INTO local_identities (tenant_id, user_id, status) VALUES ($1, $2, 'active')`,
         [tenantId, boot.userId]
       )));
-      expect(results.every((result) => result.status === "rejected")).toBe(true);
+      for (const result of results) {
+        expect(result).toMatchObject({
+          status: "rejected", reason: { code: "23505", constraint: "local_identities_user_id_key" }
+        });
+      }
     });
 
-    test("a user's login path cannot change while a local identity exists", async () => {
+    test("a membership needs an account of the same tenant (migration 117)", async () => {
       const boot = await localTenant();
-      await expect(superuserPool().query(`UPDATE users SET auth_source = 'workos' WHERE user_id = $1`, [boot.userId]))
-        .rejects.toMatchObject({ code: "23503" });
+      const other = await seedTenant();
+      // An account in another tenant, and a user without an account.
+      for (const userId of [boot.userId, await seedUser()]) {
+        await expect(superuserPool().query(
+          `INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, 'member')`, [other, userId]
+        )).rejects.toMatchObject({ code: "23503", constraint: "tenant_memberships_account_fkey" });
+      }
+      await expect(superuserPool().query(
+        `DELETE FROM local_identities WHERE tenant_id = $1 AND user_id = $2`, [boot.tenantId, boot.userId]
+      )).rejects.toMatchObject({ code: "23503", constraint: "tenant_memberships_account_fkey" });
     });
 
-    test("WorkOS memberships are unaffected", async () => {
-      const tenantId = await seedTenant();
-      const userId = await seedUser();
-      await seedMembership(tenantId, userId);
-      const row = (await superuserPool().query(
-        `SELECT user_auth_source, local_tenant_id FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2`,
-        [tenantId, userId]
-      )).rows[0];
-      expect(row).toEqual({ user_auth_source: "workos", local_tenant_id: null });
+    test("the development account has a membership and an active account, and a second start changes nothing", async () => {
+      const dev = { tenantId: await seedTenant(), userId: `dev-${randomUUID()}` };
+      await ensureDevAccount(appPool(), { ...dev, role: "owner" });
+      await ensureDevAccount(appPool(), { ...dev, role: "member" });
+      expect(await new TenantMemberStore(appPool()).getAuthState(dev.tenantId, dev.userId))
+        .toEqual({ role: "owner", accountStatus: "active", securityVersion: 0 });
+      // No password: this account cannot sign in.
+      expect((await superuserPool().query(`SELECT 1 FROM local_passwords WHERE user_id = $1`, [dev.userId])).rowCount).toBe(0);
+    });
+
+    test("emails that differ only in case or spaces are one identity", async () => {
+      const address = email();
+      await superuserPool().query(`INSERT INTO users (user_id, email) VALUES ($1, $2)`, [randomUUID(), address]);
+      await expect(superuserPool().query(
+        `INSERT INTO users (user_id, email) VALUES ($1, $2)`, [randomUUID(), ` ${address.toUpperCase()} `]
+      )).rejects.toMatchObject({ code: "23505", constraint: "users_email_key_key" });
     });
   });
 
@@ -105,8 +114,6 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
       const service = accounts();
       const members = new TenantMemberStore(maintenancePool());
       const boot = await localTenant();
-      const login = (await superuserPool().query(`SELECT login_type FROM tenants WHERE tenant_id = $1`, [boot.tenantId])).rows[0];
-      expect(login).toEqual({ login_type: "local" });
 
       // An owner who never set a password cannot sign in or act.
       expect(await members.getActiveRole(boot.tenantId, boot.userId)).toBeNull();
@@ -175,19 +182,13 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
       }
     });
 
-    test("an email any account holds is refused, of either login type", async () => {
+    test("an email that any user holds is refused, also for a user without an account", async () => {
       const service = accounts();
       const boot = await localTenant();
-      const workosUser = await seedUser();
-      const taken = (await superuserPool().query(`SELECT email FROM users WHERE user_id = $1`, [workosUser])).rows[0].email as string;
+      const existingUser = await seedUser();
+      const taken = (await superuserPool().query(`SELECT email FROM users WHERE user_id = $1`, [existingUser])).rows[0].email as string;
       expect(await codeOf(service.createMember({ tenantId: boot.tenantId, email: taken.toUpperCase(), displayName: null, role: "member", actorUserId: boot.userId, meta: META })))
         .toBe("email_in_use");
-    });
-
-    test("members cannot be created in a WorkOS tenant", async () => {
-      const tenantId = await seedTenant();
-      expect(await codeOf(accounts().createMember({ tenantId, email: email(), displayName: null, role: "member", actorUserId: "x", meta: META })))
-        .toBe("wrong_login_type");
     });
   });
 
@@ -256,7 +257,7 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
     type Actor = { userId: string; tenantId: string; role: "owner" | "admin" };
 
     /**
-     * A live local session of the actor, at the actor's current security
+     * A live session of the actor, at the actor's current security
      * version. The step-up store and the refresh families are the real
      * classes on a fake Redis; `stepUp` makes a token for one action, as
      * POST /auth/step-up does after the proof.
@@ -279,7 +280,7 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
       app.addHook("preHandler", async (request) => {
         request.auth = {
           userId: actor.userId, tenantId: actor.tenantId, role: actor.role, isAdmin: true,
-          session: { authSource: "local", familyId: "family-1", securityVersion }
+          session: { familyId: "family-1", securityVersion }
         };
       });
       return { app, stepUp, stepUpServices: { stepUp: store, refreshTokens, mfa } };

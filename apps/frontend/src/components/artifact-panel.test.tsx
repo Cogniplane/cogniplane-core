@@ -81,6 +81,22 @@ it("routes selection, preview, download, and source actions through their owners
   expect(screen.getByRole("button", { name: "Uploading..." }).hasAttribute("disabled")).toBe(true);
 });
 
+it.each(["failed", "deleted"] as const)("does not offer a %s file for context, preview or download", (status) => {
+  render(
+    <ArtifactPanel
+      inventory={{ artifacts: [{ ...artifact, status }] }}
+      selection={{ visibleSelectedArtifactIds: ["artifact-1"], onToggle: vi.fn() }}
+      transfers={{ isUploading: false, downloadingId: null, onUpload: vi.fn(), onDownload: vi.fn() }}
+      preview={{ artifactId: null, isLoading: false, onOpen: vi.fn() }}
+      sources={{ sessionId: "session-1", items: [], onOpen: vi.fn() }}
+    />
+  );
+
+  expect((screen.getByRole("checkbox") as HTMLInputElement).disabled).toBe(true);
+  expect((screen.getByRole("button", { name: "Download" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.queryByRole("button", { name: "Preview" })).toBeNull();
+});
+
 it("shows the label and tone of a registered artifact origin", () => {
   const panel = (artifacts: Artifact[]) => (
     <ArtifactPanel

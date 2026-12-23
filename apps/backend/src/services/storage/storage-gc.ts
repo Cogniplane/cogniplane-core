@@ -56,24 +56,24 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/**
- * Queues an artifact object of a session in the caller's transaction. With
- * `leased`, the caller deletes it right after the commit: the row starts with
- * a claim, so the worker takes it only if that attempt does not finish.
- */
+/** Queues an artifact object of a session in the caller's transaction. */
 export async function enqueueSessionStorageGc(
   client: Queryable,
-  row: { tenantId: string; sessionId: string; storageKey: string; leased?: boolean }
+  row: { tenantId: string; sessionId: string; storageKey: string }
 ): Promise<void> {
   await client.query(
-    `INSERT INTO session_storage_gc (tenant_id, session_id, storage_key, attempts, next_attempt_at)
-     VALUES ($1, $2, $3, CASE WHEN $4 THEN 1 ELSE 0 END, CASE WHEN $4 THEN ${LEASE_SQL} ELSE NOW() END)
+    `INSERT INTO session_storage_gc (tenant_id, session_id, storage_key)
+     VALUES ($1, $2, $3)
      ON CONFLICT DO NOTHING`,
-    [row.tenantId, row.sessionId, row.storageKey, row.leased === true]
+    [row.tenantId, row.sessionId, row.storageKey]
   );
 }
 
-/** Queues a governed application or dataset object in the caller's transaction. */
+/**
+ * Queues a governed application or dataset object in the caller's transaction.
+ * With `leased`, the caller deletes it right after the commit: the row starts
+ * with a claim, so the worker takes it only if that attempt does not finish.
+ */
 export async function enqueueApplicationStorageGc(
   client: Queryable,
   row: { tenantId: string; applicationId: string; storageKey: string; leased?: boolean }
@@ -86,7 +86,7 @@ export async function enqueueApplicationStorageGc(
   );
 }
 
-/** Queues a skill bundle in the caller's transaction. `leased`: as for `enqueueSessionStorageGc`. */
+/** Queues a skill bundle in the caller's transaction. `leased`: as for `enqueueApplicationStorageGc`. */
 export async function enqueueSkillBundleGc(
   client: Queryable,
   row: { tenantId: string; storageUri: string; leased?: boolean }

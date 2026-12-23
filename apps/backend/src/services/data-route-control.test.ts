@@ -5,7 +5,7 @@ import { FakeRefreshTokenRedis } from "../test-helpers/fake-refresh-token-redis.
 import type { LocalAuth } from "./auth/local-auth.js";
 import { RefreshTokenRotationService } from "./auth/refresh-token-rotation-service.js";
 import { StepUpStore } from "./auth/step-up-store.js";
-import { DataRouteControl, NO_OWNER_NOTICE_WARNING } from "./data-route-control.js";
+import { DataRouteControl } from "./data-route-control.js";
 import type { OwnerNoticeQueue } from "./mail/mail-outbox.js";
 import { WeakerChangeError } from "./weaker-change-error.js";
 
@@ -13,9 +13,9 @@ import { WeakerChangeError } from "./weaker-change-error.js";
 // routes/step-up-routes.test.ts checks every data route through the real
 // route plugins; this file checks the rules one by one.
 
-type Session = { authSource: "local" | "workos"; familyId: string; securityVersion?: number };
+type Session = { familyId?: string; securityVersion: number };
 const AUTH = { userId: "admin-1", tenantId: "tenant-1", role: "admin" as const, isAdmin: true, email: "admin@example.test" };
-const LOCAL: Session = { authSource: "local", familyId: "family-1", securityVersion: 2 };
+const SESSION: Session = { familyId: "family-1", securityVersion: 2 };
 
 type Limits = ConstructorParameters<typeof DataRouteControl>[0]["limits"];
 
@@ -32,7 +32,7 @@ async function harness(input: { authMode?: "jwt" | "dev-headers"; withLocalAuth?
     ownerNotices: null,
     ...(input.limits ? { limits: input.limits } : {})
   });
-  const session = input.session === undefined ? LOCAL : input.session;
+  const session = input.session === undefined ? SESSION : input.session;
   const app = Fastify();
   app.addHook("preHandler", async (request) => {
     request.auth = { ...AUTH, ...(session ? { session } : {}) };
@@ -70,7 +70,7 @@ describe("DataRouteControl.writeWithStepUpIfWeaker", () => {
     expect(consume).not.toHaveBeenCalled();
   });
 
-  test("a weaker change from a local session without a token is refused after the store's refusal, and is not written", async () => {
+  test("a weaker change without a step-up token is refused after the store's refusal, and is not written", async () => {
     const { app, consume, writes } = await harness();
     const refused = await app.inject({ method: "PUT", url: "/weaker" });
     expect(refused.statusCode).toBe(403);
@@ -85,8 +85,8 @@ describe("DataRouteControl.writeWithStepUpIfWeaker", () => {
     expect(writes).toEqual([false, true]);
   });
 
-  test("a WorkOS session cannot write a weaker change without fresh proof", async () => {
-    const { app, consume, writes } = await harness({ session: { authSource: "workos", familyId: "family-1" } });
+  test("a session without a token family cannot write a weaker change", async () => {
+    const { app, consume, writes } = await harness({ session: { securityVersion: 2 } });
     expect((await app.inject({ method: "PUT", url: "/weaker" })).statusCode).toBe(403);
     expect(writes).toEqual([false]);
     expect(consume).not.toHaveBeenCalled();
@@ -101,7 +101,7 @@ describe("DataRouteControl.writeWithStepUpIfWeaker", () => {
 });
 
 describe("DataRouteControl.requireStepUp", () => {
-  test("a local session needs a step-up token for the route's action; the refusal names the action", async () => {
+  test("a session needs a step-up token for the route's action; the refusal names the action", async () => {
     const { app, token } = await harness();
     const refused = await app.inject({ method: "PUT", url: "/route" });
     expect(refused.statusCode).toBe(403);
@@ -121,13 +121,18 @@ describe("DataRouteControl.requireStepUp", () => {
     expect((await app.inject({ method: "PUT", url: "/overlay", headers: { "x-step-up": await token("integration.overlay_settings") } })).statusCode).toBe(200);
   });
 
-  test("a WorkOS session is refused with a fixed error instead of bypassing step-up", async () => {
-    const { app, consume } = await harness({ session: { authSource: "workos", familyId: "family-1" } });
+  test("a session without a token family is refused, with no token read", async () => {
+    const { app, consume } = await harness({ session: { securityVersion: 2 } });
     const res = await app.inject({ method: "PUT", url: "/route" });
     expect(res.statusCode).toBe(403);
-    expect(res.json()).toMatchObject({ error: "workos_step_up_unavailable", action: "tenant.settings" });
+    expect(res.json()).toEqual({ error: "step_up_required", action: "tenant.settings" });
     expect((await app.inject({ method: "PUT", url: "/overlay" })).statusCode).toBe(403);
     expect(consume).not.toHaveBeenCalled();
+  });
+
+  test("a token of another security version is refused", async () => {
+    const { app, token } = await harness({ session: { familyId: "family-1", securityVersion: 3 } });
+    expect((await app.inject({ method: "PUT", url: "/route", headers: { "x-step-up": await token() } })).statusCode).toBe(403);
   });
 
   test("dev-headers mode needs no step-up: it has no sessions", async () => {
@@ -135,7 +140,7 @@ describe("DataRouteControl.requireStepUp", () => {
     expect((await app.inject({ method: "PUT", url: "/route" })).statusCode).toBe(200);
   });
 
-  test("jwt mode fails closed: no session, or a local session with local login off, is refused", async () => {
+  test("jwt mode fails closed: no session, or no account services, is refused", async () => {
     const noSession = await harness({ session: null });
     expect((await noSession.app.inject({ method: "PUT", url: "/route" })).statusCode).toBe(403);
     const noLocalAuth = await harness({ withLocalAuth: false });
@@ -150,7 +155,7 @@ describe("DataRouteControl rate limit", () => {
 
   test("a data route outside /admin/ gets 429 when the admin limit is used up, before any step-up check", async () => {
     const consumeRateLimit = vi.fn(async () => LIMITED as never);
-    const { app, consume } = await harness({ session: { authSource: "workos", familyId: "family-1" }, limits: { consumeRateLimit } });
+    const { app, consume } = await harness({ limits: { consumeRateLimit } });
     const res = await app.inject({ method: "PUT", url: "/route" });
     expect(res.statusCode).toBe(429);
     expect(res.headers["retry-after"]).toBe("5");
@@ -161,7 +166,7 @@ describe("DataRouteControl rate limit", () => {
 
   test("a data route under /admin/ is not counted twice", async () => {
     const consumeRateLimit = vi.fn(async () => LIMITED as never);
-    const { app } = await harness({ session: { authSource: "workos", familyId: "family-1" }, limits: { consumeRateLimit } });
+    const { app } = await harness({ limits: { consumeRateLimit } });
     expect((await app.inject({ method: "PUT", url: "/admin/route" })).statusCode).toBe(403);
     expect(consumeRateLimit).not.toHaveBeenCalled();
   });
@@ -175,21 +180,6 @@ describe("DataRouteControl rate limit", () => {
 });
 
 describe("DataRouteControl warnings", () => {
-  test("startup warns when WorkOS login is on and email is off; protected writes remain blocked", () => {
-    const warn = vi.fn();
-    new DataRouteControl({ authMode: "jwt", loginTypes: ["workos", "local"], ownerNotices: null, logger: { warn } });
-    expect(warn).toHaveBeenCalledWith(NO_OWNER_NOTICE_WARNING);
-
-    for (const deps of [
-      { loginTypes: ["workos"] as const, ownerNotices: { queueOwnerNotice: async () => 1 } },
-      { loginTypes: ["local"] as const, ownerNotices: null }
-    ]) {
-      const quiet = vi.fn();
-      new DataRouteControl({ authMode: "jwt", ...deps, logger: { warn: quiet } });
-      expect(quiet).not.toHaveBeenCalled();
-    }
-  });
-
   test("a notice that reaches no owner is logged", async () => {
     const warn = vi.fn();
     const request = { auth: AUTH } as Parameters<DataRouteControl["ownerNotice"]>[0];

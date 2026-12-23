@@ -1,4 +1,3 @@
-import { disabledDraftPii } from "../test-helpers/composition-stubs.js";
 import Fastify from "fastify";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -27,7 +26,7 @@ async function setup() {
     userId = await seedUser();
   await seedMembership(tenantId, userId);
   const projects = new ProjectStore(appPool()),
-    projectFiles = new ProjectFileStore(appPool(), { warn() {} }, disabledDraftPii),
+    projectFiles = new ProjectFileStore(appPool(), { warn() {} }),
     sessions = new SessionStore(appPool()),
     artifacts = new ArtifactStore(appPool());
   const root = await mkdtemp(join(tmpdir(), "project-files-"));

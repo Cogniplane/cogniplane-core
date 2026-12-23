@@ -153,9 +153,6 @@ importers:
       '@simplewebauthn/server':
         specifier: 14.2.1
         version: 14.2.1
-      '@workos-inc/node':
-        specifier: ^12.6.0
-        version: 12.6.0
       cron-parser:
         specifier: ^5.11.0
         version: 5.11.0
@@ -3770,10 +3767,6 @@ packages:
 
   '@vitest/spy@5.1.2':
     resolution: {integrity: sha512-PQl0/3+p9GaY71+MHywN6oyHfLhVDD5kcbm7oNRldA2F0ExMU3S8RQdnpteJ9gFAdK5P6KCgE6LqCpUgy57KzA==}
-
-  '@workos-inc/node@12.6.0':
-    resolution: {integrity: sha512-XlNmNTa9B771FEw50KVO+Tc+ZL3u+v7qOLF28VbBpakNAYHW75ACKspMaQ0z1qlJ2sxIec4YwCUMJ+Cge3cEJg==}
-    engines: {node: '>=22.11.0'}
 
   abort-controller@3.0.0:
     resolution: {integrity: sha512-h8lQ8tacZYnR3vNQTgibj+tODHI5/+l06Au2Pcriv/Gmet0eaj4TwWH41sO9wnHDiQsEj19q0drzdWdeAHtweg==}
@@ -10741,8 +10734,6 @@ snapshots:
       vite: 8.3.8(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(tsx@4.23.16)(yaml@2.9.1)
 
   '@vitest/spy@5.1.2': {}
-
-  '@workos-inc/node@12.6.0': {}
 
   abort-controller@3.0.0:
     dependencies:

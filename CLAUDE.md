@@ -66,13 +66,12 @@ cited file.
 | MCP gateway, managed and proxy tools, member credentials, personal connections | [tools](docs/architecture/tools.md) ([add a core managed tool](docs/architecture/tools.md#add-a-core-managed-tool)) |
 | Native approvals, approval cards, Policy Center approval proof | [approvals](docs/architecture/approvals.md) |
 | Tenant tool rules (allow, block, require approval) | [Policy Center](docs/architecture/policy-center.md) |
-| Auth modes, tokens, request authentication, roles, WorkOS sign-in | [auth](docs/architecture/auth.md) |
+| Auth modes, tokens, request authentication, roles | [auth](docs/architecture/auth.md) |
 | Local accounts, revocation, MFA, passkeys, operator commands | [local accounts](docs/architecture/local-accounts.md) |
 | SMTP, account emails, email outbox | [email](docs/architecture/email.md) |
 | Step-up, data routes, weaker controls, skill releases, owner notices | [sensitive changes](docs/architecture/sensitive-changes.md) |
 | RLS, [add a tenant table](docs/architecture/data.md#add-a-tenant-table), tenant settings, Redis, retention, [stored objects and cleanup queues](docs/architecture/data.md#stored-objects), audit, usage and feedback, rate limits | [data](docs/architecture/data.md) |
 | Projects, artifacts, uploads, downloads, workspace sync | [projects and files](docs/architecture/projects-and-files.md) |
-| PII detection, scan jobs, PII policy | [PII protection](docs/architecture/pii.md) |
 | Skills, skill bundles, capability resolution | [skills](docs/architecture/skills.md) |
 | Long-term memory, memory consent | [memory](docs/architecture/memory.md) |
 | Frontend routes, providers, API clients, builds, [render errors](docs/architecture/frontend.md#render-errors), [add a page](docs/architecture/frontend.md#add-a-page) | [frontend](docs/architecture/frontend.md) |

@@ -79,8 +79,7 @@ export {
 // File imports: artifacts, upload admission and their errors.
 export { ALLOWED_ARTIFACT_MIME_TYPES } from "./lib/allowed-mime-types.js";
 export type { ArtifactStorage } from "./services/artifacts/artifact-storage.js";
-export { isArtifactPiiEligible, type ArtifactRecord } from "./services/artifacts/artifact-store.js";
+export type { ArtifactRecord } from "./services/artifacts/artifact-store.js";
 export type { UploadAdmission } from "./services/artifacts/upload-admission.js";
-export { PERMANENT_PII_ERROR_CODES } from "./services/pii/pii-scan-job-handler.js";
 export { ProjectAccessError } from "./services/project-access.js";
 export { SessionUploadAccessError } from "./services/session-upload-access.js";
