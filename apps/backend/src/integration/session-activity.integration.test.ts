@@ -64,7 +64,7 @@ describe.skipIf(!adminDatabaseUrl())("persisted MCP App calls", () => {
     const runtimeId = await seedRuntimeSession(tenantId, userId, sessionId);
     const contexts = new ToolExecutionContextStore(appPool());
     const bind = (hash: string) => contexts.create({ tenantId, sessionId, userId, runtimeId,
-      runtimePolicyId: "test", messageId: message.messageId, ownerSecurityVersion: null, ttlMs: 1,
+      runtimePolicyId: "test", messageId: message.messageId, ownerSecurityVersion: 0, ttlMs: 1,
       metadata: { mcpServerSources: [{ id: "another-server", hash: "other" }, { id: "quote-server", hash }] } });
     await bind("original");
     expect((await messages.getMcpAppCall(tenantId, sessionId, toolResultId))?.app.sourceHash).toBe("original");
@@ -84,14 +84,14 @@ describe.skipIf(!adminDatabaseUrl())("persisted whole-turn duration", () => {
     const sessionId = await seedSession(tenantId, userId);
     const messages = new MessageStore(appPool());
     const projectInstructions = { projectId: "project-1", revision: 4, instructions: "Use CAD" };
-    const message = await messages.create({ tenantId, userId, sessionId, role: "assistant", status: "pending", content: "", detail: { pii: { status: "scanned" }, projectInstructions } });
+    const message = await messages.create({ tenantId, userId, sessionId, role: "assistant", status: "pending", content: "", detail: { turnContext: "interactive", projectInstructions } });
     expect(message.durationMs).toBeNull();
     expect(await messages.updateContent(otherTenant, message.messageId, userId, "completed", "wrong tenant", 1)).toBeNull();
     expect(await messages.updateContent(tenantId, message.messageId, otherUser, "completed", "wrong owner", 1)).toBeNull();
     await messages.updateContent(tenantId, message.messageId, userId, "completed", "done", 84000);
     await messages.updateStreamingContent(tenantId, message.messageId, userId, { reasoningContent: "thought" });
     const reloaded = await new MessageStore(appPool()).listBySession(tenantId, sessionId, userId);
-    expect(reloaded.messages).toMatchObject([{ status: "completed", content: "done", durationMs: 84000, detail: { pii: { status: "scanned" } } }]);
+    expect(reloaded.messages).toMatchObject([{ status: "completed", content: "done", durationMs: 84000, detail: { turnContext: "interactive" } }]);
     expect(reloaded.messages[0].projectInstructions).toEqual(projectInstructions);
     expect((await messages.listBySession(otherTenant, sessionId, userId)).messages).toEqual([]);
     expect((await messages.listBySession(tenantId, sessionId, otherUser)).messages).toEqual([]);

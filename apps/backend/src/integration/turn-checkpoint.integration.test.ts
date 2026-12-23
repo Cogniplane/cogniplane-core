@@ -120,7 +120,7 @@ describe.skipIf(!adminDatabaseUrl())("late mid-turn checkpoint", () => {
         userId,
         modelName: "zai/glm-4.7",
         prompt: "hi",
-        ownerSecurityVersion: null,
+        ownerSecurityVersion: 0,
         onTurnCreated: (created) => { messageId = created.messageId; },
         streamingPersistIntervalMs: 5,
         checkpointDrainDeadlineMs: 20

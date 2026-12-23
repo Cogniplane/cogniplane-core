@@ -64,9 +64,7 @@ async function seedScenario() {
   const targetId = await seedUser();
   const otherId = await seedUser();
   await seedMembership(tenantId, adminId, "admin");
-  await seedMembership(otherTenantId, adminId, "admin");
   for (const userId of [targetId, otherId]) await seedMembership(tenantId, userId);
-  await seedMembership(otherTenantId, targetId);
 
   const targetSession = await seedSession(tenantId, targetId);
   const usage = (createdAt: string, totalTokens: number, extra: Partial<Parameters<typeof seedUsage>[0]> = {}) =>

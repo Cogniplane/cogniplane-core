@@ -1,4 +1,3 @@
-import { disabledDraftPii, skipUploadScan } from "../test-helpers/composition-stubs.js";
 import { createSessionTools } from "../services/managed-tools/session-tools.js";
 import type { ToolExecutionContext } from "../services/auth/tool-execution-context-store.js";
 import Fastify from "fastify";
@@ -23,7 +22,7 @@ import { registerArtifactRoutes } from "../routes/artifacts.js";
 import { registerSessionRoutes, type SessionRouteStores } from "../routes/sessions.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
 import { appPool, superuserPool, adminDatabaseUrl } from "./support/database.js";
-import { seedTenant, seedUser, seedMembership } from "./support/fixtures.js";
+import { seedTenant, seedUser, seedMembership, setArtifactStatus } from "./support/fixtures.js";
 import { auditRows, failAuditInserts, sqlText } from "./support/audit-faults.js";
 import { downloadAudit } from "../test-helpers/download-audit.js";
 
@@ -31,7 +30,7 @@ async function setup() {
   const tenantId = await seedTenant(), userId = await seedUser();
   await seedMembership(tenantId, userId);
   const projects = new ProjectStore(appPool());
-  const projectFiles = new ProjectFileStore(appPool(), { warn() {} }, disabledDraftPii);
+  const projectFiles = new ProjectFileStore(appPool(), { warn() {} });
   const project = await projects.create(tenantId, userId, "Shared research");
   const actor = { tenantId, userId, projectId: project.projectId };
   const members = new ProjectMemberStore(appPool());
@@ -64,7 +63,7 @@ async function setup() {
   const pdfPages = new PdfPagePreviewer({ storage: { openReadStream }, pdfinfoPath: "pdfinfo", pdftoppmPath: "pdftoppm",
     maxConcurrent: 2, runBinary: pdfTools.runBinary });
   await registerArtifactRoutes(app, {
-    piiScanEnqueuer: skipUploadScan, sessions, artifacts,
+    sessions, artifacts,
     storage: { openReadStream, put: vi.fn(), delete: vi.fn() }, processor: { extractArtifactText }, pdfPages,
     // The real extractor. Every stored object reads as the same DOCX file.
     office: new OfficePreviewer({ storage: { openReadStream: async () => ({ stream: Readable.from([docx]), fileSizeBytes: docx.byteLength }) } }),
@@ -261,11 +260,10 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
     expect((await h.app.inject(`${pages}/1`)).statusCode).toBe(404);
     expect(h.pdfTools.calls).toHaveLength(runs);
 
-    // The download rule: a blocked PII verdict withholds the pages from the owner too.
+    // The download rule: a file that is not ready withholds the pages from the owner too.
     h.authenticate(h.userId);
     expect((await h.app.inject(`${pages}/1`)).statusCode).toBe(200);
-    await superuserPool().query(
-      `UPDATE artifacts SET detail_json = '{"pii":{"status":"blocked"}}'::jsonb WHERE artifact_id=$1`, [h.artifact.artifactId]);
+    await setArtifactStatus(h.artifact.artifactId, "failed");
     expect((await h.app.inject(`${pages}/1`)).json().error).toBe("artifact_not_ready");
     expect((await h.app.inject(pages)).json().error).toBe("artifact_not_ready");
     expect((await h.app.inject({ method: "POST", url: `/artifacts/${h.artifact.artifactId}/download-token` })).statusCode).toBe(409);
@@ -297,13 +295,12 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
     h.authenticate(await seedUser(), await seedTenant());
     expect((await h.app.inject(url)).statusCode).toBe(404);
 
-    // The download rule: a blocked PII verdict withholds the preview from the owner too.
+    // The download rule: a file that is not ready withholds the preview from the owner too.
     h.authenticate(h.userId);
-    await superuserPool().query(
-      `UPDATE artifacts SET detail_json = '{"pii":{"status":"blocked"}}'::jsonb WHERE artifact_id=$1`, [docx.artifactId]);
-    const blocked = await h.app.inject(url);
-    expect(blocked.json().error).toBe("artifact_not_ready");
-    expect(blocked.body).not.toContain("Shared plan");
+    await setArtifactStatus(docx.artifactId, "failed");
+    const withheld = await h.app.inject(url);
+    expect(withheld.json().error).toBe("artifact_not_ready");
+    expect(withheld.body).not.toContain("Shared plan");
   });
 
   test("rechecks access after a page render", async () => {
@@ -349,9 +346,6 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
     await h.projects.setArchived(h.tenantId, h.viewerId, h.actor.projectId, true);
     expect((await remove()).statusCode).toBe(409);
     await h.projects.setArchived(h.tenantId, h.viewerId, h.actor.projectId, false);
-    await h.artifacts.update(h.tenantId, h.artifact.artifactId, { status: "processing" });
-    expect((await remove()).json()).toMatchObject({ error: "artifact_busy" });
-    await h.artifacts.update(h.tenantId, h.artifact.artifactId, { status: "ready" });
 
     const undo = await failAuditInserts(`NEW.event_type='artifact.deleted' AND NEW.tenant_id=${sqlText(h.tenantId)}`);
     try {
@@ -372,16 +366,15 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
     expect(h.openReadStream).not.toHaveBeenCalled();
   });
 
-  test("deletes blocked personal files and their internal derivatives while retaining independent copies", async () => {
+  test("deletes failed personal files and their internal derivatives while retaining independent copies", async () => {
     const h = await setup();
     h.authenticate(h.userId);
     const { sessionId } = await h.sessions.create(h.tenantId, h.userId, "Personal files");
     const input = { ...h.artifact, sessionId, tenantId: h.tenantId, storageKey: "source/" + sessionId };
-    const source = await h.artifacts.create({ ...input, status: "ready", detail: { pii: { status: "blocked" } } });
+    const source = await h.artifacts.create({ ...input, status: "failed" });
     const copy = await h.artifacts.create({ ...input, artifactType: "generated", sourceArtifactId: source.artifactId });
     const derived = await h.artifacts.create({ ...input, artifactType: "derived", sourceArtifactId: source.artifactId,
       storageKey: "derived/" + sessionId });
-    const failed = await h.artifacts.create({ ...input, status: "failed" });
     const remove = (id: string) => h.app.inject({ method: "DELETE", url: `/artifacts/${id}` });
 
     expect((await h.app.inject({ method: "POST", url: `/artifacts/${source.artifactId}/download-token` })).statusCode).toBe(409);
@@ -394,7 +387,6 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
     const keys = await superuserPool().query("SELECT storage_key FROM session_storage_gc WHERE tenant_id=$1 AND session_id=$2",
       [h.tenantId, sessionId]);
     expect(keys.rows.map(row => row.storage_key).sort()).toEqual([derived.storageKey, source.storageKey].sort());
-    expect((await remove(failed.artifactId)).statusCode).toBe(204);
 
     await h.sessions.remove(h.tenantId, sessionId, h.userId);
     expect((await remove(copy.artifactId)).statusCode).toBe(404);
@@ -515,8 +507,6 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
     expect((await h.app.inject(`/downloads/${demotedToken}`)).statusCode).toBe(404);
   });
 
-  // The PII verdict, not the status column, decides: setPiiDetail leaves a ready
-  // record without a pending marker as `ready` even after a block.
   async function personalArtifact(h: Awaited<ReturnType<typeof setup>>) {
     const personal = await h.sessions.create(h.tenantId, h.userId, "Personal");
     return h.artifacts.create({ tenantId: h.tenantId, userId: h.userId,
@@ -525,7 +515,7 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
       fileSizeBytes: 4, checksumSha256: "test", status: "ready", createdByType: "user", detail: {} });
   }
 
-  test("denies user and admin tokens for a ready artifact with a blocked PII verdict, including a token issued earlier", async () => {
+  test("denies user and admin tokens for an artifact that is no longer ready, including a token issued earlier", async () => {
     const h = await setup();
     const artifact = await personalArtifact(h);
     const adminId = await seedUser();
@@ -539,15 +529,13 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
       return h.app.inject({ method: "POST", url: `/admin/artifacts/${artifact.artifactId}/download-token` });
     };
 
-    // Positive control: both mint while the artifact is eligible.
+    // Positive control: both mint while the artifact is ready.
     const earlier = await userMint();
     expect(earlier.statusCode).toBe(200);
     const earlierAdmin = await adminMint();
     expect(earlierAdmin.statusCode).toBe(200);
 
-    await h.artifacts.setPiiDetail(h.tenantId, artifact.artifactId, { status: "blocked", blockReason: "pii_detected" });
-    const stored = await superuserPool().query("SELECT status FROM artifacts WHERE artifact_id=$1", [artifact.artifactId]);
-    expect(stored.rows[0].status).toBe("ready");
+    await setArtifactStatus(artifact.artifactId, "failed");
 
     for (const refused of [await userMint(), await adminMint()]) {
       expect(refused.statusCode).toBe(409);
@@ -556,31 +544,13 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
     const tokens = await superuserPool().query("SELECT token FROM artifact_download_tokens WHERE artifact_id=$1", [artifact.artifactId]);
     expect(tokens.rows).toHaveLength(2);
 
-    // Redemption re-checks: tokens issued before the block no longer download.
+    // Redemption re-checks: tokens issued before the change no longer download.
     for (const token of [earlier.json().download.token, earlierAdmin.json().download.token]) {
       expect((await h.app.inject(`/downloads/${token}`)).statusCode).toBe(404);
       const row = await superuserPool().query("SELECT consumed_at FROM artifact_download_tokens WHERE token=$1", [token]);
       expect(row.rows[0].consumed_at).toBeNull();
     }
     expect(h.openReadStream).not.toHaveBeenCalled();
-  });
-
-  test("keeps a ready artifact with a detect-only PII verdict downloadable for user and admin tokens", async () => {
-    const h = await setup();
-    const artifact = await personalArtifact(h);
-    await h.artifacts.setPiiDetail(h.tenantId, artifact.artifactId, { status: "scanned", modeApplied: "detect", findingsCount: 2 });
-    const adminId = await seedUser();
-    await seedMembership(h.tenantId, adminId, "admin");
-
-    h.authenticate(h.userId);
-    const userToken = await h.app.inject({ method: "POST", url: `/artifacts/${artifact.artifactId}/download-token` });
-    expect(userToken.statusCode).toBe(200);
-    h.authenticate(adminId, h.tenantId, true);
-    const adminToken = await h.app.inject({ method: "POST", url: `/admin/artifacts/${artifact.artifactId}/download-token` });
-    expect(adminToken.statusCode).toBe(200);
-
-    expect((await h.app.inject(`/downloads/${userToken.json().download.token}`)).statusCode).toBe(200);
-    expect((await h.app.inject(`/downloads/${adminToken.json().download.token}`)).statusCode).toBe(200);
   });
 
   test("lets members inspect capabilities without granting mutation access", async () => {
@@ -600,13 +570,13 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
 
   test("reports an unready PDF consistently before and after extraction", async () => {
     const h = await setup();
-    await h.artifacts.update(h.tenantId, h.artifact.artifactId, { status: "processing" });
+    await setArtifactStatus(h.artifact.artifactId, "failed");
     const before = await h.app.inject(`/artifacts/${h.artifact.artifactId}/preview-text`);
     expect(before.statusCode).toBe(422);
     expect(h.extractArtifactText).not.toHaveBeenCalled();
-    await h.artifacts.update(h.tenantId, h.artifact.artifactId, { status: "ready" });
+    await setArtifactStatus(h.artifact.artifactId, "ready");
     h.extractArtifactText.mockImplementationOnce(async () => {
-      await h.artifacts.update(h.tenantId, h.artifact.artifactId, { status: "processing" });
+      await setArtifactStatus(h.artifact.artifactId, "failed");
       return "Unavailable text";
     });
     const after = await h.app.inject(`/artifacts/${h.artifact.artifactId}/preview-text`);

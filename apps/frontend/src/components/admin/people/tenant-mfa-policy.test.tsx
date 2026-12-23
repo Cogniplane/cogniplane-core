@@ -56,7 +56,7 @@ describe("TenantMfaPolicy", () => {
 
   it("an owner makes the rule weaker after a step-up", async () => {
     api.fetchTenantMfaPolicy.mockResolvedValue("required_for_all");
-    api.fetchMySecurity.mockResolvedValue({ loginType: "local", passwordChangedAt: null, totpEnabled: true, recoveryCodesRemaining: 10, mfaRequired: true });
+    api.fetchMySecurity.mockResolvedValue({ passwordChangedAt: null, totpEnabled: true, recoveryCodesRemaining: 10, mfaRequired: true });
     api.stepUp.mockResolvedValue("step-up-token");
     api.saveTenantMfaPolicy.mockResolvedValue("optional");
     renderPolicy("owner");

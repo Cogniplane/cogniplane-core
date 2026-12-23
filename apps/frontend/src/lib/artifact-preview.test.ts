@@ -22,12 +22,6 @@ describe("canPreviewArtifact", () => {
   it("returns false for deleted artifacts", () =>
     expect(canPreviewArtifact({ mimeType: "text/plain", status: "deleted" })).toBe(false));
 
-  it("returns false for pending artifacts", () =>
-    expect(canPreviewArtifact({ mimeType: "text/plain", status: "pending" })).toBe(false));
-
-  it("returns false for processing artifacts", () =>
-    expect(canPreviewArtifact({ mimeType: "text/plain", status: "processing" })).toBe(false));
-
   it("returns false for failed artifacts", () =>
     expect(canPreviewArtifact({ mimeType: "text/plain", status: "failed" })).toBe(false));
 

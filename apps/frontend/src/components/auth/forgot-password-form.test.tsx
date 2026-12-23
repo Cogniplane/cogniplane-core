@@ -13,7 +13,7 @@ import { LocalAuthError } from "../../lib/local-auth-api";
 import { ForgotPasswordForm } from "./forgot-password-form";
 
 function renderForm(passwordRecovery: boolean) {
-  api.fetchAuthConfig.mockResolvedValue({ mode: "jwt", loginTypes: ["local"], passwordRecovery, passkeys: false });
+  api.fetchAuthConfig.mockResolvedValue({ mode: "jwt", passwordRecovery, passkeys: false });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   return render(<QueryClientProvider client={client}><ForgotPasswordForm /></QueryClientProvider>);
 }

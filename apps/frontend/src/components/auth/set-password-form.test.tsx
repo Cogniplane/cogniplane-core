@@ -95,7 +95,7 @@ describe("SetPasswordForm", () => {
   });
 
   it("account setup under a required policy enrols an authenticator before the workspace opens", async () => {
-    api.fetchAuthConfig.mockResolvedValue({ mode: "jwt", loginTypes: ["local"], passwordRecovery: false, passkeys: false });
+    api.fetchAuthConfig.mockResolvedValue({ mode: "jwt", passwordRecovery: false, passkeys: false });
     api.completeAccountSetup.mockResolvedValue({ next: "enroll" });
     api.startSignInEnrollment.mockResolvedValue({ secret: "JBSWY3DPEHPK3PXP", otpauthUri: "otpauth://totp/Cogniplane:a?secret=JBSWY3DPEHPK3PXP" });
     api.confirmSignInEnrollment.mockResolvedValue({ accessToken: "tok-2", user: {}, recoveryCodes: ["AAAA-BBBB-CCCC-DDDD"] });
@@ -123,7 +123,7 @@ describe("SetPasswordForm", () => {
 
     expect(await screen.findByText("Preparing the next step…")).toBeTruthy();
     expect(api.startSignInEnrollment).not.toHaveBeenCalled();
-    resolveConfig({ mode: "jwt", loginTypes: ["local"], passwordRecovery: false, passkeys: true });
+    resolveConfig({ mode: "jwt", passwordRecovery: false, passkeys: true });
     expect(await screen.findByRole("button", { name: "Add a passkey" })).toBeTruthy();
   });
 

@@ -1,4 +1,4 @@
-import { skipUploadScan, testTurnControls } from "./test-helpers/composition-stubs.js";
+import { testTurnControls } from "./test-helpers/composition-stubs.js";
 import { describe, test, expect, vi, onTestFinished } from "vitest";
 
 import Fastify, { type FastifyServerOptions } from "fastify";
@@ -216,7 +216,6 @@ async function createRouteTestApp(options: FastifyServerOptions = {}) {
   });
 
   const deps = {
-    piiScanEnqueuer: skipUploadScan,
     integrationDescriptors: { get: () => null },
     sessions: {},
     messages: {},
@@ -689,7 +688,7 @@ describe("graceful shutdown", () => {
       };
     }));
     const mailConfig = createTestConfig({
-      AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: ["local"], SMTP_URL: "smtps://smtp.example.test", MAIL_FROM: "no-reply@example.test"
+      AUTH_MODE: "jwt", SMTP_URL: "smtps://smtp.example.test", MAIL_FROM: "no-reply@example.test"
     });
     // The order of app.ts: auth routes, app routes, then the lifecycle.
     const { passwordResets } = await registerLocalAuthRoutes(app, {

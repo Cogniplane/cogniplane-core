@@ -1,4 +1,3 @@
-import { skipUploadScan } from "../test-helpers/composition-stubs.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -20,7 +19,6 @@ import {
 } from "../test-helpers/routes-test-support.js";
 import { registerArtifactRoutes } from "../routes/artifacts.js";
 import { LocalArtifactStorage } from "../services/artifacts/artifact-storage.js";
-import { isArtifactPiiEligible } from "../services/artifacts/artifact-store.js";
 import { generateRuntimeToken } from "../lib/runtime-token.js";
 import { InMemoryAuditEventStore } from "../test-helpers/in-memory-audit-events.js";
 
@@ -220,15 +218,13 @@ test("the turn's tool context keeps the requester's security version", async () 
     expect(response.statusCode).toBe(200);
   };
 
-  // A local session: the version that the session carries, not the account's version now.
+  // A session: the version that the session carries, not the account's version now.
   toolContexts.securityVersions.set("test-user", 8);
   await turn({ "x-test-session-security-version": "7" });
   // AUTH_MODE=dev-headers has no session: the account's version now.
   await turn({});
-  // A user without a local account (WorkOS): none.
-  await turn({ "x-user-id": "workos-user" });
 
-  expect(toolContexts.ownerSecurityVersions).toEqual([7, 8, null]);
+  expect(toolContexts.ownerSecurityVersions).toEqual([7, 8]);
 });
 
 test("omitted artifact scope leaves the turn unscoped by default", async () => {
@@ -258,7 +254,6 @@ test("omitted artifact scope leaves the turn unscoped by default", async () => {
   const sessionArtifacts = await artifacts.listBySession("test-tenant", session.sessionId, "platform-user");
   expect(sessionArtifacts.map((candidate) => candidate.artifactId)).toEqual([artifact.artifactId]);
   expect(sessionArtifacts[0]).toMatchObject({ sessionId: session.sessionId, userId: "platform-user", status: "ready" });
-  expect(isArtifactPiiEligible(artifact)).toBe(true);
 
   runtimeManager.queueEvents(session.sessionId, [
     { type: "response.created", responseId: "resp-artifact-default" },
@@ -1731,7 +1726,7 @@ test("GET /artifacts/:id/preview-text returns 422 artifact_not_ready for a pendi
         await app.close();
       });
 
-  const session = await sessions.create("test-tenant", "platform-user", "Preview text pending session");
+  const session = await sessions.create("test-tenant", "platform-user", "Preview text failed session");
 
   const artifact = await artifacts.create({
     artifactType: "upload",
@@ -1743,7 +1738,7 @@ test("GET /artifacts/:id/preview-text returns 422 artifact_not_ready for a pendi
     storageKey: "platform-user/session/document.pdf",
     fileSizeBytes: 1024,
     checksumSha256: "abc123",
-    status: "pending",
+    status: "failed",
     createdByType: "user"
   });
 
@@ -1759,39 +1754,36 @@ test("GET /artifacts/:id/preview-text returns 422 artifact_not_ready for a pendi
   expect(response.json().error).toBe("artifact_not_ready");
 });
 
-test.each(["pending", "failed"] as const)(
-  "POST /artifacts/:id/download-token refuses a %s upload until its PII scan makes it ready",
-  async (status) => {
-    const { app, sessions, artifacts } = await createTestApp();
-    onTestFinished(async () => {
-      await app.close();
-    });
+test("POST /artifacts/:id/download-token refuses a failed upload", async () => {
+  const { app, sessions, artifacts } = await createTestApp();
+  onTestFinished(async () => {
+    await app.close();
+  });
 
-    const session = await sessions.create("test-tenant", "platform-user", "Download pending upload");
-    const artifact = await artifacts.create({
-      artifactType: "upload",
-      sessionId: session.sessionId,
-      userId: "platform-user",
-      artifactName: "notes.txt",
-      mimeType: "text/plain",
-      storageBackend: "local",
-      storageKey: "platform-user/session/notes.txt",
-      fileSizeBytes: 12,
-      checksumSha256: "abc123",
-      status,
-      createdByType: "user"
-    });
+  const session = await sessions.create("test-tenant", "platform-user", "Download failed upload");
+  const artifact = await artifacts.create({
+    artifactType: "upload",
+    sessionId: session.sessionId,
+    userId: "platform-user",
+    artifactName: "notes.txt",
+    mimeType: "text/plain",
+    storageBackend: "local",
+    storageKey: "platform-user/session/notes.txt",
+    fileSizeBytes: 12,
+    checksumSha256: "abc123",
+    status: "failed",
+    createdByType: "user"
+  });
 
-    const response = await app.inject({
-      method: "POST",
-      url: `/artifacts/${artifact.artifactId}/download-token`,
-      headers: { "x-user-id": "platform-user" }
-    });
+  const response = await app.inject({
+    method: "POST",
+    url: `/artifacts/${artifact.artifactId}/download-token`,
+    headers: { "x-user-id": "platform-user" }
+  });
 
-    expect(response.statusCode).toBe(409);
-    expect(response.json().error).toBe("artifact_not_ready");
-  }
-);
+  expect(response.statusCode).toBe(409);
+  expect(response.json().error).toBe("artifact_not_ready");
+});
 
 test("GET /artifacts/:id/preview-text returns 422 pdf_extraction_failed when processor returns null", async () => {
   const artifactStorageRoot = await mkdtemp(path.join(os.tmpdir(), "cogniplane-pdf-extract-null-test-"));
@@ -1820,7 +1812,6 @@ test("GET /artifacts/:id/preview-text returns 422 pdf_extraction_failed when pro
     updatedAt: new Date().toISOString()
   };
   const stubStores = {
-    piiScanEnqueuer: skipUploadScan,
     sessions: { async requireUploadAccess() { return null; }, async getReadable() { return null; } },
     messages: { async getOwned() { return null; } },
     artifacts: {

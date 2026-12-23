@@ -40,13 +40,14 @@ class InMemoryMicrosoftConnectionStore {
     else this.records.delete(this.key("tenant-1", "user-1"));
   }
 
-  // The stored owner_security_version per row, and the owner's current local
-  // version (absent: a WorkOS owner). Same rule as ownerSecurityVersionSql.
+  // The stored owner_security_version per row (null never matches), and the
+  // owner's current version; both are 0 when absent. Same rule as ownerSecurityVersionSql.
   ownerVersions = new Map<string, number | null>();
   currentVersions = new Map<string, number>();
 
   private suspended(key: string): boolean {
-    return this.currentVersions.has(key) && this.ownerVersions.get(key) !== this.currentVersions.get(key);
+    const stored = this.ownerVersions.has(key) ? this.ownerVersions.get(key) : 0;
+    return stored !== (this.currentVersions.get(key) ?? 0);
   }
 
   async get(tenantId: string, userId: string): Promise<MicrosoftConnectionRecord | null> {
@@ -81,7 +82,7 @@ class InMemoryMicrosoftConnectionStore {
     const now = new Date().toISOString();
     const { ownerSecurityVersion, ...fields } = input;
     // Same rule as assertOwnerSecurityVersion: the callback write is bound to the current version.
-    if ((this.currentVersions.get(key) ?? null) !== ownerSecurityVersion) throw new OwnerSecurityVersionChangedError();
+    if ((this.currentVersions.get(key) ?? 0) !== ownerSecurityVersion) throw new OwnerSecurityVersionChangedError();
     this.ownerVersions.set(key, ownerSecurityVersion);
     const record = {
       ...fields,
@@ -266,7 +267,7 @@ test("getAuthorizationUrl throws when not configured", async () => {
   const service = new MicrosoftConnectionService(config, store, undefined, undefined, integrationStates, TEST_REDIRECT_URI);
 
   await expect(() =>
-    service.getAuthorizationUrl({ tenantId: "t", userId: "u", ownerSecurityVersion: null })
+    service.getAuthorizationUrl({ tenantId: "t", userId: "u", ownerSecurityVersion: 0 })
   ).rejects.toThrow(MicrosoftConnectionNotConfiguredError);
 });
 
@@ -278,7 +279,7 @@ test("getAuthorizationUrl throws when redirectUri is missing", async () => {
   const service = new MicrosoftConnectionService(config, store, undefined, undefined, integrationStates, undefined);
 
   await expect(() =>
-    service.getAuthorizationUrl({ tenantId: "tenant-1", userId: "user-1", ownerSecurityVersion: null })
+    service.getAuthorizationUrl({ tenantId: "tenant-1", userId: "user-1", ownerSecurityVersion: 0 })
   ).rejects.toThrow(MicrosoftConnectionNotConfiguredError);
 });
 
@@ -292,7 +293,7 @@ test("getAuthorizationUrl returns valid Entra ID URL", async () => {
   const { url, browserBinding } = await service.getAuthorizationUrl({
     tenantId: "tenant-1",
     userId: "user-1",
-    ownerSecurityVersion: null
+    ownerSecurityVersion: 0
   });
   const parsed = new URL(url);
   expect(parsed.hostname).toBe("login.microsoftonline.com");
@@ -324,7 +325,7 @@ test("getAuthorizationUrl asks for write scopes only when the tenant turned on w
   const service = new MicrosoftConnectionService(
     config, new InMemoryMicrosoftConnectionStore(), undefined, undefined, integrationStates, TEST_REDIRECT_URI
   );
-  const { url } = await service.getAuthorizationUrl({ tenantId: "tenant-1", userId: "user-1", ownerSecurityVersion: null });
+  const { url } = await service.getAuthorizationUrl({ tenantId: "tenant-1", userId: "user-1", ownerSecurityVersion: 0 });
   const scope = new URL(url).searchParams.get("scope") ?? "";
   expect(scope).toContain("Files.ReadWrite.All");
   expect(scope).toContain("Sites.ReadWrite.All");
@@ -352,7 +353,7 @@ test("getAuthorizationUrl stores the OAuth state under the persisted Microsoft R
     new IntegrationOAuthStateStore({ set, getdel } as never)
   );
 
-  const { url } = await service.getAuthorizationUrl({ tenantId: "tenant-1", userId: "user-1", ownerSecurityVersion: null });
+  const { url } = await service.getAuthorizationUrl({ tenantId: "tenant-1", userId: "user-1", ownerSecurityVersion: 0 });
   const { jti } = decodeJwt(new URL(url).searchParams.get("state")!);
 
   expect(jti).toBeTruthy();
@@ -372,7 +373,7 @@ test("completeAuthorization exchanges code and stores connection", async () => {
   const { url: authUrl, browserBinding } = await service.getAuthorizationUrl({
     tenantId: "tenant-1",
     userId: "user-1",
-    ownerSecurityVersion: null
+    ownerSecurityVersion: 0
   });
   const validStateJwt = new URL(authUrl).searchParams.get("state")!;
 
@@ -437,8 +438,8 @@ test("completeAuthorization rejects a state without the matching browser cookie"
   const integrationStates = new InMemoryIntegrationStateStore();
   integrationStates.seed(createMicrosoftTenantConfig(config.DATA_ENCRYPTION_SECRET));
   const service = new MicrosoftConnectionService(config, store, undefined, undefined, integrationStates, TEST_REDIRECT_URI);
-  const attacker = await service.getAuthorizationUrl({ tenantId: "tenant-1", userId: "attacker", ownerSecurityVersion: null });
-  const victim = await service.getAuthorizationUrl({ tenantId: "tenant-1", userId: "victim", ownerSecurityVersion: null });
+  const attacker = await service.getAuthorizationUrl({ tenantId: "tenant-1", userId: "attacker", ownerSecurityVersion: 0 });
+  const victim = await service.getAuthorizationUrl({ tenantId: "tenant-1", userId: "victim", ownerSecurityVersion: 0 });
   const state = new URL(attacker.url).searchParams.get("state")!;
 
   let fetchCalls = 0;
@@ -473,7 +474,7 @@ test("completeAuthorization rejects a replayed Microsoft state", async () => {
   const { url, browserBinding } = await service.getAuthorizationUrl({
     tenantId: "tenant-1",
     userId: "user-1",
-    ownerSecurityVersion: null
+    ownerSecurityVersion: 0
   });
   const state = new URL(url).searchParams.get("state")!;
   const browserNonce = browserBinding.value;
@@ -506,7 +507,7 @@ test("completeAuthorization does not put the token endpoint's error text in the 
   const integrationStates = new InMemoryIntegrationStateStore();
   integrationStates.seed(createMicrosoftTenantConfig(config.DATA_ENCRYPTION_SECRET));
   const service = new MicrosoftConnectionService(config, store, undefined, undefined, integrationStates, TEST_REDIRECT_URI);
-  const { url, browserBinding } = await service.getAuthorizationUrl({ tenantId: "tenant-1", userId: "user-1", ownerSecurityVersion: null });
+  const { url, browserBinding } = await service.getAuthorizationUrl({ tenantId: "tenant-1", userId: "user-1", ownerSecurityVersion: 0 });
   const state = new URL(url).searchParams.get("state")!;
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => Response.json(
@@ -940,7 +941,7 @@ test.each([
       accessTokenEncrypted: encrypt(`old-${owner.suffix}`, config.DATA_ENCRYPTION_SECRET),
       accessTokenExpiresAt: new Date(Date.now() + 60_000).toISOString(),
       refreshTokenEncrypted: encrypt(`refresh-${owner.suffix}`, config.DATA_ENCRYPTION_SECRET),
-      refreshTokenExpiresAt: null, tokenLastRefreshedAt: null, ownerSecurityVersion: null,
+      refreshTokenExpiresAt: null, tokenLastRefreshedAt: null, ownerSecurityVersion: 0,
     });
   }
   const service = new MicrosoftConnectionService(config, store, undefined, undefined, integrationStates);
@@ -1039,7 +1040,7 @@ test("a connection that an older session saved is suspended until a current sess
 // started before a security change must not overwrite the owner's connection.
 test.each([
   ["a version older than the owner's current one", 8],
-  ["no version for a local owner", null]
+  ["no version", null]
 ])("a callback with %s writes nothing and reports session_changed", async (_label, startedAt) => {
   const config = createTestConfig({ API_ORIGIN: "http://localhost:3000" });
   const store = new InMemoryMicrosoftConnectionStore();

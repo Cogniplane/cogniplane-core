@@ -2,7 +2,6 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 
 import {
-  buildPiiProtectionSettingsRequestSchema,
   TenantDetailsSchema,
   TenantProviderKeyUpdateRequestSchema
 } from "@cogniplane/shared-types";
@@ -18,8 +17,7 @@ import { AuditEventStore, type AuditEventInput } from "../services/audit-event-s
 import type { AuditEventType } from "../services/audit-event-types.js";
 import {
   cancelOpenLinks,
-  lockLocalIdentityForMembershipChange,
-  markLocalIdentityRemoved
+  lockLocalIdentityForMembershipChange
 } from "../services/auth/local-account-service.js";
 import { type LocalAuth, requireStepUp } from "../services/auth/local-auth.js";
 import { type AfterSecurityChange, withSecurityChange } from "../services/auth/security-change.js";
@@ -30,10 +28,7 @@ import { currentRole, isManager, lockTenantMembership, mayAssignRole, ownerRoleR
 import { removeTenantMember, revokeMemberConnections } from "../services/tenant-member-removal.js";
 import type { GithubConnectionService } from "../services/integrations/github/github-connection-service.js";
 import type { IntegrationRegistry } from "../services/integrations/integration-registry.js";
-import { PiiImportScopeRegistry } from "../services/pii/pii-import-scopes.js";
-import { resolvePiiPolicy } from "../services/pii/pii-policy.js";
-import { weakerPiiFields } from "../services/pii/pii-weakening.js";
-import { PiiSettingsConflictError, type TenantOrgSettingsStore } from "../services/tenant-org-settings-store.js";
+import type { TenantOrgSettingsStore } from "../services/tenant-org-settings-store.js";
 import { registerLocalMemberRoutes } from "./tenant-local-members.js";
 
 const tenantUpdateSchema = z.object({
@@ -82,7 +77,6 @@ export async function registerTenantRoutes(
     githubConnections,
     afterSecurityChange,
     integrationDescriptors,
-    piiImportScopes = new PiiImportScopeRegistry(),
     localAuth,
     dataRoutes
   }: {
@@ -96,16 +90,13 @@ export async function registerTenantRoutes(
      */
     afterSecurityChange: AfterSecurityChange;
     integrationDescriptors: IntegrationRegistry;
-    /** Import sources that overlays registered. They decide the configurable PII scopes. */
-    piiImportScopes?: Pick<PiiImportScopeRegistry, "list" | "requestScopeKeys">;
-    /** Set when local login is enabled: manager actions on local accounts. */
+    /** Set in `jwt` mode: manager actions on accounts. */
     localAuth?: LocalAuth;
     /**
-     * Step-up and owner notice of the provider key (a data route), the skill
-     * marketplace address, and a PII save that makes the protection weaker;
-     * the owner notice of a rename.
+     * Step-up and owner notice of the provider key (a data route) and the skill
+     * marketplace address; the owner notice of a rename.
      */
-    dataRoutes: Pick<DataRouteControl, "requireStepUp" | "ownerNotice" | "writeWithStepUpIfWeaker">;
+    dataRoutes: Pick<DataRouteControl, "requireStepUp" | "ownerNotice">;
   }
 ): Promise<void> {
   if (!integrationDescriptors) throw new Error("Tenant routes require the app integration registry.");
@@ -117,29 +108,11 @@ export async function registerTenantRoutes(
   }
 
   /**
-   * Step-up for a manager change of a member's role or membership. The
-   * target's login path decides, not the caller's session, so no caller
-   * skips it: a local member needs the manager's step-up for the route (a
-   * WorkOS session cannot give one), and a WorkOS member needs none, because
-   * WorkOS owns that member's sign-in. An unknown member needs none either:
-   * the change then answers 404. Writes the refusal and returns false when
-   * the request must stop.
+   * Step-up for a manager change of a member's role or membership. Without a
+   * session there is no step-up, so `dev-headers` mode refuses these changes.
+   * Writes the refusal and returns false when the request must stop.
    */
-  async function requireStepUpForLocalTarget(
-    request: FastifyRequest,
-    reply: FastifyReply,
-    targetUserId: string,
-    route: StepUpRoute
-  ): Promise<boolean> {
-    const { tenantId } = request.auth;
-    const targetSource = await withTenantScope(db, tenantId, async (client) => {
-      const row = await client.query<{ user_auth_source: string }>(
-        `SELECT user_auth_source FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2`,
-        [tenantId, targetUserId]
-      );
-      return row.rows[0]?.user_auth_source ?? null;
-    });
-    if (targetSource !== "local") return true;
+  async function requireManagerStepUp(request: FastifyRequest, reply: FastifyReply, route: StepUpRoute): Promise<boolean> {
     if (!localAuth) {
       reply.code(403).send({ error: "step_up_required" });
       return false;
@@ -152,7 +125,7 @@ export async function registerTenantRoutes(
 
     const result = await withTenantScope(db, tenantId, (client) =>
       client.query(
-        `SELECT tenant_id, tenant_name, slug, sso_provider, plan, created_at, updated_at
+        `SELECT tenant_id, tenant_name, slug, plan, created_at, updated_at
          FROM tenants WHERE tenant_id = $1 LIMIT 1`,
         [tenantId]
       )
@@ -167,23 +140,15 @@ export async function registerTenantRoutes(
     const githubStatus = githubConnections
       ? await githubConnections.getConnectionStatus(tenantId, request.auth.userId)
       : { configured: false };
-    const pii = resolvePiiPolicy(orgSettings.storedPiiProtection, piiImportScopes);
-    // The roles that can save the PII policy get its health: the same reason
-    // codes and field paths as the admin PII metrics, never stored values.
-    const canSavePii = request.auth.role === "owner" || request.auth.role === "admin";
 
     return reply.send(serialize(TenantDetailsSchema, {
       tenantId: row.tenant_id,
       tenantName: row.tenant_name,
       slug: row.slug,
-      ssoProvider: row.sso_provider,
       plan: row.plan,
       settings: {
         providerKeys: orgSettings.providerKeys,
         skillMarketplaceManifestUrl: orgSettings.skillMarketplaceManifestUrl,
-        piiProtection: pii.settings,
-        piiProtectionRevision: orgSettings.piiProtectionRevision,
-        ...(canSavePii ? { piiProtectionHealth: pii.health } : {}),
         github: {
           configured: githubStatus.configured
         }
@@ -297,81 +262,6 @@ export async function registerTenantRoutes(
     return reply.send({ ok: true, skillMarketplaceManifestUrl: value });
   });
 
-  // Update org PII protection settings (owner/admin only)
-  app.put("/tenant/settings/pii", async (request, reply) => {
-    if (!requireRole(request, reply, "owner", "admin")) return;
-
-    // Core scopes, registered import scopes, and the legacy keys (see
-    // LEGACY_PII_SCOPE_KEYS). Any other scope key is a validation error.
-    const parsed = buildPiiProtectionSettingsRequestSchema(piiImportScopes.requestScopeKeys()).safeParse(request.body);
-    if (!parsed.success) {
-      const details = parsed.error.issues.map((issue) => ({
-        path: issue.path.join("."),
-        message: issue.message
-      }));
-      return reply.code(400).send({
-        error: "validation_error",
-        message: details.map((d) => (d.path ? `${d.path}: ${d.message}` : d.message)).join("; "),
-        details
-      });
-    }
-
-    if (parsed.data.enabled && parsed.data.mode === "off") {
-      return reply.code(400).send({
-        error: "invalid_combination",
-        message: "enabled=true requires mode != off",
-        details: [{ path: "mode", message: "enabled=true requires mode != off" }]
-      });
-    }
-
-    const { tenantId } = request.auth;
-    // The revision is not part of the stored policy. A save that names a
-    // revision is refused when another save changed the settings first.
-    // Compatibility path: a save with no revision (an older frontend) replaces
-    // the settings with no check. Remove it when all clients send a revision.
-    const { expectedRevision, ...policy } = parsed.data;
-    let saved;
-    try {
-      // A save that makes the protection weaker needs step-up and sends the
-      // owner notice (pii-weakening.ts). The store classifies it against the
-      // locked row, after the revision check, so a stale save answers 409
-      // before it spends a step-up token, and the resend after step-up sends
-      // the same revision.
-      const written = await dataRoutes.writeWithStepUpIfWeaker(request, reply, "PUT /tenant/settings/pii",
-        (allowWeaker) => tenantOrgSettings.setPiiProtection(tenantId, policy, {
-          expectedRevision,
-          weakerFields: (stored, next) => weakerPiiFields(stored, next, piiImportScopes),
-          allowWeaker,
-          // `checked` is false on the compatibility path, which saves with no revision check.
-          audit: (stored, revision, weakerFields) => ({
-            ...tenantAudit(request, "tenant.pii_protection.updated", {
-              piiProtection: stored,
-              revision,
-              checked: expectedRevision !== undefined,
-              weakerFields
-            }),
-            alsoInTransaction: weakerFields.length > 0
-              ? dataRoutes.ownerNotice(request, { setting: "pii_protection", fields: weakerFields })
-              : undefined
-          })
-        }));
-      if (!written) return reply;
-      saved = written.saved;
-    } catch (error) {
-      if (error instanceof PiiSettingsConflictError) {
-        return reply.code(409).send(apiError("pii_settings_conflict",
-          "The PII settings changed after you loaded them. Reload the settings and try again."));
-      }
-      throw error;
-    }
-
-    return reply.send({
-      ok: true,
-      piiProtection: resolvePiiPolicy(saved.stored, piiImportScopes).settings,
-      piiProtectionRevision: saved.revision
-    });
-  });
-
   // List tenant members (owner/admin only)
   app.get("/tenant/members", async (request, reply) => {
     if (!requireRole(request, reply, "owner", "admin")) return;
@@ -384,7 +274,7 @@ export async function registerTenantRoutes(
                 li.status AS account_status, li.last_login_at
          FROM tenant_memberships tm
          JOIN users u ON u.user_id = tm.user_id
-         LEFT JOIN local_identities li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
+         JOIN local_identities li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
          WHERE tm.tenant_id = $1
          ORDER BY tm.created_at ASC`,
         [tenantId]
@@ -398,8 +288,7 @@ export async function registerTenantRoutes(
         displayName: row.display_name,
         role: row.role,
         joinedAt: row.created_at,
-        // Local accounts only; null for WorkOS members.
-        accountStatus: row.account_status ?? null,
+        accountStatus: row.account_status,
         lastLoginAt: row.last_login_at ?? null
       }))
     );
@@ -437,7 +326,7 @@ export async function registerTenantRoutes(
     // A role decides what the account can do: an access token alone must not
     // make an account an admin or an owner, for example one that the token's
     // holder created. Same rule as removal.
-    if (!(await requireStepUpForLocalTarget(request, reply, targetUserId, "PUT /tenant/members/:userId/role"))) return reply;
+    if (!(await requireManagerStepUp(request, reply, "PUT /tenant/members/:userId/role"))) return reply;
 
     const outcome = await withSecurityChange(db, tenantId, afterSecurityChange, async (client, change) => {
       // The tenant's membership lock first, as every manager change takes it
@@ -491,7 +380,7 @@ export async function registerTenantRoutes(
       // A link issued while the member had the old role must not outlive it:
       // an admin who got a member's reset link must not keep it after the
       // member becomes an owner or admin.
-      if (localStatus !== null && target.rows[0].role !== role) {
+      if (target.rows[0].role !== role) {
         await cancelOpenLinks(client, tenantId, targetUserId);
         // A promotion into the group the MFA policy covers ends the member's
         // sessions when the member has no second factor yet.
@@ -557,7 +446,7 @@ export async function registerTenantRoutes(
 
     // Removing a local account ends it for good, so it needs the manager's
     // fresh proof, like reset and disable.
-    if (!(await requireStepUpForLocalTarget(request, reply, targetUserId, "DELETE /tenant/members/:userId"))) return reply;
+    if (!(await requireManagerStepUp(request, reply, "DELETE /tenant/members/:userId"))) return reply;
 
     // After the commit, the member's live interactive and scheduled turns stop,
     // and the sandboxes of the member's chats are killed
@@ -572,7 +461,7 @@ export async function registerTenantRoutes(
       await lockLocalIdentityForMembershipChange(client, tenantId, targetUserId);
       await change.lockChatsBeforeMembership(targetUserId);
       const target = await client.query(
-        `SELECT role, user_auth_source FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2 FOR UPDATE`,
+        `SELECT role FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2 FOR UPDATE`,
         [tenantId, targetUserId]
       );
 
@@ -598,16 +487,8 @@ export async function registerTenantRoutes(
 
       // The removal lasts (services/tenant-member-removal.ts): it disables the
       // member's scheduled jobs, deletes the member's project roles and the
-      // membership, and records the removal. WorkOS sign-in then refuses the
-      // user, and no session that started before now is admitted again.
-      const isLocal = target.rows[0].user_auth_source === "local";
-      const { projectRolesRemoved } = await removeTenantMember(change, {
-        userId: targetUserId,
-        removedBy: request.auth.userId,
-        // A local account has no other tenant: removal ends it for good. The
-        // identity row stays, marked removed, for audit references.
-        ...(isLocal ? { afterJobsPaused: () => markLocalIdentityRemoved(change, targetUserId) } : {})
-      });
+      // membership, and ends the account.
+      const { projectRolesRemoved } = await removeTenantMember(change, targetUserId);
       await AuditEventStore.createInTransaction(client, tenantAudit(request, "tenant.member.removed", {
         targetUserId,
         previousRole: target.rows[0].role,

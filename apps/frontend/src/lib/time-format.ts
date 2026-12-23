@@ -3,6 +3,7 @@
  * purpose: `formatTimestamp` renders in the viewer's locale (admin tables,
  * session detail), while `formatMediumDateTime` renders a fixed en-US
  * medium/short stamp (integration-connection and scheduled-job status lines).
+ * `formatRelativeTime` renders the distance from now.
  */
 
 /**
@@ -30,4 +31,28 @@ export function formatMediumDateTime(iso: string | null | undefined, fallback: s
     dateStyle: "medium",
     timeStyle: "short"
   }).format(date);
+}
+
+/**
+ * A short distance from now ("30m ago", "5h from now"), or the locale date
+ * from 24 hours. Returns an em dash for null, and the raw string for an
+ * unparseable date.
+ */
+export function formatRelativeTime(iso: string | null, now: number = Date.now()): string {
+  if (!iso) return "—";
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return iso;
+  const deltaMs = now - t;
+  const absSec = Math.abs(deltaMs) / 1000;
+  const direction = deltaMs >= 0 ? "ago" : "from now";
+  if (absSec < 30) return "just now";
+  if (absSec < 60) return `${Math.round(absSec)}s ${direction}`;
+  if (absSec < 3600) return `${Math.round(absSec / 60)}m ${direction}`;
+  if (absSec < 86_400) return `${Math.round(absSec / 3600)}h ${direction}`;
+  // ≥24h — locale absolute date is more useful than "32h ago".
+  try {
+    return new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  } catch {
+    return iso;
+  }
 }

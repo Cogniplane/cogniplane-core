@@ -19,7 +19,7 @@ function file(overrides: Partial<AdminArtifactRow> = {}): AdminArtifactRow {
     artifactId: "artifact-1", sessionId: "session 1", sessionName: "Forecast chat", projectId: null, projectName: null,
     userId: "member-1",
     userEmail: "one@example.test", artifactType: "upload", artifactName: "forecast.csv", tags: [], description: "",
-    mimeType: "text/csv", fileSizeBytes: 2048, status: "ready", pii: null, canDownload: true,
+    mimeType: "text/csv", fileSizeBytes: 2048, status: "ready", canDownload: true,
     createdAt: "2026-11-01T10:00:00.000Z", updatedAt: "2026-11-01T10:00:00.000Z", ...overrides
   };
 }
@@ -193,22 +193,17 @@ it("tells an empty organization from an empty filter result", async () => {
 it("does not offer a download that the backend refuses, and gives the reason", async () => {
   api.list.mockResolvedValue({
     items: [
-      file({ artifactName: "blocked.pdf", pii: { status: "blocked" }, canDownload: false }),
-      file({ artifactId: "artifact-3", artifactName: "pending.pdf", status: "pending", pii: { status: "pending" }, canDownload: false })
+      file({ artifactName: "failed.pdf", status: "failed", canDownload: false })
     ],
     nextCursor: null
   });
   mount();
 
-  const blocked = within(await waitFor(() => row("blocked.pdf")));
-  const button = blocked.getByRole("button", { name: "Download blocked.pdf" }) as HTMLButtonElement;
+  const failed = within(await waitFor(() => row("failed.pdf")));
+  const button = failed.getByRole("button", { name: "Download failed.pdf" }) as HTMLButtonElement;
   expect(button.disabled).toBe(true);
   expect(document.getElementById(button.getAttribute("aria-describedby")!)?.textContent)
-    .toBe("Download is unavailable because the PII policy blocked this file.");
-  const pending = within(row("pending.pdf"));
-  expect((pending.getByRole("button", { name: "Download pending.pdf" }) as HTMLButtonElement).disabled).toBe(true);
-  expect(pending.getByText("Pending")).toBeTruthy();
-  expect(pending.getByText("Download will be available when the file is ready.")).toBeTruthy();
+    .toBe("Download is unavailable for this failed file.");
   fireEvent.click(button);
   expect(api.download).not.toHaveBeenCalled();
 });

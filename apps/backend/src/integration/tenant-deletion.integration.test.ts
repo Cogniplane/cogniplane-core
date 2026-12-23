@@ -122,10 +122,11 @@ describe.skipIf(!adminDatabaseUrl())("tenant offboarding", () => {
     const otherUser = await seedUser();
     await seedMembership(targetTenant, targetUser, "owner");
     await seedMembership(targetTenant, sharedUser);
-    await seedMembership(otherTenant, sharedUser);
     await seedMembership(otherTenant, otherUser, "owner");
     const targetSession = await seedSession(targetTenant, targetUser);
     const otherSession = await seedSession(otherTenant, otherUser);
+    // Another tenant still names this user, so the users row stays.
+    await seedSession(otherTenant, sharedUser);
 
     const dedicatedArtifactId = await seedArtifact(targetTenant, targetUser, targetSession);
     const sharedTargetArtifactId = await seedArtifact(targetTenant, targetUser, targetSession);
@@ -660,15 +661,15 @@ describe.skipIf(!adminDatabaseUrl())("tenant offboarding", () => {
       const other = await seedTenantWithOwner();
       const shared = await seedUser();
       await seedMembership(target, shared);
-      await seedMembership(other, shared);
+      // A user has one account, so one membership. Other rows can still name the user in another tenant.
       await seedSession(other, shared);
       const otherOnly = await seedUser();
       await seedMembership(other, otherOnly);
       await seedAuditEvent(other, otherOnly);
       // No tenant row names this user (a dev-headers `ensureUser` row).
       const unrelated = await seedUser();
-      // A WorkOS member removed from the target earlier: no membership and no
-      // local identity, but its session, message and audit event stay.
+      // A member removed from the target earlier: no
+      // membership and no local identity, but its session, message and audit event stay.
       const formerMember = await seedUser();
       const session = await seedSession(target, formerMember);
       await seedMessage(target, formerMember, session);
@@ -689,10 +690,10 @@ describe.skipIf(!adminDatabaseUrl())("tenant offboarding", () => {
       // The target owner, the former member and the former admin.
       expect(receipt.rowCounts.orphaned_users).toBe(3);
       expect(await tenantRows(other)).toEqual(otherBefore);
-      expect(otherBefore).toMatchObject({ tenant_memberships: 3, sessions: 1, audit_events: 1 });
+      expect(otherBefore).toMatchObject({ tenant_memberships: 2, sessions: 1, audit_events: 1 });
     });
 
-    // A sign-in that adds a candidate user to another tenant while the
+    // A write that names a candidate user in another tenant while the
     // deletion runs. Its foreign-key check holds FOR KEY SHARE on the users
     // row until it commits.
     test("waits for a concurrent reference to a candidate user, then keeps the user and the reference", async () => {
@@ -707,8 +708,8 @@ describe.skipIf(!adminDatabaseUrl())("tenant offboarding", () => {
         await writer.query("BEGIN");
         const pid = Number((await writer.query("SELECT pg_backend_pid() AS pid")).rows[0].pid);
         await writer.query(
-          `INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, 'member')`,
-          [other, joining]
+          `INSERT INTO sessions (session_id, tenant_id, user_id, session_name) VALUES ($1, $2, $3, 'Joining')`,
+          [randomUUID(), other, joining]
         );
         running = deletionService().execute(deletion(target));
         running.catch(() => undefined);
@@ -728,11 +729,11 @@ describe.skipIf(!adminDatabaseUrl())("tenant offboarding", () => {
       }
 
       expect(await existingUsers([joining])).toEqual([joining]);
-      const membership = await superuserPool().query(
-        `SELECT 1 FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2`,
+      const reference = await superuserPool().query(
+        `SELECT 1 FROM sessions WHERE tenant_id = $1 AND user_id = $2`,
         [other, joining]
       );
-      expect(membership.rowCount).toBe(1);
+      expect(reference.rowCount).toBe(1);
     });
   });
 });

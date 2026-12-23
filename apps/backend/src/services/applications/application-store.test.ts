@@ -174,7 +174,7 @@ function makeActor(overrides: Partial<ReleaseApprovalActor> = {}): ReleaseApprov
     userId: "u-approver",
     role: "owner",
     coolingOffMs: 86_400_000,
-    verifyLocalOrWorkOsStepUp: vi.fn().mockResolvedValue("ok"),
+    verifyStepUp: vi.fn().mockResolvedValue(true),
     ...overrides
   };
 }
@@ -398,16 +398,18 @@ describe("ApplicationStore", () => {
     ).rejects.toMatchObject({ code: "forbidden" });
 
     function makeApprovalPool(opts: {
+      /** Default: an active account. Null: no account. */
       localIdentity?: { security_version: number; status: string } | null;
       app?: Record<string, unknown> | null;
       release?: Record<string, unknown> | null;
       members?: Array<{ user_id: string; role: string; role_granted_at: Date; reads_all?: boolean }>;
     }) {
+      const account = opts.localIdentity === undefined ? { security_version: 3, status: "active" } : opts.localIdentity;
       const p = new FakePool();
       p.onQuery("SELECT pg_advisory_xact_lock", () => ({ rows: [], rowCount: 0 }));
       p.onQuery("FROM local_identities", () => ({
-        rows: opts.localIdentity ? [opts.localIdentity] : [],
-        rowCount: opts.localIdentity ? 1 : 0
+        rows: account ? [account] : [],
+        rowCount: account ? 1 : 0
       }));
       p.onQuery("FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR UPDATE", () => ({
         rows: opts.app ? [opts.app] : [],
@@ -435,15 +437,13 @@ describe("ApplicationStore", () => {
     const oldDate = new Date(Date.now() - 48 * 3600 * 1000);
     const freshDate = new Date(Date.now() - 60_000);
 
-    await expect(
-      new ApplicationStore(makeApprovalPool({ localIdentity: { security_version: 2, status: "revoked" } }).asPool()).approveRelease(
-        TENANT_ID,
-        APP_ID,
-        REL_ID,
-        makeActor(),
-        { expectedRevisionHash: rel.revision_hash }
-      )
-    ).rejects.toMatchObject({ code: "forbidden" });
+    for (const localIdentity of [{ security_version: 2, status: "disabled" }, null]) {
+      await expect(
+        new ApplicationStore(makeApprovalPool({ localIdentity }).asPool()).approveRelease(TENANT_ID, APP_ID, REL_ID, makeActor(), {
+          expectedRevisionHash: rel.revision_hash
+        })
+      ).rejects.toMatchObject({ code: "forbidden" });
+    }
 
     await expect(
       new ApplicationStore(makeApprovalPool({ localIdentity: { security_version: 3, status: "active" } }).asPool()).approveRelease(
@@ -582,26 +582,21 @@ describe("ApplicationStore", () => {
         TENANT_ID,
         APP_ID,
         REL_ID,
-        makeActor({ userId: "u-author", verifyLocalOrWorkOsStepUp: vi.fn().mockResolvedValue("workos_blocked") }),
-        { expectedRevisionHash: rel.revision_hash }
-      )
-    ).rejects.toMatchObject({ code: "workos_step_up_unavailable" });
-
-    await expect(
-      new ApplicationStore(
-        makeApprovalPool({
-          app: makeAppRow(),
-          release: rel,
-          members: [{ user_id: "u-author", role: "owner", role_granted_at: oldDate }]
-        }).asPool()
-      ).approveRelease(
-        TENANT_ID,
-        APP_ID,
-        REL_ID,
-        makeActor({ userId: "u-author", verifyLocalOrWorkOsStepUp: vi.fn().mockResolvedValue("step_up_required") }),
+        makeActor({ userId: "u-author", verifyStepUp: vi.fn().mockResolvedValue(false) }),
         { expectedRevisionHash: rel.revision_hash }
       )
     ).rejects.toMatchObject({ code: "step_up_required" });
+
+    const singleManagerApproval = await new ApplicationStore(
+      makeApprovalPool({
+        app: makeAppRow(),
+        release: rel,
+        members: [{ user_id: "u-author", role: "owner", role_granted_at: oldDate }]
+      }).asPool()
+    ).approveRelease(TENANT_ID, APP_ID, REL_ID, makeActor({ userId: "u-author" }), {
+      expectedRevisionHash: rel.revision_hash
+    });
+    expect(singleManagerApproval.status).toBe("approved");
 
     const ownerNoticeHook = vi.fn().mockResolvedValue(undefined);
     const approved = await new ApplicationStore(
@@ -634,7 +629,7 @@ describe("ApplicationStore", () => {
     ).rejects.toMatchObject({ code: "forbidden" });
 
     const widerPool = new FakePool();
-    widerPool.onQuery("FROM local_identities", () => ({ rows: [], rowCount: 0 }));
+    widerPool.onQuery("FROM local_identities", () => ({ rows: [{ security_version: 3, status: "active" }], rowCount: 1 }));
     widerPool.onQuery("FROM tenant_memberships", () => ({ rows: [{ role: "owner" }], rowCount: 1 }));
     widerPool.onQuery("FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR UPDATE", () => ({
       rows: [makeAppRow({ active_release_id: "rel-cur" })],
@@ -659,7 +654,7 @@ describe("ApplicationStore", () => {
     ).rejects.toMatchObject({ code: "rollback_requires_approval" });
 
     const rbOkPool = new FakePool();
-    rbOkPool.onQuery("FROM local_identities", () => ({ rows: [], rowCount: 0 }));
+    rbOkPool.onQuery("FROM local_identities", () => ({ rows: [{ security_version: 3, status: "active" }], rowCount: 1 }));
     rbOkPool.onQuery("FROM tenant_memberships", () => ({ rows: [{ role: "owner" }], rowCount: 1 }));
     rbOkPool.onQuery("FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR UPDATE", () => ({
       rows: [makeAppRow({ active_release_id: "rel-cur" })],

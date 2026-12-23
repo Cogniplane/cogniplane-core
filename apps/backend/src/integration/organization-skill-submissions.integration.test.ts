@@ -16,11 +16,11 @@ const personal = () => new PersonalSkillStore(appPool());
 
 async function setup() {
   const tenant=await seedTenant(), otherTenant=await seedTenant();
-  const author=await seedUser(), admin=await seedUser(), member=await seedUser();
+  const author=await seedUser(), admin=await seedUser(), member=await seedUser(), foreigner=await seedUser();
   await seedMembership(tenant,author); await seedMembership(tenant,admin,"admin");
-  await seedMembership(tenant,member); await seedMembership(otherTenant,member,"admin");
+  await seedMembership(tenant,member); await seedMembership(otherTenant,foreigner,"admin");
   const skill=await personal().create(tenant,author,source);
-  return {tenant,otherTenant,author,admin,member,skill};
+  return {tenant,otherTenant,author,admin,member,foreigner,skill};
 }
 
 describe.skipIf(!adminDatabaseUrl())("organization skill submissions", () => {
@@ -40,9 +40,9 @@ describe.skipIf(!adminDatabaseUrl())("organization skill submissions", () => {
     expect(older.updates).toMatchObject([{kind:"changes_requested",feedback:"Add a step",readAt:null}]);
     await expect(store.listUpdates(x.tenant,x.member,1,page.nextCursor!)).rejects.toBeInstanceOf(SubmissionNotFoundError);
     expect((await store.listUpdates(x.tenant,x.member,20)).updates).toEqual([]);
-    expect((await store.listUpdates(x.otherTenant,x.member,20)).updates).toEqual([]);
+    expect((await store.listUpdates(x.otherTenant,x.foreigner,20)).updates).toEqual([]);
     await expect(store.readUpdate(x.tenant,x.member,page.updates[0].id)).rejects.toBeInstanceOf(SubmissionNotFoundError);
-    await expect(store.readUpdate(x.otherTenant,x.member,page.updates[0].id)).rejects.toBeInstanceOf(SubmissionNotFoundError);
+    await expect(store.readUpdate(x.otherTenant,x.foreigner,page.updates[0].id)).rejects.toBeInstanceOf(SubmissionNotFoundError);
     expect((await store.readUpdate(x.tenant,x.author,page.updates[0].id)).unreadCount).toBe(1);
     expect((await store.readUpdate(x.tenant,x.author,page.updates[0].id)).unreadCount).toBe(1);
     await expect(superuserPool().query(`UPDATE organization_skill_author_updates SET skill_name='changed'
@@ -111,7 +111,7 @@ describe.skipIf(!adminDatabaseUrl())("organization skill submissions", () => {
     expect((await store.get(x.tenant,x.author,id,false)).latest.snapshot.content.instructions).toBe(source.instructions);
     expect((await store.get(x.tenant,x.admin,id,true)).authorEmail).toContain("@example.test");
     await expect(store.get(x.tenant,x.member,id,false)).rejects.toBeInstanceOf(SubmissionNotFoundError);
-    await expect(store.get(x.otherTenant,x.member,id,true)).rejects.toBeInstanceOf(SubmissionNotFoundError);
+    await expect(store.get(x.otherTenant,x.foreigner,id,true)).rejects.toBeInstanceOf(SubmissionNotFoundError);
     expect(await store.list(x.tenant,x.member,false)).toEqual([]);
     await expect(store.list(x.tenant,x.member,true)).rejects.toBeInstanceOf(SubmissionAccessError);
     await personal().update(x.tenant,x.author,x.skill.id,{...source,instructions:"Changed later"},1);

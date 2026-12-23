@@ -18,7 +18,6 @@ import { ArtifactStore } from "../services/artifacts/artifact-store.js";
 import { ProjectFileStore } from "../services/project-file-store.js";
 import { ProjectStore } from "../services/project-store.js";
 import { decodeScheduledJobListCursor, UserSettingsStore } from "../services/user-settings-store.js";
-import { disabledDraftPii } from "../test-helpers/composition-stubs.js";
 import { adminDatabaseUrl, appPool, superuserPool } from "./support/database.js";
 import { seedMembership, seedSession, seedTenant, seedUser } from "./support/fixtures.js";
 
@@ -37,7 +36,7 @@ async function seedMember(tenantId?: string): Promise<Member> {
 
 async function app(member: Member) {
   const projects = new ProjectStore(appPool());
-  const files = new ProjectFileStore(appPool(), { warn() {} }, disabledDraftPii);
+  const files = new ProjectFileStore(appPool(), { warn() {} });
   const server = Fastify();
   server.decorate("db", appPool());
   server.addHook("preHandler", async (request) => {

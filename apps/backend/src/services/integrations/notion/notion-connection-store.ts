@@ -60,7 +60,7 @@ function mapNotionConnection(row: Record<string, unknown>): NotionConnectionReco
 /** A connection as its owner sees it: also when a security change suspended it. */
 export type NotionOwnerConnectionRecord = NotionConnectionRecord & { suspended: boolean };
 
-// The owner's account still has the stored version (or is a WorkOS account).
+// The owner's account still has the stored version.
 const CURRENT_VERSION_SQL = ownerSecurityVersionSql("user_notion_connections");
 const SUSPENDED_SQL = `NOT (${CURRENT_VERSION_SQL})`;
 

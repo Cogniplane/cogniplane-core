@@ -153,13 +153,12 @@ describe("ApplicationTriggers", () => {
   test("says why an event has no run, and loads a payload only on request", async () => {
     const event = {
       eventId: "ev-1", tenantId: "t-1", applicationId: "app-1", triggerId: "trg-1", kind: "webhook", dedupKey: "m", status: "discarded", runId: null,
-      errorCode: "trigger_disabled", payloadBytes: 2, piiAction: "transform", receivedAt: "2026-12-20T00:00:00.000Z", processedAt: null
+      errorCode: "trigger_disabled", payloadBytes: 2, receivedAt: "2026-12-20T00:00:00.000Z", processedAt: null
     };
     api.listApplicationTriggers.mockResolvedValue({ triggers: [WEBHOOK], recentEvents: [event] });
     api.getApplicationTriggerEvent.mockResolvedValue({ ...event, payloadText: '{"a":1}' });
     show();
     expect(await screen.findByText("No run: the trigger was off")).toBeTruthy();
-    expect(screen.getByText(/Personal data removed/)).toBeTruthy();
     expect(api.getApplicationTriggerEvent).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText("Show payload"));
     expect(await screen.findByText('{"a":1}')).toBeTruthy();

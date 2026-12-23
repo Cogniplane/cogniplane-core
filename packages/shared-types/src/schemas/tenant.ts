@@ -2,7 +2,6 @@ import { z } from "zod";
 
 import { IsoDateSchema } from "./_helpers.js";
 
-import { PiiPolicyHealthSchema, PiiProtectionSettingsSchema } from "./pii.js";
 import { PolicyEnforcementModeSchema } from "./policy.js";
 
 import { EFFORT_LEVELS, MODEL_PROVIDERS, WEB_SEARCH_MODES } from "../primitives.js";
@@ -111,22 +110,12 @@ export const TenantDetailsSchema = z.object({
   tenantId: z.string(),
   tenantName: z.string(),
   slug: z.string(),
-  ssoProvider: z.string().nullable(),
   plan: z.string(),
   settings: z.object({
     // Per-provider key-presence map (booleans only — the keys themselves are
     // never returned). Keyed by public ModelProvider id.
     providerKeys: z.record(z.enum(MODEL_PROVIDERS), z.boolean()),
     skillMarketplaceManifestUrl: z.string().nullable(),
-    piiProtection: PiiProtectionSettingsSchema,
-    // Send it back as `expectedRevision` when you save the PII settings.
-    // Optional: a server older than this field does not send it.
-    piiProtectionRevision: z.number().int().nonnegative().optional(),
-    // What the server did with the stored PII policy. When it is not ok,
-    // `piiProtection` shows safe values that are not stored, and an admin save
-    // stores them. Only owners and admins get it. Optional: a server older
-    // than this field does not send it.
-    piiProtectionHealth: PiiPolicyHealthSchema.optional(),
     github: z.object({
       configured: z.boolean()
     }).passthrough()
@@ -162,15 +151,6 @@ export const TenantMarketplaceManifestUrlUpdateResponseSchema = z.object({
   skillMarketplaceManifestUrl: z.string().nullable()
 }).passthrough();
 export type TenantMarketplaceManifestUrlUpdateResponse = z.infer<typeof TenantMarketplaceManifestUrlUpdateResponseSchema>;
-
-export const TenantPiiProtectionUpdateResponseSchema = z.object({
-  ok: z.boolean(),
-  piiProtection: PiiProtectionSettingsSchema,
-  // The revision of the saved settings. Optional: a server older than this
-  // field does not send it.
-  piiProtectionRevision: z.number().int().nonnegative().optional()
-}).passthrough();
-export type TenantPiiProtectionUpdateResponse = z.infer<typeof TenantPiiProtectionUpdateResponseSchema>;
 
 export const TenantOkResponseSchema = z.object({
   ok: z.boolean()

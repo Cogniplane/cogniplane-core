@@ -23,7 +23,7 @@ function artifact(overrides: Partial<Artifact> = {}): Artifact {
     fileSizeBytes: 2048,
     status: "ready",
     storageKey: "tenant/secret/key.csv",
-    detail: { pii: { status: "scanned", findingsCount: 2 } },
+    detail: {},
     ...overrides
   } as Artifact;
 }
@@ -45,7 +45,6 @@ describe("GenerativeArtifactCard", () => {
 
     const card = screen.getByRole("article", { name: "Quarterly report.csv" });
     expect(card.textContent).toContain("Ready · 2.0 KB · text/csv");
-    expect(card.textContent).toContain("PII: 2 findings");
     expect(card.textContent).not.toContain("tenant/secret");
     expect(onOpenPreview).not.toHaveBeenCalled();
 
@@ -87,12 +86,8 @@ describe("GenerativeArtifactCard", () => {
   });
 
   it.each([
-    ["pending", { status: "pending" }],
-    ["processing", { status: "processing" }],
     ["failed", { status: "failed" }],
     ["deleted", { status: "deleted" }],
-    ["PII-blocked", { detail: { pii: { status: "blocked", blockReason: "SSN found" } } }],
-    ["still scanning", { detail: { pii: { status: "scanning" } } }],
     ["unsupported", { mimeType: "application/zip" }]
   ] as const)("shows a %s file without a Preview button", (_, overrides) => {
     render(cardIn("s-1", { artifacts: [artifact(overrides as Partial<Artifact>)], onOpenPreview: vi.fn() }));
@@ -101,10 +96,10 @@ describe("GenerativeArtifactCard", () => {
     expect(preview()).toBeNull();
   });
 
-  it("follows a refresh of the list: a pending file becomes ready and can open", () => {
+  it("follows a refresh of the list: a failed file becomes ready and can open", () => {
     const onOpenPreview = vi.fn();
-    const view = render(cardIn("s-1", { artifacts: [artifact({ status: "pending" })], onOpenPreview }));
-    expect(screen.getByText("Preview is available when the file is ready.")).toBeTruthy();
+    const view = render(cardIn("s-1", { artifacts: [artifact({ status: "failed" })], onOpenPreview }));
+    expect(screen.getByText("Preview is not available for this file.")).toBeTruthy();
     expect(preview()).toBeNull();
 
     view.rerender(cardIn("s-1", { artifacts: [artifact()], onOpenPreview }));

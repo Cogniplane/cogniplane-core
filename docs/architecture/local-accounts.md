@@ -1,12 +1,12 @@
 # Local accounts
 
-Scope: password accounts, revocation, serialization of account changes, second
-factors, passkeys and operator commands. Modes, tokens and roles are in
-[auth](auth.md).
+Scope: the accounts that people sign in with, passwords, revocation,
+serialization of account changes, second factors, passkeys and operator
+commands. Modes, tokens and roles are in [auth](auth.md).
 
 `routes/auth-local.ts`, `services/auth/local-account-service.ts`, migration
-`071`. `auth:bootstrap` creates a local tenant and its first owner; managers add
-other people in Admin > People (`routes/tenant-local-members.ts`).
+`071`. `auth:bootstrap` creates a tenant and its first owner; managers add other
+people in Admin > People (`routes/tenant-local-members.ts`).
 
 - Passwords: Argon2id with `crypto.argon2` (Node version: [startup
   rules](../configuration.md#startup-rules); parameters in
@@ -32,8 +32,9 @@ other people in Admin > People (`routes/tenant-local-members.ts`).
 - Throttle: per email (HMAC key in Redis; `services/auth/login-throttle.ts`) and
   per IP (the [sign-in limit](data.md#rate-limits-and-quotas)). Both fail
   closed.
-- One home tenant: composite foreign keys tie a local user to one identity and
-  one tenant.
+- One home tenant: a user has at most one account, and each membership needs an
+  account of the same tenant (foreign key, migration `117`). Thus every member
+  has an account and belongs to one tenant.
 - Links (setup, reset; TTLs in `local-account-service.ts`): 32 random bytes;
   only the SHA-256 and the security version are stored; single use. A reset link
   changes the password only and starts no sign-in session.
@@ -59,32 +60,25 @@ other people in Admin > People (`routes/tenant-local-members.ts`).
 - Scheduled jobs and personal connections keep the version of the sign-in
   session that saved them; a change pauses or suspends them (see
   [tools](tools.md#personal-connections-after-a-security-change)).
-- The transaction of the change also stops the lease of each normal chat of
-  the account and takes the sandboxes that the account's chats saved. After the
-  commit, the process that made the change kills them by id. A member removal
-  does the same for a WorkOS member. Details and limits:
+- The transaction of the change also stops the lease of each normal chat of the
+  account and takes the sandboxes that the account's chats saved. After the
+  commit, the process that made the change kills them by id. Details and limits:
   [sandbox](sandbox.md#e2b-sandbox).
-- WorkOS accounts have no security version in this database, so objects that a
-  revoked WorkOS session created stay active until a local member removal.
-  WorkOS refresh checks active provider membership and uses that removal when
-  it detects deactivation or deletion. It stops tool contexts, scheduled jobs
-  and active work through the membership. Detection limits and the IdP
-  synchronization requirement are in [request authentication](auth.md#request-authentication).
 
 ## Serialization of account changes
 
-- A new change of a local account takes the locks in one order: the tenant's
+- A new change of an account takes the locks in one order: the tenant's
   membership advisory lock (manager actions only), the identity row, the
   membership row, then scheduled jobs (`routes/tenant.ts`,
   `lockLocalIdentityForMembershipChange`). Recheck status, version and both
   roles under the identity lock. For one of the events above, increment the
   version with a conditional update.
 - A manager action reads the caller's role in the transaction, after the
-  advisory lock (`services/member-authority.ts`). For a local caller it also
-  compares the caller's own `security_version` with the session's.
+  advisory lock (`services/member-authority.ts`). It also compares the caller's
+  own `security_version` with the session's.
 - In manager actions, nobody acts on their own account or on an owner, and only
   an owner acts on an admin.
-- Only an existing, active local account can be promoted to owner
+- Only an existing, active account can be promoted to owner
   (`account_not_active`). A new account cannot get the owner role when it is
   created.
 - A role change cancels the target's open links.
@@ -126,8 +120,7 @@ other people in Admin > People (`routes/tenant-local-members.ts`).
 ## Operator commands
 
 - `pnpm --filter @cogniplane/backend auth:bootstrap --tenant-name <name>
-  --owner-email <email>` creates a local tenant and its owner and prints a setup
-  link.
+  --owner-email <email>` creates a tenant and its owner and prints a setup link.
 - `pnpm --filter @cogniplane/backend auth:recover-owner --tenant-id <id> --email
   <email>` ends the owner's sign-in sessions, removes the password and factors, writes
   an audit event and prints a new setup link. When its environment configures E2B,

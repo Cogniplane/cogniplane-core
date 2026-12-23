@@ -10,8 +10,7 @@ import {
   type IntegrationStateRecord,
   ManagedToolCatalog,
   type ManagedToolFactoryDeps,
-  ManagedToolFactoryRegistry,
-  PiiImportScopeRegistry
+  ManagedToolFactoryRegistry
 } from "../../../apps/backend/src/test-helpers/overlay-testing.js";
 import type { AttachOverlaysInput, OverlayBootstrap, OverlayHandles } from "../../../apps/backend/src/overlay-contracts.js";
 
@@ -53,7 +52,6 @@ type TestApp = {
   registry: IntegrationRegistry;
   catalog: ManagedToolCatalog;
   factories: ManagedToolFactoryRegistry;
-  piiImportScopes: PiiImportScopeRegistry;
 };
 
 // Mirrors `buildAppDependencies`: the app registry snapshots the static
@@ -62,7 +60,6 @@ function buildTestApp(microsoftConfig: Record<string, unknown> | null): TestApp 
   const registry = new IntegrationRegistry();
   const catalog = new ManagedToolCatalog();
   const factories = new ManagedToolFactoryRegistry();
-  const piiImportScopes = new PiiImportScopeRegistry();
   const input: AttachOverlaysInput = {
     config: createTestConfig(),
     db: emptyPool(),
@@ -85,10 +82,9 @@ function buildTestApp(microsoftConfig: Record<string, unknown> | null): TestApp 
     oauthStates: { issue: vi.fn(), consume: vi.fn() },
     runtimeInvalidator: { invalidateRuntimesForIntegration: vi.fn(async () => []), invalidateTenantRuntimes: vi.fn(async () => []) },
     managedToolCatalog: catalog,
-    managedToolFactoryRegistry: factories,
-    piiImportScopes
+    managedToolFactoryRegistry: factories
   };
-  return { input, registry, catalog, factories, piiImportScopes };
+  return { input, registry, catalog, factories };
 }
 
 // Serves the overlay routes as a member of the test tenant.
@@ -113,14 +109,6 @@ describe("SharePoint overlay bootstrap", () => {
   afterEach(() => {
     if (originalRedirectUri === undefined) delete process.env.MICROSOFT_OAUTH_REDIRECT_URI;
     else process.env.MICROSOFT_OAUTH_REDIRECT_URI = originalRedirectUri;
-  });
-
-  it("registers the Microsoft import PII scope with the stored names", () => {
-    const app = buildTestApp(null);
-    contractBootstrap(app.input);
-    expect(app.piiImportScopes.list()).toEqual([
-      { subjectKind: "microsoft_import", scopeKey: "microsoftImports", defaultOn: true }
-    ]);
   });
 
   it("registers the static descriptor and attaches live hooks to the app registry", () => {

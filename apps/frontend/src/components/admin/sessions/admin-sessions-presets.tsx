@@ -3,13 +3,14 @@
 import {
   EMPTY_FILTER_STATE,
   dateRangeLabel,
+  presetRange,
   type SessionsFilterState
 } from "./admin-sessions-filters.logic";
 import type { AdminSessionAlertKind } from "@cogniplane/shared-types";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 
-type PresetId = "pii-incidents" | "approvals-pending" | "errored";
+type PresetId = "approvals-pending" | "errored";
 
 type Preset = {
   id: PresetId;
@@ -18,41 +19,19 @@ type Preset = {
   matches: (state: SessionsFilterState) => boolean;
 };
 
-function rangeDays(days: number): { from: string; to: string } {
-  const now = new Date();
-  const from = new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
-  return { from: from.toISOString(), to: now.toISOString() };
-}
-
 function alertSetEqual(actual: AdminSessionAlertKind[], expected: AdminSessionAlertKind[]): boolean {
   if (actual.length !== expected.length) return false;
   const expectedSet = new Set(expected);
   return actual.every((k) => expectedSet.has(k));
 }
 
-const PII_INCIDENT_KINDS: AdminSessionAlertKind[] = [
-  "pii-blocked",
-  "pii-transformed",
-  "pii-detected"
-];
-
 const PRESETS: Preset[] = [
-  {
-    id: "pii-incidents",
-    label: "PII incidents",
-    build: () => ({
-      ...EMPTY_FILTER_STATE,
-      ...rangeDays(30),
-      alert: [...PII_INCIDENT_KINDS]
-    }),
-    matches: (state) => alertSetEqual(state.alert, PII_INCIDENT_KINDS) && state.status === ""
-  },
   {
     id: "approvals-pending",
     label: "Approvals pending",
     build: () => ({
       ...EMPTY_FILTER_STATE,
-      ...rangeDays(7),
+      ...presetRange(7),
       alert: ["approval-pending"],
       status: "active"
     }),
@@ -64,7 +43,7 @@ const PRESETS: Preset[] = [
     label: "Errored sessions",
     build: () => ({
       ...EMPTY_FILTER_STATE,
-      ...rangeDays(7),
+      ...presetRange(7),
       alert: ["errored"]
     }),
     matches: (state) => alertSetEqual(state.alert, ["errored"]) && state.status === ""
@@ -76,7 +55,7 @@ export function AdminSessionsPresets(props: {
   onApply: (next: SessionsFilterState) => void;
 }) {
   const activeId = PRESETS.find((p) => p.matches(props.state) && !props.state.userId.trim() &&
-    dateRangeLabel(props.state.from, props.state.to) === (p.id === "pii-incidents" ? "Last 30d" : "Last 7d"))?.id ?? null;
+    dateRangeLabel(props.state.from, props.state.to) === "Last 7d")?.id ?? null;
 
   return (
     <Card>

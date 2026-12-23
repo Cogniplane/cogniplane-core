@@ -4,7 +4,6 @@ import type {
   DatasetAccessGrantRecord,
   DatasetColumn,
   DatasetDetailResponse,
-  DatasetPiiSummary,
   DatasetProxyMcpSourceConfig,
   DatasetQualityTier,
   DatasetRecord,
@@ -27,6 +26,9 @@ import {
   StoredFileCommitUnknownError,
   withStoredFileTransaction
 } from "../storage/stored-file-transaction.js";
+
+/** The quality tier of each snapshot that passed the CSV structure checks of `inspectCsvBuffer`. */
+const CHECKED_QUALITY_TIER: DatasetQualityTier = "silver";
 
 export class CsvValidationError extends Error {
   readonly code = "invalid_csv_dataset" as const;
@@ -220,11 +222,6 @@ function mapSyncStatus(value: unknown): DatasetSyncStatus {
   return "idle";
 }
 
-function mapPiiSummary(value: unknown): DatasetPiiSummary | null {
-  if (!value || typeof value !== "object") return null;
-  return value as DatasetPiiSummary;
-}
-
 function mapSourceConfig(value: unknown): DatasetProxyMcpSourceConfig | null {
   if (!value || typeof value !== "object") return null;
   return value as DatasetProxyMcpSourceConfig;
@@ -240,7 +237,6 @@ function mapSnapshot(row: Record<string, unknown>): DatasetSnapshotRecord {
     storageKey: String(row.storage_key),
     sourceFormat: row.source_format === "parquet" ? "parquet" : "csv",
     qualityTier: mapQualityTier(row.quality_tier),
-    piiSummary: mapPiiSummary(row.pii_summary_json),
     syncRunId: row.sync_run_id ? String(row.sync_run_id) : null,
     checksumSha256: String(row.checksum_sha256),
     rowCount: Number(row.row_count),
@@ -285,7 +281,6 @@ function mapDataset(row: Record<string, unknown>): DatasetRecord {
           version: Number(row.s_version),
           sourceFormat: row.source_format === "parquet" ? "parquet" : "csv",
           qualityTier: mapQualityTier(row.s_quality_tier),
-          piiSummary: mapPiiSummary(row.s_pii_summary_json),
           rowCount: Number(row.row_count),
           fileSizeBytes: Number(row.file_size_bytes),
           checksumSha256: String(row.checksum_sha256),
@@ -326,7 +321,6 @@ function mapSyncRun(row: Record<string, unknown>): DatasetSyncRunRecord {
     rowsUpserted: Number(row.rows_upserted ?? 0),
     rowsDeleted: Number(row.rows_deleted ?? 0),
     snapshotId: row.snapshot_id ? String(row.snapshot_id) : null,
-    piiSummary: mapPiiSummary(row.pii_summary_json),
     errorCode: row.error_code ? String(row.error_code) : null,
     errorMessage: row.error_message ? String(row.error_message) : null,
     startedAt: isoTimestamp(row.started_at),
@@ -422,7 +416,7 @@ export class DatasetStore {
       const dsRes = await client.query<Record<string, unknown>>(
         `SELECT d.*,
                 s.snapshot_id, s.version AS s_version, s.source_format,
-                s.quality_tier AS s_quality_tier, s.pii_summary_json AS s_pii_summary_json,
+                s.quality_tier AS s_quality_tier,
                 s.row_count, s.file_size_bytes, s.checksum_sha256, s.schema_json,
                 s.source_snapshot_at, s.created_at AS s_created_at
          FROM datasets d
@@ -618,8 +612,6 @@ export class DatasetStore {
       sourceSnapshotAt?: Date;
       uploadedByUserId: string | null;
       viewer?: DatasetViewer;
-      qualityTier?: DatasetQualityTier;
-      piiSummary?: DatasetPiiSummary | null;
       syncRunId?: string | null;
       fencingToken?: number;
       cursorAfter?: string | null;
@@ -636,8 +628,6 @@ export class DatasetStore {
     const snapshotId = uuidv7();
     const storageKey = `tenants/${tenantId}/datasets/${datasetId}/${snapshotId}.csv`;
     const sourceSnapshotAt = options.sourceSnapshotAt ?? new Date();
-    const qualityTier = options.qualityTier ?? "unclassified";
-    const piiSummary = options.piiSummary ?? null;
 
     // Verify dataset existence, source_kind eligibility (H4), and leased GC intent before writing to object storage (M5).
     await withTenantScope(this.db, tenantId, async (client) => {
@@ -726,15 +716,15 @@ export class DatasetStore {
         const ins = await client.query<Record<string, unknown>>(
           `INSERT INTO dataset_snapshots (
              tenant_id, dataset_id, snapshot_id, version, storage_backend, storage_key,
-             source_format, quality_tier, pii_summary_json, sync_run_id,
+             source_format, quality_tier, sync_run_id,
              checksum_sha256, row_count, file_size_bytes, schema_json,
              source_snapshot_at, uploaded_by_user_id
            )
            VALUES (
              $1, $2, $3, $4, $5, $6,
-             'csv', $7, $8::jsonb, $9,
-             $10, $11, $12, $13::jsonb,
-             $14, $15
+             'csv', $7, $8,
+             $9, $10, $11, $12::jsonb,
+             $13, $14
            )
            RETURNING *`,
           [
@@ -744,8 +734,7 @@ export class DatasetStore {
             version,
             stored.storageBackend,
             stored.storageKey,
-            qualityTier,
-            piiSummary ? JSON.stringify(piiSummary) : null,
+            CHECKED_QUALITY_TIER,
             options.syncRunId ?? null,
             stored.checksumSha256,
             rowCount,
@@ -781,11 +770,10 @@ export class DatasetStore {
                  rows_upserted = $5,
                  rows_deleted = $6,
                  snapshot_id = $7,
-                 pii_summary_json = $8::jsonb,
                  lease_expires_at = NULL,
                  finished_at = now()
              WHERE tenant_id = $1 AND dataset_id = $2 AND sync_run_id = $3
-               AND status = 'running' AND fencing_token = $9
+               AND status = 'running' AND fencing_token = $8
                AND (lease_expires_at IS NULL OR lease_expires_at > clock_timestamp())`,
             [
               tenantId,
@@ -795,7 +783,6 @@ export class DatasetStore {
               options.rowsUpserted ?? rowCount,
               options.rowsDeleted ?? 0,
               snapshotId,
-              piiSummary ? JSON.stringify(piiSummary) : null,
               options.fencingToken ?? 1
             ]
           );
@@ -820,8 +807,7 @@ export class DatasetStore {
             snapshotId,
             version,
             rowCount,
-            qualityTier,
-            piiDetected: piiSummary?.piiDetected ?? false,
+            qualityTier: CHECKED_QUALITY_TIER,
             checksumSha256: stored.checksumSha256
           }
         });
@@ -1246,7 +1232,6 @@ export class DatasetStore {
       sourceVerifiedAt: Date;
       rowsUpserted?: number;
       rowsDeleted?: number;
-      piiSummary?: DatasetPiiSummary | null;
     }
   ): Promise<DatasetSyncRunRecord> {
     return withTenantScope(this.db, tenantId, async (client) => {
@@ -1265,7 +1250,6 @@ export class DatasetStore {
              cursor_after = $4,
              rows_upserted = $6,
              rows_deleted = $7,
-             pii_summary_json = $8::jsonb,
              lease_expires_at = NULL,
              finished_at = now()
          WHERE tenant_id = $1 AND dataset_id = $2 AND sync_run_id = $3
@@ -1278,8 +1262,7 @@ export class DatasetStore {
           cursorAfter,
           fencingToken,
           verified.rowsUpserted ?? 0,
-          verified.rowsDeleted ?? 0,
-          verified.piiSummary ? JSON.stringify(verified.piiSummary) : null
+          verified.rowsDeleted ?? 0
         ]
       );
       if (res.rowCount !== 1) {
@@ -1322,7 +1305,6 @@ export class DatasetStore {
       fencingToken?: number;
       errorCode: string;
       errorMessage: string;
-      piiSummary?: DatasetPiiSummary | null;
       syncIntervalSeconds?: number;
       actorUserId?: string | null;
     }
@@ -1351,11 +1333,10 @@ export class DatasetStore {
          SET status = $4,
              error_code = $5,
              error_message = $6,
-             pii_summary_json = $7::jsonb,
              lease_expires_at = NULL,
              finished_at = now()
          WHERE tenant_id = $1 AND dataset_id = $2 AND sync_run_id = $3
-           AND status = 'running' AND fencing_token = $8
+           AND status = 'running' AND fencing_token = $7
          RETURNING *`,
         [
           tenantId,
@@ -1364,7 +1345,6 @@ export class DatasetStore {
           input.status,
           input.errorCode,
           input.errorMessage,
-          input.piiSummary ? JSON.stringify(input.piiSummary) : null,
           fencingToken
         ]
       );

@@ -16,18 +16,18 @@ const store = () => new PersonalSkillStore(appPool());
 describe.skipIf(!adminDatabaseUrl())("personal skills", () => {
   test("isolates owners and tenants, keeps drafts separate from active content, and retains stale defaults", async () => {
     const tenant = await seedTenant(), otherTenant = await seedTenant();
-    const user = await seedUser(), other = await seedUser();
-    await Promise.all([seedMembership(tenant, user), seedMembership(tenant, other), seedMembership(otherTenant, user)]);
+    const user = await seedUser(), other = await seedUser(), foreigner = await seedUser();
+    await Promise.all([seedMembership(tenant, user), seedMembership(tenant, other), seedMembership(otherTenant, foreigner)]);
     const personal = store();
     const created = await personal.create(tenant, user, source);
     expect(created.id).toMatch(/^personal-skill-[0-9a-f-]{36}$/);
     expect(created).toMatchObject({ version: 1, enabled: false, active: null, latest: { revision: 1 } });
     expect(await personal.listRuntimeSkills(tenant, user)).toEqual([]);
     expect(await personal.list(tenant, other)).toEqual([]);
-    expect(await personal.list(otherTenant, user)).toEqual([]);
+    expect(await personal.list(otherTenant, foreigner)).toEqual([]);
     await expect(personal.get(tenant, other, created.id)).rejects.toBeInstanceOf(PersonalSkillNotFoundError);
-    await expect(personal.history(otherTenant, user, created.id)).rejects.toBeInstanceOf(PersonalSkillNotFoundError);
-    for (const [wrongTenant, wrongUser] of [[tenant, other], [otherTenant, user]]) {
+    await expect(personal.history(otherTenant, foreigner, created.id)).rejects.toBeInstanceOf(PersonalSkillNotFoundError);
+    for (const [wrongTenant, wrongUser] of [[tenant, other], [otherTenant, foreigner]]) {
       await expect(personal.update(wrongTenant, wrongUser, created.id, source, 1)).rejects.toBeInstanceOf(PersonalSkillNotFoundError);
       await expect(personal.action(wrongTenant, wrongUser, created.id, "release", 1)).rejects.toBeInstanceOf(PersonalSkillNotFoundError);
       await expect(personal.remove(wrongTenant, wrongUser, created.id, 1)).rejects.toBeInstanceOf(PersonalSkillNotFoundError);
@@ -186,8 +186,8 @@ describe.skipIf(!adminDatabaseUrl())("personal skills", () => {
 
   test("rejects duplicate names for one owner without changing drafts or other owners", async () => {
     const tenant = await seedTenant(), otherTenant = await seedTenant();
-    const user = await seedUser(), other = await seedUser();
-    await Promise.all([seedMembership(tenant, user), seedMembership(tenant, other), seedMembership(otherTenant, user)]);
+    const user = await seedUser(), other = await seedUser(), foreigner = await seedUser();
+    await Promise.all([seedMembership(tenant, user), seedMembership(tenant, other), seedMembership(otherTenant, foreigner)]);
     const personal = store();
     const first = await personal.create(tenant, user, source);
     const second = await personal.create(tenant, user, { ...source, name: "other-notes" });
@@ -196,7 +196,7 @@ describe.skipIf(!adminDatabaseUrl())("personal skills", () => {
     expect(await personal.get(tenant, user, second.id)).toEqual(second);
     expect(await personal.history(tenant, user, second.id)).toHaveLength(1);
     expect((await personal.create(tenant, other, source)).latest.content.name).toBe(source.name);
-    expect((await personal.create(otherTenant, user, source)).latest.content.name).toBe(source.name);
+    expect((await personal.create(otherTenant, foreigner, source)).latest.content.name).toBe(source.name);
     await personal.update(tenant, user, first.id, { ...source, description: "Updated" }, first.version);
     const released = await personal.action(tenant, user, first.id, "release", 2);
     const renamed = await personal.update(tenant, user, first.id, { ...source, name: "renamed-notes" }, released.version);

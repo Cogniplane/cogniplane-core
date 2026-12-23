@@ -19,12 +19,12 @@ from saved messages, using the sender's project permissions.
 - The backend calls the selected [model provider](docs/architecture/models.md#model-providers)
   with a tenant or platform key. The MCP gateway applies the organization's
   tool policies and adds credentials without exposing them to the model.
-- Administrators can set [model spending limits](docs/architecture/model-spending.md)
-  and scan prompts and supported files for [personal data](docs/architecture/pii.md).
-  The audit log records tool calls and approval decisions. Core records
-  [admin access to transcripts](docs/architecture/auth.md#admin-access-to-session-content)
-  in `audit_events` only. These reads do not appear in Admin > History or
-  project activity.
+- Administrators can set [model spending
+  limits](docs/architecture/model-spending.md). The audit log records tool calls
+  and approval decisions. Core records [admin access to
+  transcripts](docs/architecture/auth.md#admin-access-to-session-content) in
+  `audit_events` only. These reads do not appear in Admin > History or project
+  activity.
 - Members can [preview files](docs/architecture/projects-and-files.md) in
   the browser, including PDF pages, CSV tables, DOCX text and XLSX worksheets.
   Supported models can also receive selected images.
@@ -39,12 +39,9 @@ from saved messages, using the sender's project permissions.
 - [Scheduled jobs](docs/architecture/runtime.md#scheduler) run in a personal
   chat or a project. Project jobs use the creator's current project access.
   Core denies actions that need human approval and lets the scheduled run continue.
-- Each organization uses WorkOS or local accounts. Local accounts support
-  TOTP and passkeys. Choose the sign-in method before creating the organization.
-  WorkOS cannot confirm [protected changes](docs/architecture/sensitive-changes.md)
-  in 0.15. These include changing enabled models, provider keys, MCP servers,
-  agent instructions or approval settings, enabling integration access and
-  releasing organization or project skills.
+- People sign in with [local accounts](docs/architecture/local-accounts.md),
+  which support TOTP and passkeys. [Sensitive
+  changes](docs/architecture/sensitive-changes.md) need a new proof of identity.
 
 ## Upgrading to 0.15
 

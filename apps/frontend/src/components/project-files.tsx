@@ -187,11 +187,7 @@ export function ProjectFiles({
     queryFn: ({ signal }) => listProjectArtifacts(project.projectId, signal),
     initialData: initialSources,
     initialDataUpdatedAt: sourcesUpdatedAt,
-    staleTime: 10_000,
-    refetchInterval: (query) => query.state.data?.some((file) =>
-      file.status === "pending" || file.status === "processing" ||
-      file.detail?.pii?.status === "pending" || file.detail?.pii?.status === "scanning"
-    ) ? 10_000 : false
+    staleTime: 10_000
   });
   const capabilitiesQuery = useQuery({
     queryKey: queryKeys.models.list(),
@@ -283,11 +279,7 @@ export function ProjectFiles({
   });
   const historyVersions = history.data?.pages.flatMap((page) => page.versions) ?? [];
   const readySources = (sourcesQuery.data ?? initialSources).filter(
-    (file) =>
-      file.status === "ready" &&
-      file.artifactType !== "derived" &&
-      (!file.detail.pii?.status ||
-        ["scanned", "transformed"].includes(file.detail.pii.status)),
+    (file) => file.status === "ready" && file.artifactType !== "derived",
   );
   const source = readySources.find((file) => file.artifactId === sourceId);
   const mutation = useMutation({
@@ -992,21 +984,17 @@ export function ProjectFiles({
                     sessionId: project.referenceSessionId,
                     file: upload,
                   });
+                  // Selectable at once, also when the list cannot reload.
+                  client.setQueryData<Artifact[]>(queryKeys.projects.artifacts(project.projectId), (files) =>
+                    [artifact, ...(files ?? initialSources).filter((file) => file.artifactId !== artifact.artifactId)]);
                   setSourceId(artifact.artifactId);
                   setName(artifact.artifactName);
                 });
             }}
           />
           <p className="text-xs text-on-surface-variant">
-            Choose a ready upload or session file below. Files still being
-            checked become available when processing finishes.
+            Choose an upload or session file below.
           </p>
-          {sourceId && !source ? (
-            <p role="status" className="text-sm">
-              The selected file is not ready. Wait for its checks or choose
-              another source.
-            </p>
-          ) : null}
           <form
             aria-label="Save project file"
             className="flex flex-col gap-3"

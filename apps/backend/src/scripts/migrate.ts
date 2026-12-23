@@ -14,7 +14,7 @@ const migrationsDir = path.resolve(dirname, "../../db/migrations");
 // If MIGRATION_DATABASE_URL is set, use it; otherwise fall back to DATABASE_URL.
 //
 // skipRuntimeChecks: migrations only need a DB connection. They must not fail
-// because E2B / PII / gateway env vars aren't present in the CI or deploy step
+// because E2B / gateway env vars aren't present in the CI or deploy step
 // that runs `pnpm db:migrate` — those validations only matter when the backend
 // serves agent traffic.
 // DATABASE_URL defaults to the restricted `app_user` role, which cannot run

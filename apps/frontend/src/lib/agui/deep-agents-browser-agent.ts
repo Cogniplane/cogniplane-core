@@ -12,8 +12,7 @@
 //   1. `requestInit` — emit our body shape (deriving `text` from the latest user
 //      message AG-UI hands us), instead of the default `JSON.stringify(input)`.
 //   2. the `fetch` fn — reuse the app's auth (dev-headers or JWT + 401 refresh)
-//      via `createApiHeaders`/`refreshAccessToken`, so auth logic stays centralized,
-//      and leave out earlier UI records that the PII policy blocked (see below).
+//      via `createApiHeaders`/`refreshAccessToken`, so auth logic stays centralized.
 //   3. `connect` — load the session through `GET /sessions/:id/connect`: the
 //      saved history, then the turn that runs on the server, replayed and live.
 //   4. `runAgent` — refuse a run that generated UI starts (see below).
@@ -24,15 +23,11 @@
 //
 // The provider supplies its catalog envelope. Build the render_ui guide here
 // and send only that bounded text and the fixed transport flag. The guide
-// offers the chat and the side panel, when the host mounts it. The backend
-// scans this text for PII before exposing its own tool. Markdown context from
-// older hosts is still accepted without the tool flag.
+// offers the chat and the side panel, when the host mounts it. Markdown context
+// from older hosts is still accepted without the tool flag.
 //
 // The guide also carries read-only records of earlier surfaces, with what the
-// user typed in them. The user cannot clear a value in an older side-panel
-// view, because the panel shows only the newest one. So when the PII policy
-// blocks a message that carried records, later messages leave those records
-// out, and the refusal asks the user to send again.
+// user typed in them.
 //
 // A built-in subscriber keeps the transcript equal to what the backend saved
 // (TRANSCRIPT_SUBSCRIBER). The AG-UI `threadId` IS our session id (matches the
@@ -61,9 +56,8 @@ import {
 } from "@cogniplane/shared-types";
 
 import { API_URL, createApiHeaders, refreshAccessToken } from "../api-client";
+import { DEV_USER_ID } from "../dev-mode";
 import { canonicalTarget } from "./generative-ui-targets";
-
-const DEV_USER_ID = process.env.NEXT_PUBLIC_DEV_USER_ID;
 
 const SUPPORTED_TARGETS: ReadonlySet<string> = new Set(GENERATIVE_UI_TARGETS);
 
@@ -116,33 +110,24 @@ function earlierRecord(source: string, surface: GenerativeUISurfaceSummary): str
   });
 }
 
-function omissionNotes(tooLarge: number, blocked: number): string[] {
-  return [
-    ...(tooLarge > 0 ? [`Records left out to stay in the size limit: ${tooLarge}.`] : []),
-    ...(blocked > 0 ? [`Records left out because organization policy blocked them: ${blocked}.`] : [])
-  ];
-}
-
 /** The section of earlier records in at most `budget` characters, the
- *  records that it sends, and how many it leaves out. A record in `withheld`
- *  stays out. When even the notes do not fit, the section is larger than the
- *  budget, so the request limit refuses the send rather than hide the omission. */
-function earlierRecords(surfaces: GenerativeUIManifest["surfaces"], budget: number, withheld: ReadonlySet<string>) {
+ *  records that it sends, and how many it leaves out. When even the note does
+ *  not fit, the section is larger than the budget, so the request limit
+ *  refuses the send rather than hide the omission. */
+function earlierRecords(surfaces: GenerativeUIManifest["surfaces"], budget: number) {
   const all = Object.entries(surfaces).filter(([, surface]) => SUPPORTED_TARGETS.has(canonicalTarget(surface.target)))
     .map(([source, surface]) => earlierRecord(source, surface));
-  const candidates = all.filter((record) => !withheld.has(record));
-  const blocked = all.length - candidates.length;
-  const lineCost = (lines: string[]) => lines.reduce((sum, line) => sum + line.length + 1, 0);
-  let room = budget - EARLIER_RECORDS_INTRO.length - lineCost(omissionNotes(candidates.length, blocked));
+  const omissionNote = (count: number) => `Records left out to stay in the size limit: ${count}.`;
+  let room = budget - EARLIER_RECORDS_INTRO.length - omissionNote(all.length).length - 1;
   const records: string[] = [];
-  for (const record of [...candidates].reverse()) {
+  for (const record of [...all].reverse()) {
     if (record.length + 1 > room) continue;
     room -= record.length + 1;
     records.unshift(record);
   }
-  const tooLarge = candidates.length - records.length;
-  const lines = [...records, ...omissionNotes(tooLarge, blocked)];
-  return { text: lines.length > 0 ? EARLIER_RECORDS_INTRO + lines.join("\n") : "", records, tooLarge, blocked };
+  const tooLarge = all.length - records.length;
+  const lines = tooLarge > 0 ? [...records, omissionNote(tooLarge)] : records;
+  return { text: lines.length > 0 ? EARLIER_RECORDS_INTRO + lines.join("\n") : "", records, tooLarge };
 }
 
 /** One earlier record as the next message sends it. */
@@ -160,26 +145,21 @@ export type EarlierRecordPreview = {
  *  request limit, and a test keeps the catalog small enough for that not to
  *  happen. */
 export function previewEarlierRecords(
-  surfaces: GenerativeUIManifest["surfaces"],
-  withheld: ReadonlySet<string> = new Set()
-): { records: EarlierRecordPreview[]; tooLarge: number; blocked: number } {
-  const earlier = earlierRecords(surfaces, MAX_EARLIER_RECORDS_CHARS, withheld);
+  surfaces: GenerativeUIManifest["surfaces"]
+): { records: EarlierRecordPreview[]; tooLarge: number } {
+  const earlier = earlierRecords(surfaces, MAX_EARLIER_RECORDS_CHARS);
   return {
     records: earlier.records.map((record) => JSON.parse(record) as EarlierRecordPreview),
-    tooLarge: earlier.tooLarge,
-    blocked: earlier.blocked
+    tooLarge: earlier.tooLarge
   };
 }
 
-/** The render_ui guide for this run, and the earlier records that it sends.
+/** The render_ui guide for this run, with the earlier records that it sends.
  *  It names only the targets that are mounted on the page and that the
  *  backend accepts, so a stray GenerativeUISurface elsewhere in the app is
  *  never offered to the model. The earlier records use the room that the
  *  request limit leaves, up to their own budget. */
-export function buildRenderUiGuide(
-  manifest: GenerativeUIManifest,
-  withheld: ReadonlySet<string> = new Set()
-): { text: string; records: string[] } {
+export function buildRenderUiGuide(manifest: GenerativeUIManifest): string {
   const targets = manifest.targets.filter((target) => SUPPORTED_TARGETS.has(target.id));
   const names = targets.map((target) => `"${target.id}"`).join(" or ");
   const guide = `${GENERATIVE_UI_CONTEXT_DESCRIPTION}\n${buildGenerativeUIPrompt({ ...manifest, targets, surfaces: {} })}`;
@@ -188,8 +168,7 @@ export function buildRenderUiGuide(
     + "You cannot change surfaces from earlier replies. "
     + `Use at most ${MAX_RENDER_UI_OPERATIONS} operations and ${MAX_RENDER_UI_ARGS_CHARS} characters per call.`;
   const budget = Math.min(MAX_EARLIER_RECORDS_CHARS, MAX_GENERATIVE_UI_CONTEXT_LENGTH - guide.length - rules.length);
-  const earlier = earlierRecords(manifest.surfaces, budget, withheld);
-  return { text: guide + earlier.text + rules, records: earlier.records };
+  return guide + earlierRecords(manifest.surfaces, budget).text + rules;
 }
 
 /** Auth-aware fetch for an ABSOLUTE url (HttpAgent calls fetch(this.url, init)),
@@ -265,28 +244,6 @@ export function composeGenerativeUiContext(context: RunAgentInput["context"] | u
   const text = parts.join("\n\n");
   if (text.length > MAX_GENERATIVE_UI_CONTEXT_LENGTH) throw new GenerativeUiContextTooLargeError(text.length);
   return text;
-}
-
-// The error code of the message route when the PII policy blocks the
-// generative-UI context.
-const GENERATIVE_UI_CONTEXT_BLOCKED = "generative_ui_context_blocked";
-
-/** The PII policy blocked a message that carried records of earlier
- *  surfaces. The backend saved nothing, and later messages leave those
- *  records out. The error has the shape of an HTTP refusal, as the backend's
- *  own refusal does, with a message that tells the user what changed. */
-export class GenerativeUiRecordsWithheldError extends Error {
-  readonly status = 422;
-  readonly payload: { error: string; message: string };
-
-  constructor() {
-    const message =
-      "Organization policy blocked information from earlier generated views, such as values that you entered. " +
-      "The chat no longer sends this information. Send your message again.";
-    super(message);
-    this.name = "GenerativeUiRecordsWithheldError";
-    this.payload = { error: GENERATIVE_UI_CONTEXT_BLOCKED, message };
-  }
 }
 
 /** A run that generated UI started. The run is refused, and nothing leaves
@@ -381,20 +338,6 @@ const TRANSCRIPT_SUBSCRIBER: AgentSubscriber = {
       if (!isReconnectRun(input) || messages.some((message) => message.id === messageId)) return undefined;
       return { messages: [...messages, { id: messageId, role: "user" as const, content: text }] };
     }
-    if (customEvent.name === "user_message_replaced") {
-      // The PII policy changed the prompt before the backend saved and sent
-      // it. Show the saved text in the newest user message. The position
-      // finds it: the optimistic message of the sending tab has a browser id,
-      // not the saved one.
-      const { text } = customEvent.value;
-      let index = messages.length - 1;
-      while (index >= 0 && messages[index]?.role !== "user") index -= 1;
-      const current = messages[index];
-      if (current?.role !== "user" || current.content === text) return undefined;
-      const patched = messages.slice();
-      patched[index] = { ...current, content: text };
-      return { messages: patched };
-    }
     return undefined;
   }
 };
@@ -428,10 +371,6 @@ export class DeepAgentsBrowserAgent extends HttpAgent {
   private connection: { runId: string; controller: AbortController } | null = null;
   /** True for a copy that `clone` made. */
   private isCopy = false;
-  /** The earlier UI records that each message request carries. */
-  private readonly sentRecords = new WeakMap<RequestInit, string[]>();
-  /** Earlier UI records that the PII policy blocked. Later messages leave them out. */
-  private readonly withheldRecords = new Set<string>();
 
   constructor(config: DeepAgentsBrowserAgentConfig) {
     super({
@@ -443,29 +382,8 @@ export class DeepAgentsBrowserAgent extends HttpAgent {
     this.getEffort = config.getEffort;
     this.getArtifactIds = config.getArtifactIds;
     this.getProjectFileIds = config.getProjectFileIds;
-    this.fetch = async (url, init) => this.withholdBlockedRecords(init, await authedAgentFetch(url, init));
+    this.fetch = authedAgentFetch;
     this.subscribe(TRANSCRIPT_SUBSCRIBER);
-  }
-
-  /** The earlier records that the next message of this chat sends, with the
-   *  records that the PII policy blocked left out. The composer shows it. */
-  previewEarlierRecords(surfaces: GenerativeUIManifest["surfaces"]): ReturnType<typeof previewEarlierRecords> {
-    return previewEarlierRecords(surfaces, this.withheldRecords);
-  }
-
-  /** The message route checks the generative-UI context against the chat PII
-   *  policy, and refuses a blocked message before it saves anything. When the
-   *  blocked request carried earlier UI records, later messages leave those
-   *  records out. A record that the user changes after that is new data, and
-   *  the next message sends it. A refusal with no records keeps the backend's
-   *  message: there is nothing that this tab can leave out. */
-  private async withholdBlockedRecords(init: RequestInit, response: Response): Promise<Response> {
-    const records = this.sentRecords.get(init);
-    if (response.status !== 422 || !records) return response;
-    const body: unknown = await response.clone().json().catch(() => undefined);
-    if (readField(body, "error") !== GENERATIVE_UI_CONTEXT_BLOCKED) return response;
-    for (const record of records) this.withheldRecords.add(record);
-    throw new GenerativeUiRecordsWithheldError();
   }
 
   /** Loads the session: the saved history, then the turn that runs on the
@@ -585,13 +503,12 @@ export class DeepAgentsBrowserAgent extends HttpAgent {
     const projectFileIds = this.getProjectFileIds?.() ?? [];
     const envelope = readCopilotKitUIEnvelope(input.forwardedProps);
     const manifest = envelope ? envelopeToManifest(envelope) : undefined;
-    const guide = manifest?.catalogId === GENERATIVE_UI_CATALOG_ID ? buildRenderUiGuide(manifest, this.withheldRecords) : undefined;
-    const toolContext = guide?.text;
+    const toolContext = manifest?.catalogId === GENERATIVE_UI_CATALOG_ID ? buildRenderUiGuide(manifest) : undefined;
     if (toolContext && toolContext.length > MAX_GENERATIVE_UI_CONTEXT_LENGTH) {
       throw new GenerativeUiContextTooLargeError(toolContext.length);
     }
     const generativeUiContext = toolContext ?? composeGenerativeUiContext(input.context);
-    const init: RequestInit = {
+    return {
       method: "POST",
       headers: { "Content-Type": "application/json", ...this.headers },
       body: JSON.stringify({
@@ -606,8 +523,5 @@ export class DeepAgentsBrowserAgent extends HttpAgent {
       }),
       signal: this.abortController.signal
     };
-    // HttpAgent passes this object to `fetch`, which reads the records on a refusal.
-    if (guide && guide.records.length > 0) this.sentRecords.set(init, guide.records);
-    return init;
   }
 }

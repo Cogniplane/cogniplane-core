@@ -1,11 +1,11 @@
 "use client";
 // Shows beside the message box what the next message sends from generated
-// views: the values that the user entered, view by view, and the views that a
-// limit or the organization policy leaves out.
+// views: the values that the user entered, view by view, and the views that
+// the size limit leaves out.
 //
 // It reads the user-owned values from the SDK surface manager, the same
-// source as the envelope of a run, and gives them to the browser agent's
-// preview, which runs the request's own code for the earlier records. So the
+// source as the envelope of a run, and gives them to `previewEarlierRecords`,
+// which runs the request's own code for the earlier records. So the
 // list shows the values as the request sends them, a cut text included. It
 // keeps nothing: no storage, no request, no log.
 //
@@ -18,7 +18,7 @@ import { ChevronRightIcon } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import type { DeepAgentsBrowserAgent } from "../lib/agui/deep-agents-browser-agent";
-import { MAX_EARLIER_VALUE_CHARS } from "../lib/agui/deep-agents-browser-agent";
+import { MAX_EARLIER_VALUE_CHARS, previewEarlierRecords } from "../lib/agui/deep-agents-browser-agent";
 import { fromGeneratedUi, GENERATED_UI_EDIT_EVENTS } from "./generative-ui-drafts";
 import { inputContextOf, inputContextSummary, NO_INPUT_CONTEXT, type InputContext } from "./generative-ui-input-context.logic";
 
@@ -36,7 +36,7 @@ export function useGenerativeUiInputContext(agent: DeepAgentsBrowserAgent, resto
     let last = "";
     let timer: ReturnType<typeof setTimeout> | undefined;
     const read = () => {
-      const next = inputContextOf(agent.previewEarlierRecords(manager.describeSurfaces(threadId)));
+      const next = inputContextOf(previewEarlierRecords(manager.describeSurfaces(threadId)));
       const key = JSON.stringify(next);
       if (key === last) return;
       last = key;
@@ -48,8 +48,8 @@ export function useGenerativeUiInputContext(agent: DeepAgentsBrowserAgent, resto
     };
     const onEdit = (event: Event) => { if (fromGeneratedUi(event)) later(); };
     const unsubscribeManager = manager.subscribe(later);
-    // A refused message can withhold records. A new turn adds surfaces.
-    const subscription = agent.subscribe({ onMessagesChanged: later, onRunFailed: later, onRunFinalized: later });
+    // A new turn adds surfaces.
+    const subscription = agent.subscribe({ onMessagesChanged: later, onRunFinalized: later });
     for (const name of GENERATED_UI_EDIT_EVENTS) document.addEventListener(name, onEdit, true);
     readRef.current = later;
     read();
@@ -116,12 +116,6 @@ export function GenerativeUiInputContext({ context }: { context: InputContext })
         {context.tooLarge > 0 ? (
           <p className="m-0 mt-2">
             {context.tooLarge} {context.tooLarge === 1 ? "view is" : "views are"} left out to stay within the size limit. The newest views are sent first.
-          </p>
-        ) : null}
-        {context.blocked > 0 ? (
-          <p className="m-0 mt-2 text-danger">
-            {context.blocked} {context.blocked === 1 ? "view is" : "views are"} left out because organization policy blocked
-            {context.blocked === 1 ? " its" : " their"} values. Change the values to send them again.
           </p>
         ) : null}
       </div>

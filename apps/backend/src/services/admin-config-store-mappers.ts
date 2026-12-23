@@ -248,18 +248,16 @@ export function mapTenantMember(row: Record<string, unknown>): TenantMemberRecor
     isBetaTester: Boolean(row.is_beta_tester),
     createdAt: isoTimestamp(row.created_at),
     updatedAt: isoTimestamp(row.updated_at),
-    ...(typeof row.mfa_enabled === "boolean" && row.account_status != null ? { mfaEnabled: row.mfa_enabled } : {}),
-    ...(typeof row.passkey_count === "number" && row.account_status != null ? { passkeyCount: row.passkey_count } : {}),
-    ...(row.account_status != null && "link_email_kind" in row ? { linkEmail: mapLinkEmail(row) } : {}),
+    ...(typeof row.mfa_enabled === "boolean" ? { mfaEnabled: row.mfa_enabled } : {}),
+    ...(typeof row.passkey_count === "number" ? { passkeyCount: row.passkey_count } : {}),
+    ...("link_email_kind" in row ? { linkEmail: mapLinkEmail(row) } : {}),
     // Present only when the query joined local_identities.
     ...(row.account_status === undefined
       ? {}
       : {
-          accountStatus: row.account_status === null
-            ? null
-            : assertEnum<NonNullable<TenantMemberRecord["accountStatus"]>>(
-                row.account_status, ["pending_setup", "active", "disabled", "removed"], "local account status"
-              )
+          accountStatus: assertEnum<NonNullable<TenantMemberRecord["accountStatus"]>>(
+            row.account_status, ["pending_setup", "active", "disabled", "removed"], "local account status"
+          )
         })
   };
 }

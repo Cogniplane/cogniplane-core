@@ -28,7 +28,6 @@ import {
   toggleInArray
 } from "../../artifact-browser.logic";
 import { formatArtifactStatus, formatFileSize } from "../../artifact-panel.logic";
-import { PiiChip } from "../../artifact-pii-chip";
 import { ArtifactTextMetadata } from "../../artifact-text-metadata";
 import { MultiSelectFilter } from "../../multi-select-filter";
 import { useAdminArtifactDownload } from "../../../hooks/use-admin-artifact-download";
@@ -85,7 +84,6 @@ function AdminArtifactRowView(props: {
           <span className={PILL_GRAY}>{artifact.mimeType}</span>
           <span className="text-xs text-on-surface-faint">{formatFileSize(artifact.fileSizeBytes)}</span>
           {artifact.status !== "ready" ? <span className={PILL_GRAY}>{formatArtifactStatus(artifact.status)}</span> : null}
-          {artifact.pii ? <PiiChip pii={artifact.pii} /> : null}
           <time className="text-xs text-on-surface-faint" dateTime={artifact.createdAt}>{formatTimestamp(artifact.createdAt)}</time>
         </div>
         {availability ? <p id={availabilityId} className="mt-2 max-w-prose text-xs leading-5 text-on-surface-variant">{availability}</p> : null}

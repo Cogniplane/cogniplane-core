@@ -1,10 +1,8 @@
-import { disabledDraftPii } from "../test-helpers/composition-stubs.js";
 import { test, expect, vi } from "vitest";
 import { Readable } from "node:stream";
 
 import { FakePool } from "../test-helpers/fake-pool.js";
 import { createSilentLogger } from "../test-helpers/silent-logger.js";
-import { PiiProtectionServiceError } from "./pii/pii-protection-service.js";
 import {
   MAX_PROJECT_FILE_SELECTIONS,
   MAX_PROJECT_RUNTIME_SNAPSHOT_FILES,
@@ -52,7 +50,7 @@ function snapshotRow(fileId: string, overrides: Record<string, unknown> = {}) {
 }
 
 function storeWith(pool: FakePool) {
-  return new ProjectFileStore(pool.asPool(), createSilentLogger(), disabledDraftPii);
+  return new ProjectFileStore(pool.asPool(), createSilentLogger());
 }
 
 test("cleanup leases project storage rows and records delete failures with backoff", async () => {
@@ -80,7 +78,7 @@ test("cleanup leases project storage rows and records delete failures with backo
       throw new Error("bucket unavailable");
     }),
   };
-  const result = await new ProjectFileStore(pool.asPool(), createSilentLogger(), disabledDraftPii).cleanupExpired(storage);
+  const result = await new ProjectFileStore(pool.asPool(), createSilentLogger()).cleanupExpired(storage);
 
   expect(result).toEqual({ deletedFiles: 0, deletedObjects: 0 });
   expect(storage.delete).toHaveBeenCalledWith("project/key");
@@ -569,50 +567,6 @@ test("createAgentDraftFromContent normalizes MIME parameters before the allowlis
       draftInput({ mimeType: "TEXT/Markdown; charset=utf-8" }),
     ),
   ).rejects.toMatchObject({ code: "project_agent_read_only" });
-});
-
-test("createAgentDraftFromContent scans a PDF draft through its extracted text", async () => {
-  const pool = grantAccess(new FakePool());
-  pool.onQuery("SELECT agent_file_mode FROM projects", () => ({
-    rows: [{ agent_file_mode: "create-only" }],
-    rowCount: 1,
-  }));
-  const scanned: string[] = [];
-  const store = new ProjectFileStore(pool.asPool(), createSilentLogger(), {
-    evaluateArtifact: async ({ artifact }) => {
-      scanned.push(await artifact.readContent());
-      return { action: "block", reason: "detected", blockReason: "email", findings: [] } as never;
-    },
-  }, pool.asPool(), async () => "Contact jane@example.com");
-
-  await expect(
-    store.createAgentDraftFromContent(draftInput({ name: "brief.pdf", mimeType: "application/pdf" })),
-  ).rejects.toMatchObject({ code: "pii_block", status: 422 });
-  expect(scanned).toEqual(["Contact jane@example.com"]);
-});
-
-test("createAgentDraftFromContent reports an unscannable draft as a 422 the agent can read", async () => {
-  const pool = grantAccess(new FakePool());
-  pool.onQuery("SELECT agent_file_mode FROM projects", () => ({
-    rows: [{ agent_file_mode: "create-only" }],
-    rowCount: 1,
-  }));
-  const storage = { put: vi.fn(), delete: vi.fn() };
-  const store = new ProjectFileStore(pool.asPool(), createSilentLogger(), {
-    evaluateArtifact: async () => {
-      throw new PiiProtectionServiceError("unsupported_mime", "PII protection cannot scan image/png files.");
-    },
-  });
-
-  await expect(
-    store.createAgentDraftFromContent(draftInput({ name: "chart.png", mimeType: "image/png", storage: storage as never })),
-  ).rejects.toMatchObject({ code: "unsupported_mime", status: 422, message: "PII protection cannot scan image/png files." });
-  expect(storage.put).not.toHaveBeenCalled();
-});
-
-test("ProjectFileStore requires its PII service at construction", () => {
-  expect(() => new ProjectFileStore(new FakePool().asPool(), createSilentLogger(), undefined as never))
-    .toThrow("ProjectFileStore requires PII protection");
 });
 
 test("createAgentDraftFromContent refuses to write when the project is read-only for agents", async () => {

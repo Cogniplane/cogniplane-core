@@ -10,7 +10,6 @@ type DetailRows = {
   header?: FakeRow[];
   messages?: FakeRow[];
   approvals?: FakeRow[];
-  pii?: FakeRow[];
   audit?: FakeRow[];
   toolEvents?: FakeRow[];
   messageToolResults?: FakeRow[];
@@ -75,9 +74,6 @@ function makeFakeDb(rows: DetailRows = {}): {
       }
       if (text.includes("FROM approvals")) {
         return { rows: rows.approvals ?? [], rowCount: rows.approvals?.length ?? 0 };
-      }
-      if (text.includes("FROM pii_scan_runs")) {
-        return { rows: rows.pii ?? [], rowCount: rows.pii?.length ?? 0 };
       }
       if (text.includes("FROM audit_events")) {
         return { rows: rows.audit ?? [], rowCount: rows.audit?.length ?? 0 };
@@ -202,24 +198,6 @@ test("admin session detail — happy path returns all sections in camelCase", as
           resolved_at: new Date("2026-04-20T10:02:30Z")
         }
       ],
-      pii: [
-        {
-          scan_run_id: "scan-1",
-          subject_type: "message",
-          subject_id: "m-1",
-          source_user_id: "user-1",
-          mode: "transform",
-          provider_type: "openai-compatible",
-          provider_model: "google/gemini-3.5-flash-lite",
-          status: "transformed",
-          findings_json: [{ kind: "email", count: 2 }],
-          summary_text: "2 emails masked",
-          action_taken: "transform",
-          error_message: null,
-          created_at: new Date("2026-04-20T10:03:00Z"),
-          completed_at: new Date("2026-04-20T10:03:05Z")
-        }
-      ],
       audit: [
         {
           event_type: "session.created",
@@ -315,10 +293,6 @@ test("admin session detail — happy path returns all sections in camelCase", as
   expect(body.approvals[0].requestPayload).toEqual({ args: ["ls"] });
   expect(body.approvals[0].resolvedAt).toBe(new Date("2026-04-20T10:02:30Z").toISOString());
 
-  expect(body.piiRuns.length).toBe(1);
-  expect(body.piiRuns[0].findings).toEqual([{ kind: "email", count: 2 }]);
-  expect(body.piiRuns[0].providerModel).toBe("google/gemini-3.5-flash-lite");
-
   expect(body.auditEvents.length).toBe(1);
   expect(body.auditEvents[0].eventType).toBe("session.created");
   expect(body.auditEvents[0].ipAddress).toBe("10.0.0.1");
@@ -381,7 +355,6 @@ test("admin session detail — empty subsections return [] not null", async () =
   const body = res.json();
   expect(body.messages).toEqual([]);
   expect(body.approvals).toEqual([]);
-  expect(body.piiRuns).toEqual([]);
   expect(body.auditEvents).toEqual([]);
   expect(body.toolEvents).toEqual([]);
   expect(body.messageToolResults).toEqual([]);
@@ -409,52 +382,6 @@ test("admin session detail — passes tenantId and sessionId to header query", a
   // contract.
   expect(headerQuery!.values).toContain("tenant-x");
   expect(headerQuery!.values).toContain(VALID_UUID);
-  await app.close();
-});
-
-test("admin session detail — pii findings non-array fall back to []", async () => {
-  const { app } = await buildApp({
-    isAdmin: true,
-    rows: {
-      header: [
-        {
-          session_id: VALID_UUID,
-          user_id: "user-1",
-          user_email: null,
-          tenant_id: "tenant-a",
-          session_name: "x",
-          admin_status: "active",
-          runtime_provider: "deep-agents",
-          created_at: new Date("2026-04-20T10:00:00Z"),
-          last_activity_at: new Date("2026-04-20T10:00:00Z"),
-          message_count: 0,
-          total_cost_usd: 0,
-          total_tokens: 0
-        }
-      ],
-      pii: [
-        {
-          scan_run_id: "s",
-          subject_type: "message",
-          subject_id: "m",
-          source_user_id: null,
-          mode: "detect",
-          provider_type: null,
-          provider_model: null,
-          status: "completed",
-          findings_json: { not: "an array" },
-          summary_text: null,
-          action_taken: null,
-          error_message: null,
-          created_at: new Date("2026-04-20T10:00:00Z"),
-          completed_at: null
-        }
-      ]
-    }
-  });
-  const res = await app.inject({ method: "GET", url: `/admin/sessions/${VALID_UUID}` });
-  expect(res.statusCode).toBe(200);
-  expect(res.json().piiRuns[0].findings).toEqual([]);
   await app.close();
 });
 

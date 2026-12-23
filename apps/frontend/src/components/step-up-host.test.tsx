@@ -8,7 +8,7 @@ import { z } from "@cogniplane/shared-types";
 import { requestEmpty, requestJson, setAccessToken } from "../lib/api-client";
 
 const api = vi.hoisted(() => ({ stepUp: vi.fn(), fetchMySecurity: vi.fn() }));
-const SECURITY = { loginType: "local", passwordChangedAt: null, totpEnabled: false, recoveryCodesRemaining: 0, mfaRequired: false };
+const SECURITY = { passwordChangedAt: null, totpEnabled: false, recoveryCodesRemaining: 0, mfaRequired: false };
 vi.mock("../lib/local-auth-api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/local-auth-api")>();
   return { ...actual, ...api };
@@ -102,13 +102,12 @@ describe("StepUpHost", () => {
   });
 
   // The organization changes that email every owner name what they change:
-  // a weaker policy or PII protection, a skill release, the skill source.
+  // a weaker policy, a skill release, the skill source.
   it.each([
     ["policy.rule_create", "/admin/policy/rules", "Add the policy rule", "Add rule", "less strict for some tool calls"],
     ["policy.rule_update", "/admin/policy/rules/pol_1", "Save the policy rule", "Save rule", "less strict for some tool calls"],
     ["policy.rule_delete", "/admin/policy/rules/pol_1", "Delete the policy rule", "Delete rule", "less strict for some tool calls"],
     ["policy.rule_order", "/admin/policy/rules/order", "Change the order of the policy rules", "Save order", "less strict for some tool calls"],
-    ["tenant.pii_settings", "/tenant/settings/pii", "Save the PII protection settings", "Save", "PII protection weaker"],
     ["tenant.skill_marketplace", "/tenant/settings/marketplace", "Save the skill marketplace address", "Save", "import skills from"],
     ["skill.revision_activate", "/admin/skills/notes/revisions/2/activate", "Release this skill revision", "Release", "follow this skill"],
     ["skill.publish", "/admin/skills/notes/publish", "Release this skill to all members", "Release", "follow this skill"],

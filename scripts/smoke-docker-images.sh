@@ -28,7 +28,7 @@ cleanup() {
 }
 trap cleanup EXIT
 backend=$(docker run -d --network "$network" "${db_env[@]}" \
-  -e AUTH_MODE=jwt -e AUTH_LOGIN_TYPES=local -e REDIS_URL=redis://redis:6379 \
+  -e AUTH_MODE=jwt -e REDIS_URL=redis://redis:6379 \
   -e JWT_SECRET=smoke-only-local-jwt-signing-secret \
   -e DATA_ENCRYPTION_SECRET=smoke-only-local-data-encryption-secret \
   -e API_HOST=127.0.0.1 -e E2B_API_KEY=smoke-test -e E2B_TEMPLATE_ID=smoke-template \

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AdminUser } from "@cogniplane/shared-types";
 
 import { listAdminUsers } from "../../../lib/admin-api";
+import { fetchTenantMfaPolicy } from "../../../lib/local-auth-api";
 import Page from "./page";
 
 const nav = vi.hoisted(() => ({ query: "", replace: vi.fn() }));
@@ -15,9 +16,15 @@ vi.mock("next/navigation", () => ({
 }));
 vi.mock("../../../lib/admin-api", () => ({ listAdminUsers: vi.fn() }));
 const auth = vi.hoisted(() => ({
-  user: { userId: "walter", tenantId: "tenant-a", role: "owner", loginType: "workos" } as Record<string, unknown> | null
+  user: { userId: "walter", tenantId: "tenant-a", role: "owner" } as Record<string, unknown> | null
 }));
 vi.mock("../../../lib/auth-context", () => ({ useAuth: () => ({ user: auth.user }) }));
+vi.mock("../../../lib/local-auth-api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../lib/local-auth-api")>()),
+  fetchTenantMfaPolicy: vi.fn()
+}));
+const mode = vi.hoisted(() => ({ dev: false }));
+vi.mock("../../../lib/dev-mode", () => ({ get DEV_MODE() { return mode.dev; } }));
 
 function person(userId: string, overrides: Partial<AdminUser> = {}): AdminUser {
   return {
@@ -37,7 +44,9 @@ function renderPage() {
 beforeEach(() => {
   vi.resetAllMocks();
   nav.query = "";
-  auth.user = { userId: "walter", tenantId: "tenant-a", role: "owner", loginType: "workos" };
+  auth.user = { userId: "walter", tenantId: "tenant-a", role: "owner" };
+  mode.dev = false;
+  vi.mocked(fetchTenantMfaPolicy).mockReturnValue(new Promise(() => {}));
   vi.mocked(listAdminUsers).mockResolvedValue([
     person("dana", { displayName: "Dana Scully", isBetaTester: true }),
     person("fox", { displayName: "Fox Mulder", role: "admin" }),
@@ -82,25 +91,24 @@ describe("people directory", () => {
     expect(screen.getByRole("status").textContent).toBe("Opening person…");
   });
 
-  // Local tenants: managers add people; a WorkOS tenant gets people from sign-in.
-  it("offers Add person only to a manager of a local tenant", async () => {
+  it.each([
+    ["an owner", "owner", false, true],
+    ["an admin", "admin", false, true],
+    ["a member", "member", false, false],
+    ["an owner of a dev-headers build, which has no accounts", "owner", true, false]
+  ])("for %s: role %s, dev mode %s, offers Add person: %s", async (_name, role, dev, offered) => {
+    auth.user = { userId: "walter", tenantId: "tenant-a", role };
+    mode.dev = dev;
     renderPage();
     await screen.findByRole("list", { name: "People" });
-    expect(screen.queryByRole("button", { name: "Add person" })).toBeNull();
-    cleanup();
-
-    auth.user = { userId: "walter", tenantId: "tenant-a", role: "owner", loginType: "local" };
-    renderPage();
-    await screen.findByRole("list", { name: "People" });
-    expect(screen.getByRole("button", { name: "Add person" })).toBeTruthy();
+    expect(Boolean(screen.queryByRole("button", { name: "Add person" }))).toBe(offered);
   });
 
   it("marks local accounts that are not set up or disabled", async () => {
     vi.mocked(listAdminUsers).mockResolvedValue([
       person("ann", { accountStatus: "pending_setup" }),
       person("bob", { accountStatus: "disabled" }),
-      person("cat", { accountStatus: "active" }),
-      person("dan", { accountStatus: null })
+      person("cat", { accountStatus: "active" })
     ]);
     renderPage();
     const list = await screen.findByRole("list", { name: "People" });
@@ -108,6 +116,5 @@ describe("people directory", () => {
     expect(within(row("ann")).getByText("Not set up")).toBeTruthy();
     expect(within(row("bob")).getByText("Disabled")).toBeTruthy();
     expect(within(row("cat")).queryByText("Active")).toBeNull();
-    expect(within(row("dan")).queryByText("Not set up")).toBeNull();
   });
 });

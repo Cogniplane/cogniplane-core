@@ -1,5 +1,5 @@
 import cookie from "@fastify/cookie";
-import Fastify from "fastify";
+import Fastify, { type FastifyRequest } from "fastify";
 import { decodeJwt } from "jose";
 import { describe, expect, test, vi } from "vitest";
 
@@ -11,6 +11,7 @@ import { RefreshTokenRotationService } from "../services/auth/refresh-token-rota
 import { StepUpStore } from "../services/auth/step-up-store.js";
 import { LoginFlowStore } from "../services/auth/login-flow-store.js";
 import { PasskeyChallengeStore } from "../services/auth/passkey-challenge-store.js";
+import { FakePool } from "../test-helpers/fake-pool.js";
 import { FakeRefreshTokenRedis } from "../test-helpers/fake-refresh-token-redis.js";
 import { InMemoryAuditEventStore } from "../test-helpers/in-memory-audit-events.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
@@ -21,20 +22,27 @@ import { registerLocalAuthRoutes } from "./auth-local.js";
 // security settings. LocalAccountService is faked here; its SQL runs against
 // real Postgres in integration/local-accounts.integration.test.ts.
 
-const CONFIG = createTestConfig({ AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: ["local"] });
+const CONFIG = createTestConfig({ AUTH_MODE: "jwt" });
 const ORIGIN = CONFIG.API_ORIGIN;
 
 const IDENTITY: LocalSessionIdentity = {
   tenantId: "tenant-1", userId: "user-1", role: "member", email: "alice@example.com", displayName: "Alice", securityVersion: 7
 };
 
-type SessionAuth = { authSource: "local" | "workos"; familyId?: string; securityVersion?: number; amr?: Array<"pwd" | "otp" | "pkey" | "rec"> };
+type SessionAuth = NonNullable<FastifyRequest["auth"]["session"]>;
 
 const MAIL_CONFIG = createTestConfig({
-  AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: ["local"], SMTP_URL: "smtps://smtp.example.test", MAIL_FROM: "no-reply@example.test"
+  AUTH_MODE: "jwt", SMTP_URL: "smtps://smtp.example.test", MAIL_FROM: "no-reply@example.test"
 });
 
-async function buildHarness(opts: { session?: SessionAuth; limits?: RequestLimitsInterface; passkeys?: boolean; mail?: boolean } = {}) {
+async function buildHarness(opts: {
+  /** The caller's sign-in session. `null`: a signed-in caller without one, as in dev-headers mode. */
+  session?: SessionAuth | null;
+  limits?: RequestLimitsInterface;
+  passkeys?: boolean;
+  mail?: boolean;
+  db?: FakePool;
+} = {}) {
   const redis = new FakeRefreshTokenRedis();
   const refreshTokens = new RefreshTokenRotationService(redis, 60);
   const throttle = new InMemoryLoginThrottle();
@@ -90,14 +98,14 @@ async function buildHarness(opts: { session?: SessionAuth; limits?: RequestLimit
 
   const app = Fastify();
   await app.register(cookie);
-  if (opts.session) {
-    const session = opts.session;
+  if (opts.session !== undefined) {
+    const session = opts.session ?? undefined;
     app.addHook("preHandler", async (request) => {
       request.auth = { userId: "user-1", tenantId: "tenant-1", role: "admin", isAdmin: true, email: "alice@example.com", session };
     });
   }
   const { passwordResets } = await registerLocalAuthRoutes(app, {
-    db: undefined as never,
+    db: (opts.db ?? new FakePool()).asPool(),
     config: opts.mail ? MAIL_CONFIG : CONFIG,
     auditEvents: auditEvents as never,
     limits: opts.limits,
@@ -114,7 +122,7 @@ function refreshCookie(res: { cookies: Array<{ name: string; value: string }> })
 
 describe("POST /auth/local/login", () => {
   test("starts a session that records the password method and the security version", async () => {
-    const { post, accounts } = await buildHarness();
+    const { post, accounts, redis } = await buildHarness();
     const res = await post("/auth/local/login", { email: "Alice@Example.com", password: "a long passphrase here" });
 
     expect(res.statusCode).toBe(200);
@@ -125,6 +133,11 @@ describe("POST /auth/local/login", () => {
     expect(refresh).toMatchObject({ amr: ["pwd"], sv: 7 });
     // The access token names its session family, for step-up binding.
     expect(access.fid).toBe(refresh.fid);
+    // The refresh token is live, in a new active family.
+    expect(redis.store.get(`refresh_jti:${refresh.jti as string}`)).toBe(refresh.fid);
+    expect(redis.store.get(`refresh_family:${refresh.fid as string}`)).toBe("active");
+    // The frontend is cross-site, and only the auth routes read the cookie.
+    expect(refreshCookie(res)).toMatchObject({ httpOnly: true, secure: true, sameSite: "None", path: "/auth", maxAge: 7 * 24 * 60 * 60 });
     expect(accounts.signInWithPassword).toHaveBeenCalledWith("Alice@Example.com", "a long passphrase here", expect.any(Object));
   });
 
@@ -208,16 +221,22 @@ describe("one-time links", () => {
 });
 
 describe("POST /auth/step-up", () => {
-  const LOCAL: SessionAuth = { authSource: "local", familyId: "family-1", securityVersion: 7, amr: ["pwd"] };
+  const SESSION: SessionAuth = { familyId: "family-1", securityVersion: 7, amr: ["pwd"] };
 
-  test("a WorkOS session cannot step up with a password", async () => {
-    const { post } = await buildHarness({ session: { authSource: "workos", familyId: "family-1" } });
+  // Without a session family, no step-up token can bind to the session.
+  test.each([
+    ["no sign-in session", null],
+    ["a session without a family", { securityVersion: 7 }]
+  ])("a caller with %s cannot step up", async (_case, session) => {
+    const { post, accounts } = await buildHarness({ session });
     const res = await post("/auth/step-up", { action: "member.disable", password: "x" });
     expect(res.statusCode).toBe(403);
+    expect(res.json()).toEqual({ error: "session_required" });
+    expect(accounts.verifyOwnPassword).not.toHaveBeenCalled();
   });
 
   test("returns a token bound to the user, family, version, and action", async () => {
-    const { post, redis, auditEvents } = await buildHarness({ session: LOCAL });
+    const { post, redis, auditEvents } = await buildHarness({ session: SESSION });
     const res = await post("/auth/step-up", { action: "member.disable", password: "my password value" });
     expect(res.statusCode).toBe(200);
     const stored = JSON.parse([...redis.store.values()].find((value) => value.includes("member.disable"))!);
@@ -229,7 +248,7 @@ describe("POST /auth/step-up", () => {
 
   // 403, not 401: the client reads 401 as an expired token and would retry.
   test("a wrong password is 403 and counts toward the throttle", async () => {
-    const { post, accounts, throttle } = await buildHarness({ session: LOCAL });
+    const { post, accounts, throttle } = await buildHarness({ session: SESSION });
     accounts.verifyOwnPassword.mockRejectedValue(new LocalAccountError("invalid_credentials"));
     const res = await post("/auth/step-up", { action: "member.disable", password: "wrong" });
     expect(res.statusCode).toBe(403);
@@ -273,7 +292,7 @@ describe("per-IP sign-in limit on public local steps", () => {
 // clears the per-email throttle, so the per-IP limit must run first and fail
 // closed.
 describe("per-IP limit on authenticated password checks", () => {
-  const LOCAL: SessionAuth = { authSource: "local", familyId: "family-1", securityVersion: 7, amr: ["pwd"] };
+  const SESSION: SessionAuth = { familyId: "family-1", securityVersion: 7, amr: ["pwd"] };
   const throttled = { consumeRateLimit: vi.fn(async () => ({ error: "limit_exceeded", retryAfterMs: 5000 })) } as unknown as RequestLimitsInterface;
   const broken = { consumeRateLimit: vi.fn(async () => { throw new Error("redis down"); }) } as unknown as RequestLimitsInterface;
 
@@ -283,7 +302,7 @@ describe("per-IP limit on authenticated password checks", () => {
     ["/auth/step-up", { action: "member.disable", password: "x" }, broken, 503],
     ["/me/security/password", { currentPassword: "x", newPassword: "y" }, broken, 503]
   ] as const)("%s stops before the password check", async (url, payload, limits, status) => {
-    const { post, accounts } = await buildHarness({ session: LOCAL, limits });
+    const { post, accounts } = await buildHarness({ session: SESSION, limits });
     const res = await post(url, payload);
     expect(res.statusCode).toBe(status);
     expect(accounts.verifyOwnPassword).not.toHaveBeenCalled();
@@ -369,10 +388,10 @@ describe("POST /auth/local/password/forgot", () => {
 });
 
 describe("the user's own security settings", () => {
-  const LOCAL: SessionAuth = { authSource: "local", familyId: "family-old", securityVersion: 7, amr: ["pwd"] };
+  const SESSION: SessionAuth = { familyId: "family-old", securityVersion: 7, amr: ["pwd"] };
 
   test("a password change ends the old family and starts a session with the new version", async () => {
-    const { post, refreshTokens } = await buildHarness({ session: LOCAL });
+    const { post, refreshTokens } = await buildHarness({ session: SESSION });
     await refreshTokens.issue({ jti: "jti-old", familyId: "family-old" });
 
     const res = await post("/me/security/password", { currentPassword: "old passphrase value", newPassword: "new passphrase value" });
@@ -385,7 +404,7 @@ describe("the user's own security settings", () => {
   });
 
   test("a password change binds to the session's version, and its amr follows the proof checked first", async () => {
-    const harness = await buildHarness({ session: LOCAL });
+    const harness = await buildHarness({ session: SESSION });
     // A factor confirmed while the change runs: the service saw it as a
     // version change; the route must not upgrade the new session to otp.
     harness.accounts.changeOwnPassword.mockImplementation(async () => {
@@ -400,7 +419,7 @@ describe("the user's own security settings", () => {
   });
 
   test("a password change from a session older than the account is refused", async () => {
-    const harness = await buildHarness({ session: LOCAL });
+    const harness = await buildHarness({ session: SESSION });
     harness.accounts.changeOwnPassword.mockRejectedValue(new LocalAccountError("session_changed"));
     const res = await harness.post("/me/security/password", { currentPassword: "old passphrase value", newPassword: "new passphrase value" });
     expect(res.statusCode).toBe(401);
@@ -408,7 +427,7 @@ describe("the user's own security settings", () => {
   });
 
   test("sign out everywhere bumps the version, ends this family, and clears the cookie", async () => {
-    const { post, refreshTokens, accounts } = await buildHarness({ session: LOCAL });
+    const { post, refreshTokens, accounts } = await buildHarness({ session: SESSION });
     await refreshTokens.issue({ jti: "jti-old", familyId: "family-old" });
 
     const res = await post("/me/security/sessions/revoke", {});
@@ -420,12 +439,32 @@ describe("the user's own security settings", () => {
     expect(cleared.value).toBe("");
   });
 
-  test("GET /me/security answers without a database read for a WorkOS session", async () => {
-    const { app } = await buildHarness({ session: { authSource: "workos" } });
+  test.each([
+    ["the time of the last password change", [{ changed_at: new Date("2026-10-26T00:00:00.000Z") }], "2026-10-26T00:00:00.000Z"],
+    ["no time for an account without a password", [], null]
+  ])("GET /me/security returns the factors and %s", async (_case, rows, passwordChangedAt) => {
+    const db = new FakePool().onQuery("SELECT changed_at FROM local_passwords", () => ({ rows, rowCount: rows.length }));
+    const { app, mfa } = await buildHarness({ session: SESSION, db });
+    mfa.state.totpEnabled = true;
+    mfa.state.recoveryCodesRemaining = 9;
+
     const res = await app.inject({ method: "GET", url: "/me/security" });
-    expect(res.json()).toEqual({
-      loginType: "workos", passwordChangedAt: null, totpEnabled: false, passkeyCount: 0, recoveryCodesRemaining: 0, mfaRequired: false
-    });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ passwordChangedAt, totpEnabled: true, passkeyCount: 0, recoveryCodesRemaining: 9, mfaRequired: false });
+    expect(db.queries.find(({ text }) => text.includes("local_passwords"))?.values).toEqual(["tenant-1", "user-1"]);
+  });
+
+  test.each([
+    ["POST", "/me/security/password", { currentPassword: "old passphrase value", newPassword: "new passphrase value" }],
+    ["POST", "/me/security/sessions/revoke", {}]
+  ] as const)("%s %s refuses a caller without a sign-in session", async (method, url, payload) => {
+    const { app, accounts } = await buildHarness({ session: null });
+    const res = await app.inject({ method, url, payload, headers: { origin: ORIGIN } });
+    expect(res.statusCode).toBe(403);
+    expect(res.json()).toEqual({ error: "session_required" });
+    expect(accounts.changeOwnPassword).not.toHaveBeenCalled();
+    expect(accounts.revokeSessions).not.toHaveBeenCalled();
   });
 });
 
@@ -623,10 +662,10 @@ describe("second-factor sign-in", () => {
 });
 
 describe("second factors in the user's own settings", () => {
-  const LOCAL: SessionAuth = { authSource: "local", familyId: "family-1", securityVersion: 7, amr: ["pwd"] };
+  const SESSION: SessionAuth = { familyId: "family-1", securityVersion: 7, amr: ["pwd"] };
 
   test("step-up with an authenticator code is strong", async () => {
-    const harness = await buildHarness({ session: LOCAL });
+    const harness = await buildHarness({ session: SESSION });
     const res = await harness.post("/auth/step-up", { action: "self.totp_remove", totpCode: "123456" });
     expect(res.statusCode).toBe(200);
     const stored = JSON.parse([...harness.redis.store.values()].find((value) => value.includes("self.totp_remove"))!);
@@ -635,13 +674,13 @@ describe("second factors in the user's own settings", () => {
   });
 
   test("a step-up body with both or neither proof is refused", async () => {
-    const harness = await buildHarness({ session: LOCAL });
+    const harness = await buildHarness({ session: SESSION });
     expect((await harness.post("/auth/step-up", { action: "self.totp_remove", password: "x", totpCode: "123456" })).statusCode).toBe(400);
     expect((await harness.post("/auth/step-up", { action: "self.totp_remove" })).statusCode).toBe(400);
   });
 
   test("with a factor, removing it, replacing it, or new codes need a strong step-up", async () => {
-    const harness = await buildHarness({ session: LOCAL });
+    const harness = await buildHarness({ session: SESSION });
     harness.mfa.state.totpEnabled = true;
     await harness.refreshTokens.issue({ jti: "j", familyId: "family-1" });
     for (const [method, url] of [["DELETE", "/me/security/totp"], ["POST", "/me/security/totp/start"], ["POST", "/me/security/recovery-codes"]] as const) {
@@ -666,7 +705,7 @@ describe("second factors in the user's own settings", () => {
   // An access token alone must not add a first factor: the owner would then
   // need a second step that the token holder controls.
   test("the first authenticator needs a password step-up, then replaces the session with one that has otp", async () => {
-    const harness = await buildHarness({ session: LOCAL });
+    const harness = await buildHarness({ session: SESSION });
     const start = (headers: Record<string, string> = {}) =>
       harness.app.inject({ method: "POST", url: "/me/security/totp/start", headers: { origin: ORIGIN, ...headers } });
     const denied = await start();
@@ -690,7 +729,7 @@ describe("second factors in the user's own settings", () => {
   });
 
   test("a wrong code on an authenticated route is 403, not 401", async () => {
-    const harness = await buildHarness({ session: LOCAL });
+    const harness = await buildHarness({ session: SESSION });
     harness.mfa.confirmTotpEnrollment.mockRejectedValue(new LocalAccountError("invalid_code"));
     const res = await harness.post("/me/security/totp/confirm", { code: "000000" });
     expect(res.statusCode).toBe(403);
@@ -698,7 +737,7 @@ describe("second factors in the user's own settings", () => {
   });
 
   test("with a factor, a password change needs a strong step-up", async () => {
-    const harness = await buildHarness({ session: LOCAL });
+    const harness = await buildHarness({ session: SESSION });
     harness.mfa.state.totpEnabled = true;
     const res = await harness.post("/me/security/password", { currentPassword: "x", newPassword: "y" });
     expect(res.json()).toMatchObject({ error: "step_up_required" });
@@ -823,10 +862,10 @@ describe("passkeys", () => {
     }));
   });
 
-  const LOCAL: SessionAuth = { authSource: "local", familyId: "family-1", securityVersion: 7, amr: ["pwd"] };
+  const SESSION: SessionAuth = { familyId: "family-1", securityVersion: 7, amr: ["pwd"] };
 
   test("step-up with a passkey: bound to the session and the action; makes a strong token", async () => {
-    const h = await buildHarness({ session: LOCAL, passkeys: true });
+    const h = await buildHarness({ session: SESSION, passkeys: true });
     const options = (await h.post("/auth/step-up/passkey/options", { action: "member.disable" })).json();
     expect(options.challengeId).toEqual(expect.any(String));
 
@@ -844,10 +883,10 @@ describe("passkeys", () => {
   });
 
   test("step-up with a passkey: a record of another session family is refused", async () => {
-    const other = await buildHarness({ session: { ...LOCAL, familyId: "family-2" }, passkeys: true });
+    const other = await buildHarness({ session: { ...SESSION, familyId: "family-2" }, passkeys: true });
     const options = (await other.post("/auth/step-up/passkey/options", { action: "member.disable" })).json();
     // Same Redis, another family: replay the record in a harness of family-1.
-    const h = await buildHarness({ session: LOCAL, passkeys: true });
+    const h = await buildHarness({ session: SESSION, passkeys: true });
     for (const [key, value] of other.redis.store) h.redis.store.set(key, value);
     const res = await h.post("/auth/step-up/passkey", { action: "member.disable", challengeId: options.challengeId, credential: ASSERTION });
     expect(res.json()).toMatchObject({ error: "step_up_required" });
@@ -865,7 +904,7 @@ describe("passkeys", () => {
   // An access token alone must not add a first passkey: it signs in without
   // a password, and the owner would need a second step the token holder has.
   test("adding a passkey always needs step-up: the password without a factor, a second factor with one", async () => {
-    const h = await buildHarness({ session: LOCAL, passkeys: true });
+    const h = await buildHarness({ session: SESSION, passkeys: true });
     const denied = await passkeyOptions(h);
     expect(denied.statusCode).toBe(403);
     expect(denied.json()).toMatchObject({ error: "step_up_required" });
@@ -882,7 +921,7 @@ describe("passkeys", () => {
   });
 
   test("adding a passkey: a first factor replaces the session and returns codes; a further one changes no session", async () => {
-    const h = await buildHarness({ session: LOCAL, passkeys: true });
+    const h = await buildHarness({ session: SESSION, passkeys: true });
     const options = (await passkeyOptions(h, await passwordStepUp(h, "self.passkey_add"))).json();
     const first = await h.post("/me/security/passkeys/verify", { challengeId: options.challengeId, credential: ATTESTATION });
     expect(first.json()).toMatchObject({ passkey: { id: "cred-1" }, recoveryCodes: ["AAAA-BBBB-CCCC-DDDD"] });
@@ -894,7 +933,7 @@ describe("passkeys", () => {
     expect(old.json()).toMatchObject({ error: "step_up_required" });
 
     // Another passkey, from a live session: no new session.
-    const next = await buildHarness({ session: LOCAL, passkeys: true });
+    const next = await buildHarness({ session: SESSION, passkeys: true });
     next.passkeys.register.mockResolvedValueOnce({ identity: IDENTITY, passkey: { ...(await next.passkeys.list())[0]!, id: "cred-2" }, recoveryCodes: null });
     const again = (await passkeyOptions(next, await passwordStepUp(next, "self.passkey_add"))).json();
     const second = await next.post("/me/security/passkeys/verify", { challengeId: again.challengeId, credential: ATTESTATION });
@@ -907,7 +946,7 @@ describe("passkeys", () => {
   });
 
   test("verify accepts only a record from the options after their step-up", async () => {
-    const h = await buildHarness({ session: LOCAL, passkeys: true });
+    const h = await buildHarness({ session: SESSION, passkeys: true });
     h.mfa.state.mfaRequired = true;
     // Bound to this session, but made without a step-up (by an older release).
     const unproven = await new PasskeyChallengeStore(h.redis).create({
@@ -928,7 +967,7 @@ describe("passkeys", () => {
   });
 
   test("removing a passkey needs step-up; the new session keeps the step-up's factor when one is left", async () => {
-    const h = await buildHarness({ session: LOCAL, passkeys: true });
+    const h = await buildHarness({ session: SESSION, passkeys: true });
     await h.refreshTokens.issue({ jti: "jti-1", familyId: "family-1" });
     const denied = await h.app.inject({ method: "DELETE", url: "/me/security/passkeys/cred-1", headers: { origin: ORIGIN } });
     expect(denied.json()).toMatchObject({ error: "step_up_required" });
@@ -942,7 +981,7 @@ describe("passkeys", () => {
   });
 
   test("a logout between options and verification stops the registration", async () => {
-    const h = await buildHarness({ session: LOCAL, passkeys: true });
+    const h = await buildHarness({ session: SESSION, passkeys: true });
     const options = (await passkeyOptions(h, await passwordStepUp(h, "self.passkey_add"))).json();
     await h.refreshTokens.revoke("family-1");
     const res = await h.post("/me/security/passkeys/verify", { challengeId: options.challengeId, credential: ATTESTATION });
@@ -962,7 +1001,7 @@ describe("passkeys", () => {
   });
 
   test("a password change confirmed with a passkey records pwd and pkey", async () => {
-    const h = await buildHarness({ session: LOCAL, passkeys: true });
+    const h = await buildHarness({ session: SESSION, passkeys: true });
     h.mfa.state.passkeyCount = 1;
     const step = (await h.post("/auth/step-up/passkey/options", { action: "self.password_change" })).json();
     const token = (await h.post("/auth/step-up/passkey", { action: "self.password_change", challengeId: step.challengeId, credential: ASSERTION })).json().stepUpToken;
@@ -977,7 +1016,7 @@ describe("passkeys", () => {
   });
 
   test("after a passwordless sign-in, a factor change never adds a password the user did not type", async () => {
-    const h = await buildHarness({ session: { authSource: "local", familyId: "family-1", securityVersion: 7, amr: ["pkey"] }, passkeys: true });
+    const h = await buildHarness({ session: { familyId: "family-1", securityVersion: 7, amr: ["pkey"] }, passkeys: true });
     const step = (await h.post("/auth/step-up/passkey/options", { action: "self.passkey_remove" })).json();
     const token = (await h.post("/auth/step-up/passkey", { action: "self.passkey_remove", challengeId: step.challengeId, credential: ASSERTION })).json().stepUpToken;
     h.passkeys.remove.mockResolvedValueOnce({ identity: { ...IDENTITY, securityVersion: 9 }, factorsLeft: false });

@@ -11,7 +11,6 @@ export type LimitResource =
   | "auth_sign_in"
   | "auth_refresh"
   | "admin_query"
-  | "auth_organizations"
   | "resource_read"
   | "pdf_page_preview"
   | "application_webhook_source"
@@ -33,7 +32,6 @@ const RESOURCE_LABELS: Record<LimitResource, string> = {
   auth_sign_in: "sign-in",
   auth_refresh: "refresh and sign-out",
   admin_query: "admin request",
-  auth_organizations: "organization list",
   resource_read: "resource read",
   pdf_page_preview: "PDF page preview",
   application_webhook_source: "webhook request",
@@ -67,8 +65,6 @@ export type RequestLimitsConfigKeys = Pick<
   | "AUTH_REFRESH_LIMIT_PER_FAMILY_PER_WINDOW"
   | "ADMIN_QUERY_LIMIT_PER_USER_PER_WINDOW"
   | "ADMIN_QUERY_LIMIT_PER_TENANT_PER_WINDOW"
-  | "AUTH_ORGANIZATIONS_LIMIT_PER_USER_PER_WINDOW"
-  | "AUTH_ORGANIZATIONS_LIMIT_PER_TENANT_PER_WINDOW"
   | "RESOURCE_READ_LIMIT_PER_USER_PER_WINDOW"
   | "RESOURCE_READ_LIMIT_PER_TENANT_PER_WINDOW"
   | "PDF_PAGE_PREVIEW_LIMIT_PER_USER_PER_WINDOW"
@@ -129,10 +125,6 @@ export function buildLimitsConfig(config: RequestLimitsConfigKeys): {
         admin_query: {
           user: config.ADMIN_QUERY_LIMIT_PER_USER_PER_WINDOW,
           tenant: config.ADMIN_QUERY_LIMIT_PER_TENANT_PER_WINDOW
-        },
-        auth_organizations: {
-          user: config.AUTH_ORGANIZATIONS_LIMIT_PER_USER_PER_WINDOW,
-          tenant: config.AUTH_ORGANIZATIONS_LIMIT_PER_TENANT_PER_WINDOW
         },
         resource_read: {
           user: config.RESOURCE_READ_LIMIT_PER_USER_PER_WINDOW,

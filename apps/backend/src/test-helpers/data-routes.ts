@@ -11,10 +11,7 @@ export function devDataRoutes(): DataRouteControl {
 
 /**
  * Options of a store write in tests that do not test the step-up
- * classification (services/policy/policy-weakening.ts and
- * services/pii/pii-weakening.ts). They allow every change, as after step-up.
+ * classification (services/policy/policy-weakening.ts). They allow every
+ * change, as after step-up.
  */
 export const ALLOW_WEAKER = { allowWeaker: true } as const;
-
-/** The same for a PII save: no classification, every change allowed. */
-export const PII_SAVE_ALLOWED = { weakerFields: (): string[] => [], allowWeaker: true } as const;

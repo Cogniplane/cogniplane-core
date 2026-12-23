@@ -2,11 +2,8 @@ import { SignJWT, jwtVerify, errors as joseErrors } from "jose";
 
 import type { AppConfig } from "../config.js";
 
-/**
- * How the user proved who they are at sign-in: `workos` for a WorkOS login.
- * Local login adds `pwd`, `otp`, `rec`, and `pkey` (docs/architecture/auth.md).
- */
-export type AuthMethod = "workos" | "pwd" | "otp" | "rec" | "pkey";
+/** How the user proved who they are at sign-in (docs/architecture/auth.md). */
+export type AuthMethod = "pwd" | "otp" | "rec" | "pkey";
 
 /**
  * Sign-in facts that every token of one session carries. Refresh copies them
@@ -19,7 +16,7 @@ export type SessionAuthClaims = {
   /** Sign-in time, epoch seconds. */
   auth_time?: number;
   /**
-   * Local accounts: the account's security_version at sign-in. A session
+   * The account's security_version at sign-in. A session
    * stays valid only while it equals the stored value.
    */
   sv?: number;
@@ -42,7 +39,7 @@ export type RefreshTokenPayload = SessionAuthClaims & {
   fid: string;
 };
 
-const AUTH_METHODS: ReadonlySet<string> = new Set<AuthMethod>(["workos", "pwd", "otp", "rec", "pkey"]);
+const AUTH_METHODS: ReadonlySet<string> = new Set<AuthMethod>(["pwd", "otp", "rec", "pkey"]);
 
 // A signed token can only hold what this backend wrote, but a token from an
 // older or newer version could still hold a shape this one does not know.

@@ -23,7 +23,6 @@ import type { IntegrationRegistry } from "./services/integrations/integration-re
 import type { IntegrationStateStore } from "./services/integrations/integration-state-store.js";
 import type { ManagedToolCatalog } from "./services/managed-tools/catalog.js";
 import type { ManagedToolFactoryRegistry } from "./services/managed-tools/factory.js";
-import type { PiiImportScopeRegistry } from "./services/pii/pii-import-scopes.js";
 import type { RequestLimitsInterface } from "./services/request-limits.js";
 
 /** Settings an overlay needs for OAuth state JWTs, secret encryption, and redirects. */
@@ -41,8 +40,7 @@ export type AttachOverlaysInput = {
   config: OverlayConfig;
   // RLS-constrained pool for overlay-owned tables. Use `withTenantScope`.
   db: Pool;
-  // The only way an overlay adds files to a session: access checks and the
-  // PII scan come with it.
+  // The only way an overlay adds files to a session: access checks come with it.
   uploadAdmission: Pick<UploadAdmission, "begin" | "admit">;
   stores: {
     auditEvents: Pick<AuditEventStore, "create">;
@@ -57,10 +55,6 @@ export type AttachOverlaysInput = {
   runtimeInvalidator: RuntimeInvalidator & TenantRuntimeInvalidator;
   managedToolCatalog: Pick<ManagedToolCatalog, "register">;
   managedToolFactoryRegistry: Pick<ManagedToolFactoryRegistry, "register">;
-  // An overlay that imports files registers each import source here, with
-  // the `source` it gives `uploadAdmission.admit` and its PII scope toggle.
-  // Register during bootstrap: core freezes the registry after it.
-  piiImportScopes: Pick<PiiImportScopeRegistry, "register">;
   // Shared rate limiter for overlay routes (OAuth callbacks, file imports).
   limits?: Pick<RequestLimitsInterface, "consumeRateLimit">;
 };

@@ -45,7 +45,6 @@ export type HistoryMessage = {
   content: string;
   reasoningSegments?: HistoryReasoningSegment[] | null;
   planContent?: string;
-  detail?: { pii?: { status?: string } };
   toolResults?: HistoryToolResult[];
 };
 
@@ -57,16 +56,7 @@ export function toAguiMessages(
   let lastPrompt = messages.length - 1;
   while (lastPrompt >= 0 && messages[lastPrompt]!.role !== "user") lastPrompt -= 1;
   for (const [index, message] of messages.entries()) {
-    // A PII-blocked turn saves only a `system` row (no user or assistant row).
-    // The live stream shows the block text as an assistant message
-    // (respondWithPiiBlock), so history shows the same assistant message.
-    // The raw prompt is never saved, so nothing sensitive leaks.
-    if (message.role === "system") {
-      if (message.detail?.pii?.status === "blocked" && message.content) {
-        converted.push({ id: message.messageId, role: "assistant", content: message.content });
-      }
-      continue;
-    }
+    if (message.role === "system") continue;
 
     if (message.role === "user") {
       if (!message.content) continue;

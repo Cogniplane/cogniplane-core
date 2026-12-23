@@ -19,4 +19,3 @@ export { registerSettingsSection } from "../app/settings/settings-sections";
 export type { FileSourceConnectionState, FileSourceDefinition } from "../components/file-source-picker";
 export { registerFileSource, type FileSourceFactoryInput } from "../hooks/use-file-sources";
 export { registerArtifactOrigin } from "../lib/artifact-origins";
-export { registerPiiScopeLabel } from "../lib/pii-scope-labels";

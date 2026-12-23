@@ -1,6 +1,6 @@
 import type { FastifyReply, FastifyRequest } from "fastify";
 
-import { type AppConfig, arePasskeysEnabled, isLoginTypeEnabled, isPasswordRecoveryEnabled } from "../config.js";
+import { type AppConfig, arePasskeysEnabled, isMailEnabled } from "../config.js";
 import { type AccessTokenPayload, verifyAccessToken, isTokenExpiredError } from "./jwt.js";
 import { tryAuthenticateRuntimeToken } from "./auth-runtime-token.js";
 import { checkAuthAdmission } from "./auth-admission.js";
@@ -9,13 +9,12 @@ import { apiError } from "./http-errors.js";
 import { sanitizeUrl } from "./sanitize-url.js";
 import type { PrivilegedAuthStateLookup, TenantAuthState } from "../services/tenant-member-store.js";
 
-// Session routes every login type uses. Refresh and logout read only the
+// Session routes. Refresh and logout read only the
 // refresh cookie, so they must be reachable without an access token. The
 // login page reads /auth/config before anyone signs in.
 const SESSION_PUBLIC_AUTH_PATHS: readonly string[] = ["/auth/config", "/auth/refresh", "/auth/logout"];
 
-// Local sign-in and the one-time links (routes/auth-local.ts). Public only
-// when local login is enabled.
+// Local sign-in and the one-time links (routes/auth-local.ts).
 const LOCAL_PUBLIC_AUTH_PATHS: readonly string[] = [
   "/auth/local/login",
   "/auth/local/setup",
@@ -38,34 +37,29 @@ const PASSKEY_PUBLIC_AUTH_PATHS: readonly string[] = [
 ];
 
 // Self-service password recovery sends a link by email. Public only when
-// local login and email are on (SMTP_URL and MAIL_FROM).
+// email is on (SMTP_URL and MAIL_FROM).
 const RECOVERY_PUBLIC_AUTH_PATHS: readonly string[] = ["/auth/local/password/forgot"];
-
-// WorkOS sign-in routes. Public only when WorkOS login is enabled; otherwise
-// they are not registered and must not be reachable without a token either.
-const WORKOS_PUBLIC_AUTH_PATHS: readonly string[] = ["/auth/login", "/auth/callback"];
 
 /**
  * OAuth callback paths come from the integration registry. A private overlay's
  * integration descriptor can extend the allowlist without editing this file.
  */
 export function jwtPublicAuthPaths(
-  config: Pick<AppConfig, "AUTH_MODE" | "AUTH_LOGIN_TYPES" | "WEBAUTHN_RP_ID" | "SMTP_URL" | "MAIL_FROM">,
+  config: Pick<AppConfig, "AUTH_MODE" | "WEBAUTHN_RP_ID" | "SMTP_URL" | "MAIL_FROM">,
   oauthCallbackPaths: readonly string[]
 ): Set<string> {
   return new Set([
     ...SESSION_PUBLIC_AUTH_PATHS,
-    ...(isLoginTypeEnabled(config, "workos") ? WORKOS_PUBLIC_AUTH_PATHS : []),
-    ...(isLoginTypeEnabled(config, "local") ? LOCAL_PUBLIC_AUTH_PATHS : []),
+    ...LOCAL_PUBLIC_AUTH_PATHS,
     ...(arePasskeysEnabled(config) ? PASSKEY_PUBLIC_AUTH_PATHS : []),
-    ...(isPasswordRecoveryEnabled(config) ? RECOVERY_PUBLIC_AUTH_PATHS : []),
+    ...(isMailEnabled(config) ? RECOVERY_PUBLIC_AUTH_PATHS : []),
     ...oauthCallbackPaths
   ]);
 }
 
 /**
  * Request authentication for `AUTH_MODE=jwt`: a backend-issued access token in
- * `Authorization: Bearer`, whatever login type created the session.
+ * `Authorization: Bearer`.
  */
 export function jwtAuth(
   config: AppConfig,
@@ -117,7 +111,7 @@ export function jwtAuth(
       return;
     }
 
-    // Look up the user's role and login type in this tenant. The caller must
+    // Look up the user's role and account state in this tenant. The caller must
     // build `PrivilegedAuthStateLookup` on `privilegedDb`, because no tenant
     // context exists yet.
     // The token is valid here, so a failed lookup is a server fault: answer a
@@ -136,7 +130,7 @@ export function jwtAuth(
       return;
     }
 
-    const admission = checkAuthAdmission(config, authState, { sv: payload.sv, authTime: payload.auth_time });
+    const admission = checkAuthAdmission(authState, payload.sv);
     if (!admission.ok) {
       request.log.warn(
         { url: sanitizeUrl(request.url), method: request.method, userId: payload.sub, tenantId: payload.tid, reason: admission.error },
@@ -146,7 +140,7 @@ export function jwtAuth(
       return;
     }
 
-    const { role, authSource, securityVersion } = admission.state;
+    const { role, securityVersion } = admission;
     request.auth = {
       userId: payload.sub,
       tenantId: payload.tid,
@@ -155,8 +149,7 @@ export function jwtAuth(
       isAdmin: role === "owner" || role === "admin",
       session: {
         familyId: payload.fid,
-        authSource,
-        ...(securityVersion === null ? {} : { securityVersion }),
+        securityVersion,
         ...(payload.amr ? { amr: payload.amr } : {})
       }
     };

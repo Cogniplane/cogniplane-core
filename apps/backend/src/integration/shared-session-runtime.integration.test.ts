@@ -365,7 +365,7 @@ describe.skipIf(!adminDatabaseUrl())("shared message HTTP and runtime", () => {
       notionBotId: null, notionOwnerEmail: null, notionOwnerName: null, tokenType: "bearer", grantedScopes: [],
       accessTokenEncrypted: encrypt("test-only-mode-capture-token", h.config.DATA_ENCRYPTION_SECRET),
       accessTokenExpiresAt: null, refreshTokenEncrypted: null, refreshTokenExpiresAt: null,
-      tokenLastRefreshedAt: null, ownerSecurityVersion: null
+      tokenLastRefreshedAt: null, ownerSecurityVersion: 0
     });
     h.authenticate(h.editorId);
     modelControl.notion = true;
@@ -435,7 +435,7 @@ describe.skipIf(!adminDatabaseUrl())("shared message HTTP and runtime", () => {
       notionWorkspaceId: "workspace", notionWorkspaceName: "Test workspace", notionWorkspaceIcon: null,
       notionBotId: null, notionOwnerEmail: null, notionOwnerName: null, tokenType: "bearer", grantedScopes: [],
       accessTokenEncrypted: encrypt(secret, h.config.DATA_ENCRYPTION_SECRET), accessTokenExpiresAt: null,
-      refreshTokenEncrypted: null, refreshTokenExpiresAt: null, tokenLastRefreshedAt: null, ownerSecurityVersion: null
+      refreshTokenEncrypted: null, refreshTokenExpiresAt: null, tokenLastRefreshedAt: null, ownerSecurityVersion: 0
     });
     const realFetch = globalThis.fetch;
     const headers: string[] = [];

@@ -9,8 +9,7 @@ describe("settings navigation", () => {
   it("keeps provider routes registered under one Connected accounts navigation item", () => {
     registerSettingsSection({ id: "example-connector", label: "Example", kind: "integration" });
 
-    // "security" is a local-account section: useEnabledSettingsSections hides
-    // it for members of a WorkOS tenant.
+    // useEnabledSettingsSections hides "security" in dev-headers mode.
     expect(listSettingsNavigationItems().map((item) => item.id)).toEqual([
       "connections", "capabilities", "skill-updates", "memories", "security", "token-usage", "scheduled-jobs"
     ]);

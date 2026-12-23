@@ -15,8 +15,6 @@ import { buildIntegrationServices } from "./services/integrations/build-integrat
 import { loadIntegrationEnablement } from "./services/integrations/integration-enablement.js";
 import { buildManagedToolRegistries } from "./services/managed-tools/build-managed-tools.js";
 import { registerBuiltinManagedToolsAfterConnectors } from "./services/managed-tools/register-builtin-managed-tools.js";
-import { buildPiiServices } from "./services/pii/build-pii-services.js";
-import { PiiImportScopeRegistry } from "./services/pii/pii-import-scopes.js";
 import { UploadAdmission } from "./services/artifacts/upload-admission.js";
 import { RedisPolicyInvalidationBus } from "./services/policy/policy-cache-invalidation.js";
 import { PolicyService } from "./services/policy/policy-service.js";
@@ -103,25 +101,7 @@ export function buildAppDependencies(input: {
 
   const proxyToolMetadataCache = new ProxyToolMetadataCache(logger);
 
-  // PII scans read a PDF through its extracted text.
-  const extractPdfText = (pdf: Buffer, signal?: AbortSignal) =>
-    bootstrap.artifactProcessor.extractPdfText(pdf, signal);
-  // Overlays register their import sources below; the PII services read
-  // this registry at scan time, after it is frozen.
-  const piiImportScopes = new PiiImportScopeRegistry();
-  const pii = buildPiiServices({
-    config,
-    logger,
-    db,
-    stores,
-    artifactStorage: bootstrap.artifactStorage,
-    storageGc: bootstrap.storageGc,
-    tenantOrgSettingsPrivileged: bootstrap.tenantOrgSettingsPrivileged,
-    redis,
-    extractPdfText,
-    importScopes: piiImportScopes
-  });
-  const projectFiles = new ProjectFileStore(db, logger, pii.piiProtection, privilegedDb, extractPdfText);
+  const projectFiles = new ProjectFileStore(db, logger, privilegedDb);
   const datasets = new DatasetStore(db, bootstrap.artifactStorage);
   const applicationMail = isMailEnabled(config) ? new MailOutbox({ secret: config.DATA_ENCRYPTION_SECRET }) : null;
   const applications = new ApplicationStore(db, {
@@ -157,7 +137,6 @@ export function buildAppDependencies(input: {
     datasets,
     mcpServers: stores.mcpServers,
     proxyToolMetadataCache,
-    piiProtection: pii.piiProtection,
     signingSecret: proxySigningSecret(config),
     rpcLimits: proxyUpstreamLimits(config, logger),
     maxUploadBytes: config.ARTIFACT_MAX_UPLOAD_BYTES,
@@ -190,7 +169,6 @@ export function buildAppDependencies(input: {
     artifactStorage: bootstrap.artifactStorage,
     datasets,
     applications,
-    piiProtection: pii.piiProtection,
     modelSpending: stores.modelSpending,
     utilityClient: applicationUtilityClient,
     getTenantAnthropicApiKey: bootstrap.getTenantAnthropicApiKey
@@ -204,7 +182,6 @@ export function buildAppDependencies(input: {
       sessions: stores.sessions,
       artifacts: stores.artifacts,
       storage: bootstrap.artifactStorage,
-      piiScanEnqueuer: pii.piiScanEnqueuer,
       logger
     }),
     stores: {
@@ -218,7 +195,6 @@ export function buildAppDependencies(input: {
     runtimeInvalidator: deepAgentsAdapter,
     managedToolCatalog,
     managedToolFactoryRegistry,
-    piiImportScopes,
     limits: bootstrap.limits
   };
   const builtinConnectors = attachBuiltinConnectors({ ...extensionInput, config, logger });
@@ -241,7 +217,6 @@ export function buildAppDependencies(input: {
   managedToolCatalog.freeze();
   managedToolFactoryRegistry.freeze();
   integrations.integrationDescriptors.freeze();
-  piiImportScopes.freeze();
 
   return {
     db,
@@ -303,15 +278,6 @@ export function buildAppDependencies(input: {
     getTenantAnthropicApiKey: bootstrap.getTenantAnthropicApiKey,
     getTenantProviderKey: bootstrap.getTenantProviderKey,
     providerCredentials: bootstrap.providerCredentials,
-    piiProtection: pii.piiProtection,
-    piiCircuitBreaker: pii.piiCircuitBreaker,
-    piiScanRuns: stores.piiScanRuns,
-    piiScanJobs: stores.piiScanJobs,
-    piiAnalytics: stores.piiAnalytics,
-    piiScanJobHandler: pii.piiScanJobHandler,
-    piiScanEnqueuer: pii.piiScanEnqueuer,
-    pdfOcr: pii.pdfOcr,
-    piiImportScopes,
     activeTurns: stores.activeTurns,
     turnBus,
     proxyToolMetadataCache,

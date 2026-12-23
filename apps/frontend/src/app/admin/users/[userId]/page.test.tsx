@@ -36,6 +36,11 @@ vi.mock("../../../../lib/admin-api", () => ({
   changeMemberRole: vi.fn(),
   removeMember: vi.fn()
 }));
+vi.mock("../../../../lib/local-auth-api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../../../lib/local-auth-api")>()),
+  stepUp: vi.fn(async () => "step-up-token"),
+  fetchMySecurity: vi.fn(async () => ({ passwordChangedAt: null, totpEnabled: false, recoveryCodesRemaining: 0, mfaRequired: false }))
+}));
 vi.mock("../../../../lib/token-usage-api", () => ({ fetchMemberMonthUsage: vi.fn() }));
 
 function member(overrides: Partial<AdminUser> = {}): AdminUser {
@@ -212,6 +217,15 @@ describe("person page", () => {
   });
 });
 
+/** The step-up dialog `name`, with the manager's password typed and its action ready. */
+async function proofDialog(name: string, action: string) {
+  const dialog = await screen.findByRole("dialog", { name });
+  fireEvent.change(await within(dialog).findByLabelText("Your password"), { target: { value: "manager password" } });
+  const confirm = within(dialog).getByRole("button", { name: action }) as HTMLButtonElement;
+  await waitFor(() => expect(confirm.disabled).toBe(false));
+  return { dialog, confirm };
+}
+
 describe("role change", () => {
   it("saves nothing on cancel and returns focus to Change role", async () => {
     renderPage();
@@ -253,9 +267,10 @@ describe("role change", () => {
 
     vi.mocked(listAdminUsers).mockResolvedValue(people().map((user) => user.userId === "dana" ? { ...user, role: "owner" as const } : user));
     fireEvent.click(within(dialog).getByRole("button", { name: "Make owner" }));
-    await waitFor(() => expect(changeMemberRole).toHaveBeenCalledWith("dana", "owner"));
+    fireEvent.click((await proofDialog("Make Dana Scully an owner?", "Make owner")).confirm);
+    await waitFor(() => expect(changeMemberRole).toHaveBeenCalledWith("dana", "owner", "step-up-token"));
     expect(await within(access()).findByText("Role changed to owner.")).toBeTruthy();
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(within(access()).queryByRole("button", { name: "Change role" })).toBeNull();
     // The trigger is gone for an owner, so focus goes to the Access heading.
     expect(document.activeElement).toBe(within(access()).getByRole("heading", { name: "Access" }));
@@ -272,7 +287,8 @@ describe("role change", () => {
     fireEvent.click(within(dialog).getByRole("radio", { name: /Admin/ }));
     fireEvent.click(within(dialog).getByRole("button", { name: "Continue" }));
     fireEvent.click(within(dialog).getByRole("button", { name: "Change to admin" }));
-    expect((await within(dialog).findByRole("alert")).textContent).toBe("Only owners can make someone an admin.");
+    fireEvent.click((await proofDialog("Change Dana Scully to admin?", "Change to admin")).confirm);
+    expect((await within(await screen.findByRole("alertdialog")).findByRole("alert")).textContent).toBe("Only owners can make someone an admin.");
   });
 
   it("hides role changes from admins and explains why", async () => {
@@ -323,40 +339,40 @@ describe("removal", () => {
     renderPage();
     await screen.findByRole("heading", { level: 2, name: "Dana Scully" });
     fireEvent.click(within(access()).getByRole("button", { name: /Remove from organization/ }));
-    return screen.findByRole("alertdialog");
+    return proofDialog("Remove Dana Scully from the organization?", "Remove from organization");
   }
 
   it("states the effects, blocks closing while pending, and keeps a failure retryable", async () => {
     let fail!: (error: Error) => void;
     vi.mocked(removeMember).mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
-    const dialog = await openRemoval();
+    const { dialog, confirm } = await openRemoval();
     expect(dialog.textContent).toMatch(/lose access to this organization on their next request/);
     expect(dialog.textContent).toMatch(/scheduled jobs are turned off/);
     expect(dialog.textContent).toMatch(/cannot guarantee revocation at the external service/);
     expect(dialog.textContent).toMatch(/past sessions are not deleted\. You cannot undo this\./);
     expect(removeMember).not.toHaveBeenCalled();
 
-    fireEvent.click(within(dialog).getByRole("button", { name: "Remove from organization" }));
-    const pending = await within(dialog).findByRole("button", { name: "Removing…" }) as HTMLButtonElement;
-    expect(pending.disabled).toBe(true);
-    expect((within(dialog).getByRole("button", { name: "Keep Dana Scully" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(confirm);
+    await waitFor(() => expect(removeMember).toHaveBeenCalledWith("dana", "step-up-token"));
+    expect((within(dialog).getByRole("button", { name: "Cancel" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.keyDown(dialog, { key: "Escape" });
-    expect(screen.getByRole("alertdialog")).toBeTruthy();
+    expect(screen.getByRole("dialog")).toBeTruthy();
 
     fail(new Error("Database unavailable"));
-    expect((await within(dialog).findByRole("alert")).textContent).toBe("Database unavailable");
+    expect(await within(dialog).findByRole("alert")).toBeTruthy();
+    expect(nav.push).not.toHaveBeenCalled();
     vi.mocked(removeMember).mockResolvedValueOnce(undefined);
-    fireEvent.click(within(dialog).getByRole("button", { name: "Try again" }));
+    fireEvent.click(confirm);
     await waitFor(() => expect(nav.push).toHaveBeenCalledWith("/admin/users"));
     expect(toast.success).toHaveBeenCalledWith("Dana Scully was removed from the organization.");
     expect(removeMember).toHaveBeenCalledTimes(2);
   });
 
   it("keeps the member on cancel and returns focus to the remove action", async () => {
-    const dialog = await openRemoval();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Keep Dana Scully" }));
-    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
-    expect(document.activeElement).toBe(within(access()).getByRole("button", { name: /Remove from organization/ }));
+    const { dialog } = await openRemoval();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(within(access()).getByRole("button", { name: /Remove from organization/ })));
     expect(removeMember).not.toHaveBeenCalled();
   });
 
@@ -364,8 +380,7 @@ describe("removal", () => {
     vi.mocked(removeMember).mockRejectedValue(new ApiError({
       status: 404, code: "member_not_found", method: "DELETE", path: "/tenant/members/dana", message: "member_not_found"
     }));
-    const dialog = await openRemoval();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Remove from organization" }));
+    fireEvent.click((await openRemoval()).confirm);
     await waitFor(() => expect(nav.push).toHaveBeenCalledWith("/admin/users"));
     expect(toast.success).toHaveBeenCalledWith("Dana Scully is no longer a member of the organization.");
   });

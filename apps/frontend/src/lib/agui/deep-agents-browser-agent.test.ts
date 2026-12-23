@@ -25,7 +25,6 @@ import {
   EARLIER_RECORDS_HEADING,
   GenerativeUiActionBlockedError,
   GenerativeUiContextTooLargeError,
-  GenerativeUiRecordsWithheldError,
   httpFailure,
   isGenerativeUiActionBlocked,
   isReconnectRun,
@@ -472,23 +471,6 @@ describe("DeepAgentsBrowserAgent transcript", () => {
 
     expect(ids(agent)).toEqual(["optimistic"]);
   });
-
-  it.each([
-    ["already holds the replaced text", [{ id: "u1", role: "user" as const, content: "already [REDACTED]" }], "already [REDACTED]"],
-    ["has no user message", [{ id: "a1", role: "assistant" as const, content: "hi" }], "whatever"]
-  ])("keeps the transcript when it %s", async (_, messages, text) => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(sse([
-      { type: EventType.RUN_STARTED, threadId: "s-1", runId: "turn-1" },
-      { type: EventType.CUSTOM, name: "user_message_replaced", value: { messageId: "x", text } },
-      { type: EventType.RUN_FINISHED, threadId: "s-1", runId: "turn-1" }
-    ])));
-    const agent = new DeepAgentsBrowserAgent({ sessionId: "s-1" });
-    agent.setMessages(messages);
-
-    await agent.runAgent();
-
-    expect(agent.messages).toEqual(messages);
-  });
 });
 
 // The two context entries of CopilotKit's markdown transport, as CopilotKit names them.
@@ -719,12 +701,7 @@ describe("DeepAgentsBrowserAgent generative-UI context on the wire", () => {
   });
 });
 
-describe("DeepAgentsBrowserAgent after a PII refusal of earlier UI records", () => {
-  const BACKEND_MESSAGE = "Interactive UI context was blocked by organization policy.";
-  const refusal = (error = "generative_ui_context_blocked") => new Response(
-    JSON.stringify({ error, message: BACKEND_MESSAGE }),
-    { status: 422, headers: { "Content-Type": "application/json" } }
-  );
+describe("DeepAgentsBrowserAgent previews the earlier UI records that it sends", () => {
   const runFinished = () => new Response(
     [
       { type: EventType.RUN_STARTED, threadId: "s-1", runId: "r-1" },
@@ -744,58 +721,7 @@ describe("DeepAgentsBrowserAgent after a PII refusal of earlier UI records", () 
   const send = async (agent: DeepAgentsBrowserAgent, surfaces: Record<string, object>) =>
     agent.runAgent({ forwardedProps: envelope(surfaces) }).then(() => undefined, (error: unknown) => error);
 
-  // The panel shows one view at a time, so the user may not see the older one.
-  const HIDDEN_PANEL = { target: GENERATIVE_UI_PANEL_TARGET, dataModel: { "/ssn": "123-45-6789" } };
   const NEWEST_PANEL = { target: GENERATIVE_UI_PANEL_TARGET, dataModel: { "/name": "Ada" } };
-  const CHAT_POLL = { target: "chat", rejected: ["operation 1: unknown component"] };
-
-  it("leaves out the blocked records of a hidden panel view, tells the user to send again, and sends changed values", async () => {
-    const fetchMock = vi.fn().mockResolvedValueOnce(refusal()).mockImplementation(async () => runFinished());
-    vi.stubGlobal("fetch", fetchMock);
-    const agent = new DeepAgentsBrowserAgent({ sessionId: "s-1" });
-    agent.setMessages([{ id: "u1", role: "user", content: "Next question" }]);
-    const surfaces = { "turn:a1:old": HIDDEN_PANEL, "turn:a2:new": NEWEST_PANEL, "turn:a2:poll": CHAT_POLL };
-
-    const error = await send(agent, surfaces);
-
-    expect(contextOf(fetchMock.mock.calls[0])).toContain("123-45-6789");
-    expect(error).toBeInstanceOf(GenerativeUiRecordsWithheldError);
-    // The session connection shows this message, and removes the message that was not sent.
-    expect(httpFailure(error)).toEqual({ status: 422, body: { error: "generative_ui_context_blocked", message: (error as Error).message } });
-    expect(refusedSendNotice(error)).toMatchObject({ title: "Your message was not sent", message: expect.stringContaining("Send your message again") });
-
-    expect(await send(agent, surfaces)).toBeUndefined();
-    const retry = contextOf(fetchMock.mock.calls[1]);
-    expect(retry).not.toMatch(/123-45-6789|Ada|unknown component/);
-    expect(retry).toContain("Records left out because organization policy blocked them: 3.");
-    expect(bodyOf((fetchMock.mock.calls[1] as [string, RequestInit])[1])).toMatchObject({ text: "Next question", generativeUiTransport: "tool" });
-
-    // A value that the user changes is new data.
-    expect(await send(agent, { ...surfaces, "turn:a2:new": { ...NEWEST_PANEL, dataModel: { "/name": "Grace" } } })).toBeUndefined();
-    const changed = contextOf(fetchMock.mock.calls[2]);
-    expect(changed).toContain('"userValues":{"/name":"Grace"}');
-    expect(changed).not.toContain("123-45-6789");
-    expect(changed).toContain("Records left out because organization policy blocked them: 2.");
-  });
-
-  it("previews the records that the next message sends, the blocked ones left out", async () => {
-    const fetchMock = vi.fn().mockResolvedValueOnce(refusal()).mockImplementation(async () => runFinished());
-    vi.stubGlobal("fetch", fetchMock);
-    const agent = new DeepAgentsBrowserAgent({ sessionId: "s-1" });
-    agent.setMessages([{ id: "u1", role: "user", content: "Next question" }]);
-    const surfaces = { "turn:a1:old": HIDDEN_PANEL, "turn:a2:new": NEWEST_PANEL };
-    expect(agent.previewEarlierRecords(surfaces)).toEqual({ records: [
-      { source: "turn:a1:old", target: GENERATIVE_UI_PANEL_TARGET, userValues: { "/ssn": "123-45-6789" } },
-      { source: "turn:a2:new", target: GENERATIVE_UI_PANEL_TARGET, userValues: { "/name": "Ada" } }
-    ], tooLarge: 0, blocked: 0 });
-
-    await send(agent, surfaces);
-    expect(agent.previewEarlierRecords(surfaces)).toEqual({ records: [], tooLarge: 0, blocked: 2 });
-    const changed = { ...surfaces, "turn:a2:new": { ...NEWEST_PANEL, dataModel: { "/name": "Grace" } } };
-    expect(agent.previewEarlierRecords(changed).records).toEqual([
-      { source: "turn:a2:new", target: GENERATIVE_UI_PANEL_TARGET, userValues: { "/name": "Grace" } }
-    ]);
-  });
 
   it("reads a panel view that the panel parked as a panel view, in the preview and in the request", async () => {
     const parked = { target: PARKED_PANEL_TARGET, dataModel: { "/note": "Typed in the earlier view" } };
@@ -830,27 +756,6 @@ describe("DeepAgentsBrowserAgent after a PII refusal of earlier UI records", () 
     const counted = previewEarlierRecords(many as never);
     expect(counted.records.map((record) => record.source)).toEqual(Array.from({ length: 10 }, (_, index) => `turn:${index + 2}`));
     expect(counted.tooLarge).toBe(2);
-  });
-
-  it("keeps the backend refusal and every record when this tab has nothing to leave out", async () => {
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(refusal())
-      .mockResolvedValueOnce(refusal("generative_ui_context_too_large"))
-      .mockImplementation(async () => runFinished());
-    vi.stubGlobal("fetch", fetchMock);
-    const agent = new DeepAgentsBrowserAgent({ sessionId: "s-1" });
-    agent.setMessages([{ id: "u1", role: "user", content: "Next question" }]);
-
-    // The blocked text is the guide itself, not a record.
-    const noRecords = await send(agent, {});
-    expect(noRecords).not.toBeInstanceOf(GenerativeUiRecordsWithheldError);
-    expect(httpFailure(noRecords)).toEqual({ status: 422, body: { error: "generative_ui_context_blocked", message: BACKEND_MESSAGE } });
-
-    // Another refusal code does not withhold the records.
-    const otherCode = await send(agent, { "turn:a1:old": HIDDEN_PANEL });
-    expect(httpFailure(otherCode)?.body.error).toBe("generative_ui_context_too_large");
-    expect(await send(agent, { "turn:a1:old": HIDDEN_PANEL })).toBeUndefined();
-    expect(contextOf(fetchMock.mock.calls[2])).toContain("123-45-6789");
   });
 });
 

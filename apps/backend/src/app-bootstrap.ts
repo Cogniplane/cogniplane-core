@@ -155,12 +155,10 @@ export async function registerAppRoutes(
     triggers: deps.applicationTriggers,
     actions: deps.applicationActions,
     dataRoutes: routeControls.dataRoutes,
-    piiProtection: deps.piiProtection,
     config: app.config
   });
   await registerApplicationWebhookRoutes(app, {
     triggers: deps.applicationTriggers,
-    piiProtection: deps.piiProtection,
     limits: deps.limits
   });
   await registerMcpRoutes(

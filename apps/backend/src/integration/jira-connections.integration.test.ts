@@ -36,7 +36,7 @@ function mapping(tenantId: string, userId: string, externalUserId: string, accou
     cloudId: SITE,
     siteName: "Acme",
     siteUrl: "https://acme.atlassian.net",
-    ownerSecurityVersion: null
+    ownerSecurityVersion: 0
   };
 }
 
@@ -101,7 +101,7 @@ describe.skipIf(!adminDatabaseUrl())("Jira connections", () => {
   test("isolate mappings, identities, and cleanups by tenant and user under the app role", async () => {
     const tenant = await seedTenant(), otherTenant = await seedTenant();
     const user = await seedUser(), other = await seedUser();
-    await Promise.all([seedMembership(tenant, user), seedMembership(tenant, other), seedMembership(otherTenant, user)]);
+    await Promise.all([seedMembership(tenant, user), seedMembership(tenant, other)]);
     const store = new JiraConnectionStore(appPool());
     const identity = (await store.bindIdentity(tenant, user, BINDING, derive, true))!;
     const row = mapping(tenant, user, identity.externalUserId);

@@ -21,18 +21,19 @@ import {
 import { DatasetAccessDeniedError, DatasetStore, parseCsvRecords, validateInputCsvContent } from "../services/applications/dataset-store.js";
 import { DatasetIngestionService } from "../services/applications/dataset-ingestion.js";
 import { ProxyToolMetadataCache } from "../services/mcp/proxy-tool-metadata-cache.js";
-import { endTenantMembership } from "../services/tenant-member-removal.js";
+import { removeTenantMember } from "../services/tenant-member-removal.js";
 import { ApplicationAuthoringService } from "../services/applications/application-authoring.js";
 import { ApplicationTestRunner } from "../services/applications/application-test-runner.js";
 import { MessageStore } from "../services/message-store.js";
 import { SessionStore } from "../services/session-store.js";
-import { provisionTenantIdentity } from "../services/auth/workos-tenant-provisioning.js";
-import { MailOutbox } from "../services/mail/mail-outbox.js";
 import { PolicyDecisionStore } from "../services/policy/policy-decision-store.js";
 import { PolicyRuleStore } from "../services/policy/policy-rule-store.js";
 import { TenantSettingsStore } from "../services/tenant-settings-store.js";
+import { withSecurityChange } from "../services/auth/security-change.js";
 import { createSilentLogger } from "../test-helpers/silent-logger.js";
+import { IGNORE_SECURITY_CHANGE } from "../test-helpers/security-change.js";
 import { adminDatabaseUrl, appPool, maintenancePool, superuserPool } from "./support/database.js";
+import { seedAccount } from "./support/fixtures.js";
 
 const tempDirs: string[] = [];
 
@@ -65,7 +66,7 @@ async function seedTenantWithTwoOwners() {
   const owner1 = `owner-1-${randomUUID()}`;
   const owner2 = `owner-2-${randomUUID()}`;
   await superuserPool().query(
-    `INSERT INTO tenants (tenant_id, tenant_name, slug, login_type) VALUES ($1, 'App Integration Org', $1, 'workos')`,
+    `INSERT INTO tenants (tenant_id, tenant_name, slug) VALUES ($1, 'App Integration Org', $1)`,
     [tenantId]
   );
   await superuserPool().query(`INSERT INTO users (user_id, email) VALUES ($1, $2), ($3, $4)`, [
@@ -74,6 +75,7 @@ async function seedTenantWithTwoOwners() {
     owner2,
     `${owner2}@example.test`
   ]);
+  for (const userId of [owner1, owner2]) await seedAccount(tenantId, userId);
   await superuserPool().query(
     `INSERT INTO tenant_memberships (tenant_id, user_id, role, created_at, updated_at, role_granted_at)
      VALUES ($1, $2, 'owner', NOW() - INTERVAL '7 days', NOW() - INTERVAL '7 days', NOW() - INTERVAL '7 days'),
@@ -127,7 +129,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
     );
     await applications.submitReleaseForApproval(tenantId, app.applicationId, draft.releaseId, owner1);
 
-    // WorkOS login updates membership updated_at without resetting role_granted_at cooling-off (H3).
+    // A change of the membership row that keeps the role does not restart the cooling-off time (H3).
     await superuserPool().query(
       `UPDATE tenant_memberships SET updated_at = NOW() WHERE tenant_id = $1 AND user_id = $2`,
       [tenantId, owner2]
@@ -143,7 +145,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
           userId: owner2,
           role: "admin",
           coolingOffMs: 86_400_000,
-          verifyLocalOrWorkOsStepUp: async () => "workos_blocked"
+          verifyStepUp: async () => false
         },
         { expectedRevisionHash: "0".repeat(64) }
       )
@@ -159,13 +161,13 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
           userId: owner1,
           role: "owner",
           coolingOffMs: 86_400_000,
-          verifyLocalOrWorkOsStepUp: async () => "workos_blocked"
+          verifyStepUp: async () => false
         },
         { expectedRevisionHash: draft.revisionHash }
       )
     ).rejects.toMatchObject({ code: "self_approval_forbidden" });
 
-    // Second eligible admin approves with pinned revisionHash even after WorkOS login update.
+    // The second eligible admin approves with the pinned revisionHash. Two managers need no step-up.
     const approved = await applications.approveRelease(
       tenantId,
       app.applicationId,
@@ -174,7 +176,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
         userId: owner2,
         role: "admin",
         coolingOffMs: 86_400_000,
-        verifyLocalOrWorkOsStepUp: async () => "workos_blocked"
+        verifyStepUp: async () => false
       },
       { expectedRevisionHash: draft.revisionHash }
     );
@@ -295,6 +297,34 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
     ).rejects.toBeInstanceOf(ApplicationDomainError);
   });
 
+  test("a manager without an active account does not count for the two-person rule", async () => {
+    const { tenantId, owner1, owner2 } = await seedTenantWithTwoOwners();
+    const applications = new ApplicationStore(appPool(), {
+      engineVersion: APPLICATION_ENGINE_VERSION, templateVersion: resolveExecutorTemplateVersion("tpl-v1")
+    });
+    const dir = await mkdtemp(path.join(os.tmpdir(), "cogniplane-app-approver-"));
+    tempDirs.push(dir);
+    const ds = await new DatasetStore(appPool(), new LocalArtifactStorage(dir)).createDataset(tenantId, { name: "Tickets" }, owner1);
+    const app = await applications.createApplication(tenantId, { slug: "approver-app", name: "Approver App" }, owner1);
+    const draft = await applications.createDraftRelease(tenantId, app.applicationId, {
+      sqlQuery: PILOT_STALE_TICKETS_SQL, manifest: buildPilotManifest(ds.datasetId), metricDefinition: PILOT_METRIC_DEFINITION
+    }, owner1);
+    await applications.submitReleaseForApproval(tenantId, app.applicationId, draft.releaseId, owner1);
+    const approve = (userId: string, stepUp: boolean) => applications.approveRelease(
+      tenantId, app.applicationId, draft.releaseId,
+      { userId, role: "owner", coolingOffMs: 86_400_000, verifyStepUp: async () => stepUp },
+      { expectedRevisionHash: draft.revisionHash }
+    );
+    await expect(approve(owner1, true)).rejects.toMatchObject({ code: "self_approval_forbidden" });
+
+    await superuserPool().query(
+      "UPDATE local_identities SET status = 'disabled' WHERE tenant_id = $1 AND user_id = $2", [tenantId, owner2]);
+    await expect(approve(owner2, true)).rejects.toMatchObject({ code: "forbidden" });
+    // The author is now the only manager who can approve, with step-up.
+    await expect(approve(owner1, false)).rejects.toMatchObject({ code: "step_up_required" });
+    expect((await approve(owner1, true)).status).toBe("approved");
+  });
+
   test("enforces C1 output contract, C2 publish-time policy stop, H1 lease recovery + H8 pinned snapshot, H3 cooling-off, H5 rollback, H9 budget, and M4/M6 isolation", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "cogniplane-app-hardening-"));
     tempDirs.push(dir);
@@ -317,6 +347,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
       `INSERT INTO users (user_id, email) VALUES ($1, $2), ($3, $4)`,
       [freshAdmin, `${freshAdmin}@example.test`, memberUser, `${memberUser}@example.test`]
     );
+    for (const userId of [freshAdmin, memberUser]) await seedAccount(tenantId, userId);
     await superuserPool().query(
       `INSERT INTO tenant_memberships (tenant_id, user_id, role, created_at, updated_at, role_granted_at)
        VALUES ($1, $2, 'admin', NOW(), NOW(), NOW()),
@@ -367,7 +398,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
           userId: freshAdmin,
           role: "admin",
           coolingOffMs: 86_400_000,
-          verifyLocalOrWorkOsStepUp: async () => "workos_blocked"
+          verifyStepUp: async () => false
         },
         { expectedRevisionHash: rel1.revisionHash }
       )
@@ -381,7 +412,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
         userId: owner2,
         role: "admin",
         coolingOffMs: 86_400_000,
-        verifyLocalOrWorkOsStepUp: async () => "workos_blocked"
+        verifyStepUp: async () => false
       },
       { expectedRevisionHash: rel1.revisionHash }
     );
@@ -405,7 +436,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
         userId: owner2,
         role: "admin",
         coolingOffMs: 86_400_000,
-        verifyLocalOrWorkOsStepUp: async () => "workos_blocked"
+        verifyStepUp: async () => false
       },
       { expectedRevisionHash: rel2.revisionHash }
     );
@@ -414,7 +445,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
         userId: owner2,
         role: "admin",
         coolingOffMs: 86_400_000,
-        verifyLocalOrWorkOsStepUp: async () => "workos_blocked"
+        verifyStepUp: async () => false
       })
     ).rejects.toMatchObject({ code: "rollback_requires_approval" });
 
@@ -730,7 +761,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
       tenantId,
       app.applicationId,
       rel.releaseId,
-      { userId: owner2, role: "admin", coolingOffMs: 86_400_000, verifyLocalOrWorkOsStepUp: async () => "workos_blocked" },
+      { userId: owner2, role: "admin", coolingOffMs: 86_400_000, verifyStepUp: async () => false },
       { expectedRevisionHash: rel.revisionHash }
     );
 
@@ -823,7 +854,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
     expect(cancelledCheck.rows[0]?.status).toBe("cancelled");
   });
 
-  test("enforces cooling-off eligibility count, competing concurrent budget claims, full export caps, manifest columnTypes override, and atomic WorkOS owner notices", async () => {
+  test("enforces cooling-off eligibility count, competing concurrent budget claims, full export caps, and manifest columnTypes override", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "cogniplane-app-round4-"));
     tempDirs.push(dir);
     const storage = new LocalArtifactStorage(dir);
@@ -839,82 +870,12 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
       tenantSettings: new TenantSettingsStore(appPool())
     });
 
-    // Provision a WorkOS org (first member becomes owner), then provision a second non-first admin with durable pending notice.
-    const orgId = `org_${randomUUID()}`;
-    const firstOwner = await provisionTenantIdentity(maintenancePool(), {
-      organizationId: orgId,
-      organizationName: "WorkOS App Org",
-      workosUserId: `wos_owner_${randomUUID()}`,
-      email: `owner-${randomUUID()}@example.test`,
-      displayName: "Primary Owner",
-      workosRoleSlug: "admin"
-    });
-    // Backdate firstOwner beyond cooling-off while keeping newAdmin in cooling-off.
+    const { tenantId, owner1, owner2 } = await seedTenantWithTwoOwners();
+    // owner2 is in cooling-off, so owner1 is the only eligible manager and approves only with step-up.
     await superuserPool().query(
-      `UPDATE tenant_memberships SET role_granted_at = NOW() - INTERVAL '7 days' WHERE tenant_id = $1 AND user_id = $2`,
-      [firstOwner.tenantId, firstOwner.userId]
+      `UPDATE tenant_memberships SET role_granted_at = NOW() WHERE tenant_id = $1 AND user_id = $2`,
+      [tenantId, owner2]
     );
-    const adminWosId = `wos_admin_${randomUUID()}`;
-    const adminEmail = `admin-${randomUUID()}@example.test`;
-    const newAdmin = await provisionTenantIdentity(maintenancePool(), {
-      organizationId: orgId,
-      organizationName: "WorkOS App Org",
-      workosUserId: adminWosId,
-      email: adminEmail,
-      displayName: "New Admin",
-      workosRoleSlug: "admin"
-    });
-    expect(newAdmin.isFirstMember).toBe(false);
-    expect(newAdmin.role).toBe("admin");
-    expect(newAdmin.needsOwnerNotice).toBe(true);
-
-    // Durable retry property: repeating login before outbox flush still sees needsOwnerNotice = true!
-    const retriedBeforeNotice = await provisionTenantIdentity(maintenancePool(), {
-      organizationId: orgId,
-      organizationName: "WorkOS App Org",
-      workosUserId: adminWosId,
-      email: adminEmail,
-      displayName: "New Admin",
-      workosRoleSlug: "admin"
-    });
-    expect(retriedBeforeNotice.needsOwnerNotice).toBe(true);
-
-    const mailOutbox = new MailOutbox({ secret: "test-secret-governed-applications-mail-outbox-32chars" });
-    await withTenantScope(appPool(), firstOwner.tenantId, async (client) => {
-      await mailOutbox.queueOwnerNotice(client, firstOwner.tenantId, {
-        actorUserId: newAdmin.userId,
-        change: {
-          setting: "member_role",
-          targetUserId: newAdmin.userId,
-          previousRole: "none",
-          role: newAdmin.role
-        }
-      });
-      await client.query(
-        `UPDATE tenant_memberships SET owner_notice_pending = false WHERE tenant_id = $1 AND user_id = $2`,
-        [firstOwner.tenantId, newAdmin.userId]
-      );
-    });
-    const outboxRows = await superuserPool().query<{ kind: string }>(
-      `SELECT kind FROM email_outbox WHERE tenant_id = $1 AND user_id = $2`,
-      [firstOwner.tenantId, firstOwner.userId]
-    );
-    expect(outboxRows.rows.map((r) => r.kind)).toContain("tenant_setting_changed");
-    const afterNotice = await provisionTenantIdentity(maintenancePool(), {
-      organizationId: orgId,
-      organizationName: "WorkOS App Org",
-      workosUserId: adminWosId,
-      email: adminEmail,
-      displayName: "New Admin",
-      workosRoleSlug: "admin"
-    });
-    expect(afterNotice.needsOwnerNotice).toBe(false);
-
-    const tenantId = firstOwner.tenantId;
-    const owner1 = firstOwner.userId;
-    const owner2 = newAdmin.userId;
-
-    // Only one eligible manager exists while newAdmin is in cooling-off: primary owner cannot approve newAdmin's release as two-person approval under WorkOS.
     const ds = await datasets.createDataset(tenantId, { name: "Pilot Numeric IDs" }, owner1);
     // Use non-leading-zero numeric ticket IDs ("101", "102") so CSV snapshot infers "integer", proving approved manifest "text" overrides snapshot inference!
     await datasets.uploadCsvSnapshot(
@@ -946,10 +907,10 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
         tenantId,
         app.applicationId,
         rel.releaseId,
-        { userId: owner1, role: "owner", coolingOffMs: 86_400_000, verifyLocalOrWorkOsStepUp: async () => "workos_blocked" },
+        { userId: owner1, role: "owner", coolingOffMs: 86_400_000, verifyStepUp: async () => false },
         { expectedRevisionHash: rel.revisionHash }
       )
-    ).rejects.toMatchObject({ code: "workos_step_up_unavailable" });
+    ).rejects.toMatchObject({ code: "step_up_required" });
 
     // Move owner2 past cooling-off so two eligible managers now exist and owner1 approves.
     await superuserPool().query(
@@ -960,7 +921,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
       tenantId,
       app.applicationId,
       rel.releaseId,
-      { userId: owner1, role: "owner", coolingOffMs: 86_400_000, verifyLocalOrWorkOsStepUp: async () => "workos_blocked" },
+      { userId: owner1, role: "owner", coolingOffMs: 86_400_000, verifyStepUp: async () => false },
       { expectedRevisionHash: rel.revisionHash }
     );
 
@@ -1126,7 +1087,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
       tenantId,
       authored.application.applicationId,
       authored.release.releaseId,
-      { userId: owner2, role: "owner", coolingOffMs: 0, verifyLocalOrWorkOsStepUp: async () => "ok" },
+      { userId: owner2, role: "owner", coolingOffMs: 0, verifyStepUp: async () => true },
       { expectedRevisionHash: authored.release.revisionHash }
     );
 
@@ -1146,7 +1107,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
       tenantId,
       authored.application.applicationId,
       buggyDraft.releaseId,
-      { userId: owner2, role: "owner", coolingOffMs: 0, verifyLocalOrWorkOsStepUp: async () => "ok" },
+      { userId: owner2, role: "owner", coolingOffMs: 0, verifyStepUp: async () => true },
       { expectedRevisionHash: buggyDraft.revisionHash }
     );
 
@@ -1267,7 +1228,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
       tenantId,
       authored.application.applicationId,
       fixDraft.releaseId,
-      { userId: owner2, role: "owner", coolingOffMs: 0, verifyLocalOrWorkOsStepUp: async () => "ok" },
+      { userId: owner2, role: "owner", coolingOffMs: 0, verifyStepUp: async () => true },
       { expectedRevisionHash: fixDraft.revisionHash }
     );
 
@@ -1332,7 +1293,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
     const first = (await start())!;
     const snapshot = await datasets.uploadCsvSnapshot(tenantId, datasetId, Buffer.from("ticket_id\nA\n", "utf8"), {
       sourceSnapshotAt: new Date(Date.now() - 2 * 3_600_000),
-      uploadedByUserId: null, qualityTier: "silver", syncRunId: first.syncRunId, fencingToken: first.fencingToken
+      uploadedByUserId: null, syncRunId: first.syncRunId, fencingToken: first.fencingToken
     });
 
     const app = await applications.createApplication(
@@ -1353,7 +1314,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
     await applications.submitReleaseForApproval(tenantId, app.applicationId, draft.releaseId, owner1, viewer);
     await applications.approveRelease(
       tenantId, app.applicationId, draft.releaseId,
-      { userId: owner2, role: "owner", coolingOffMs: 0, verifyLocalOrWorkOsStepUp: async () => "ok" },
+      { userId: owner2, role: "owner", coolingOffMs: 0, verifyStepUp: async () => true },
       { expectedRevisionHash: draft.revisionHash }
     );
     const warn = vi.fn();
@@ -1640,8 +1601,6 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
     expect(detail?.syncRuns[0]?.rowsUpserted).toBe(2);
     expect(detail?.syncRuns[0]?.rowsDeleted).toBe(1);
     expect(detail?.dataset.latestSnapshot?.qualityTier).toBe("silver");
-    expect(detail?.dataset.latestSnapshot?.piiSummary?.piiDetected).toBe(true);
-    expect(detail?.dataset.latestSnapshot?.piiSummary?.flaggedColumns).toContain("assignee");
 
     const bytes = await datasets.readSnapshotBytes(detail!.snapshots[0]!);
     const parsed = parseCsvRecords(bytes.toString("utf8"));
@@ -1766,7 +1725,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
       tenantId,
       proxyApp.applicationId,
       proxyDraft.releaseId,
-      { userId: owner2, role: "owner", coolingOffMs: 0, verifyLocalOrWorkOsStepUp: async () => "ok", authorizeDatasets: true },
+      { userId: owner2, role: "owner", coolingOffMs: 0, verifyStepUp: async () => true, authorizeDatasets: true },
       { expectedRevisionHash: proxyDraft.revisionHash }
     );
     const proxyRun = await applications.enqueueRun(tenantId, proxyApp.applicationId, {
@@ -1890,9 +1849,8 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
       `UPDATE tenant_memberships SET role = 'owner' WHERE tenant_id = $1 AND user_id = $2`,
       [tenantId, owner2]
     );
-    await withTenantScope(superuserPool(), tenantId, async (client) => {
-      await endTenantMembership(client, { tenantId, userId: owner1, removedBy: owner2 });
-    });
+    await withSecurityChange(appPool(), tenantId, IGNORE_SECURITY_CHANGE, (_client, change) =>
+      removeTenantMember(change, owner1));
     const recoveredGrant = await datasets.upsertDatasetGrant(
       tenantId,
       restrictedDs.datasetId,

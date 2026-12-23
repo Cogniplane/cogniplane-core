@@ -8,7 +8,7 @@ const api = vi.hoisted(() => ({
   stepUp: vi.fn(), resetMemberPassword: vi.fn(), disableMember: vi.fn(), enableMember: vi.fn(), signOutMember: vi.fn(),
   resetMemberMfa: vi.fn(), fetchMySecurity: vi.fn(), fetchAuthConfig: vi.fn(), resendMemberLink: vi.fn()
 }));
-const SECURITY = { loginType: "local", passwordChangedAt: null, totpEnabled: false, recoveryCodesRemaining: 0, mfaRequired: false };
+const SECURITY = { passwordChangedAt: null, totpEnabled: false, recoveryCodesRemaining: 0, mfaRequired: false };
 
 /** The confirm button stays off until the dialog knows which proof to ask for. */
 async function confirmButton(dialog: HTMLElement, name: string): Promise<HTMLButtonElement> {
@@ -46,8 +46,8 @@ afterEach(() => {
 });
 
 describe("PersonSignIn", () => {
-  it("renders nothing for a WorkOS member", () => {
-    renderSection(person({ accountStatus: null }));
+  it("renders nothing for a removed account", () => {
+    renderSection(person({ accountStatus: "removed" }));
     expect(screen.queryByRole("region", { name: "Sign-in" })).toBeNull();
   });
 
@@ -131,7 +131,7 @@ describe("PersonSignIn", () => {
 });
 
 describe("PersonSignIn with email on", () => {
-  const EMAIL_ON = { mode: "jwt", loginTypes: ["local"], passwordRecovery: true, passkeys: false };
+  const EMAIL_ON = { mode: "jwt", passwordRecovery: true, passkeys: false };
 
   it("a reset emails the link: the manager sees where it went, never the link", async () => {
     api.fetchAuthConfig.mockResolvedValue(EMAIL_ON);

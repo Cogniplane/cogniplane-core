@@ -43,7 +43,6 @@ const PAGE_KEYWORDS: Record<AdminSectionId, string> = {
   users: "people members roles access person",
   "project-owners": "ownerless orphan recover recovery assign owner projects",
   policy: "policy center rules simulator decisions monitor enforce",
-  privacy: "pii personal data detection redaction",
   history: "audit changes log",
   sessions: "chats conversations investigate",
   artifacts: "artifacts uploads downloads documents investigate",
@@ -63,7 +62,6 @@ const APP_PAGES: readonly QuickJumpItem[] = [
 const ADMIN_PAGES: readonly QuickJumpItem[] = [
   ...ADMIN_LIVE_SECTIONS.map((section) => page(`page:${section.id}`, section.label,
     "group" in section ? `Admin · ${section.group}` : "Admin", `/admin/${section.id}`, PAGE_KEYWORDS[section.id])),
-  page("page:privacy-activity", "Privacy activity", "Admin · Governance", "/admin/privacy?tab=activity", "pii scans findings detections"),
   page("page:integrations", "Built-in integrations", "Admin · Setup", "/admin/connections#integrations", "github notion"),
   page("page:skill-review", "Skill submissions", "Admin · Setup", "/admin/skills?view=review", "review requests")
 ];

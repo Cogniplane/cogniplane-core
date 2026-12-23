@@ -1,14 +1,11 @@
 import { beforeEach, expect, it, vi } from "vitest";
 
-import { DEFAULT_PII_PROTECTION, type PiiRecentResponse } from "@cogniplane/shared-types";
-
-import { changeAdminMcpWidgetDomain, changeMemberRole, getAdminMcpWidgetDomains, getAdminPiiRecent, getAdminSessionDetail, listAdminSessionMessages, listAdminSessionToolEvents, listAdminSessionToolResults, listAdminSessions, listPolicyDecisions, saveAdminMcpConnection, updateTenantPiiProtection } from "./admin-api";
-import { wireRequest as request, wireRequestOptionalOn404 as requestOptionalOn404 } from "../test-helpers/api-client-mock";
+import { changeAdminMcpWidgetDomain, changeMemberRole, getAdminMcpWidgetDomains, getAdminSessionDetail, listAdminSessionMessages, listAdminSessionToolEvents, listAdminSessionToolResults, listAdminSessions, listPolicyDecisions, removeMember, saveAdminMcpConnection } from "./admin-api";
+import { wireRequest as request } from "../test-helpers/api-client-mock";
 
 vi.mock("./api-client", async () => (await import("../test-helpers/api-client-mock")).apiClientMock());
 beforeEach(() => {
   vi.mocked(request).mockReset();
-  vi.mocked(requestOptionalOn404).mockReset();
 });
 
 function requestedUrl(): URL {
@@ -61,8 +58,8 @@ it("serializes admin session filters and skips empty ones", async () => {
   expect(Object.fromEntries(url.searchParams)).toEqual({ userId: "u1", status: "active", cursor: "c+/=", limit: "25" });
 
   vi.mocked(request).mockClear();
-  await listAdminSessions({ alert: ["pii-blocked", "approval-rejected"] });
-  expect(requestedUrl().searchParams.get("alert")).toBe("pii-blocked,approval-rejected");
+  await listAdminSessions({ alert: ["errored", "approval-rejected"] });
+  expect(requestedUrl().searchParams.get("alert")).toBe("errored,approval-rejected");
 });
 
 it.each([
@@ -92,7 +89,7 @@ it("reads a session detail of a backend that does not page: no list has a next p
   };
   // The body of a backend before the paged lists: no `nextCursors`, no `messageStatus`.
   vi.mocked(request).mockResolvedValue({
-    overview, messages: [], approvals: [], piiRuns: [], auditEvents: [], toolEvents: [],
+    overview, messages: [], approvals: [], auditEvents: [], toolEvents: [],
     messageToolResults: [toolResult], artifacts: [], skills: [], mcpServers: []
   });
 
@@ -100,40 +97,6 @@ it("reads a session detail of a backend that does not page: no list has a next p
 
   expect(detail.nextCursors).toEqual({ messages: null, messageToolResults: null, toolEvents: null });
   expect(detail.messageToolResults[0]!.messageStatus).toBeNull();
-});
-
-const recent: PiiRecentResponse = {
-  range: { preset: "custom", from: "2026-09-01T00:00:00Z", to: "2026-09-30T23:59:59Z" }, actions: ["block"], rows: []
-};
-const optionalUrl = () => new URL(vi.mocked(requestOptionalOn404).mock.calls[0]![0], "http://localhost");
-
-it("asks for recent PII activity of a custom range, with the chosen actions and limit", async () => {
-  vi.mocked(requestOptionalOn404).mockResolvedValue(recent);
-
-  expect(await getAdminPiiRecent({
-    // limit 0 only checks that a zero is serialized; the backend requires at least 1.
-    range: "custom", from: "2026-09-01T00:00:00Z", to: "2026-09-30T23:59:59Z", actions: ["block", "failed"], limit: 0
-  })).toEqual(recent);
-
-  const url = optionalUrl();
-  expect(url.pathname).toBe("/admin/pii/recent");
-  expect(Object.fromEntries(url.searchParams)).toEqual({
-    range: "custom", from: "2026-09-01T00:00:00Z", to: "2026-09-30T23:59:59Z", actions: "block,failed", limit: "0"
-  });
-});
-
-it("leaves out empty actions and a missing limit", async () => {
-  vi.mocked(requestOptionalOn404).mockResolvedValue({ ...recent, range: { preset: "7d", from: "a", to: "b" } });
-
-  await getAdminPiiRecent({ range: "7d", actions: [] });
-
-  expect(Object.fromEntries(optionalUrl().searchParams)).toEqual({ range: "7d" });
-});
-
-it("returns null when the deployment has no recent-activity route", async () => {
-  vi.mocked(requestOptionalOn404).mockResolvedValue(undefined);
-
-  expect(await getAdminPiiRecent({ range: "7d" })).toBeNull();
 });
 
 const widgetDomains = {
@@ -171,35 +134,16 @@ it("rejects a widget domains response that has an unknown source list", async ()
   await expect(getAdminMcpWidgetDomains("research")).rejects.toThrow();
 });
 
-it("sends the PII settings with the revision that the form loaded", async () => {
-  vi.mocked(request).mockResolvedValue({ ok: true, piiProtection: DEFAULT_PII_PROTECTION, piiProtectionRevision: 4 });
-
-  expect(await updateTenantPiiProtection(DEFAULT_PII_PROTECTION, 3)).toEqual({ ok: true, piiProtection: DEFAULT_PII_PROTECTION, piiProtectionRevision: 4 });
-  const [path, init] = vi.mocked(request).mock.calls[0]!;
-  expect(path).toBe("/tenant/settings/pii");
-  expect(init?.method).toBe("PUT");
-  expect(JSON.parse(String(init?.body))).toEqual({ ...DEFAULT_PII_PROTECTION, expectedRevision: 3 });
-});
-
-it("sends no revision when the server sent none, so an older server accepts the save", async () => {
-  vi.mocked(request).mockResolvedValue({ ok: true, piiProtection: DEFAULT_PII_PROTECTION });
-
-  await updateTenantPiiProtection(DEFAULT_PII_PROTECTION, undefined);
-  expect(JSON.parse(String(vi.mocked(request).mock.calls[0]![1]?.body))).toEqual(DEFAULT_PII_PROTECTION);
-});
-
-// A local account's role change needs the manager's step-up token; a WorkOS
-// member's role change sends no step-up header.
-it("sends the step-up token with a role change only when there is one", async () => {
+it("sends the manager's step-up token with a role change and a removal", async () => {
   vi.mocked(request).mockResolvedValue({});
 
   await changeMemberRole("dana", "owner", "step-up-token");
-  await changeMemberRole("lee", "admin");
+  await removeMember("lee", "other-token");
 
   expect(vi.mocked(request).mock.calls[0]).toEqual(["/tenant/members/dana/role", {
     method: "PUT", body: JSON.stringify({ role: "owner" }), headers: { "X-Step-Up": "step-up-token" }
   }]);
-  expect(vi.mocked(request).mock.calls[1]).toEqual(["/tenant/members/lee/role", { method: "PUT", body: JSON.stringify({ role: "admin" }) }]);
+  expect(vi.mocked(request).mock.calls[1]).toEqual(["/tenant/members/lee", { method: "DELETE", headers: { "X-Step-Up": "other-token" } }]);
 });
 
 // An edit saves the whole draft, so it names the saved version that the draft

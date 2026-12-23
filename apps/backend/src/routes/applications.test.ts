@@ -68,11 +68,7 @@ function sampleReleaseRecord(status: "draft" | "pending_approval" | "approved" =
   };
 }
 
-function buildTestApp(
-  role: "owner" | "admin" | "member" = "owner",
-  authSource: "local" | "workos" = "local",
-  piiMode: "allow" | "block" | "transform" = "allow"
-) {
+function buildTestApp(role: "owner" | "admin" | "member" = "owner") {
   const app = Fastify();
   void app.register(multipart);
   app.decorateRequest("auth", null as never);
@@ -83,7 +79,7 @@ function buildTestApp(
       role,
       email: "owner@example.test",
       displayName: "Owner",
-      session: { authSource, familyId: "fam-1", securityVersion: 1 }
+      session: { familyId: "fam-1", securityVersion: 1 }
     } as never;
   });
 
@@ -168,9 +164,7 @@ function buildTestApp(
     }),
     queueSandboxCleanup: vi.fn().mockResolvedValue(undefined),
     approveRelease: vi.fn().mockImplementation(async (_t, _a, _r, actor) => {
-      const res = await actor.verifyLocalOrWorkOsStepUp();
-      if (res === "workos_blocked") throw new ApplicationDomainError(403, "workos_step_up_unavailable", "Blocked");
-      if (res === "step_up_required") throw new ApplicationDomainError(403, "step_up_required", "Step-up required");
+      if (!(await actor.verifyStepUp())) throw new ApplicationDomainError(403, "step_up_required", "Step-up required");
       return sampleReleaseRecord("approved");
     }),
     enqueueRun: vi.fn().mockResolvedValue({
@@ -214,19 +208,8 @@ function buildTestApp(
 
   const dataRoutes = new DataRouteControl({
     authMode: "jwt",
-    loginTypes: [authSource],
     ownerNotices: null
   });
-
-  const piiProtection = {
-    evaluateText: vi.fn().mockResolvedValue(
-      piiMode === "block"
-        ? { action: "block", blockReason: "Blocked PII upload.", findings: [{ type: "email" }], providerType: null, providerModel: null }
-        : piiMode === "transform"
-          ? { action: "transform", transformedText: "ticket_id\nTCK-REDACTED\n", findings: [] }
-          : { action: "allow", reason: "no_findings" }
-    )
-  };
 
   void app.register((instance) =>
     registerApplicationRoutes(instance, {
@@ -234,12 +217,11 @@ function buildTestApp(
       datasets,
       applications,
       dataRoutes,
-      piiProtection: piiProtection as never,
       config: createTestConfig({ ARTIFACT_MAX_UPLOAD_BYTES: 1024, E2B_API_KEY: "" })
     })
   );
 
-  return { app, datasets, applications, piiProtection };
+  return { app, datasets, applications };
 }
 
 describe("Application HTTP routes", () => {
@@ -262,26 +244,31 @@ describe("Application HTTP routes", () => {
     expect(repRes.statusCode).toBe(201);
   });
 
-  test("single-admin WorkOS tenant is refused on release approval (D19)", async () => {
-    const { app } = buildTestApp("owner", "workos");
+  test("a release approval without a step-up token is refused with the action (D19)", async () => {
+    const { app } = buildTestApp("owner");
     const res = await app.inject({
       method: "POST",
       url: "/applications/app-1/releases/rel-1/approve",
       payload: { expectedRevisionHash: "a".repeat(64) }
     });
     expect(res.statusCode).toBe(403);
-    expect(res.json().error).toBe("workos_step_up_unavailable");
+    expect(res.json()).toEqual({ error: "step_up_required", action: "application.release_approve" });
   });
 
-  test("owner uploads CSV snapshot over JSON endpoint and blocks PII or future snapshot timestamps", async () => {
-    const { app, datasets } = buildTestApp("owner", "local");
+  test("owner uploads CSV snapshot over JSON endpoint as sent, and future snapshot timestamps are refused", async () => {
+    const { app, datasets } = buildTestApp("owner");
     const res = await app.inject({
       method: "POST",
       url: "/datasets/ds-1/snapshots/csv",
       payload: { csvText: "ticket_id\nTCK-1\n" }
     });
     expect(res.statusCode).toBe(201);
-    expect(datasets.uploadCsvSnapshot).toHaveBeenCalledTimes(1);
+    expect(datasets.uploadCsvSnapshot).toHaveBeenCalledExactlyOnceWith(
+      "t-1",
+      "ds-1",
+      Buffer.from("ticket_id\nTCK-1\n", "utf8"),
+      expect.any(Object)
+    );
 
     const futureRes = await app.inject({
       method: "POST",
@@ -290,29 +277,6 @@ describe("Application HTTP routes", () => {
     });
     expect(futureRes.statusCode).toBe(400);
     expect(futureRes.json().error).toBe("invalid_source_snapshot_at");
-
-    const blockedApp = buildTestApp("owner", "local", "block");
-    const blockedRes = await blockedApp.app.inject({
-      method: "POST",
-      url: "/datasets/ds-1/snapshots/csv",
-      payload: { csvText: "ticket_id,email\nTCK-1,secret@example.test\n" }
-    });
-    expect(blockedRes.statusCode).toBe(422);
-    expect(blockedRes.json().error).toBe("pii_upload_blocked");
-
-    const transformedApp = buildTestApp("owner", "local", "transform");
-    const transformedRes = await transformedApp.app.inject({
-      method: "POST",
-      url: "/datasets/ds-1/snapshots/csv",
-      payload: { csvText: "ticket_id\nTCK-1\n" }
-    });
-    expect(transformedRes.statusCode).toBe(201);
-    expect(transformedApp.datasets.uploadCsvSnapshot).toHaveBeenCalledWith(
-      "t-1",
-      "ds-1",
-      Buffer.from("ticket_id\nTCK-REDACTED\n", "utf8"),
-      expect.any(Object)
-    );
 
     const oversizedRes = await app.inject({
       method: "POST",
@@ -324,7 +288,7 @@ describe("Application HTTP routes", () => {
   });
 
   test("covers dataset listing/creation, multipart upload, pilot seed, releases, rollback, revoke, events, and output", async () => {
-    const { app, datasets, applications } = buildTestApp("owner", "local");
+    const { app, datasets, applications } = buildTestApp("owner");
 
     expect((await app.inject({ method: "GET", url: "/datasets" })).statusCode).toBe(200);
     expect((await app.inject({ method: "POST", url: "/datasets", payload: { name: "Tickets" } })).statusCode).toBe(201);
@@ -339,7 +303,7 @@ describe("Application HTTP routes", () => {
       'Content-Disposition: form-data; name="file"; filename="tickets.csv"',
       "Content-Type: text/csv",
       "",
-      "ticket_id\nTCK-1\n",
+      "ticket_id\nTCK-1é\n",
       `--${boundary}--`,
       ""
     ].join("\r\n");
@@ -347,9 +311,11 @@ describe("Application HTTP routes", () => {
       method: "POST",
       url: "/datasets/ds-1/snapshots/csv",
       headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
-      payload: multipartBody
+      payload: Buffer.from(multipartBody, "latin1")
     });
     expect(mpRes.statusCode).toBe(201);
+    // Bytes that are not UTF-8 are replaced, because the executor cannot read them.
+    expect(vi.mocked(datasets.uploadCsvSnapshot).mock.calls[0]![2].toString("utf8")).toBe("ticket_id\nTCK-1\ufffd\n");
 
     // Pilot seed (fresh)
     vi.mocked(applications.listApplications).mockResolvedValueOnce([]);
@@ -489,7 +455,7 @@ describe("Application HTTP routes", () => {
         role: "owner",
         email: "owner@example.test",
         displayName: "Owner",
-        session: { authSource: "local", familyId: "fam-1", securityVersion: 1 }
+        session: { familyId: "fam-1", securityVersion: 1 }
       } as never;
     });
 
@@ -584,7 +550,7 @@ describe("Application HTTP routes", () => {
         applications,
         authoring,
         testRunner,
-        dataRoutes: new DataRouteControl({ authMode: "jwt", loginTypes: ["local"], ownerNotices: null }),
+        dataRoutes: new DataRouteControl({ authMode: "jwt", ownerNotices: null }),
         config: createTestConfig()
       })
     );
@@ -694,7 +660,7 @@ describe("Application HTTP routes", () => {
         role: "admin",
         email: "admin@example.test",
         displayName: "Admin",
-        session: { authSource: "local", familyId: "fam-1", securityVersion: 1 }
+        session: { familyId: "fam-1", securityVersion: 1 }
       } as never;
     });
 
@@ -761,7 +727,7 @@ describe("Application HTTP routes", () => {
             errorReports: []
           })
         } as unknown as ApplicationStore,
-        dataRoutes: new DataRouteControl({ authMode: "jwt", loginTypes: ["local"], ownerNotices: null }),
+        dataRoutes: new DataRouteControl({ authMode: "jwt", ownerNotices: null }),
         config: createTestConfig({ ARTIFACT_MAX_UPLOAD_BYTES: 1024, E2B_API_KEY: "" })
       })
     );
@@ -794,7 +760,7 @@ describe("Application HTTP routes", () => {
         role: "owner",
         email: "owner@example.test",
         displayName: "Owner",
-        session: { authSource: "local", familyId: "fam-1", securityVersion: 1 }
+        session: { familyId: "fam-1", securityVersion: 1 }
       } as never;
     });
 
@@ -876,7 +842,6 @@ describe("Application HTTP routes", () => {
             rowsUpserted: 3,
             rowsDeleted: 0,
             snapshotId: null,
-            piiSummary: null,
             errorCode: null,
             errorMessage: null,
             startedAt: "2026-12-20T00:00:00.000Z",
@@ -895,7 +860,7 @@ describe("Application HTTP routes", () => {
         datasets,
         datasetIngestion,
         applications: {} as ApplicationStore,
-        dataRoutes: new DataRouteControl({ authMode: "jwt", loginTypes: ["local"], ownerNotices: null }),
+        dataRoutes: new DataRouteControl({ authMode: "jwt", ownerNotices: null }),
         config: createTestConfig({ ARTIFACT_MAX_UPLOAD_BYTES: 1024, E2B_API_KEY: "" })
       })
     );
@@ -944,7 +909,7 @@ describe("Application HTTP routes", () => {
       errorCode: null, errorMessage: null, startedAt: "2026-12-20T00:00:00.000Z", finishedAt: null
     };
     const read = async (role: "owner" | "member", grants: unknown[] = []) => {
-      const { app, datasets } = buildTestApp(role, "local");
+      const { app, datasets } = buildTestApp(role);
       vi.mocked(datasets.listDatasets).mockResolvedValue([dataset] as never);
       (datasets as unknown as Record<string, unknown>).getDatasetDetail = vi.fn()
         .mockImplementation(async (_t, _d, viewer: { userId: string }) => ({
@@ -970,8 +935,8 @@ describe("Application HTTP routes", () => {
     expect((await read("member", [dataOwner])).detail).toContain("internal-42");
   });
 
-  test("guards pilot-seed (H2, L1), release submit (H3), test runner fixtures (H3), PII HTTP error masking (M4), and run events (M3)", async () => {
-    const { app, datasets, applications, piiProtection } = buildTestApp("owner", "local");
+  test("guards pilot-seed (H2, L1), release submit (H3), and run events (M3)", async () => {
+    const { app, datasets, applications } = buildTestApp("owner");
     (datasets as unknown as { getDatasetDetail: ReturnType<typeof vi.fn> }).getDatasetDetail = vi.fn().mockResolvedValue(null);
     const restrictedDraft = {
       ...sampleReleaseRecord("draft"),
@@ -1041,7 +1006,6 @@ describe("Application HTTP routes", () => {
           storageKey: "k",
           sourceFormat: "csv",
           qualityTier: "silver",
-          piiSummary: null,
           syncRunId: null,
           checksumSha256: "a".repeat(64),
           rowCount: 1,
@@ -1118,20 +1082,6 @@ describe("Application HTTP routes", () => {
     const pilotAppDeny = await app.inject({ method: "POST", url: "/applications/pilot-seed" });
     expect(pilotAppDeny.statusCode).toBe(403);
 
-    // PiiProtectionServiceError raw provider diagnostics are never exposed over HTTP (M4)
-    const { PiiProtectionServiceError } = await import("../services/pii/pii-protection-service.js");
-    piiProtection.evaluateText.mockRejectedValueOnce(
-      new PiiProtectionServiceError("pii_provider_unavailable", "secret Ollama stack: http://10.0.0.9:11434 token=abc")
-    );
-    const maskedPii = await app.inject({
-      method: "POST",
-      url: "/datasets/ds-1/snapshots/csv",
-      payload: { csvText: "ticket_id\nTCK-1\n" }
-    });
-    expect(maskedPii.statusCode).toBe(503);
-    expect(maskedPii.json().message).not.toContain("10.0.0.9");
-    expect(maskedPii.json().message).not.toContain("Ollama");
-
     const submitDeny = await app.inject({ method: "POST", url: "/applications/app-1/releases/rel-draft-r/submit" });
     expect(submitDeny.statusCode).toBe(403);
     expect(submitDeny.json().error).toBe("restricted_dataset_access_denied");
@@ -1141,7 +1091,7 @@ describe("Application HTTP routes", () => {
     expect(eventsOk.json().events).toHaveLength(1);
 
     // Member GET /applications/:id is NOT blocked by an unrelated restricted draft release
-    const memberApp = buildTestApp("member", "local");
+    const memberApp = buildTestApp("member");
     (memberApp.datasets as unknown as { assertReadableDatasets: ReturnType<typeof vi.fn> }).assertReadableDatasets = vi
       .fn()
       .mockImplementation(async (_t: string, ids: string[]) => {

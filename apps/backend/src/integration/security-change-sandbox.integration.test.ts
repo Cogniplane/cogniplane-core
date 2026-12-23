@@ -122,14 +122,14 @@ async function openTransaction(): Promise<{ client: PoolClient; pid: number }> {
   return { client, pid };
 }
 
-/** The tenant routes, called by the owner's local session, with a step-up that passes. */
+/** The tenant routes, called by the owner's session, with a step-up that passes. */
 async function tenantRoutes(t: Fixture, afterSecurityChange: AfterSecurityChange) {
   const app = Fastify();
   const ownerVersion = await versionOf(t.ownerId);
   app.addHook("preHandler", async (request) => {
     request.auth = {
       userId: t.ownerId, tenantId: t.tenantId, role: "owner", isAdmin: true,
-      session: { authSource: "local", familyId: "family-1", securityVersion: ownerVersion }
+      session: { familyId: "family-1", securityVersion: ownerVersion }
     };
   });
   const stepUp = {

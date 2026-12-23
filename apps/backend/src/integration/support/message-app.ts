@@ -3,7 +3,7 @@ import { testTurnControls } from "../../test-helpers/composition-stubs.js";
 // the application pool, a Pi Durable runtime adapter, and a fake provider key.
 //
 // The message route type names four stores that these tests never reach:
-// documents, uploads, provider keys and PII scan runs. They are cast here,
+// documents, uploads, and provider keys. They are cast here,
 // once, together with the partial tenant settings. A new required store then
 // fails the typecheck here, and not at run time in each test.
 
@@ -91,14 +91,10 @@ export async function buildMessageApp(options: MessageAppOptions) {
     async getRuntimePolicy() { return testRuntimePolicy; }
   };
   const quota = vi.fn(async () => null);
-  const evaluateTextWithPolicy = vi.fn(async () => ({
-    decision: { action: "allow" as const, reason: "no_findings" as const },
-    appliedPolicy: { mode: "detect" as const, revision: 1 }
-  }));
   // The message route does not reach these stores on the paths under test.
   const unusedStores = {} as Pick<
     MessageRouteStores,
-    "artifactProcessor" | "storage" | "getTenantAnthropicApiKey" | "piiScanRuns"
+    "artifactProcessor" | "storage" | "getTenantAnthropicApiKey"
   >;
   const routeStores = {
     ...unusedStores,
@@ -107,8 +103,7 @@ export async function buildMessageApp(options: MessageAppOptions) {
     hasProviderKey: async () => true,
     limits: { consumeRateLimit: options.consumeRateLimit ?? (async () => null), consumeTurnQuota: quota, sweepExpired: () => {} },
     customModels: { list: async () => [] },
-    artifacts: { listBySession: async () => [] },
-    piiProtection: { evaluateTextWithPolicy }
+    artifacts: { listBySession: async () => [] }
   };
   const servers: MessageServer[] = [];
 
@@ -172,7 +167,6 @@ export async function buildMessageApp(options: MessageAppOptions) {
     stores,
     config,
     quota,
-    evaluateTextWithPolicy,
     addServer,
     send: (sessionId: string, text: string, server: FastifyInstance = first.app) =>
       server.inject({ method: "POST", url: "/messages", payload: { sessionId, text, model } })

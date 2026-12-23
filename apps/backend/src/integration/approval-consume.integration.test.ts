@@ -2,7 +2,7 @@ import { describe, expect, test, vi } from "vitest";
 
 import { ApprovalStore } from "../services/auth/approval-store.js";
 import { adminDatabaseUrl, appPool, maintenancePool, superuserPool } from "./support/database.js";
-import { seedApproval, seedMembership, seedTenantGraph } from "./support/fixtures.js";
+import { seedApproval, seedMembership, seedTenantGraph, seedUser } from "./support/fixtures.js";
 
 // The MCP gateway claims an approved Policy Center decision before dispatch.
 // One approval must authorize exactly one call, even when dispatches race.
@@ -48,9 +48,10 @@ describe.skipIf(!adminDatabaseUrl())("ApprovalStore.consume", () => {
 
   test("refuses a claim by another user or tenant", async () => {
     const { owner, other, approvalId } = await setup();
-    await seedMembership(owner.tenantId, other.userId);
+    const colleague = await seedUser();
+    await seedMembership(owner.tenantId, colleague);
 
-    expect(await new ApprovalStore(maintenancePool()).consume(owner.tenantId, approvalId, other.userId)).toBe(false);
+    expect(await new ApprovalStore(maintenancePool()).consume(owner.tenantId, approvalId, colleague)).toBe(false);
     expect(await new ApprovalStore(maintenancePool()).consume(other.tenantId, approvalId, owner.userId)).toBe(false);
     expect(await new ApprovalStore(appPool()).consume(other.tenantId, approvalId, owner.userId)).toBe(false);
     expect(await consumedAt(approvalId)).toBeNull();

@@ -20,7 +20,7 @@ export function recordSecurityChanges(): { after: AfterSecurityChange; calls: Ch
 
 /**
  * Every place in the backend source that changes a security version, by its
- * method (`Class.method`) or route (`VERB /path`). security-change-sites.test.ts
+ * method (`Class.method`), function or route (`VERB /path`). security-change-sites.test.ts
  * checks this list against the source, and
  * security-change-sites.integration.test.ts runs each site against Postgres.
  */
@@ -39,7 +39,7 @@ export const SECURITY_CHANGE_SITES = [
   "LocalPasskeyService.register",
   "LocalPasskeyService.remove",
   "PUT /tenant/members/:userId/role",
-  "DELETE /tenant/members/:userId"
+  "removeTenantMember"
 ] as const;
 
 export type SecurityChangeSite = (typeof SECURITY_CHANGE_SITES)[number];

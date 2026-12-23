@@ -118,11 +118,11 @@ export function mayAssignRole(
  * command auth:recover-owner can open it. A new account is pending_setup, so
  * a manager cannot create an owner: the person becomes an owner after setup.
  * The operator commands (auth:bootstrap, auth:recover-owner) do not use this
- * rule. A member with no local account (null) has no setup to finish.
+ * rule.
  */
 export function ownerRoleRefusal(
   role: TenantMembershipRole,
-  localStatus: LocalAccountStatus | null
+  status: LocalAccountStatus | null
 ): "account_not_active" | null {
-  return role === "owner" && localStatus !== null && localStatus !== "active" ? "account_not_active" : null;
+  return role === "owner" && status !== "active" ? "account_not_active" : null;
 }

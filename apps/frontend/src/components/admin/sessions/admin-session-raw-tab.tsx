@@ -6,7 +6,11 @@ import type { AdminSessionDetailMessage } from "@cogniplane/shared-types";
 import { SessionCopyButton } from "./session-copy-button";
 import { formatTimestamp } from "../../../lib/time-format";
 import { PILL_GRAY, HINT, LIST_ITEM } from "../../../lib/ui-tokens";
-import { shortId } from "../../../lib/admin-pii-utils";
+
+/** Trims a long ID so that it fits in a row. */
+function shortId(id: string): string {
+  return id.length > 10 ? `${id.slice(0, 8)}…` : id;
+}
 
 export function AdminSessionRawTab(props: { messages: AdminSessionDetailMessage[] }) {
 

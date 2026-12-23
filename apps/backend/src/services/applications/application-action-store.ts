@@ -30,8 +30,6 @@ import { assertReadableDatasetsInTx, readsAllDatasets } from "./dataset-store.js
 
 const LIST_LIMIT = 100;
 
-const ACTIVE_ACCOUNT = `(li.status IS NULL OR li.status = 'active')`;
-
 function inputDatasetIds(manifest: ApplicationManifest): string[] {
   return [...new Set(manifest.inputs.map((input) => input.datasetId))];
 }
@@ -182,8 +180,8 @@ async function dispatchInTx(
     const recipients = await client.query<{ user_id: string }>(
       `SELECT m.user_id
        FROM tenant_memberships m
-       LEFT JOIN local_identities li ON li.tenant_id = m.tenant_id AND li.user_id = m.user_id
-       WHERE m.tenant_id = $1 AND m.user_id = ANY($2::text[]) AND ${ACTIVE_ACCOUNT}
+       JOIN local_identities li ON li.tenant_id = m.tenant_id AND li.user_id = m.user_id
+       WHERE m.tenant_id = $1 AND m.user_id = ANY($2::text[]) AND li.status = 'active'
          AND ${readsAllDatasets("m", "$3")}
        ORDER BY m.user_id`,
       [input.tenantId, input.spec.recipientUserIds, inputDatasetIds(input.manifest)]
@@ -342,8 +340,8 @@ export async function stageRunActionInTx(
   const approvers = await client.query<{ user_id: string }>(
     `SELECT m.user_id
      FROM tenant_memberships m
-     LEFT JOIN local_identities li ON li.tenant_id = m.tenant_id AND li.user_id = m.user_id
-     WHERE m.tenant_id = $1 AND m.role IN ('owner', 'admin') AND ${ACTIVE_ACCOUNT}
+     JOIN local_identities li ON li.tenant_id = m.tenant_id AND li.user_id = m.user_id
+     WHERE m.tenant_id = $1 AND m.role IN ('owner', 'admin') AND li.status = 'active'
        AND ${readsAllDatasets("m", "$2")}
      ORDER BY m.user_id`,
     [tenantId, inputDatasetIds(release.manifest)]
@@ -582,8 +580,8 @@ export class ApplicationActionStore {
     const managers = await client.query<{ user_id: string; role_granted_at: Date; reads_all: boolean }>(
       `SELECT m.user_id, m.role_granted_at, ${readsAllDatasets("m", "$2")} AS reads_all
        FROM tenant_memberships m
-       LEFT JOIN local_identities li ON li.tenant_id = m.tenant_id AND li.user_id = m.user_id
-       WHERE m.tenant_id = $1 AND m.role IN ('owner', 'admin') AND ${ACTIVE_ACCOUNT}`,
+       JOIN local_identities li ON li.tenant_id = m.tenant_id AND li.user_id = m.user_id
+       WHERE m.tenant_id = $1 AND m.role IN ('owner', 'admin') AND li.status = 'active'`,
       [tenantId, run.datasetIds]
     );
     const self = managers.rows.find((row) => row.user_id === actor.userId);

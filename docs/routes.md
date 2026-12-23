@@ -60,14 +60,6 @@ Other auth rules are in the subsystem documents.
 
 - GET `/admin/users/:userId/skills-connections` (admin)
 
-## [routes/admin/admin-pii-routes.ts](../apps/backend/src/routes/admin/admin-pii-routes.ts)
-
-- GET `/admin/pii/provider-status` (admin)
-- GET `/admin/pii/metrics` (admin)
-- GET `/admin/pii/top` (admin)
-- GET `/admin/pii/jobs/stats` (admin)
-- GET `/admin/pii/recent` (admin)
-
 ## [routes/admin/admin-policy-routes.ts](../apps/backend/src/routes/admin/admin-policy-routes.ts)
 
 - GET `/admin/policy/rules` (admin)
@@ -237,9 +229,6 @@ Other auth rules are in the subsystem documents.
 ## [routes/auth.ts](../apps/backend/src/routes/auth.ts)
 
 - GET `/auth/config`
-- GET `/auth/login`
-- POST `/auth/callback`
-- GET `/auth/organizations`
 
 ## [routes/health.ts](../apps/backend/src/routes/health.ts)
 
@@ -422,7 +411,6 @@ Other auth rules are in the subsystem documents.
 - PUT `/tenant`
 - PUT `/tenant/settings` (step-up)
 - PUT `/tenant/settings/marketplace` (step-up)
-- PUT `/tenant/settings/pii` (step-up)
 - GET `/tenant/members`
 - PUT `/tenant/members/:userId/role` (step-up)
 - DELETE `/tenant/members/:userId` (step-up)

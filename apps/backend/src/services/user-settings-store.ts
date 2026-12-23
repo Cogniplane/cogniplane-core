@@ -128,8 +128,8 @@ export type DueScheduledJob = ScheduledJobRecord & { revision: number };
 
 /**
  * A job as the scheduler claimed it. `ownerSecurityVersion` is the security
- * version of the owner's local account from the session that last saved the
- * job; null for a WorkOS owner. `runId` is the pending run that the claim
+ * version of the owner's account from the session that last saved the job.
+ * `runId` is the pending run that the claim
  * wrote, and `scheduledFor` its slot. `revision` is the revision that the
  * claim read.
  */
@@ -176,7 +176,7 @@ export type FinishJobRunResult =
 
 /** What a create or edit stores about the session that saved the job. */
 export type ScheduledJobOwnerSession = {
-  /** The session's local security version; null for a WorkOS session. */
+  /** The security version of the session; null when the request has no session. */
   ownerSecurityVersion: number | null;
 };
 
@@ -340,8 +340,7 @@ async function readOwnedJob(
 
 // True when the owner's local account had no security change (password change
 // or reset, sign out everywhere, disable, a factor change) after the session
-// that last saved the job, or the owner is a WorkOS account. Use it in a
-// statement on `scheduled_jobs`.
+// that last saved the job. Use it in a statement on `scheduled_jobs`.
 const OWNER_SECURITY_CURRENT_SQL = ownerSecurityVersionSql("scheduled_jobs");
 
 export class UserSettingsStore {
@@ -1010,8 +1009,8 @@ export class UserSettingsStore {
   }
 
   /**
-   * The current security version of a job owner's local account, or null
-   * for a WorkOS owner, who has no local identity. The worker compares it
+   * The current security version of a job owner's account, or null for an
+   * owner with no account in the tenant. The worker compares it
    * with the claimed job's `ownerSecurityVersion` before the turn starts.
    * Scheduler pool, read only.
    */

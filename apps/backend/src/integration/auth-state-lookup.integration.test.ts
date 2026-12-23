@@ -8,7 +8,6 @@ import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import { describe, expect, test } from "vitest";
 
-import type { AppConfig } from "../config.js";
 import { checkAuthAdmission } from "../lib/auth-admission.js";
 import { PasswordHasher } from "../lib/password-hash.js";
 import { bootstrapLocalTenant } from "../scripts/local-auth-commands-lib.js";
@@ -22,8 +21,7 @@ import { seedMembership, seedTenant, seedUser } from "./support/fixtures.js";
 const META: RequestMeta = { ipAddress: "203.0.113.9", userAgent: "integration" };
 const ORIGIN = "https://app.test";
 const PASSWORD = "purple elephants dance quietly";
-const LOCAL_LOGIN: Pick<AppConfig, "AUTH_LOGIN_TYPES"> = { AUTH_LOGIN_TYPES: ["local"] };
-const AUTH_STATE_FIRST_LINE = "SELECT tm.role, t.login_type, u.auth_source, li.status AS local_status, li.security_version,";
+const AUTH_STATE_FIRST_LINE = "SELECT tm.role, li.status AS account_status, li.security_version";
 
 const tokenOf = (url: string) => url.split("#token=")[1]!;
 const email = () => `${randomUUID()}@example.test`;
@@ -74,7 +72,7 @@ describe.skipIf(!adminDatabaseUrl())("auth state lookup", () => {
     const { pool, statements } = recordStatements(maintenancePool());
 
     expect(await new PrivilegedAuthStateLookup(pool).getAuthState(tenantId, userId)).toEqual({
-      role: "admin", loginType: "workos", authSource: "workos", localStatus: null, securityVersion: null
+      role: "admin", accountStatus: "active", securityVersion: 0
     });
     expect(statements).toEqual([{ via: "pool", firstLine: AUTH_STATE_FIRST_LINE, values: [tenantId, userId] }]);
   });
@@ -99,23 +97,22 @@ describe.skipIf(!adminDatabaseUrl())("auth state lookup", () => {
       expect(await scoped.getAuthState(boot.tenantId, created.userId)).toEqual(state);
       return state;
     };
-    const admission = async (sv: number) => checkAuthAdmission(LOCAL_LOGIN, await read(), { sv });
-    const local = { role: "member", loginType: "local", authSource: "local" } as const;
+    const admission = async (sv: number) => checkAuthAdmission(await read(), sv);
 
-    expect(await read()).toEqual({ ...local, localStatus: "pending_setup", securityVersion: 0 });
+    expect(await read()).toEqual({ role: "member", accountStatus: "pending_setup", securityVersion: 0 });
     expect(await admission(0)).toEqual({ ok: false, error: "session_revoked" });
 
     await service.redeemLink("account_setup", tokenOf(created.link!.url), PASSWORD, META);
-    expect(await read()).toEqual({ ...local, localStatus: "active", securityVersion: 1 });
+    expect(await read()).toEqual({ role: "member", accountStatus: "active", securityVersion: 1 });
     expect(await admission(1)).toMatchObject({ ok: true });
 
     await service.disableMember(boot.tenantId, created.userId, boot.userId, META);
-    expect(await read()).toEqual({ ...local, localStatus: "disabled", securityVersion: 2 });
+    expect(await read()).toEqual({ role: "member", accountStatus: "disabled", securityVersion: 2 });
     expect(await admission(1)).toEqual({ ok: false, error: "session_revoked" });
     expect(await admission(2)).toEqual({ ok: false, error: "session_revoked" });
 
     await service.enableMember(boot.tenantId, created.userId, boot.userId, META);
-    expect(await read()).toEqual({ ...local, localStatus: "active", securityVersion: 3 });
+    expect(await read()).toEqual({ role: "member", accountStatus: "active", securityVersion: 3 });
     expect(await admission(2)).toEqual({ ok: false, error: "session_revoked" });
     expect(await admission(3)).toMatchObject({ ok: true });
 
@@ -124,7 +121,7 @@ describe.skipIf(!adminDatabaseUrl())("auth state lookup", () => {
       `UPDATE tenant_memberships SET role = 'admin' WHERE tenant_id = $1 AND user_id = $2`,
       [boot.tenantId, created.userId]
     );
-    expect(await read()).toEqual({ ...local, role: "admin", localStatus: "active", securityVersion: 3 });
+    expect(await read()).toEqual({ role: "admin", accountStatus: "active", securityVersion: 3 });
 
     // Removal, as DELETE /tenant/members/:userId does it.
     await withSecurityChange(appPool(), boot.tenantId, IGNORE_SECURITY_CHANGE, async (client, change) => {

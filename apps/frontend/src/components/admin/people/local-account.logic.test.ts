@@ -20,8 +20,7 @@ describe("local account rules", () => {
     expect(newPersonRoles(admin)).toEqual(["member"]);
   });
 
-  it("has no sign-in status for WorkOS members or removed accounts", () => {
-    expect(accountStatusOf({ accountStatus: null })).toBeNull();
+  it("has no sign-in status for a removed account or one that the server did not name", () => {
     expect(accountStatusOf({})).toBeNull();
     expect(accountStatusOf({ accountStatus: "removed" })).toBeNull();
     expect(accountStatusOf({ accountStatus: "disabled" })).toBe("disabled");

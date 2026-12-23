@@ -10,7 +10,6 @@ import { AdminSessionArtifactsTab } from "./admin-session-artifacts-tab";
 import { AdminSessionAuditTab } from "./admin-session-audit-tab";
 import { AdminSessionLoadMore } from "./admin-session-load-more";
 import { AdminSessionOverviewTab } from "./admin-session-overview-tab";
-import { AdminSessionPiiTab } from "./admin-session-pii-tab";
 import { AdminSessionRawTab } from "./admin-session-raw-tab";
 import { AdminSessionResourcesCard } from "./admin-session-resources-card";
 import { AdminSessionToolsTab } from "./admin-session-tools-tab";
@@ -21,13 +20,12 @@ import type { AdminSessionDetailResponse } from "@cogniplane/shared-types";
 import { Card, CardContent } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
-export type SidebarTabId = "conversation" | "alerts" | "approvals" | "overview" | "tools" | "artifacts" | "pii" | "audit" | "raw";
+export type SidebarTabId = "conversation" | "alerts" | "approvals" | "overview" | "tools" | "artifacts" | "audit" | "raw";
 
 const DIAGNOSTICS = [
   { id: "overview", label: "Session details" },
   { id: "tools", label: "Tool calls" },
   { id: "artifacts", label: "Files" },
-  { id: "pii", label: "Privacy scans" },
   { id: "audit", label: "Audit events" },
   { id: "raw", label: "Raw messages" }
 ] as const;
@@ -105,12 +103,12 @@ export function AdminSessionDetailSidebar(props: { detail: AdminSessionDetailRes
             <div className="mt-4 min-w-0">
               <TabsContent value="conversation" className="data-[state=inactive]:hidden">
                 {jumpError ? <p ref={jumpNotice} tabIndex={-1} role="status" className="mb-3 scroll-mt-2 rounded-md p-2 text-sm text-on-surface-variant outline-none focus:ring-[3px] focus:ring-ring/50">{jumpError}</p> : null}
-                <AdminChatReplay messages={detail.messages} piiRuns={detail.piiRuns} />
+                <AdminChatReplay messages={detail.messages} />
                 <AdminSessionLoadMore timeline={timelines.messages} label="Load more messages" summary={`Showing the first ${loadedMessages}.`} />
               </TabsContent>
               <TabsContent value="alerts" className="data-[state=inactive]:hidden">
-                <AdminSessionAlertsTab messages={detail.messages} approvals={detail.approvals} piiRuns={detail.piiRuns} messagesPartlyLoaded={timelines.messages.hasMore} onJumpToMessage={(id) => { setJumpError(null); setActiveTab("conversation"); setJumpId(id); }} />
-                <AdminSessionLoadMore timeline={timelines.messages} label="Load more messages" summary={`Message errors and links to messages cover the first ${loadedMessages}. Privacy scans and approvals are complete.${failedMessageNotLoaded ? " A message of this session failed. It is not in the loaded messages." : ""}`} />
+                <AdminSessionAlertsTab messages={detail.messages} approvals={detail.approvals} messagesPartlyLoaded={timelines.messages.hasMore} onJumpToMessage={(id) => { setJumpError(null); setActiveTab("conversation"); setJumpId(id); }} />
+                <AdminSessionLoadMore timeline={timelines.messages} label="Load more messages" summary={`Message errors and links to messages cover the first ${loadedMessages}. Approvals are complete.${failedMessageNotLoaded ? " A message of this session failed. It is not in the loaded messages." : ""}`} />
               </TabsContent>
               <TabsContent value="approvals" className="data-[state=inactive]:hidden">
                 <AdminSessionApprovalsTab approvals={detail.approvals} />
@@ -130,7 +128,6 @@ export function AdminSessionDetailSidebar(props: { detail: AdminSessionDetailRes
                   </>
                 ) : null}
                 {activeTab === "artifacts" ? <AdminSessionArtifactsTab artifacts={detail.artifacts} /> : null}
-                {activeTab === "pii" ? <AdminSessionPiiTab piiRuns={detail.piiRuns} /> : null}
                 {activeTab === "audit" ? <AdminSessionAuditTab auditEvents={detail.auditEvents} /> : null}
                 {activeTab === "raw" ? (
                   <>

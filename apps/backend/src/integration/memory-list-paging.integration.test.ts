@@ -168,7 +168,6 @@ describe.skipIf(!adminDatabaseUrl())("memory list paging", () => {
     const otherTenantId = await seedTenant();
     const alice = await seedPerson(tenantId);
     const bob = await seedPerson(tenantId);
-    await seedMembership(otherTenantId, alice, "member");
     // The three users have rows at the same times. The ids are fixed, so the
     // tie on the time is broken the same way on every run: at 10:00:05, the
     // rows of Bob ("m-bob-…") and of the other tenant ("m-other-…") sort above

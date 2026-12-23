@@ -1,7 +1,7 @@
 "use client";
 
-import { isCancelledError, replaceEqualDeep, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo } from "react";
+import { isCancelledError, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useMemo } from "react";
 
 import type { Approval, Artifact, Message } from "@cogniplane/shared-types";
 
@@ -72,16 +72,9 @@ export function useSessionData(input: {
     selectedSessionId !== null &&
     sessionData !== undefined &&
     sessionDetailQuery.isFetchedAfterMount;
-  // An artifact poll writes a new data object with the same messages and
-  // approvals. It must not apply the side state again.
-  const savedMessages = sessionData?.messages;
-  const savedApprovals = sessionData?.approvals;
-  const savedReadOrder = sessionData?.readOrder;
   const saved = useMemo<SavedSideState | undefined>(
-    () => isSessionDataReady && savedMessages && savedApprovals && savedReadOrder !== undefined
-      ? savedSideState({ messages: savedMessages, approvals: savedApprovals, readOrder: savedReadOrder })
-      : undefined,
-    [isSessionDataReady, savedMessages, savedApprovals, savedReadOrder]
+    () => isSessionDataReady && sessionData ? savedSideState(sessionData) : undefined,
+    [isSessionDataReady, sessionData]
   );
 
   const loadError = sessionDetailQuery.error && !isCancelledError(sessionDetailQuery.error)
@@ -89,46 +82,6 @@ export function useSessionData(input: {
       ? sessionDetailQuery.error.message
       : String(sessionDetailQuery.error)
     : null;
-
-  const hasInFlightArtifact = artifacts.some(
-    (artifact) => artifact.status === "pending" || artifact.status === "processing"
-  );
-
-  const artifactsPollQuery = useQuery({
-    queryKey: selectedSessionId
-      ? queryKeys.sessions.artifacts(selectedSessionId)
-      : ["sessions", "artifacts", "__no-session__"],
-    queryFn: async ({ signal }) => {
-      if (!selectedSessionId) return undefined;
-      // Reject a poll if a newer detail result lands before it returns.
-      // Use the update counter: separate writes can share a millisecond timestamp.
-      const detailDataUpdateCount =
-        queryClient.getQueryState(queryKeys.sessions.detail(selectedSessionId))
-          ?.dataUpdateCount ?? 0;
-      return {
-        artifacts: await listArtifacts(selectedSessionId, signal),
-        detailDataUpdateCount
-      };
-    },
-    enabled: selectedSessionId !== null && hasInFlightArtifact,
-    refetchInterval: hasInFlightArtifact ? 2_000 : false
-  });
-
-  useEffect(() => {
-    if (!selectedSessionId || !isSessionDataReady || !artifactsPollQuery.data) return;
-    const detailState = queryClient.getQueryState(
-      queryKeys.sessions.detail(selectedSessionId)
-    );
-    if (artifactsPollQuery.data.detailDataUpdateCount !== detailState?.dataUpdateCount) {
-      return;
-    }
-    const detailKey = queryKeys.sessions.detail(selectedSessionId);
-    const current = queryClient.getQueryData<SessionData>(detailKey);
-    if (!current) return;
-    const artifacts = replaceEqualDeep(current.artifacts, artifactsPollQuery.data.artifacts);
-    if (artifacts === current.artifacts) return;
-    queryClient.setQueryData<SessionData>(detailKey, { ...current, artifacts });
-  }, [artifactsPollQuery.data, isSessionDataReady, queryClient, selectedSessionId]);
 
   const refreshSessionData = useCallback(
     async (sessionId: string) => {
@@ -153,7 +106,7 @@ export function useSessionData(input: {
     artifacts,
     /** The pending approvals of the saved data, for the shell while no chat
      *  reports its own count. */
-    savedApprovals: savedApprovals ?? EMPTY_SESSION_DATA.approvals,
+    savedApprovals: sessionData?.approvals ?? EMPTY_SESSION_DATA.approvals,
     /** The side state for the chat, from a fetch of this visit. */
     saved,
     refreshSessionData,

@@ -1,11 +1,9 @@
-import { disabledDraftPii } from "../test-helpers/composition-stubs.js";
 import Fastify from "fastify";
 import multipart from "@fastify/multipart";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, onTestFinished, test, vi } from "vitest";
-import { DEFAULT_PII_PROTECTION, type PiiProtectionSettings } from "@cogniplane/shared-types";
 import { registerArtifactRoutes } from "../routes/artifacts.js";
 import { registerProjectFileRoutes } from "../routes/project-files.js";
 import { ProjectFileStore } from "../services/project-file-store.js";
@@ -18,21 +16,13 @@ import { ArtifactProcessor } from "../services/artifacts/artifact-processor.js";
 import { OfficePreviewer } from "../services/artifacts/office-previewer.js";
 import { PdfPagePreviewer } from "../services/artifacts/pdf-page-previewer.js";
 import { AuditEventStore } from "../services/audit-event-store.js";
-import { PiiArtifactScanEnqueuer } from "../services/pii/pii-artifact-scan-enqueuer.js";
-import { PiiScanRunStore } from "../services/pii/pii-scan-run-store.js";
-import { PiiScanJobStore } from "../services/pii/pii-scan-job-store.js";
-import { PiiScanJobHandler } from "../services/pii/pii-scan-job-handler.js";
-import { StorageGc } from "../services/storage/storage-gc.js";
-import type { PiiDecision } from "../services/pii/pii-protection-service.js";
 import * as uploadAccess from "../services/session-upload-access.js";
 import * as projectAccess from "../services/project-access.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
-import { appPool, maintenancePool, superuserPool, adminDatabaseUrl } from "./support/database.js";
-import { seedTenant, seedUser, seedMembership } from "./support/fixtures.js";
-import { PiiImportScopeRegistry } from "../services/pii/pii-import-scopes.js";
-import { resolvePiiPolicy } from "../services/pii/pii-policy.js";
+import { appPool, superuserPool, adminDatabaseUrl } from "./support/database.js";
+import { seedTenant, seedUser, seedMembership, setArtifactStatus } from "./support/fixtures.js";
 
-async function setup(mode: PiiProtectionSettings["mode"] = "off") {
+async function setup() {
   const tenantId = await seedTenant(), ownerId = await seedUser(), editorId = await seedUser(), viewerId = await seedUser();
   for (const userId of [ownerId, editorId, viewerId]) await seedMembership(tenantId, userId);
   const projects = new ProjectStore(appPool());
@@ -55,55 +45,14 @@ async function setup(mode: PiiProtectionSettings["mode"] = "off") {
   await app.register(multipart);
   let auth = { tenantId, userId: editorId, role: "member" as const, isAdmin: false };
   app.addHook("preHandler", async request => { request.auth = auth; });
-  const auditEvents = new AuditEventStore(appPool());
-  const piiScanRuns = new PiiScanRunStore(appPool());
-  const piiScanJobs = new PiiScanJobStore(appPool(), superuserPool());
-  const evaluateArtifact = vi.fn(async (): Promise<PiiDecision> => ({ action: "allow", reason: "no_findings" }));
-  const readPolicy = vi.fn(async (readTenantId: string) => ({
-    tenantId: readTenantId,
-    policy: resolvePiiPolicy({
-      ...DEFAULT_PII_PROTECTION, enabled: mode !== "off", mode,
-      scopes: { ...DEFAULT_PII_PROTECTION.scopes, uploads: true },
-    }, new PiiImportScopeRegistry()),
-    revision: 1
-  }));
-  const isSubjectInScope = () => true;
-  const subjectReader = {
-    readMessageText: async () => null,
-    readArtifact: async ({ artifactId }: { artifactId: string }) => {
-      const artifact = await artifacts.get(tenantId, artifactId);
-      if (!artifact) return null;
-      return { artifactId, contentType: artifact.mimeType, entityTypes: [], readContent: async () => {
-        const handle = await storage.openReadStream(artifact.storageKey);
-        const chunks: Buffer[] = [];
-        for await (const chunk of handle.stream) chunks.push(Buffer.from(chunk));
-        return Buffer.concat(chunks).toString();
-      } };
-    },
-  };
-  const storageGc = new StorageGc({
-    maintenanceDb: maintenancePool(),
-    artifactStorage: storage,
-    skillBundleStorage: { deleteBundle: async () => { throw new Error("no bundle in this test"); } }
-  });
-  const scanDeps = { artifacts, storageGc, piiScanRuns, piiScanJobs, subjectReader, auditEvents,
-    piiProtection: { readPolicy, isSubjectInScope,
-      evaluateArtifactWithPolicy: async () => ({ decision: await evaluateArtifact(), appliedPolicy: { mode, revision: 1 } }),
-      evaluateTextWithPolicy: async () => ({
-        decision: { action: "allow", reason: "no_findings" } as PiiDecision, appliedPolicy: { mode, revision: 1 }
-      }) },
-    logger: app.log };
-  const enqueuer = new PiiArtifactScanEnqueuer(scanDeps);
-  const worker = new PiiScanJobHandler({ ...scanDeps, messages: { setPiiDetail: async () => {} } });
   const processor = new ArtifactProcessor({ config, storage, logger: app.log });
   const pdfPagePreviewer = PdfPagePreviewer.fromAppConfig({ config, storage, logger: app.log });
   const officePreviewer = new OfficePreviewer({ storage });
   await registerArtifactRoutes(app, { sessions, artifacts, storage, processor, pdfPages: pdfPagePreviewer,
-    office: officePreviewer, piiScanEnqueuer: enqueuer, limits: { consumeRateLimit: async () => null } });
-  // These routes publish uploads and read versions; neither needs the PII service.
+    office: officePreviewer, limits: { consumeRateLimit: async () => null } });
   await registerProjectFileRoutes(app, { artifactStorage: storage, artifactProcessor: processor, pdfPagePreviewer,
     officePreviewer,
-    limits: { consumeRateLimit: async () => null } as never, projectFiles: new ProjectFileStore(appPool(), app.log, disabledDraftPii) });
+    limits: { consumeRateLimit: async () => null } as never, projectFiles: new ProjectFileStore(appPool(), app.log) });
   onTestFinished(async () => { await app.close(); await rm(root, { recursive: true, force: true }); });
   const upload = async (target = project.referenceSessionId, text = "Shared report", mime = "text/plain") => {
     const form = new FormData();
@@ -120,8 +69,7 @@ async function setup(mode: PiiProtectionSettings["mode"] = "off") {
   const count = async () => Number((await superuserPool().query(
     "SELECT count(*) FROM artifacts WHERE tenant_id=$1", [tenantId])).rows[0].count);
   return { app, tenantId, ownerId, editorId, viewerId, project, actor, members, projects, sessionId,
-    sessions, artifacts, storage, put, remove, upload, publish, count, readPolicy,
-    evaluateArtifact, enqueuer, worker, piiScanJobs,
+    sessions, artifacts, storage, put, remove, upload, publish, count,
     authenticate: (userId: string, tenant = tenantId) => { auth = { ...auth, userId, tenantId: tenant }; } };
 }
 
@@ -171,7 +119,6 @@ describe.skipIf(!adminDatabaseUrl())("shared session uploads", () => {
     h.authenticate(outsider);
     expect((await h.upload()).statusCode).toBe(404);
     const otherTenant = await seedTenant();
-    await seedMembership(otherTenant, h.editorId);
     h.authenticate(h.editorId, otherTenant);
     expect((await h.upload()).statusCode).toBe(404);
     await h.members.setMember(h.actor, h.ownerId, null, { confirmNoOwner: true });
@@ -208,9 +155,6 @@ describe.skipIf(!adminDatabaseUrl())("shared session uploads", () => {
       expect(await h.count()).toBe(0);
       expect(h.remove).toHaveBeenCalledOnce();
       await expect(h.storage.openReadStream(h.remove.mock.calls[0]![0])).rejects.toThrow();
-      // The policy is read before the row exists, so an upload that needs no
-      // scan commits ready. Nothing is scanned.
-      expect(h.evaluateArtifact).not.toHaveBeenCalled();
       expect((await superuserPool().query(
         "SELECT id FROM audit_events WHERE tenant_id=$1 AND event_type='artifact_uploaded'", [h.tenantId])).rows).toEqual([]);
     },
@@ -317,11 +261,11 @@ describe.skipIf(!adminDatabaseUrl())("shared session uploads", () => {
     expect((await h.upload(personal.sessionId)).statusCode).toBe(201);
   });
 
-  // The pending row and its audit event commit together. Postgres refuses the
-  // audit insert after the row insert in the same transaction, so nothing
-  // commits, the bytes are deleted and no scan starts.
-  test("rolls back the pending row and deletes the bytes when the upload audit insert fails", async () => {
-    const h = await setup("detect");
+  // The row and its audit event commit together. Postgres refuses the audit
+  // insert after the row insert in the same transaction, so nothing commits
+  // and the bytes are deleted.
+  test("rolls back the row and deletes the bytes when the upload audit insert fails", async () => {
+    const h = await setup();
     const createAuditEvent = AuditEventStore.createInTransaction.bind(AuditEventStore);
     let rowsInTransaction: number | undefined;
     const audit = vi.spyOn(AuditEventStore, "createInTransaction").mockImplementationOnce(async (client, input) => {
@@ -330,12 +274,9 @@ describe.skipIf(!adminDatabaseUrl())("shared session uploads", () => {
       // Not an inet value: the real INSERT INTO audit_events fails.
       return createAuditEvent(client, { ...input, ipAddress: "not-an-ip-address" });
     });
-    const enqueue = vi.spyOn(h.enqueuer, "enqueue");
     const uploadAudits = async () => (await superuserPool().query(
       "SELECT user_id, session_id, payload FROM audit_events WHERE tenant_id=$1 AND event_type='artifact_uploaded'",
       [h.tenantId])).rows;
-    const scanRows = async (table: "pii_scan_runs" | "pii_scan_jobs") => Number((await superuserPool().query(
-      `SELECT count(*) FROM ${table} WHERE tenant_id=$1`, [h.tenantId])).rows[0].count);
     try {
       expect((await h.upload()).statusCode).toBe(500);
       expect(audit).toHaveBeenCalledOnce();
@@ -346,17 +287,11 @@ describe.skipIf(!adminDatabaseUrl())("shared session uploads", () => {
       const stored = await h.put.mock.results[0]!.value;
       expect(h.remove).toHaveBeenCalledExactlyOnceWith(stored.storageKey);
       await expect(h.storage.openReadStream(stored.storageKey)).rejects.toThrow();
-      expect(enqueue).not.toHaveBeenCalled();
-      // The policy is read before the row exists, so an upload that needs no
-      // scan commits ready. Nothing is scanned.
-      expect(h.evaluateArtifact).not.toHaveBeenCalled();
-      expect(await scanRows("pii_scan_runs")).toBe(0);
-      expect(await scanRows("pii_scan_jobs")).toBe(0);
     } finally {
       audit.mockRestore();
     }
 
-    // A retry commits one row with one event, then queues one scan.
+    // A retry commits one ready row with one event.
     const retry = await h.upload();
     expect(retry.statusCode).toBe(201);
     const artifact = retry.json().artifact;
@@ -372,86 +307,16 @@ describe.skipIf(!adminDatabaseUrl())("shared session uploads", () => {
         fileSizeBytes: "Shared report".length
       }
     }]);
-    expect(enqueue).toHaveBeenCalledOnce();
-    expect(await scanRows("pii_scan_runs")).toBe(1);
-    expect((await superuserPool().query(
-      "SELECT count(*) FROM pii_scan_jobs WHERE tenant_id=$1 AND subject_id=$2",
-      [h.tenantId, artifact.artifactId])).rows[0].count).toBe("1");
+    expect((await h.artifacts.get(h.tenantId, artifact.artifactId))?.status).toBe("ready");
   });
 
-  // The scan run, the pending detail and the job commit in one transaction.
-  // A job insert that fails in it leaves no scan run; the upload fails.
-  test("rolls back the scan state and fails the upload, keeping the bytes, when the scan job insert fails", async () => {
-    const h = await setup("detect");
-    const enqueueScan = h.piiScanJobs.enqueueArtifactScan.bind(h.piiScanJobs);
-    // `off` passes the scan run check and fails the job check, in the transaction.
-    const jobInsert = vi.spyOn(h.piiScanJobs, "enqueueArtifactScan")
-      .mockImplementationOnce(input => enqueueScan({ ...input, mode: "off" as never }));
-
-    const response = await h.upload();
-
-    expect(response.statusCode).toBe(503);
-    expect(response.json().error).toBe("pii_enqueue_failed");
-    expect(response.json().message).toBe("The file scan could not be queued. Try again later.");
-    expect(jobInsert).toHaveBeenCalledOnce();
-    await expect(jobInsert.mock.results[0]!.value).rejects.toThrow(/pii_scan_jobs_mode_check/);
-    const artifacts = (await superuserPool().query(
-      "SELECT artifact_id, status, storage_key, detail_json FROM artifacts WHERE tenant_id=$1", [h.tenantId])).rows;
-    expect(artifacts).toHaveLength(1);
-    const [artifact] = artifacts;
-    expect((await superuserPool().query(
-      "SELECT count(*) FROM pii_scan_runs WHERE tenant_id=$1", [h.tenantId])).rows[0].count).toBe("0");
-    expect(artifact.status).toBe("failed");
-    expect(artifact.detail_json.pii).toEqual({ status: "failed", modeApplied: "detect", summaryText: "pii_enqueue_failed" });
-    expect((await superuserPool().query(
-      "SELECT count(*) FROM pii_scan_jobs WHERE tenant_id=$1", [h.tenantId])).rows[0].count).toBe("0");
-    // The content was not scanned: the bytes stay and the file stays unpublished.
-    expect(h.remove).not.toHaveBeenCalled();
-    const handle = await h.storage.openReadStream(artifact.storage_key);
-    const chunks: Buffer[] = [];
-    for await (const chunk of handle.stream) chunks.push(Buffer.from(chunk));
-    expect(Buffer.concat(chunks).toString()).toBe("Shared report");
-    expect((await h.publish(artifact.artifact_id)).statusCode).toBe(404);
-  });
-
-  test("keeps the file unpublished before enqueue and completes queued scans under the uploader's identity", async () => {
-    const h = await setup("detect");
-    const enqueue = h.enqueuer.enqueue.bind(h.enqueuer);
-    vi.spyOn(h.enqueuer, "enqueue").mockImplementationOnce(async (input, plan) => {
-      expect((await h.artifacts.get(h.tenantId, input.artifactId))?.status).toBe("pending");
-      expect((await h.publish(input.artifactId)).statusCode).toBe(404);
-      return enqueue(input, plan);
-    });
-    const response = await h.upload();
-    expect(response.statusCode).toBe(201);
-    const artifact = response.json().artifact;
-    expect(artifact).toMatchObject({ status: "pending", detail: { pii: { status: "pending" } } });
-    expect((await h.publish(artifact.artifactId)).statusCode).toBe(404);
-    const jobs = await h.piiScanJobs.claimDueJobs(100);
-    const job = jobs.find(item => item.subjectId === artifact.artifactId)!;
-    expect(job).toMatchObject({ sourceUserId: h.editorId, sourceSessionId: h.project.referenceSessionId });
-    await h.worker.execute(job);
-    expect((await h.artifacts.get(h.tenantId, artifact.artifactId))).toMatchObject({ status: "ready", detail: { pii: { status: "scanned" } } });
-    expect((await h.publish(artifact.artifactId)).statusCode).toBe(201);
-  });
-
-  test("synchronous scan failures never publish ready source files", async () => {
-    const h = await setup("block");
-    h.evaluateArtifact.mockRejectedValue(new Error("Provider unavailable"));
-    expect((await h.upload()).statusCode).toBe(503);
-    const [artifact] = await h.artifacts.listByProject(h.tenantId, h.editorId, h.project.projectId);
-    expect(artifact).toMatchObject({ status: "failed", userId: h.editorId, detail: { pii: { status: "failed" } } });
-    expect((await h.publish(artifact!.artifactId)).statusCode).toBe(404);
-  });
-
-  test("rechecks read access after a synchronous scan without discarding already accepted project content", async () => {
-    const h = await setup("block");
-    h.evaluateArtifact.mockImplementationOnce(async () => {
-      await h.members.setMember(h.actor, h.editorId, null);
-      return { action: "allow", reason: "no_findings" };
-    });
-    expect((await h.upload()).statusCode).toBe(404);
-    const files = await h.artifacts.listByProject(h.tenantId, h.ownerId, h.project.projectId);
-    expect(files).toMatchObject([{ status: "ready", userId: h.editorId }]);
+  test("a failed file cannot be published to the library", async () => {
+    const h = await setup();
+    const { artifactId } = (await h.upload()).json().artifact;
+    await setArtifactStatus(artifactId, "failed");
+    expect((await h.publish(artifactId)).statusCode).toBe(404);
+    // Positive control: the same file, ready again.
+    await setArtifactStatus(artifactId, "ready");
+    expect((await h.publish(artifactId)).statusCode).toBe(201);
   });
 });

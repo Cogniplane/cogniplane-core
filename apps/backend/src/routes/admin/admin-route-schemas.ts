@@ -103,9 +103,6 @@ export const rolloutBodySchema = z.object({
 const sessionStatusSchema = z.enum(["active", "errored"]);
 
 const sessionAlertSchema = z.enum([
-  "pii-blocked",
-  "pii-transformed",
-  "pii-detected",
   "approval-rejected",
   "approval-pending",
   "errored"

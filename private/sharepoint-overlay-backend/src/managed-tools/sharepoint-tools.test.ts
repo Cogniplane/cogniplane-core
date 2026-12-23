@@ -434,10 +434,10 @@ test("sharepoint_import_file_to_session returns error when import throws", async
 });
 
 test.each([
-  { name: "a pending scan", status: "pending", detail: {}, written: false },
-  { name: "a blocked scan", status: "ready", detail: { pii: { status: "blocked" } }, written: false },
-  { name: "a cleared scan", status: "ready", detail: { pii: { status: "scanned" } }, written: true },
-] as const)("sharepoint_import_file_to_session writes the workspace copy only after $name", async ({ status, detail, written }) => {
+  { name: "writes the workspace copy of a file", fileSizeBytes: 1, written: true },
+  { name: "writes the workspace copy of a file at the 10 MB limit", fileSizeBytes: 10 * 1024 * 1024, written: true },
+  { name: "writes no workspace copy of a file over 10 MB", fileSizeBytes: 10 * 1024 * 1024 + 1, written: false }
+] as const)("sharepoint_import_file_to_session $name", async ({ fileSizeBytes, written }) => {
   const writes: string[] = [];
   const t = createSharepointTools({
     ...deps,
@@ -448,16 +448,16 @@ test.each([
         artifactId: "0199aaaa-0000-7000-8000-000000000001",
         artifactName: "report.txt",
         mimeType: "text/plain",
-        fileSizeBytes: 1,
-        status,
+        fileSizeBytes,
+        status: "ready",
         storageKey: "k",
-        detail
+        detail: {}
       })
     })
   }).find((x) => x.name === "sharepoint_import_file_to_session")!;
 
   const result = await t.handler({ context: fakeContext, arguments: { driveId: "d", itemId: "i" } });
-  expect(result.status).toBe(status);
+  expect(result.status).toBe("ready");
   expect(writes).toEqual(written ? ["./artifacts/report_0199aaaa-0000-7000-8000-000000000001.txt"] : []);
 });
 

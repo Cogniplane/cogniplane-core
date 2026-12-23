@@ -12,18 +12,15 @@ function senderOf(worker: ReturnType<typeof buildMailWorker>): unknown {
   return (worker as unknown as { deps: { sender: unknown } }).deps.sender;
 }
 
-test("a worker runs in jwt mode for every login type; it has a sender only with SMTP settings", () => {
+test("a worker runs in jwt mode; it has a sender only with SMTP settings", () => {
   // dev-headers mode has no email.
   expect(buildMailWorker(createTestConfig(), db, logger)).toBeNull();
 
-  for (const loginTypes of [["local"], ["workos"]] as const) {
-    const cleanupOnly = buildMailWorker(createTestConfig({ AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: loginTypes }), db, logger);
-    expect(cleanupOnly, loginTypes[0]).not.toBeNull();
-    expect(senderOf(cleanupOnly), loginTypes[0]).toBeNull();
+  const cleanupOnly = buildMailWorker(createTestConfig({ AUTH_MODE: "jwt" }), db, logger);
+  expect(cleanupOnly).not.toBeNull();
+  expect(senderOf(cleanupOnly)).toBeNull();
 
-    // WorkOS owners get the notice of a data setting change.
-    const sending = buildMailWorker(createTestConfig({ AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: loginTypes, ...MAIL }), db, logger);
-    expect(senderOf(sending), loginTypes[0]).not.toBeNull();
-    sending?.close();
-  }
+  const sending = buildMailWorker(createTestConfig({ AUTH_MODE: "jwt", ...MAIL }), db, logger);
+  expect(senderOf(sending)).not.toBeNull();
+  sending?.close();
 });

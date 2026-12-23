@@ -97,9 +97,9 @@ export type TenantMemberRecord = {
   isBetaTester: boolean;
   createdAt: string;
   updatedAt: string;
-  /** Local accounts only: pending_setup, active, disabled. Null for WorkOS members. */
-  accountStatus?: "pending_setup" | "active" | "disabled" | "removed" | null;
-  /** Local accounts only: a second factor (authenticator app or passkey) is set up. */
+  /** Absent when the query did not read the account. */
+  accountStatus?: "pending_setup" | "active" | "disabled" | "removed";
+  /** A second factor (authenticator app or passkey) is set up. */
   mfaEnabled?: boolean;
   /** Local accounts only. */
   passkeyCount?: number;

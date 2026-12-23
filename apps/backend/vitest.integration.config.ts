@@ -54,7 +54,6 @@ export default defineConfig({
         "src/test-helpers/**",
         "src/integration/support/**",
         "src/types.d.ts",
-        "src/services/pii/pii-provider.ts",
         "src/services/integrations/contracts.ts",
         "src/scripts/seed-dev-data.ts"
       ]

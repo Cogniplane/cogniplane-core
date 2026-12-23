@@ -9,11 +9,10 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/cn";
-import { formatRelativeTime } from "../../../lib/admin-pii-utils";
 import { getAdminPersonAccess } from "../../../lib/admin-api";
 import { toErrorMessage } from "../../../lib/error-utils";
 import { queryKeys } from "../../../lib/query-keys";
-import { formatTimestamp } from "../../../lib/time-format";
+import { formatRelativeTime, formatTimestamp } from "../../../lib/time-format";
 import { PILL_AMBER, PILL_GREEN, PILL_RED } from "../../../lib/ui-tokens";
 import {
   countByStatus,

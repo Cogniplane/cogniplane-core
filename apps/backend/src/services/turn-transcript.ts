@@ -124,7 +124,6 @@ function progressWriteOf(
       return { kind: "notices" };
     case "approval_required":
     case "user_message_persisted":
-    case "user_message_replaced":
     case "turn_started":
     case "session_connection":
       return null;

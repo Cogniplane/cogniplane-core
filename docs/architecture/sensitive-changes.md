@@ -20,17 +20,11 @@ and accounts are in [auth](auth.md) and [local accounts](local-accounts.md).
   with `X-Step-Up`.
 - The actions are the keys of `STEP_UP_ROUTES`
   (`services/auth/step-up-routes.ts`): account and factor changes, manager
-  actions on a local member, the MFA policy, the [data routes](#data-routes),
-  [weaker controls and skill releases](#weaker-controls-and-skill-releases), and
-  the marketplace setting. The comments in that file give each condition; for
+  actions on a member, the MFA policy, the [data routes](#data-routes), [weaker
+  controls and skill releases](#weaker-controls-and-skill-releases), and the
+  marketplace setting. The comments in that file give each condition; for
   example, a password change needs step-up only when the account has a second
   factor.
-- Protected data-route changes, weaker controls and skill releases from a
-  WorkOS session return 403 `workos_step_up_unavailable`, with the action and
-  fixed text. Cogniplane has no supported fresh WorkOS proof flow, so these
-  writes are blocked, with email on or off. A new ordinary WorkOS sign-in and
-  an owner notice do not replace an action-bound proof. Supporting these writes
-  requires a provider reauthentication design and verification of its proof.
 
 ## Data routes
 
@@ -43,13 +37,11 @@ checks and before the change:
   API key, the tenant settings save, MCP server changes and integration
   settings. Overlays use `requireStepUpForOverlay` with an action from
   `OVERLAY_STEP_UP_ACTIONS`.
-- Every change, from every session type, queues an [owner
-  notice](#owner-notices).
+- Every change queues an [owner notice](#owner-notices).
 - A tenant settings save or integration save needs step-up only when it changes
   a protected field. `routes/admin/data-route-fields.ts` is the one list of
   protected fields (`kind: "data_route"` or `"control"`).
-- A save that lacks the proof its session type needs never writes a protected
-  field.
+- A save that lacks the step-up proof never writes a protected field.
 - The integration route writes only the keys that differ, onto the row it locks
   (`IntegrationStateStore.applyChanges`).
 - Checks that cannot spend a token run first: a missing MCP server answers 404,
@@ -57,10 +49,9 @@ checks and before the change:
   `mcp_server_conflict`, before the step-up check.
 - A dataset with a proxy MCP source needs step-up on creation and when its
   scheduled sync is turned on, not when it is turned off.
-- An [application webhook](applications.md#signed-webhooks) needs step-up when it
-  is created, turned on or gets a new secret, not when it is turned off. A
-  dataset refresh trigger needs none. A WorkOS session cannot make these changes
-  ([step-up](#step-up)).
+- An [application webhook](applications.md#signed-webhooks) needs step-up when
+  it is created, turned on or gets a new secret, not when it is turned off. A
+  dataset refresh trigger needs none.
 - Data routes outside `/admin/` use the admin rate limit (`admin_query`).
 
 ## Weaker controls and skill releases
@@ -72,10 +63,7 @@ every user, and every skill release:
   a less strict outcome (`allow` < `require_approval` < `block`) in any mode.
   `services/policy/policy-weakening.ts` runs the real engine before and after on
   sample actions. Above `MAX_WORK` it fails closed (counts as weaker).
-- PII settings (`PUT /tenant/settings/pii`): needed only for a weaker save, as
-  `services/pii/pii-weakening.ts` decides (for example protection off or a lower
-  mode).
-- Both classify inside the write transaction, against locked rows
+- The classification runs inside the write transaction, against locked rows
   (`DataRouteControl.writeWithStepUpIfWeaker`): the store refuses a weaker
   change without step-up (`WeakerChangeError`) and rolls back; the route then
   asks for step-up and writes again. Revision and order conflicts (409) and
@@ -89,9 +77,9 @@ every user, and every skill release:
 
 - `services/mail/setting-change-notices.ts` queues `tenant_setting_changed` for
   each data-route change, weaker change, skill release and tenant rename, to
-  every owner with an address, local or WorkOS, through the [email
-  outbox](email.md). The notice is written in the transaction of the change's
-  audit event, so it exists only if the change commits.
+  every owner with an address, through the [email outbox](email.md). The notice
+  is written in the transaction of the change's audit event, so it exists only
+  if the change commits.
 - Fixed subject. It names who, which setting and object, which fields, and when;
   never a value (key, address, secret). Names that people choose appear only in
   labelled fields, next to the immutable organization id.
@@ -99,4 +87,3 @@ every user, and every skill release:
   constant); later changes join one follow-up. A notice that reaches no owner
   logs a warning.
 - With email off, the audit event is the only record.
-  This does not permit a WorkOS protected write without fresh proof.

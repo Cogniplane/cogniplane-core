@@ -7,7 +7,6 @@ import {
   SessionUploadAccessError
 } from "../../../../apps/backend/src/overlay-sdk.js";
 import {
-  skipUploadScan,
   type ArtifactStore,
   UploadAdmission
 } from "../../../../apps/backend/src/test-helpers/overlay-testing.js";
@@ -15,8 +14,6 @@ import {
   MicrosoftConnectionRequiredError,
   MicrosoftFilesService,
   MicrosoftGraphRequestError,
-  MicrosoftImportBlockedError,
-  MicrosoftImportPiiScanError,
   MicrosoftImportTooLargeError,
   MicrosoftUnsupportedImportError
 } from "./microsoft-files-service.js";
@@ -26,7 +23,7 @@ import { MicrosoftInvalidIdError } from "./graph-id-validation.js";
 type AdmissionDeps = ConstructorParameters<typeof UploadAdmission>[0];
 // Tests pass the stores; makeService wraps them in the real UploadAdmission.
 type MicrosoftFilesDeps = Omit<ConstructorParameters<typeof MicrosoftFilesService>[0], "uploadAdmission"> &
-  Omit<AdmissionDeps, "piiScanEnqueuer"> & Partial<Pick<AdmissionDeps, "piiScanEnqueuer">> & { auditEvents: { create(input: AuditEventInput): Promise<void> } };
+  AdmissionDeps & { auditEvents: { create(input: AuditEventInput): Promise<void> } };
 
 function makeService(deps: MicrosoftFilesDeps) {
   const { microsoftConnections, fetchImpl, maxImportBytes, auditEvents, artifacts, ...admissionDeps } = deps;
@@ -36,7 +33,6 @@ function makeService(deps: MicrosoftFilesDeps) {
     maxImportBytes,
     uploadAdmission: new UploadAdmission({
       ...admissionDeps,
-      piiScanEnqueuer: admissionDeps.piiScanEnqueuer ?? skipUploadScan,
       artifacts: {
         // The store writes the audit event in the transaction of the row, so
         // a failed event fails the upload.
@@ -44,8 +40,7 @@ function makeService(deps: MicrosoftFilesDeps) {
           const record = await artifacts.createUpload(input, audit);
           await auditEvents.create(audit(record));
           return record;
-        },
-        getReadable: (...args) => artifacts.getReadable(...args)
+        }
       }
     })
   });
@@ -76,20 +71,14 @@ function makeArtifactRecord(
 function artifactsFrom(
   create: (input: ArtifactCreateInput) => Promise<ArtifactRecord>
 ): MicrosoftFilesDeps["artifacts"] {
-  const records = new Map<string, ArtifactRecord>();
   return {
-    async createUpload({ expectedProjectId: _projectId, awaitingScan = true, ...input }) {
-      const record = await create({
+    async createUpload({ expectedProjectId: _projectId, ...input }) {
+      return create({
         ...input,
         artifactType: "upload",
         createdByType: input.createdByType ?? "user",
-        status: awaitingScan ? "pending" : "ready"
+        status: "ready"
       });
-      records.set(record.artifactId, record);
-      return record;
-    },
-    async getReadable(_tenantId, artifactId) {
-      return records.get(artifactId) ?? null;
     }
   };
 }
@@ -765,8 +754,7 @@ test("importFileToSession: a content-download failure raises MicrosoftGraphReque
   );
 });
 
-test("importFileToSession: PII enqueuer 'allowed' result lets import succeed", async () => {
-  const enqueueArgs: Array<Record<string, unknown>> = [];
+test("importFileToSession: creates the import with its source", async () => {
   let createCalled = false;
   const service = makeService({
     ...baseDeps,
@@ -790,15 +778,6 @@ test("importFileToSession: PII enqueuer 'allowed' result lets import succeed", a
       }
     },
     auditEvents: stubAudit,
-    piiScanEnqueuer: {
-      async plan() {
-        return { kind: "async", mode: "detect", entityTypes: [] };
-      },
-      async enqueue(args) {
-        enqueueArgs.push({ ...args });
-        return { kind: "allowed", scanRunId: "run-1" };
-      }
-    },
     fetchImpl: async (url) => {
       if (String(url).endsWith("/content")) {
         return makeResponse({ bodyText: "body" });
@@ -818,121 +797,9 @@ test("importFileToSession: PII enqueuer 'allowed' result lets import succeed", a
   });
   expect(a.artifactId).toBe("a-1");
   expect(createCalled).toBe(true);
-  expect(enqueueArgs[0].source).toBe("microsoft_import");
   // The frontend overlay selects its "Microsoft import" label with this
   // stored value. Do not change it without a data migration.
   expect(a.detail).toMatchObject({ source: "microsoft" });
-});
-
-test("importFileToSession: PII enqueuer 'blocked' raises MicrosoftImportBlockedError carrying reason+runId", async () => {
-  const service = makeService({
-    ...baseDeps,
-    ...credsDeps,
-    artifacts: artifactsFrom(async (input) => {
-      return makeArtifactRecord(input, "a-1");
-    }),
-    storage: {
-      async delete() {},
-      async put(input) {
-        for await (const _ of input.stream as Readable) {
-          /* drained */
-        }
-        return {
-          storageBackend: "local",
-          storageKey: input.storageKey,
-          fileSizeBytes: 1,
-          checksumSha256: "k"
-        };
-      }
-    },
-    auditEvents: stubAudit,
-    piiScanEnqueuer: {
-      async plan() {
-        return { kind: "async", mode: "detect", entityTypes: [] };
-      },
-      async enqueue() {
-        return {
-          kind: "blocked",
-          blockReason: "pii_personal_phone",
-          scanRunId: "run-99",
-          findings: []
-        };
-      }
-    },
-    fetchImpl: async (url) => {
-      if (String(url).endsWith("/content")) return makeResponse({ bodyText: "x" });
-      return makeResponse({ json: { id: "i", name: "f.txt", file: { mimeType: "text/plain" } } });
-    }
-  });
-  await expect(() =>
-    service.importFileToSession({
-      tenantId: "t",
-      userId: "u",
-      sessionId: "s",
-      driveId: "b!d",
-      itemId: "01ABC",
-      createdByType: "user"
-    })
-  ).rejects.toSatisfy(
-    (err: unknown) =>
-      err instanceof MicrosoftImportBlockedError &&
-      err.blockReason === "pii_personal_phone" &&
-      err.scanRunId === "run-99"
-  );
-});
-
-test("importFileToSession: PII enqueuer 'failed' raises MicrosoftImportPiiScanError", async () => {
-  const service = makeService({
-    ...baseDeps,
-    ...credsDeps,
-    artifacts: artifactsFrom(async (input) => {
-      return makeArtifactRecord(input, "a-1");
-    }),
-    storage: {
-      async delete() {},
-      async put(input) {
-        for await (const _ of input.stream as Readable) {
-          /* drained */
-        }
-        return {
-          storageBackend: "local",
-          storageKey: input.storageKey,
-          fileSizeBytes: 1,
-          checksumSha256: "k"
-        };
-      }
-    },
-    auditEvents: stubAudit,
-    piiScanEnqueuer: {
-      async plan() {
-        return { kind: "async", mode: "detect", entityTypes: [] };
-      },
-      async enqueue() {
-        return {
-          kind: "failed",
-          scanRunId: "run-1",
-          errorCode: "scan-broken",
-          errorMessage: "scan was broken"
-        };
-      }
-    },
-    fetchImpl: async (url) => {
-      if (String(url).endsWith("/content")) return makeResponse({ bodyText: "x" });
-      return makeResponse({ json: { id: "i", name: "f.txt", file: { mimeType: "text/plain" } } });
-    }
-  });
-  await expect(() =>
-    service.importFileToSession({
-      tenantId: "t",
-      userId: "u",
-      sessionId: "s",
-      driveId: "b!d",
-      itemId: "01ABC",
-      createdByType: "user"
-    })
-  ).rejects.toSatisfy(
-    (err: unknown) => err instanceof MicrosoftImportPiiScanError && err.code === "scan-broken"
-  );
 });
 
 test("importFileToSession: falls back to default name when meta name and override are missing", async () => {
@@ -1046,58 +913,19 @@ test("importFileToSession: deletes stored bytes when access is lost during the d
   expect(calls.deleted).toHaveLength(1);
 });
 
-test("importFileToSession: deletes stored bytes and starts no scan when the upload audit fails", async () => {
+test("importFileToSession: deletes stored bytes when the upload audit fails", async () => {
   const failure = new Error("audit insert failed");
-  let enqueued = 0;
-  const { calls, run } = importService({
-    auditEvents: { async create() { throw failure; } },
-    piiScanEnqueuer: {
-      async plan() {
-        return { kind: "async", mode: "detect", entityTypes: [] };
-      },
-      async enqueue() {
-        enqueued += 1;
-        return { kind: "queued", scanRunId: "r", jobId: "j", mode: "detect" };
-      }
-    }
-  });
+  const { calls, run } = importService({ auditEvents: { async create() { throw failure; } } });
   await expect(run()).rejects.toBe(failure);
   expect(calls.deleted).toHaveLength(1);
-  expect(enqueued).toBe(0);
 });
 
-test("importFileToSession: a queued scan returns the artifact still pending", async () => {
-  const { run } = importService({
-    piiScanEnqueuer: {
-      async plan() {
-        return { kind: "async", mode: "detect", entityTypes: [] };
-      },
-      async enqueue() { return { kind: "queued", scanRunId: "r", jobId: "j", mode: "detect" }; }
-    }
-  });
+test("importFileToSession: returns the ready artifact with the creator of the call", async () => {
+  const { calls, run } = importService();
   const artifact = await run();
-  expect(artifact.status).toBe("pending");
+  expect(artifact.status).toBe("ready");
   expect(artifact.createdByType).toBe("tool");
-});
-
-// The PII verdict write makes a scanned import ready (ArtifactStore.setPiiDetail);
-// admission creates the row ready only when no scan applies.
-test("importFileToSession: an import is created ready only when no scan applies", async () => {
-  const skipped = importService({
-    piiScanEnqueuer: {
-      async plan() { return { kind: "skip" }; },
-      async enqueue() { throw new Error("no scan applies"); }
-    }
-  });
-  expect((await skipped.run()).status).toBe("ready");
-
-  const scanned = importService({
-    piiScanEnqueuer: {
-      async plan() { return { kind: "async", mode: "detect", entityTypes: [] }; },
-      async enqueue() { return { kind: "queued", scanRunId: "r", jobId: "j", mode: "detect" }; }
-    }
-  });
-  expect((await scanned.run()).status).toBe("pending");
+  expect(calls.deleted).toEqual([]);
 });
 
 test("importFileToSession: rejects oversized metadata before downloading", async () => {

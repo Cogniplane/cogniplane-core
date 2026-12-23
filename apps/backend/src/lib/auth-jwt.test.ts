@@ -3,14 +3,14 @@ import { SignJWT } from "jose";
 import { describe, test, expect, vi } from "vitest";
 
 import { jwtAuth, jwtPublicAuthPaths } from "./auth-jwt.js";
-import { getJwtSigningKey, signAccessToken, signRefreshToken } from "./jwt.js";
+import { getJwtSigningKey, type SessionAuthClaims, signAccessToken, signRefreshToken } from "./jwt.js";
 import { runtimeTokenSecret } from "./derived-secrets.js";
 import { generateRuntimeToken, runtimeTokenExpiry } from "./runtime-token.js";
 import { PrivilegedAuthStateLookup, type TenantAuthState, type TenantMembershipRole } from "../services/tenant-member-store.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
 import { FakePool } from "../test-helpers/fake-pool.js";
 
-const JWT_CONFIG = createTestConfig({ AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: ["workos"] });
+const JWT_CONFIG = createTestConfig({ AUTH_MODE: "jwt" });
 
 // Browser navigations and <img> requests cannot send the Bearer header. In
 // jwt mode they must still reach GET /downloads/:token, where the
@@ -39,11 +39,11 @@ describe("jwt auth with a Bearer access token", () => {
     "tenant-A/user-2": "owner",
     "tenant-B/user-1": "admin"
   };
-  // Per-test override of the stored login facts, for the login-type checks.
-  let loginFacts: Partial<TenantAuthState> = { loginType: "workos", authSource: "workos" };
+  // Per-test override of the stored account state.
+  let accountFacts: Partial<TenantAuthState> = {};
   const getAuthState = vi.fn(async (tenantId: string, userId: string): Promise<TenantAuthState | null> => {
     const role = roles[`${tenantId}/${userId}`];
-    return role ? { role, loginType: "workos", authSource: "workos", localStatus: null, securityVersion: null, ...loginFacts } : null;
+    return role ? { role, accountStatus: "active", securityVersion: 4, ...accountFacts } : null;
   });
 
   async function call(authorization: string | undefined, url = "/artifacts") {
@@ -61,8 +61,8 @@ describe("jwt auth with a Bearer access token", () => {
     return response;
   }
 
-  const bearer = async (sub: string, tid: string, claimedRole: TenantMembershipRole = "member", extra: { sv?: number; fid?: string } = {}) =>
-    `Bearer ${await signAccessToken(config, { sub, tid, role: claimedRole, email: `${sub}@example.com`, ...extra })}`;
+  const bearer = async (sub: string, tid: string, claimedRole: TenantMembershipRole = "member", extra: SessionAuthClaims & { fid?: string } = {}) =>
+    `Bearer ${await signAccessToken(config, { sub, tid, role: claimedRole, email: `${sub}@example.com`, sv: 4, ...extra })}`;
 
   test.each([
     ["user-1", "tenant-A", "member", false],
@@ -74,7 +74,7 @@ describe("jwt auth with a Bearer access token", () => {
     expect(response.statusCode).toBe(200);
     expect(response.json().auth).toEqual({
       userId: sub, tenantId: tid, email: `${sub}@example.com`, role, isAdmin,
-      session: { authSource: "workos" }
+      session: { securityVersion: 4 }
     });
     // The role comes from the tenant membership, not from the token's own claim.
     expect(getAuthState).toHaveBeenCalledWith(tid, sub);
@@ -217,53 +217,32 @@ describe("jwt auth with a Bearer access token", () => {
     await app.close();
   });
 
-  // See docs/architecture/auth.md: a token acts only
-  // when the user's login path is the tenant's login type, and that type is
-  // enabled in this installation.
-  test.each([
-    ["the user's login path differs from the tenant's", { loginType: "workos", authSource: "local" }],
-    ["the tenant's login type is not enabled", { loginType: "local", authSource: "local" }]
-  ] as const)("refuses a member's token when %s", async (_case, facts) => {
-    loginFacts = facts;
-    try {
-      const response = await call(await bearer("user-1", "tenant-A"));
-      expect(response.statusCode).toBe(403);
-      expect(response.json()).toEqual({ error: "login_type_not_allowed" });
-    } finally {
-      loginFacts = { loginType: "workos", authSource: "workos" };
-    }
-  });
-
-  // Local accounts: a session acts only while the account is active and the
-  // token carries the account's current security version.
-  describe("local accounts", () => {
-    const localConfig = createTestConfig({ AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: ["local"] });
-    async function callLocal(authorization: string, facts: Partial<TenantAuthState>) {
-      loginFacts = { loginType: "local", authSource: "local", localStatus: "active", securityVersion: 4, ...facts };
-      const app = Fastify();
-      app.addHook("onRequest", jwtAuth(localConfig, { getAuthState }, []));
-      app.get("/artifacts", async (request) => ({ auth: request.auth ?? null }));
+  // A session acts only while the account is active and the token carries the
+  // account's current security version.
+  describe("account state", () => {
+    async function callWith(authorization: string, facts: Partial<TenantAuthState>) {
+      accountFacts = facts;
       try {
-        return await app.inject({ method: "GET", url: "/artifacts", headers: { authorization } });
+        return await call(authorization);
       } finally {
-        loginFacts = { loginType: "workos", authSource: "workos" };
-        await app.close();
+        accountFacts = {};
       }
     }
 
     test("admits a token with the current security version and exposes the session", async () => {
-      const response = await callLocal(await bearer("user-1", "tenant-A", "member", { sv: 4, fid: "family-1" }), {});
+      const response = await callWith(await bearer("user-1", "tenant-A", "member", { sv: 4, fid: "family-1", amr: ["pwd", "otp"] }), {});
       expect(response.statusCode).toBe(200);
-      expect(response.json().auth.session).toEqual({ familyId: "family-1", authSource: "local", securityVersion: 4 });
+      expect(response.json().auth.session).toEqual({ familyId: "family-1", securityVersion: 4, amr: ["pwd", "otp"] });
     });
 
     test.each([
       ["an older security version", { sv: 3 }, {}],
-      ["no security version", {}, {}],
-      ["a disabled account", { sv: 4 }, { localStatus: "disabled" as const }],
-      ["an account not set up yet", { sv: 4 }, { localStatus: "pending_setup" as const }]
+      ["no security version", { sv: undefined }, {}],
+      ["a disabled account", { sv: 4 }, { accountStatus: "disabled" as const }],
+      ["an account not set up yet", { sv: 4 }, { accountStatus: "pending_setup" as const }],
+      ["a removed account", { sv: 4 }, { accountStatus: "removed" as const }]
     ])("refuses a token with %s", async (_case, claims, facts) => {
-      const response = await callLocal(await bearer("user-1", "tenant-A", "member", claims), facts);
+      const response = await callWith(await bearer("user-1", "tenant-A", "member", claims), facts);
       expect(response.statusCode).toBe(403);
       expect(response.json()).toEqual({ error: "session_revoked" });
     });
@@ -302,29 +281,28 @@ describe("jwt auth with a Bearer access token", () => {
   });
 });
 
-// The WorkOS sign-in routes are public only while WorkOS login is enabled.
-// Refresh and logout are public in every jwt configuration.
-test("public auth paths follow the enabled login types", async () => {
-  const withoutWorkos = createTestConfig({ AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: [] });
-  for (const [config, loginStatus] of [[JWT_CONFIG, 200], [withoutWorkos, 401]] as const) {
-    const app = Fastify();
-    app.addHook("onRequest", jwtAuth(config, { getAuthState: async () => null }, []));
-    for (const path of ["/auth/login", "/auth/refresh"]) app.get(path, async () => ({ ok: true }));
-    expect((await app.inject("/auth/login")).statusCode).toBe(loginStatus);
-    expect((await app.inject("/auth/refresh")).statusCode).toBe(200);
-    await app.close();
-  }
+// Sign-in, refresh and logout are public in every jwt configuration. Only
+// these exact paths are: a signed-in auth route still needs a token.
+test("the sign-in and session paths are public, and the other auth paths are not", async () => {
+  const app = Fastify();
+  app.addHook("onRequest", jwtAuth(JWT_CONFIG, { getAuthState: async () => null }, []));
+  const publicPaths = ["/auth/config", "/auth/refresh", "/auth/logout", "/auth/local/login", "/auth/local/setup"];
+  const signedInPaths = ["/auth/me", "/auth/step-up", "/auth/step-up/passkey"];
+  for (const path of [...publicPaths, ...signedInPaths]) app.get(path, async () => ({ ok: true }));
+  for (const path of publicPaths) expect((await app.inject(path)).statusCode, path).toBe(200);
+  for (const path of signedInPaths) expect((await app.inject(path)).statusCode, path).toBe(401);
+  await app.close();
 });
 
 // The production wiring (app.ts): the hook reads the membership through
 // PrivilegedAuthStateLookup on the privileged pool.
 test("jwt auth reads the membership with one statement on every request, with no cache", async () => {
-  const config = createTestConfig({ AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: ["local"] });
+  const config = JWT_CONFIG;
   const account: { member: boolean; securityVersion: number } = { member: true, securityVersion: 4 };
   const pool = new FakePool();
-  pool.onQuery(/SELECT tm\.role, t\.login_type, u\.auth_source/, () => {
+  pool.onQuery(/SELECT tm\.role, li\.status AS account_status/, () => {
     const rows = account.member
-      ? [{ role: "member", login_type: "local", auth_source: "local", local_status: "active", security_version: account.securityVersion }]
+      ? [{ role: "member", account_status: "active", security_version: account.securityVersion }]
       : [];
     return { rows, rowCount: rows.length };
   });
@@ -352,17 +330,16 @@ test("jwt auth reads the membership with one statement on every request, with no
   }
 
   // One SELECT per request, and no BEGIN, set_config or COMMIT around it.
-  const authStateRead = ["SELECT tm.role, t.login_type, u.auth_source, li.status AS local_status, li.security_version,", ["tenant-A", "user-1"]];
+  const authStateRead = ["SELECT tm.role, li.status AS account_status, li.security_version", ["tenant-A", "user-1"]];
   expect(pool.queries.map(({ text, values }) => [text.trim().split("\n")[0], values])).toEqual([
     authStateRead, authStateRead, authStateRead, authStateRead
   ]);
 });
 
-// Passkey ceremonies are public only with local login and an RP id.
+// Passkey ceremonies are public only with an RP id.
 test("public passkey paths need WEBAUTHN_RP_ID", () => {
-  const local = createTestConfig({ AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: ["local"] });
-  expect(jwtPublicAuthPaths(local, []).has("/auth/passkey/login/verify")).toBe(false);
-  const withPasskeys = jwtPublicAuthPaths({ ...local, WEBAUTHN_RP_ID: "app.example.test" }, []);
+  expect(jwtPublicAuthPaths(JWT_CONFIG, []).has("/auth/passkey/login/verify")).toBe(false);
+  const withPasskeys = jwtPublicAuthPaths({ ...JWT_CONFIG, WEBAUTHN_RP_ID: "app.example.test" }, []);
   for (const path of ["/auth/passkey/login/options", "/auth/passkey/login/verify", "/auth/local/mfa/passkey/verify", "/auth/local/enroll/passkey/verify"]) {
     expect(withPasskeys.has(path)).toBe(true);
   }
@@ -371,12 +348,9 @@ test("public passkey paths need WEBAUTHN_RP_ID", () => {
   expect(withPasskeys.has("/me/security/passkeys/options")).toBe(false);
 });
 
-// "Forgot password" is public only with local login and email.
+// "Forgot password" is public only with email.
 test("the public forgot-password path needs SMTP_URL and MAIL_FROM", () => {
-  const local = createTestConfig({ AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: ["local"] });
-  expect(jwtPublicAuthPaths(local, []).has("/auth/local/password/forgot")).toBe(false);
+  expect(jwtPublicAuthPaths(JWT_CONFIG, []).has("/auth/local/password/forgot")).toBe(false);
   const mail = { SMTP_URL: "smtps://smtp.example.test", MAIL_FROM: "no-reply@example.test" };
-  expect(jwtPublicAuthPaths({ ...local, ...mail }, []).has("/auth/local/password/forgot")).toBe(true);
-  const workos = createTestConfig({ AUTH_MODE: "jwt", AUTH_LOGIN_TYPES: ["workos"], ...mail });
-  expect(jwtPublicAuthPaths(workos, []).has("/auth/local/password/forgot")).toBe(false);
+  expect(jwtPublicAuthPaths({ ...JWT_CONFIG, ...mail }, []).has("/auth/local/password/forgot")).toBe(true);
 });

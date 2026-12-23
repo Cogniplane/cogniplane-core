@@ -61,50 +61,17 @@ still accepts those tokens. Drain and replace each backend as described above;
 do not keep an older replica as a compatibility path. Browser access and
 refresh tokens are not runtime tokens and do not change in this upgrade.
 
-### Upgrade to removal records
+### Start v2 with an empty database
 
-Migration `091` adds `tenant_member_removals` ([roles](architecture/auth.md#roles)).
-It also records the removals from before the upgrade. Each user with a
-`tenant.member.removed` audit event and no membership in that tenant gets a
-record, at the time of the latest event. WorkOS sign-in then refuses the user.
-A user with a membership gets no record: the data does not show whether the
-tenant wanted the user back. Limits:
+An upgrade of an existing database to v2 is not supported. Migration `117`
+removes the schema of WorkOS sign-in and of PII detection and converts no data.
+On a database with data, the migration stops if a member has no local account or
+if a file waits for a scan. If it runs, a file that a PII scan blocked can
+become readable.
 
-- A removal with no audit event gets no record, so the next WorkOS sign-in adds
-  the user again. Older builds wrote no event, and
-  [audit retention](#audit-retention) can have deleted it. Remove such a user
-  again after the upgrade.
-- During the rollout, a backend of the earlier release removes a member
-  without a record, and its WorkOS sign-in adds a removed user back.
-
-After every backend runs the new release, run
-`apps/backend/db/deferred/record-member-removals.sql` once with `psql` and the
-migration credential. It records the removals again, and lists each member
-whose membership started after their latest removal. For each listed member, an
-owner or admin of that tenant decides; when the return was not wanted, they
-remove the member again in Admin > People.
-
-The file takes the membership lock of every tenant before it reads, in
-`tenant_id` order, and keeps the locks until it commits. A WorkOS sign-in that
-holds a lock when the file starts finishes first: its membership stays, and the
-file lists it. A sign-in or member change that starts later waits for the
-commit, so the sign-in of a removed user is then refused. While the file runs,
-sign-ins and member changes of every tenant wait; a wait longer than the
-30-second statement timeout of the backends fails that request. Run the file
-when traffic is low. A lock wait of more than 5 seconds (`lock_timeout`), or a
-deadlock with a tenant deletion that runs at the same time, rolls the file back
-with no change; run it again. Do not run it while a backend of the earlier
-release still runs: those backends take no lock and do not check the records.
-
-### Upgrade to PII storage retries and the probe breaker
-
-- Migration `096` adds `pii_scan_jobs.transient_retries`. It is additive.
-  During a rolling upgrade, an older backend counts a storage retry of a new
-  backend as a used attempt, so it can fail such a job early.
-- The Redis PII breaker uses new keys (`pii:breaker:{<name>}:state` and
-  `:failures`). Older and newer backends keep separate breaker state during the
-  rollout. The old keys (`pii:breaker:<name>:state`, `:openedAt`, `:failures`)
-  are not read after it; you can delete them.
+Reset the database, the file storage and Redis. Then run the migration job and
+create each tenant with `auth:bootstrap` ([operator
+commands](architecture/local-accounts.md#operator-commands)).
 
 ### Upgrade to execution stopping and the checkpoint fence
 
@@ -303,7 +270,7 @@ request:
   skipping the old key in step 2 signs every user out.
 - `DATA_ENCRYPTION_SECRET`: cannot be rotated
   ([security](security.md#secrets-and-encryption)).
-- `WORKOS_API_KEY`, provider keys, SMTP credentials: replace and redeploy.
+- Provider keys, SMTP credentials: replace and redeploy.
 
 ## Backups and restore
 
@@ -319,9 +286,8 @@ What to back up:
 
 - PostgreSQL, all schemas (`public`).
 - The artifact and skill bundle bucket, or the local storage roots.
-- The environment, at least `DATA_ENCRYPTION_SECRET`, `JWT_SECRET`, and
-  `PII_RETENTION_KEK` when a tenant keeps encrypted PII findings. Without the
-  same keys, encrypted values cannot be read.
+- The environment, at least `DATA_ENCRYPTION_SECRET` and `JWT_SECRET`. Without
+  the same keys, encrypted values cannot be read.
 
 Redis is not a backup target ([what it holds](architecture/data.md#redis)).
 
@@ -338,16 +304,15 @@ pg_restore --no-owner --no-acl --dbname "$MIGRATION_DATABASE_URL" cogniplane.dum
 Restore into a stopped environment:
 
 1. Restore PostgreSQL and storage from the same point in time.
-2. Set the same `DATA_ENCRYPTION_SECRET` and `PII_RETENTION_KEK`, and the same
-   image version that took the backup. With local storage, restore files to the
-   same `ARTIFACT_STORAGE_ROOT` and `SKILL_BUNDLE_STORAGE_ROOT`: skill revisions
+2. Set the same `DATA_ENCRYPTION_SECRET` and the same image version that took
+   the backup. With local storage, restore files to the same
+   `ARTIFACT_STORAGE_ROOT` and `SKILL_BUNDLE_STORAGE_ROOT`: skill revisions
    store absolute `file://` paths.
 3. Run the migration job, then start the backends; `GET /ready` must return 200.
 4. Check: sign in; open an old normal chat and send a turn (checkpoint); open a
    project file and download an artifact (storage); open a skill revision's
    files in Admin > Skills (bundles); run a turn with a tenant provider key
-   (encrypted columns). No route decrypts retained PII findings, so this check
-   cannot prove `PII_RETENTION_KEK`.
+   (encrypted columns).
 
 ## Audit retention
 

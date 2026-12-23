@@ -150,8 +150,8 @@ describe.skipIf(!adminDatabaseUrl())("RLS catalog", () => {
   });
 
   test("the app pool's role does not bypass RLS", async () => {
-    // The boot assertion in app.ts only runs in workos mode, so nothing else
-    // proves the role that CI and `make dev` create is actually RLS-bound. A
+    // The boot assertion in app.ts does not run here, so nothing else in this
+    // suite proves the role that CI and `make dev` create is actually RLS-bound. A
     // BYPASSRLS app role makes every isolation test in this suite vacuous.
     const { rows } = await appPool().query<{ bypassrls: boolean; superuser: boolean }>(
       "SELECT rolbypassrls AS bypassrls, rolsuper AS superuser FROM pg_roles WHERE rolname = current_user"

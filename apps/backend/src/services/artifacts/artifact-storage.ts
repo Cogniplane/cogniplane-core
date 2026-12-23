@@ -27,9 +27,7 @@ export interface ArtifactStorage {
   openReadStream(storageKey: string, options?: { signal?: AbortSignal }): Promise<ArtifactReadHandle>;
   /**
    * Removes the stored object. Idempotent: a missing key is a no-op, not an
-   * error, so re-runs are safe. Used to purge bytes that must not persist — a
-   * PII block-mode upload writes the object before the scan runs, so on a block
-   * decision the bytes are deleted to honor the "content never lands" promise.
+   * error, so re-runs are safe. Used to purge bytes that must not persist.
    *
    * NOTE: on a versioning-enabled bucket this deletes the current version (adds
    * a delete marker). A bucket lifecycle rule handles noncurrent versions
@@ -212,8 +210,7 @@ export class BucketArtifactStorage implements ArtifactStorage {
 
 /**
  * Limits of each bucket request (`@smithy/node-http-handler`). Its defaults
- * have none: a slow bucket held a socket of the 50 per client, and a PII scan,
- * until the scan failed.
+ * have none: a slow bucket held a socket of the 50 per client.
  *
  * - `connectionTimeout`: the TCP and TLS connection.
  * - `requestTimeout` with `throwOnRequestTimeout`: from the start of the
@@ -225,7 +222,7 @@ export class BucketArtifactStorage implements ArtifactStorage {
  *   the body of a response streams. The handler then destroys the response,
  *   so a stalled download frees its socket.
  *
- * A timeout rejects with `TimeoutError` (`isTransientStorageError`).
+ * A timeout rejects with `TimeoutError`.
  */
 export type BucketRequestLimits = { connectionTimeout: number; requestTimeout: number; socketTimeout: number };
 

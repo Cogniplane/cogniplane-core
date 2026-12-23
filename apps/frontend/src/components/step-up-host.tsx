@@ -17,7 +17,6 @@ type Copy = { title: string; confirmLabel: string; description: string };
 
 const DATA_SETTING = "This setting controls where your organization's data goes. All owners get an email about this change.";
 const WEAKER_POLICY = "This change makes the policy less strict for some tool calls. All owners get an email about this change.";
-const WEAKER_PII = "This change makes the PII protection weaker. All owners get an email about this change.";
 const SKILL_RELEASE = "After this release, the agents of your users follow this skill. All owners get an email about this change.";
 const SKILL_SOURCE = "This address controls where admins import skills from. All owners get an email about this change.";
 const PROJECT_SKILL_RELEASE = "After this release, the agents of the people who can edit this project follow this skill. All owners get an email about this change.";
@@ -41,7 +40,6 @@ const COPY: Partial<Record<StepUpAction, Copy>> = {
   "policy.rule_update": { title: "Save the policy rule", confirmLabel: "Save rule", description: WEAKER_POLICY },
   "policy.rule_delete": { title: "Delete the policy rule", confirmLabel: "Delete rule", description: WEAKER_POLICY },
   "policy.rule_order": { title: "Change the order of the policy rules", confirmLabel: "Save order", description: WEAKER_POLICY },
-  "tenant.pii_settings": { title: "Save the PII protection settings", confirmLabel: "Save", description: WEAKER_PII },
   "tenant.skill_marketplace": { title: "Save the skill marketplace address", confirmLabel: "Save", description: SKILL_SOURCE },
   "skill.revision_activate": { title: "Release this skill revision", confirmLabel: "Release", description: SKILL_RELEASE },
   "skill.publish": { title: "Release this skill to all members", confirmLabel: "Release", description: SKILL_RELEASE },

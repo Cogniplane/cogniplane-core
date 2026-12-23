@@ -40,8 +40,6 @@ export const ARTIFACT_TYPE_LABELS: Record<ArtifactBrowseType, string> = {
 };
 
 export const ARTIFACT_STATUS_LABELS: Record<ArtifactBrowseStatus, string> = {
-  pending: "Pending",
-  processing: "Processing",
   ready: "Ready",
   failed: "Failed"
 };

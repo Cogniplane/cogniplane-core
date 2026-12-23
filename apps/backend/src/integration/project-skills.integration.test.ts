@@ -36,7 +36,6 @@ describe.skipIf(!adminDatabaseUrl())("project skills", () => {
     const { tenant, owner, editor, viewer, projectId } = await projectWithRoles();
     const outsider = await seedUser(), foreignTenant = await seedTenant();
     await seedMembership(tenant, outsider);
-    await seedMembership(foreignTenant, owner);
     const store = skills();
     const created = await store.create(tenant, owner, projectId, source);
     expect(created.id).toMatch(/^project-skill-[0-9a-f-]{36}$/);

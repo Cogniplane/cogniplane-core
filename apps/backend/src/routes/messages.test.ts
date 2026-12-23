@@ -3,11 +3,9 @@ import { afterEach, expect, test, vi } from "vitest";
 import { EventType, type BaseEvent } from "@ag-ui/client";
 
 import { MAX_GENERATIVE_UI_CONTEXT_LENGTH } from "@cogniplane/shared-types";
-import { PiiProtectionServiceError } from "../services/pii/pii-protection-service.js";
 import { RequestLimitsUnavailableError } from "../services/redis-request-limits.js";
 import { ActiveTurnsRegistry } from "../services/active-turns-registry.js";
 import { generateSessionTitle } from "../services/session-titler.js";
-import { textEvaluation } from "../test-helpers/pii-evaluation.js";
 import { registerMessageRoutes, type MessageRouteStores } from "./messages.js";
 
 vi.mock("../services/session-titler.js", () => ({ generateSessionTitle: vi.fn(async () => null) }));
@@ -417,8 +415,6 @@ test.each([
     sessionId: SESSION_ID, sessionName: "Old chat", status: "active", ...(transcriptFormat ? { transcriptFormat } : {})
   });
   harness.stores.sessions.getReadable = getReadable;
-  const evaluateTextWithPolicy = vi.fn();
-  harness.stores.piiProtection = { evaluateTextWithPolicy };
   const getTenantSettings = vi.spyOn(harness.stores.dynamicConfig, "getOrCreateTenantSettings");
   const run = vi.spyOn(harness.stores.runtimeAdapter, "runMessageAGUI");
   activeApp = await buildApp(harness.stores);
@@ -431,13 +427,12 @@ test.each([
     message: "This version of Cogniplane cannot continue a chat in this history format. Start a new chat."
   });
   // Nothing past the session read ran: no model resolution, slot, lease, rate
-  // limit, PII scan, saved prompt, or runtime (which loads the checkpoint).
+  // limit, saved prompt, or runtime (which loads the checkpoint).
   expect(getReadable).toHaveBeenCalledOnce();
   expect(getTenantSettings).not.toHaveBeenCalled();
   expect(harness.activeTurns.snapshot().has(SESSION_ID)).toBe(false);
   expect(harness.stores.executions.acquire).not.toHaveBeenCalled();
   expect(harness.consumedQuota).toEqual([]);
-  expect(evaluateTextWithPolicy).not.toHaveBeenCalled();
   expect(harness.createdMessages).toEqual([]);
   expect(run).not.toHaveBeenCalled();
 });
@@ -640,48 +635,6 @@ test("returns 503 when tenant settings are unavailable during model resolution",
   expect(response.statusCode).toBe(503);
 });
 
-test("blocks project instructions before consuming quota or starting the runtime", async () => {
-  const h = makeStores({ gateRuntime: async () => {} });
-  h.stores.sessions.getReadable = vi.fn().mockResolvedValue(readableSession({ sessionId: SESSION_ID, sessionName: "Proposal", projectId: "project-1" }));
-  h.stores.projects = { getReadable: vi.fn().mockResolvedValue({ projectId: "project-1", instructions: "Sensitive instructions", instructionsRevision: 1 }) };
-  h.stores.piiProtection = textEvaluation(vi.fn().mockResolvedValueOnce({ action: "allow" })
-    .mockResolvedValueOnce({ action: "block", findings: [], blockReason: "Sensitive" }));
-  const run = vi.spyOn(h.stores.runtimeAdapter, "runMessageAGUI");
-  activeApp = await buildApp(h.stores);
-  const response = await activeApp.inject({ method: "POST", url: "/messages", payload: { sessionId: SESSION_ID, text: "Draft it" } });
-  expect(response.statusCode).toBe(422);
-  expect(response.json().error).toBe("project_instructions_blocked");
-  expect(h.consumedQuota).toHaveLength(0);
-  expect(run).not.toHaveBeenCalled();
-  expect(h.activeTurns.isBusy(SESSION_ID)).toBe(false);
-});
-
-test("uses PII-transformed instructions in both the saved snapshot and model input", async () => {
-  const h = makeStores({ gateRuntime: async () => {} });
-  h.stores.sessions.getReadable = vi.fn().mockResolvedValue(readableSession({ sessionId: SESSION_ID, sessionName: "Proposal", projectId: "project-1" }));
-  h.stores.projects = { getReadable: vi.fn().mockResolvedValue({ projectId: "project-1", instructions: "Private name", instructionsRevision: 1 }) };
-  h.stores.piiProtection = textEvaluation(vi.fn().mockResolvedValueOnce({ action: "allow" })
-    .mockResolvedValueOnce({ action: "transform", findings: [], transformedText: "[PERSON]" }));
-  const scan = vi.fn().mockResolvedValue({ scanRunId: "instruction-scan" });
-  const audit = vi.fn().mockResolvedValue(undefined);
-  h.stores.piiScanRuns = { create: scan };
-  h.stores.auditEvents = { create: audit };
-  const create = vi.spyOn(h.stores.messages, "create");
-  const run = vi.spyOn(h.stores.runtimeAdapter, "runMessageAGUI");
-  activeApp = await buildApp(h.stores);
-  expect((await activeApp.inject({ method: "POST", url: "/messages", payload: { sessionId: SESSION_ID, text: "Draft it" } })).statusCode).toBe(200);
-  expect(scan).toHaveBeenCalledWith(expect.objectContaining({ subjectType: "project_instructions",
-    subjectId: "project-1", instructionsRevision: 1, sourceSessionId: SESSION_ID }));
-  expect(audit).toHaveBeenCalledWith(expect.objectContaining({ type: "pii_transformed", payload: expect.objectContaining({
-    subjectType: "project_instructions", projectId: "project-1", instructionsRevision: 1
-  }) }));
-  expect(create).toHaveBeenCalledWith(expect.objectContaining({ role: "assistant", detail: {
-    projectInstructions: { projectId: "project-1", revision: 1, instructions: "[PERSON]" }
-  } }));
-  expect(run).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ projectInstructions: expect.objectContaining({ instructions: "[PERSON]" }) }));
-});
-
-
 test("lost execution keeps admission while the runtime stops, and releases it after one lease period when the abort stalls", async () => {
   let start!: () => void;
   const started = new Promise<void>(resolve => { start = resolve; });
@@ -808,17 +761,19 @@ test("lost execution keeps admission until the old turn ends, also when the runt
 });
 
 test("a lease lost during setup stops the setup before it persists or spends quota", async () => {
-  let reachScan!: () => void;
-  const reached = new Promise<void>(resolve => { reachScan = resolve; });
+  let reachSetup!: () => void;
+  const reached = new Promise<void>(resolve => { reachSetup = resolve; });
   let resumeSetup!: () => void;
   const setupGate = new Promise<void>(resolve => { resumeSetup = resolve; });
   const h = makeStores({ gateRuntime: async () => {} });
   vi.mocked(h.stores.executions.heartbeat).mockResolvedValue(false);
-  h.stores.piiProtection = textEvaluation(async () => {
-    reachScan();
+  h.stores.sessions.getReadable = vi.fn().mockResolvedValue(
+    readableSession({ sessionId: SESSION_ID, sessionName: "Proposal", projectId: "project-1" }));
+  h.stores.projects = { getReadable: vi.fn(async () => {
+    reachSetup();
     await setupGate;
-    return { action: "allow", reason: "no_findings" };
-  });
+    return { projectId: "project-1", instructions: "", instructionsRevision: 0 } as never;
+  }) };
   const abort = vi.fn(async () => {});
   h.stores.runtimeAdapter.abortSession = abort;
   const createSession = vi.spyOn(h.stores.runtimeAdapter, "createSession");
@@ -995,64 +950,16 @@ test("sends browser UI context only to the current turn without saving it in mes
 });
 
 test.each(["", { catalog: "unexpected object" }, "a".repeat(MAX_GENERATIVE_UI_CONTEXT_LENGTH + 1)])(
-  "rejects invalid or oversized browser UI context before policy evaluation", async (generativeUiContext) => {
+  "rejects invalid or oversized browser UI context before admitting a turn", async (generativeUiContext) => {
     const h = makeStores({ gateRuntime: async () => {} });
-    const evaluate = vi.fn().mockResolvedValue({ action: "allow" });
-    h.stores.piiProtection = textEvaluation(evaluate);
     activeApp = await buildApp(h.stores);
     const response = await activeApp.inject({ method: "POST", url: "/messages",
       payload: { sessionId: SESSION_ID, text: "Show an estimate", generativeUiContext } });
     expect(response.statusCode).toBe(400);
-    expect(evaluate).not.toHaveBeenCalled();
     expect(h.createdMessages).toEqual([]);
     expect(h.consumedQuota).toEqual([]);
   }
 );
-
-test("blocks browser UI values before saving a prompt or consuming quota", async () => {
-  const h = makeStores({ gateRuntime: async () => {} });
-  const evaluate = vi.fn().mockResolvedValueOnce({ action: "allow" })
-    .mockResolvedValueOnce({ action: "block", findings: [], blockReason: "Sensitive UI value" });
-  h.stores.piiProtection = textEvaluation(evaluate);
-  const run = vi.spyOn(h.stores.runtimeAdapter, "runMessageAGUI");
-  activeApp = await buildApp(h.stores);
-  const response = await activeApp.inject({ method: "POST", url: "/messages",
-    payload: { sessionId: SESSION_ID, text: "Show an estimate", generativeUiTransport: "tool", generativeUiContext: "Private surface value" } });
-  expect(response.statusCode).toBe(422);
-  expect(response.json().error).toBe("generative_ui_context_blocked");
-  expect(evaluate).toHaveBeenLastCalledWith(expect.objectContaining({ text: "Private surface value" }));
-  expect(h.createdMessages).toEqual([]);
-  expect(h.consumedQuota).toEqual([]);
-  expect(run).not.toHaveBeenCalled();
-  expect(h.activeTurns.isBusy(SESSION_ID)).toBe(false);
-});
-
-test("passes only PII-transformed browser UI values to the runtime", async () => {
-  const h = makeStores({ gateRuntime: async () => {} });
-  h.stores.piiProtection = textEvaluation(vi.fn().mockResolvedValueOnce({ action: "allow" })
-    .mockResolvedValueOnce({ action: "transform", findings: [], transformedText: "Safe catalog [PERSON]" }));
-  const run = vi.spyOn(h.stores.runtimeAdapter, "runMessageAGUI");
-  activeApp = await buildApp(h.stores);
-  const response = await activeApp.inject({ method: "POST", url: "/messages",
-    payload: { sessionId: SESSION_ID, text: "Show an estimate", generativeUiTransport: "tool", generativeUiContext: "Private surface value" } });
-  expect(response.statusCode).toBe(200);
-  expect(run).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ generativeUiContext: "Safe catalog [PERSON]", generativeUiTransport: "tool" }));
-});
-
-test("fails closed when policy evaluation of UI context is unavailable", async () => {
-  const h = makeStores({ gateRuntime: async () => {} });
-  h.stores.piiProtection = textEvaluation(vi.fn().mockResolvedValueOnce({ action: "allow" })
-    .mockRejectedValueOnce(new PiiProtectionServiceError("pii_provider_unavailable", "Unavailable")));
-  const run = vi.spyOn(h.stores.runtimeAdapter, "runMessageAGUI");
-  activeApp = await buildApp(h.stores);
-  const response = await activeApp.inject({ method: "POST", url: "/messages",
-    payload: { sessionId: SESSION_ID, text: "Show an estimate", generativeUiContext: "Catalog" } });
-  expect(response.statusCode).toBe(503);
-  expect(h.createdMessages).toEqual([]);
-  expect(h.consumedQuota).toEqual([]);
-  expect(run).not.toHaveBeenCalled();
-});
-
 
 test.each([{ generativeUiTransport: "tool" }, { generativeUiTransport: "other", generativeUiContext: "Catalog" }])(
   "rejects invalid UI transport capabilities before admitting a turn", async (extra) => {

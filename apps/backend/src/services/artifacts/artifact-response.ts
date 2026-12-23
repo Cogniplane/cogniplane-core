@@ -1,4 +1,4 @@
-import { isArtifactPiiEligible, type AdminArtifactRow } from "@cogniplane/shared-types";
+import type { AdminArtifactRow } from "@cogniplane/shared-types";
 
 import type { AdminArtifactIndexRecord, ArtifactRecord } from "./artifact-store.js";
 
@@ -83,8 +83,7 @@ export function toAdminArtifactRow(record: AdminArtifactIndexRecord): Omit<Admin
     mimeType: artifact.mimeType,
     fileSizeBytes: artifact.fileSizeBytes,
     status: artifact.status,
-    pii: artifact.detail.pii ?? null,
-    canDownload: isArtifactPiiEligible(artifact),
+    canDownload: artifact.status === "ready",
     createdAt: artifact.createdAt,
     updatedAt: artifact.updatedAt
   };

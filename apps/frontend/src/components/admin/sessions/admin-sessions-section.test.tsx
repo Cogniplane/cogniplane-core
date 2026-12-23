@@ -74,13 +74,13 @@ it("renders plain rows without a click handler", () => {
 it("shows alerts and loads more on request", () => {
   const onLoadMore = vi.fn();
   render(<AdminSessionsSection
-    sessions={[row({ alerts: [{ kind: "pii-blocked", count: 2 }] })]}
+    sessions={[row({ alerts: [{ kind: "approval-rejected", count: 2 }] })]}
     isLoading={false}
     hasMore
     onLoadMore={onLoadMore}
   />);
 
-  expect(screen.getByText(/PII blocked/)).toBeTruthy();
+  expect(screen.getByText(/Approval rejected/)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Load more" }));
   expect(onLoadMore).toHaveBeenCalledTimes(1);
 });

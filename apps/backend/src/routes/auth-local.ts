@@ -15,7 +15,7 @@ import {
   StepUpRequestSchema
 } from "@cogniplane/shared-types";
 
-import { type AppConfig, isPasswordRecoveryEnabled } from "../config.js";
+import { type AppConfig, isMailEnabled } from "../config.js";
 import { BoundedTasks } from "../lib/bounded-tasks.js";
 import { requireBrowserAuthOrigin } from "../lib/browser-auth-origin.js";
 import { withTenantScope, type Pool } from "../lib/db.js";
@@ -46,7 +46,7 @@ import { requireStepUp } from "../services/auth/local-auth.js";
 // Local accounts: sign-in (password, then a second factor or a forced
 // enrolment), setup and reset links, step-up, and the signed-in user's own
 // security settings. See docs/architecture/local-accounts.md.
-// Registered only when `local` is in AUTH_LOGIN_TYPES. The public paths are
+// Registered only with AUTH_MODE=jwt. The public paths are
 // listed in lib/auth-jwt.ts.
 
 const FLOW_COOKIE = "cogniplane_login_flow";
@@ -103,10 +103,6 @@ function sendKnownError(request: FastifyRequest, reply: FastifyReply, error: unk
 /** The second-factor methods of a proof, for a new session's amr. */
 function strongMethodsOf(amr: readonly AuthMethod[]): AuthMethod[] {
   return amr.filter((method) => method === "otp" || method === "pkey");
-}
-
-function isLocalSession(request: FastifyRequest): boolean {
-  return request.auth?.session?.authSource === "local";
 }
 
 /** Work of the local-auth routes that the app shutdown must wait for. */
@@ -382,7 +378,7 @@ export async function registerLocalAuthRoutes(
   // its time shows whether an account exists. The work (lookup, link, email
   // in the outbox) runs after it.
   let passwordResets: BoundedTasks | null = null;
-  if (isPasswordRecoveryEnabled(config)) {
+  if (isMailEnabled(config)) {
     const recoveryTasks = new BoundedTasks(FORGOT_MAX_PENDING);
     passwordResets = recoveryTasks;
     app.post("/auth/local/password/forgot", async (request, reply) => {
@@ -502,8 +498,8 @@ export async function registerLocalAuthRoutes(
   app.post("/auth/step-up", async (request, reply) => {
     if (!requireBrowserAuthOrigin(request, reply, config.API_ORIGIN, { requireJson: true })) return reply;
     const session = request.auth.session;
-    if (!isLocalSession(request) || !session?.familyId || session.securityVersion === undefined) {
-      return reply.code(403).send({ error: "login_type_not_allowed" });
+    if (!session?.familyId) {
+      return reply.code(403).send({ error: "session_required" });
     }
     // Before the check, like sign-in: a correct proof clears the per-email
     // throttle, so only the per-IP limit bounds the work.
@@ -538,11 +534,6 @@ export async function registerLocalAuthRoutes(
   });
 
   app.get("/me/security", async (request, reply) => {
-    if (!isLocalSession(request)) {
-      return reply.send({
-        loginType: "workos", passwordChangedAt: null, totpEnabled: false, passkeyCount: 0, recoveryCodesRemaining: 0, mfaRequired: false
-      });
-    }
     const { tenantId, userId } = request.auth;
     const row = await withTenantScope(db, tenantId, async (client) => {
       const result = await client.query<{ changed_at: Date }>(
@@ -552,7 +543,7 @@ export async function registerLocalAuthRoutes(
       return result.rows[0];
     });
     const factors = await mfa.factorState(tenantId, userId);
-    return reply.send({ loginType: "local", passwordChangedAt: row?.changed_at.toISOString() ?? null, ...factors });
+    return reply.send({ passwordChangedAt: row?.changed_at.toISOString() ?? null, ...factors });
   });
 
   /**
@@ -592,11 +583,11 @@ export async function registerLocalAuthRoutes(
     return startSession(reply, identity, amr, extra);
   }
 
-  /** Authenticated self-service routes on local sessions. */
+  /** The security version of the caller's sign-in session. Refuses a caller without one. */
   function localSessionVersion(request: FastifyRequest, reply: FastifyReply): number | null {
     const version = request.auth.session?.securityVersion;
-    if (!isLocalSession(request) || version === undefined) {
-      reply.code(403).send({ error: "login_type_not_allowed" });
+    if (version === undefined) {
+      reply.code(403).send({ error: "session_required" });
       return null;
     }
     return version;
@@ -717,7 +708,7 @@ export async function registerLocalAuthRoutes(
   // Sign out everywhere: every session of the account ends, this one too.
   app.post("/me/security/sessions/revoke", async (request, reply) => {
     if (!requireBrowserAuthOrigin(request, reply, config.API_ORIGIN, { requireJson: false })) return reply;
-    if (!isLocalSession(request)) return reply.code(403).send({ error: "login_type_not_allowed" });
+    if (!request.auth.session) return reply.code(403).send({ error: "session_required" });
     const { tenantId, userId } = request.auth;
     try {
       await accounts.revokeSessions(tenantId, userId, userId, requestMeta(request));
@@ -947,7 +938,7 @@ export async function registerLocalAuthRoutes(
     const version = localSessionVersion(request, reply);
     if (version === null) return reply;
     const familyId = request.auth.session?.familyId;
-    if (!familyId) return reply.code(403).send({ error: "login_type_not_allowed" });
+    if (!familyId) return reply.code(403).send({ error: "session_required" });
     if (await limitSignIn(request, reply)) return reply;
     if (!(await requireActiveFamily(request, reply))) return reply;
     const body = parseRequestInput(reply, PasskeyStepUpRequestSchema, request.body);

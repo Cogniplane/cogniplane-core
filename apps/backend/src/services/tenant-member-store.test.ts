@@ -128,21 +128,21 @@ class StatementLog {
   }
 }
 
-const WORKOS_ADMIN = { role: "admin", login_type: "workos", auth_source: "workos", local_status: null, security_version: null };
+const ACTIVE_ADMIN = { role: "admin", account_status: "active", security_version: 3 };
 
 test("PrivilegedAuthStateLookup sends one SELECT on the pool, with the tenant and user as parameters", async () => {
   const db = new StatementLog();
-  db.rows = [WORKOS_ADMIN];
+  db.rows = [ACTIVE_ADMIN];
 
   const state = await new PrivilegedAuthStateLookup(db as unknown as Pool).getAuthState("tenant-1", "user-1");
 
-  expect(state).toEqual({ role: "admin", loginType: "workos", authSource: "workos", localStatus: null, securityVersion: null });
+  expect(state).toEqual({ role: "admin", accountStatus: "active", securityVersion: 3 });
   // No checked-out client, so no BEGIN, set_config or COMMIT.
   expect(db.connects).toBe(0);
   expect(db.statements).toHaveLength(1);
   const [statement] = db.statements;
   expect(statement!.via).toBe("pool");
-  expect(statement!.text).toMatch(/^SELECT tm\.role, t\.login_type, u\.auth_source/);
+  expect(statement!.text).toMatch(/^SELECT tm\.role, li\.status AS account_status, li\.security_version/);
   expect(statement!.text).toContain("WHERE tm.tenant_id = $1");
   expect(statement!.text).toContain("AND tm.user_id = $2");
   expect(statement!.values).toEqual(["tenant-1", "user-1"]);
@@ -151,14 +151,14 @@ test("PrivilegedAuthStateLookup sends one SELECT on the pool, with the tenant an
 
 test("TenantMemberStore.getAuthState keeps the tenant scope: BEGIN, set_config, SELECT, COMMIT", async () => {
   const db = new StatementLog();
-  db.rows = [WORKOS_ADMIN];
+  db.rows = [ACTIVE_ADMIN];
 
   await new TenantMemberStore(db as unknown as Pool).getAuthState("tenant-1", "user-1");
 
   expect(db.statements.map(({ via, text, values }) => ({ via, text: text.split("\n")[0], values }))).toEqual([
     { via: "client", text: "BEGIN", values: [] },
     { via: "client", text: "SELECT set_config('app.current_tenant_id', $1, true)", values: ["tenant-1"] },
-    { via: "client", text: "SELECT tm.role, t.login_type, u.auth_source, li.status AS local_status, li.security_version,", values: ["tenant-1", "user-1"] },
+    { via: "client", text: "SELECT tm.role, li.status AS account_status, li.security_version", values: ["tenant-1", "user-1"] },
     { via: "client", text: "COMMIT", values: [] }
   ]);
 });
@@ -166,21 +166,13 @@ test("TenantMemberStore.getAuthState keeps the tenant scope: BEGIN, set_config, 
 // Both reads share one SQL text and one mapping, so they must agree on
 // every row, including the rows that refuse the token.
 test.each<[string, Record<string, unknown> | null, TenantAuthState | null]>([
-  ["a WorkOS member", WORKOS_ADMIN,
-    { role: "admin", loginType: "workos", authSource: "workos", localStatus: null, securityVersion: null }],
-  ["an active local account",
-    { role: "member", login_type: "local", auth_source: "local", local_status: "active", security_version: 3 },
-    { role: "member", loginType: "local", authSource: "local", localStatus: "active", securityVersion: 3 }],
-  ["a disabled local account",
-    { role: "owner", login_type: "local", auth_source: "local", local_status: "disabled", security_version: 4 },
-    { role: "owner", loginType: "local", authSource: "local", localStatus: "disabled", securityVersion: 4 }],
-  ["a local member without a local identity",
-    { role: "member", login_type: "local", auth_source: "local", local_status: null, security_version: null }, null],
-  ["a local member without a security version",
-    { role: "member", login_type: "local", auth_source: "local", local_status: "active", security_version: null }, null],
-  ["an unknown role", { ...WORKOS_ADMIN, role: "superadmin" }, null],
-  ["an unknown tenant login type", { ...WORKOS_ADMIN, login_type: "saml" }, null],
-  ["an unknown user login path", { ...WORKOS_ADMIN, auth_source: "saml" }, null],
+  ["an active account", ACTIVE_ADMIN,
+    { role: "admin", accountStatus: "active", securityVersion: 3 }],
+  ["a disabled account", { role: "owner", account_status: "disabled", security_version: 4 },
+    { role: "owner", accountStatus: "disabled", securityVersion: 4 }],
+  ["an account without a security version", { ...ACTIVE_ADMIN, security_version: null }, null],
+  ["an unknown role", { ...ACTIVE_ADMIN, role: "superadmin" }, null],
+  ["an unknown account status", { ...ACTIVE_ADMIN, account_status: "suspended" }, null],
   ["no membership row", null, null]
 ])("PrivilegedAuthStateLookup and TenantMemberStore map %s the same way", async (_case, row, expected) => {
   const db = new StatementLog();

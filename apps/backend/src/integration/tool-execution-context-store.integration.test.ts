@@ -37,7 +37,7 @@ describe.skipIf(!adminDatabaseUrl())("tool execution context store", () => {
       runtimePolicyId: "integration-test-policy",
       messageId: null,
       metadata: { executionId: execution.executionId },
-      ownerSecurityVersion: null,
+      ownerSecurityVersion: 0,
       ttlMs: 60_000
     });
 
@@ -57,7 +57,7 @@ describe.skipIf(!adminDatabaseUrl())("tool execution context store", () => {
     const expired = await contexts.create({
       tenantId, sessionId: sessionId!, userId, runtimeId,
       runtimePolicyId: "integration-test-policy", messageId: null,
-      metadata: { executionId: execution.executionId }, ownerSecurityVersion: null, ttlMs: -60_000
+      metadata: { executionId: execution.executionId }, ownerSecurityVersion: 0, ttlMs: -60_000
     });
     expect(await contexts.extend(tenantId, expired.toolContextId, 300_000)).toBeNull();
     const persisted = await superuserPool().query(
@@ -73,7 +73,7 @@ describe.skipIf(!adminDatabaseUrl())("tool execution context store", () => {
     expect(await contexts.liveness(tenantId, context.toolContextId)).toBe("live");
     expect(await executions.stop({ tenantId, sessionId: sessionId!, userId })).toBe(true);
     expect(await contexts.extend(tenantId, context.toolContextId, 60_000)).toBeNull();
-    // The runtime loop stops the turn too; the context of a WorkOS owner has no security version.
+    // The runtime loop stops the turn too, for a reason that is not a security change.
     expect(await contexts.liveness(tenantId, context.toolContextId)).toBe("ended");
   });
 
@@ -106,7 +106,7 @@ describe.skipIf(!adminDatabaseUrl())("tool execution context store", () => {
     const unversioned = await scheduledContext(null);
     expect(await both(live)).toEqual({ liveness: "live", found: true });
     expect(await both(expired)).toEqual({ liveness: "ended", found: false });
-    // A local owner's context with no version counts as a change.
+    // A context with no version counts as a change.
     expect(await both(unversioned)).toEqual({ liveness: "security_change", found: false });
     expect(await contexts.liveness(tenantId, "ctx_missing")).toBe("ended");
     // Another tenant sees no row.
@@ -138,7 +138,7 @@ describe.skipIf(!adminDatabaseUrl())("tool execution context store", () => {
 
     const createContext = (executionId: string, contextRuntimeId = runtimeId) => contexts.create({
       tenantId, sessionId, userId, runtimeId: contextRuntimeId, runtimePolicyId: "integration-test-policy",
-      messageId: null, metadata: { executionId, turnContext: "scheduled" }, ownerSecurityVersion: null, ttlMs: 300_000
+      messageId: null, metadata: { executionId, turnContext: "scheduled" }, ownerSecurityVersion: 0, ttlMs: 300_000
     });
     // What the scheduler does for each run: lease, runtime, then context.
     const scheduledRun = async () => {
@@ -219,7 +219,7 @@ describe.skipIf(!adminDatabaseUrl())("tool execution context store", () => {
     const contexts = new ToolExecutionContextStore(appPool());
     const create = (metadata: Record<string, unknown>) => contexts.create({
       tenantId, sessionId, userId, runtimeId, runtimePolicyId: "integration-test-policy",
-      messageId: null, metadata, ownerSecurityVersion: null, ttlMs: 300_000
+      messageId: null, metadata, ownerSecurityVersion: 0, ttlMs: 300_000
     });
     const legacy = await create({ turnContext: "scheduled" });
     const interactive = await create({ turnContext: "interactive" });

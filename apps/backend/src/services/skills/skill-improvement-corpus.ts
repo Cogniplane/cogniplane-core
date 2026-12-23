@@ -1,6 +1,5 @@
 import { type Pool, withTenantScope } from "../../lib/db.js";
 import type { MessageRecord, ToolResultRecord } from "../message-store.js";
-import type { PiiProtectionService } from "../pii/pii-protection-service.js";
 import { redactSecrets } from "../../lib/redact-secrets.js";
 import { isoTimestamp } from "../../lib/db-mappers.js";
 import { displayedToolStatus } from "@cogniplane/shared-types";
@@ -232,28 +231,7 @@ export type GatherCorpusDeps = {
     sessionId: string,
     userId: string
   ) => Promise<MessageRecord[]>;
-  /**
-   * Optional PII gate. When supplied, the assembled corpus is scanned via
-   * `evaluateText` with the always-on `skill_corpus` subject before it is
-   * returned. The corpus aggregates many sessions' content, so this is its
-   * own fail-closed boundary — the per-turn `/messages` PII check only
-   * evaluates the user's inbound prompt, never tool outputs, and tenant
-   * scope toggles (e.g. chatPrompts off) must not disable this gate. A
-   * `block` decision (or provider error) throws `SkillCorpusPiiBlockedError`;
-   * `transform` returns the redacted text; `report`/`allow` pass through
-   * unchanged.
-   */
-  piiProtection?: PiiProtectionService;
 };
-
-export class SkillCorpusPiiBlockedError extends Error {
-  readonly findingsCount: number;
-  constructor(message: string, findingsCount: number) {
-    super(message);
-    this.name = "SkillCorpusPiiBlockedError";
-    this.findingsCount = findingsCount;
-  }
-}
 
 export type GatherCorpusInput = {
   tenantId: string;
@@ -271,8 +249,6 @@ export type GatherCorpusInput = {
 
 export type GatherCorpusResult = CorpusFormatterOutput & {
   sessionsConsidered: string[];
-  redactionStatus: "applied";
-  piiStatus: "skipped" | "allowed" | "transformed" | "reported";
 };
 
 /**
@@ -284,11 +260,6 @@ export type GatherCorpusResult = CorpusFormatterOutput & {
  * offered (`materialized`) or actually used (`invoked`) according to Tier 1
  * telemetry (`ActivationTracker`); invoked sessions rank ahead of offered.
  * Secrets are redacted per-message and the whole-corpus byte budget applies.
- *
- * When `deps.piiProtection` is supplied the assembled corpus is run through a
- * fail-closed PII gate before being returned (see `GatherCorpusDeps`): the
- * corpus aggregates many past sessions, so it must not lean on the per-turn
- * `/messages` check, which never sees tool output.
  */
 export async function gatherSkillCorpus(
   deps: GatherCorpusDeps,
@@ -331,44 +302,9 @@ export async function gatherSkillCorpus(
     byteBudget
   });
 
-  // Fail-closed PII gate over the whole assembled corpus. Errors propagate to
-  // the caller (the managed tool surfaces them as a tool error) rather than
-  // returning potentially-sensitive aggregated content to the runtime.
-  let markdown = formatted.markdown;
-  let piiStatus: GatherCorpusResult["piiStatus"] = "skipped";
-  if (deps.piiProtection) {
-    const decision = await deps.piiProtection.evaluateText({
-      tenantId: input.tenantId,
-      text: formatted.markdown,
-      // Dedicated always-on subject: the corpus gate must hold even when the
-      // tenant has switched the chatPrompts scope off.
-      subject: { kind: "skill_corpus" }
-    });
-    switch (decision.action) {
-      case "allow":
-        piiStatus = "allowed";
-        break;
-      case "report":
-        piiStatus = "reported";
-        break;
-      case "transform":
-        piiStatus = "transformed";
-        markdown = decision.transformedText;
-        break;
-      case "block":
-        throw new SkillCorpusPiiBlockedError(
-          `Corpus blocked by PII protection (reason: ${decision.blockReason}, ${decision.findings.length} finding(s)).`,
-          decision.findings.length
-        );
-    }
-  }
-
   return {
     ...formatted,
-    markdown,
-    sessionsConsidered: sessionIds.map((row) => row.sessionId),
-    redactionStatus: "applied",
-    piiStatus
+    sessionsConsidered: sessionIds.map((row) => row.sessionId)
   };
 }
 

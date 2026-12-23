@@ -1,18 +1,13 @@
 "use client";
 
 import { buildAlertItems } from "./admin-session-alerts-tab.logic";
-import type {
-  AdminSessionDetailApproval,
-  AdminSessionDetailMessage,
-  AdminSessionDetailPiiRun
-} from "@cogniplane/shared-types";
+import type { AdminSessionDetailApproval, AdminSessionDetailMessage } from "@cogniplane/shared-types";
 import { Button } from "@/components/ui/button";
 import { formatTimestamp } from "../../../lib/time-format";
-import { PILL_GRAY, PILL_BLUE, PILL_RED, PILL_GREEN, HINT, LIST_ITEM } from "../../../lib/ui-tokens";
+import { PILL_GRAY, PILL_BLUE, PILL_RED, HINT, LIST_ITEM } from "../../../lib/ui-tokens";
 
-const PILL_TONE: Record<"red" | "green" | "blue" | "gray", string> = {
+const PILL_TONE: Record<"red" | "blue" | "gray", string> = {
   red: PILL_RED,
-  green: PILL_GREEN,
   blue: PILL_BLUE,
   gray: PILL_GRAY
 };
@@ -20,7 +15,6 @@ const PILL_TONE: Record<"red" | "green" | "blue" | "gray", string> = {
 export function AdminSessionAlertsTab(props: {
   messages: AdminSessionDetailMessage[];
   approvals: AdminSessionDetailApproval[];
-  piiRuns: AdminSessionDetailPiiRun[];
   /**
    * True while the session has messages that are not loaded. A failed message
    * among them is not in `messages`, so "no alerts" is not known yet.

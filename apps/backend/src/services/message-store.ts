@@ -45,23 +45,7 @@ export type TokenUsageRecord = {
 
 export type MessageFeedbackRating = "thumbs_up" | "thumbs_down";
 
-export type MessagePiiDetail = {
-  status?: "blocked" | "transformed" | "detected" | "scanned" | "failed";
-  /**
-   * Before a terminal success, or on failure, the value is the planned
-   * (queued) mode. After a terminal success, it is the mode that the scan
-   * applied.
-   */
-  modeApplied?: "off" | "detect" | "block" | "transform";
-  /** The PII settings revision that the scan read. Queued, synchronous upload, and chat prompt scans set it. */
-  policyRevision?: number;
-  scanRunId?: string;
-  transformed?: boolean;
-  blockReason?: string;
-};
-
 export type MessageDetail = {
-  pii?: MessagePiiDetail;
   durationMs?: number;
   [key: string]: unknown;
 };
@@ -733,33 +717,6 @@ export class MessageStore {
       costUsd
     );
     return updated !== null;
-  }
-
-  /**
-   * Shallow-merges the supplied PII detail under `detail_json.pii`. Other
-   * top-level keys in `detail_json` are preserved.
-   */
-  async setPiiDetail(
-    tenantId: string,
-    messageId: string,
-    pii: MessagePiiDetail
-  ): Promise<void> {
-    await withTenantScope(this.db, tenantId, async (client) => {
-      await client.query(
-        `
-          UPDATE messages
-          SET detail_json = jsonb_set(
-                COALESCE(detail_json, '{}'::jsonb),
-                '{pii}',
-                COALESCE(detail_json->'pii', '{}'::jsonb) || $3::jsonb,
-                true
-              ),
-              updated_at = NOW()
-          WHERE tenant_id = $1 AND message_id = $2
-        `,
-        [tenantId, messageId, JSON.stringify(pii)]
-      );
-    });
   }
 
   /**

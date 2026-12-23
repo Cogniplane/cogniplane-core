@@ -12,7 +12,7 @@ const api = vi.hoisted(() => ({ fetchMySecurity: vi.fn(), stepUp: vi.fn() }));
 const supported = vi.hoisted(() => vi.fn(() => true));
 vi.mock("../../../lib/local-auth-api", async original => ({ ...await original<typeof import("../../../lib/local-auth-api")>(), ...api }));
 vi.mock("../../../lib/passkey-browser", async original => ({ ...await original<typeof import("../../../lib/passkey-browser")>(), passkeysSupported: supported }));
-const passwordSecurity: MySecurityResponse = { loginType: "local", passwordChangedAt: null, totpEnabled: false, passkeyCount: 0, recoveryCodesRemaining: 0, mfaRequired: false };
+const passwordSecurity: MySecurityResponse = { passwordChangedAt: null, totpEnabled: false, passkeyCount: 0, recoveryCodesRemaining: 0, mfaRequired: false };
 const clients: QueryClient[] = [];
 function deferred<T>() {
   let resolve!: (value: T) => void;

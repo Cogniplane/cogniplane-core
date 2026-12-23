@@ -3,43 +3,30 @@ import { describe, expect, test } from "vitest";
 import type { TenantAuthState } from "../services/tenant-member-store.js";
 import { checkAuthAdmission } from "./auth-admission.js";
 
-const BOTH = { AUTH_LOGIN_TYPES: ["workos", "local"] } as const;
-const WORKOS: TenantAuthState = { role: "member", loginType: "workos", authSource: "workos", localStatus: null, securityVersion: null };
-const LOCAL: TenantAuthState = { role: "member", loginType: "local", authSource: "local", localStatus: "active", securityVersion: 4 };
-const REMOVED_AT = 1_800_000_000.25;
+const ACTIVE: TenantAuthState = { role: "member", accountStatus: "active", securityVersion: 4 };
 
-// The tenant's latest removal of the user ends every session that started
-// before it (services/tenant-member-removal.ts), also if the membership
-// exists again later.
-describe("checkAuthAdmission after a removal", () => {
-  test("admits a session of a member that the tenant never removed, with or without auth_time", () => {
-    expect(checkAuthAdmission(BOTH, WORKOS, {})).toEqual({ ok: true, state: WORKOS });
-    expect(checkAuthAdmission(BOTH, WORKOS, { authTime: 1 })).toEqual({ ok: true, state: WORKOS });
+describe("checkAuthAdmission", () => {
+  test.each(["owner", "admin", "member"] as const)("admits an active %s whose token has the current security version", (role) => {
+    expect(checkAuthAdmission({ ...ACTIVE, role }, 4)).toEqual({ ok: true, role, securityVersion: 4 });
+  });
+
+  test("admits security version zero", () => {
+    expect(checkAuthAdmission({ ...ACTIVE, securityVersion: 0 }, 0)).toEqual({ ok: true, role: "member", securityVersion: 0 });
   });
 
   test.each([
-    ["started before the removal", Math.floor(REMOVED_AT) - 60],
-    ["started in the second of the removal", Math.floor(REMOVED_AT)],
-    ["with no auth_time", undefined]
-  ])("refuses a WorkOS session %s", (_case, authTime) => {
-    const state = { ...WORKOS, removedAt: REMOVED_AT };
-    expect(checkAuthAdmission(BOTH, state, authTime === undefined ? {} : { authTime }))
-      .toEqual({ ok: false, error: "session_revoked" });
+    ["an older security version", ACTIVE, 3],
+    ["a newer security version", ACTIVE, 5],
+    ["no security version", ACTIVE, undefined],
+    ["the current version of an account not set up yet", { ...ACTIVE, accountStatus: "pending_setup" }, 4],
+    ["the current version of a disabled account", { ...ACTIVE, accountStatus: "disabled" }, 4],
+    ["the current version of a removed account", { ...ACTIVE, accountStatus: "removed" }, 4]
+  ] as const)("refuses a token with %s", (_case, state, sv) => {
+    expect(checkAuthAdmission(state, sv)).toEqual({ ok: false, error: "session_revoked" });
   });
 
-  test("admits a WorkOS session that started after the removal", () => {
-    const state = { ...WORKOS, removedAt: REMOVED_AT };
-    expect(checkAuthAdmission(BOTH, state, { authTime: Math.floor(REMOVED_AT) + 1 })).toEqual({ ok: true, state });
-  });
-
-  test("applies to a local session that carries the current security version", () => {
-    const state = { ...LOCAL, removedAt: REMOVED_AT };
-    expect(checkAuthAdmission(BOTH, state, { sv: 4, authTime: Math.floor(REMOVED_AT) - 1 }))
-      .toEqual({ ok: false, error: "session_revoked" });
-    expect(checkAuthAdmission(BOTH, state, { sv: 4, authTime: Math.floor(REMOVED_AT) + 1 })).toEqual({ ok: true, state });
-  });
-
-  test("a missing membership stays not_a_member", () => {
-    expect(checkAuthAdmission(BOTH, null, { authTime: 1 })).toEqual({ ok: false, error: "not_a_member" });
+  test("a missing membership is not_a_member, whatever version the token has", () => {
+    expect(checkAuthAdmission(null, 4)).toEqual({ ok: false, error: "not_a_member" });
+    expect(checkAuthAdmission(null, undefined)).toEqual({ ok: false, error: "not_a_member" });
   });
 });

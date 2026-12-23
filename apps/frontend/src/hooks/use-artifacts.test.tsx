@@ -80,42 +80,26 @@ describe("chat artifact selection", () => {
     expect(result.current.visibleSelectedArtifactIds).toEqual([]);
   });
 
-  it("excludes a selected artifact as soon as it becomes ineligible", () => {
+  it("leaves a selected artifact out of the request while it is not ready", () => {
     const a = artifact("a");
     const b = artifact("b");
     const { result, rerender } = renderSelection([a, b]);
     act(() => result.current.selectArtifact("b"));
     expect(result.current.visibleSelectedArtifactIds).toEqual(["a", "b"]);
 
-    rerender({ selectedSessionId: "s-1", artifacts: [a, { ...b, status: "processing" }] });
+    rerender({ selectedSessionId: "s-1", artifacts: [a, { ...b, status: "failed" }] });
     expect(result.current.visibleSelectedArtifactIds).toEqual(["a"]);
-    rerender({ selectedSessionId: "s-1", artifacts: [a, { ...b, detail: { pii: { status: "blocked" } } }] });
+    act(() => result.current.selectArtifact("b"));
     expect(result.current.visibleSelectedArtifactIds).toEqual(["a"]);
     rerender({ selectedSessionId: "s-1", artifacts: [a, b] });
     expect(result.current.visibleSelectedArtifactIds).toEqual(["a", "b"]);
   });
 
-  it("does not auto-select an upload whose PII scan failed, so the request leaves it out", () => {
+  it("does not auto-select a failed upload", () => {
     const older = artifact("older");
-    const failedScan = artifact("failed-scan", {
-      updatedAt: "2026-09-04T13:00:00Z",
-      detail: { pii: { status: "failed" } }
-    });
-    const { result } = renderSelection([older, failedScan]);
+    const failed = artifact("failed", { updatedAt: "2026-09-04T13:00:00Z", status: "failed" });
+    const { result } = renderSelection([older, failed]);
     expect(result.current.visibleSelectedArtifactIds).toEqual(["older"]);
-  });
-
-  it("drops a manually selected upload whose PII scan failed from the request", () => {
-    const a = artifact("a");
-    const b = artifact("b");
-    const { result, rerender } = renderSelection([a, b]);
-    act(() => result.current.selectArtifact("b"));
-    expect(result.current.visibleSelectedArtifactIds).toEqual(["a", "b"]);
-
-    rerender({ selectedSessionId: "s-1", artifacts: [a, { ...b, detail: { pii: { status: "failed" } } }] });
-    expect(result.current.visibleSelectedArtifactIds).toEqual(["a"]);
-    act(() => result.current.selectArtifact("b"));
-    expect(result.current.visibleSelectedArtifactIds).toEqual(["a"]);
   });
 
   it("forgets removed manual selections instead of restoring them if the row returns", () => {
@@ -153,19 +137,17 @@ describe("chat artifact upload errors", () => {
 
   it("shows why the server refused the file", async () => {
     vi.mocked(uploadArtifact).mockRejectedValueOnce(new ApiError({
-      status: 422, code: "unsupported_mime", method: "POST", path: "/artifacts",
-      message: "PII protection is on for this organization and cannot scan image/png files. Upload a text or PDF version instead."
+      status: 413, code: "artifact_too_large", method: "POST", path: "/artifacts",
+      message: "This file exceeds the upload size limit."
     }));
     const { hook, onError } = renderUpload();
     await act(() => hook.result.current.handleUploadArtifact(file));
-    expect(onError).toHaveBeenCalledWith(
-      "PII protection is on for this organization and cannot scan image/png files. Upload a text or PDF version instead."
-    );
+    expect(onError).toHaveBeenCalledWith("This file exceeds the upload size limit.");
   });
 
   it("keeps a generic message for a server failure", async () => {
     vi.mocked(uploadArtifact).mockRejectedValueOnce(new ApiError({
-      status: 503, code: "pii_provider_unavailable", method: "POST", path: "/artifacts", message: "provider timeout"
+      status: 503, code: "storage_unavailable", method: "POST", path: "/artifacts", message: "storage timeout"
     }));
     const { hook, onError } = renderUpload();
     await act(() => hook.result.current.handleUploadArtifact(file));

@@ -83,6 +83,7 @@ describe.skipIf(!adminDatabaseUrl())("Jira migration 061", () => {
 
       // Seed a later connection through the store, as on an older deployment.
       // Then run the old cleanup through the removal callback.
+      await db.query("INSERT INTO local_identities (tenant_id, user_id, status) VALUES ($1, $2, 'active')", [tenant, user]);
       await db.query("INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, 'member')", [tenant, user]);
       await store.bindIdentity(tenant, user, { projectId: "proj_abc123", environment: "development" },
         (generation) => service.externalUserIdFor(tenant, user, generation), true);
@@ -92,7 +93,7 @@ describe.skipIf(!adminDatabaseUrl())("Jira migration 061", () => {
       const identity = (await store.getIdentity(tenant, user))!;
       await store.upsert({ tenantId: tenant, userId: user, externalUserId: newId, accountId: "apn_new",
         accountName: null, cloudId: SITE, siteName: "Acme", siteUrl: "https://acme.atlassian.net",
-        ownerSecurityVersion: null }, identity);
+        ownerSecurityVersion: 0 }, identity);
 
       expect(await service.deleteConnection(tenant, user)).toBe(true);
       expect(accounts.map((account) => account.id)).toEqual(["apn_new"]);

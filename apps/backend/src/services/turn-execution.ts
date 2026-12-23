@@ -153,7 +153,6 @@ export async function bindTurnToolContext(
     execution?: Pick<SessionExecution, "executionId">;
     /** Policy Center reads it, so a rule can gate unattended turns more strictly. */
     turnContext?: PolicyTurnContext;
-    /** Null for a WorkOS owner. */
     ownerSecurityVersion: number | null;
     ttlMs: number;
     /** What only an interactive turn has. No other key is copied. */

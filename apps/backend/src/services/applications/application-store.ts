@@ -59,7 +59,8 @@ export type ReleaseApprovalActor = {
   securityVersion?: number;
   coolingOffMs: number;
   authorizeDatasets?: boolean;
-  verifyLocalOrWorkOsStepUp: () => Promise<"ok" | "workos_blocked" | "step_up_required">;
+  /** The step-up check of the only eligible manager. False when the proof is missing. */
+  verifyStepUp: () => Promise<boolean>;
   ownerNotice?: OwnerNoticeBuilder;
 };
 
@@ -427,18 +428,16 @@ export class ApplicationStore {
        FOR SHARE`,
       [tenantId, actor.userId]
     );
-    const localRow = idRow.rows[0];
-    if (localRow) {
-      if (localRow.status !== "active") {
-        throw new ApplicationDomainError(403, "forbidden", "Approver is not an active owner or admin of this organization.");
-      }
-      if (actor.securityVersion !== undefined && localRow.security_version !== actor.securityVersion) {
-        throw new ApplicationDomainError(
-          401,
-          "session_changed",
-          "Approver security credentials changed; sign in again before modifying releases."
-        );
-      }
+    const account = idRow.rows[0];
+    if (account?.status !== "active") {
+      throw new ApplicationDomainError(403, "forbidden", "Approver is not an active owner or admin of this organization.");
+    }
+    if (actor.securityVersion !== undefined && account.security_version !== actor.securityVersion) {
+      throw new ApplicationDomainError(
+        401,
+        "session_changed",
+        "Approver security credentials changed; sign in again before modifying releases."
+      );
     }
   }
 
@@ -1126,11 +1125,11 @@ export class ApplicationStore {
       }>(
         `SELECT tm.user_id, tm.role, tm.role_granted_at, ${readsAllDatasets("tm", "$2")} AS reads_all
          FROM tenant_memberships tm
-         LEFT JOIN local_identities li
+         JOIN local_identities li
            ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
          WHERE tm.tenant_id = $1
            AND tm.role IN ('owner', 'admin')
-           AND (li.status IS NULL OR li.status = 'active')`,
+           AND li.status = 'active'`,
         [tenantId, rel.manifest.inputs.map((input) => input.datasetId)]
       );
       const cutoffMs = Date.now() - Math.max(0, actor.coolingOffMs);
@@ -1155,16 +1154,8 @@ export class ApplicationStore {
           );
         }
       } else {
-        // Genuine single-admin tenant: local step-up required for local sessions; WorkOS sessions block.
-        const stepUp = await actor.verifyLocalOrWorkOsStepUp();
-        if (stepUp === "workos_blocked") {
-          throw new ApplicationDomainError(
-            403,
-            "workos_step_up_unavailable",
-            "WorkOS tenants require a second eligible owner or admin to approve a release."
-          );
-        }
-        if (stepUp === "step_up_required") {
+        // The only eligible manager approves with step-up.
+        if (!(await actor.verifyStepUp())) {
           throw new ApplicationDomainError(403, "step_up_required", "Step-up verification required to approve this release.");
         }
       }
@@ -1289,9 +1280,9 @@ export class ApplicationStore {
       await this.assertActorIdentityCurrentInTx(client, tenantId, actor);
       const actorCheck = await client.query<{ role: string }>(
         `SELECT tm.role FROM tenant_memberships tm
-         LEFT JOIN local_identities li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
+         JOIN local_identities li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
          WHERE tm.tenant_id = $1 AND tm.user_id = $2 AND tm.role IN ('owner', 'admin')
-           AND (li.status IS NULL OR li.status = 'active')`,
+           AND li.status = 'active'`,
         [tenantId, actor.userId]
       );
       if (actorCheck.rowCount === 0) {

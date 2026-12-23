@@ -97,8 +97,6 @@ export async function registerLocalMemberRoutes(
     if (body.value.role !== "member" && request.auth.role !== "owner") {
       return reply.code(403).send({ error: body.value.role === "owner" ? "only_owner_can_assign_owner" : "only_owner_can_assign_admin" });
     }
-    // The new account is always local, so this always needs step-up. A
-    // WorkOS session cannot give one; a WorkOS tenant has no local accounts.
     if (!(await requireStepUp(request, reply, localAuth, "POST /tenant/members"))) return reply;
     try {
       const created = await accounts.createMember({

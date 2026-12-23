@@ -12,8 +12,7 @@ describe("inputContextOf", () => {
         { source: "turn:a1:poll", target: "chat" },
         { source: "turn:a2:form", target: "chat", userValues: { "/a~1b": "long" }, cutValues: ["/a~1b"], omittedValues: ["/table"] }
       ],
-      tooLarge: 0,
-      blocked: 0
+      tooLarge: 0
     });
 
     expect(context.views).toEqual([
@@ -32,10 +31,10 @@ describe("inputContextOf", () => {
 
   it("numbers views of the same place, and says when views are left out", () => {
     const record = (source: string) => ({ source, target: "chat", userValues: { "/x": 1 } });
-    const context = inputContextOf({ records: [record("one"), record("two")], tooLarge: 1, blocked: 1 });
+    const context = inputContextOf({ records: [record("one"), record("two")], tooLarge: 2 });
     expect(context.views.map((view) => view.name)).toEqual(["View 1 in the chat", "View 2 in the chat"]);
     expect(inputContextSummary(context)).toBe("Your entries in 2 generated views go with your next message. 2 views are left out");
-    expect(inputContextSummary(inputContextOf({ records: [], tooLarge: 0, blocked: 1 }))).toBe("1 view is left out");
+    expect(inputContextSummary(inputContextOf({ records: [], tooLarge: 1 }))).toBe("1 view is left out");
     expect(inputContextSummary(NO_INPUT_CONTEXT)).toBe("");
   });
 });

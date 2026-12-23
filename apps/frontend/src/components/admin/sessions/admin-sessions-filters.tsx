@@ -47,9 +47,6 @@ const STATUS_OPTIONS: Array<{ value: SessionsFilterState["status"] | "all"; labe
 
 // A Record makes TypeScript require a label for every alert kind in the shared schema.
 const ALERT_LABELS: Record<AdminSessionAlertKind, string> = {
-  "pii-blocked": "PII blocked",
-  "pii-transformed": "PII transformed",
-  "pii-detected": "PII detected",
   "approval-rejected": "Approval rejected",
   "approval-pending": "Approval pending",
   errored: "Errored"

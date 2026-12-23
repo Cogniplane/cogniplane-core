@@ -55,7 +55,7 @@ function mapGithubConnection(row: Record<string, unknown>): GithubConnectionReco
 /** A connection as its owner sees it: also when a security change suspended it. */
 export type GithubOwnerConnectionRecord = GithubConnectionRecord & { suspended: boolean };
 
-// The owner's account still has the stored version (or is a WorkOS account).
+// The owner's account still has the stored version.
 const CURRENT_VERSION_SQL = ownerSecurityVersionSql("user_github_connections");
 const SUSPENDED_SQL = `NOT (${CURRENT_VERSION_SQL})`;
 

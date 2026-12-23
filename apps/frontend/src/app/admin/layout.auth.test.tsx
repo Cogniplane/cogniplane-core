@@ -12,7 +12,6 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 vi.hoisted(() => { delete process.env.NEXT_PUBLIC_DEV_USER_ID; });
 const router = vi.hoisted(() => ({ replace: vi.fn(), push: vi.fn() }));
 vi.mock("next/navigation", () => ({ usePathname: () => "/admin/overview", useRouter: () => router }));
-vi.mock("../../hooks/use-organizations", () => ({ useOrganizations: () => [] }));
 vi.mock("../../hooks/use-admin-overview-data", () => ({ useAdminOverviewData: () => ({ skillsCount: 2, mcpServersCount: 1 }) }));
 
 import { setAccessToken } from "../../lib/api-client";

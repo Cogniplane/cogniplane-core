@@ -6,7 +6,6 @@ import { ChevronDownIcon, CircleAlertIcon, LoaderCircleIcon } from "lucide-react
 import type { FileSourceSummary } from "./file-source-picker";
 import type { Artifact } from "@cogniplane/shared-types";
 import { canPreviewArtifact, isImageArtifact } from "../lib/artifact-preview";
-import { PiiChip } from "./artifact-pii-chip";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import {
@@ -17,8 +16,6 @@ import {
   DropdownMenuTrigger
 } from "@/components/ui/dropdown-menu";
 import {
-  canDownloadArtifact,
-  canSelectArtifact,
   formatArtifactStatus,
   formatFileSize,
   getArtifactOrigin
@@ -40,7 +37,6 @@ function ArtifactRow(props: {
   onPreview: (artifactId: string) => void;
 }) {
   const { artifact } = props;
-  const pii = artifact.detail?.pii;
   const origin = getArtifactOrigin(artifact);
 
   return (
@@ -49,7 +45,7 @@ function ArtifactRow(props: {
         <input
           type="checkbox"
           checked={props.isSelected}
-          disabled={!canSelectArtifact(artifact)}
+          disabled={artifact.status !== "ready"}
           onChange={() => props.onToggleSelection(artifact.artifactId)}
           className="mt-0.5 size-4 shrink-0"
         />
@@ -65,7 +61,6 @@ function ArtifactRow(props: {
             >
               {origin.label}
             </span>
-            {pii ? <PiiChip pii={pii} /> : null}
           </div>
           <p className="mt-1 text-xs text-on-surface-variant">
             {formatArtifactStatus(artifact.status)} · {formatFileSize(artifact.fileSizeBytes)}
@@ -91,7 +86,7 @@ function ArtifactRow(props: {
           variant="ghost"
           size="xs"
           disabled={
-            !canDownloadArtifact(artifact)
+            artifact.status !== "ready"
             || props.downloadArtifactId === artifact.artifactId
           }
           onClick={() => props.onDownload(artifact.artifactId)}

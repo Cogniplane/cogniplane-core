@@ -13,10 +13,6 @@ const ADMIN_SECTION_TITLES: Record<AdminSectionId, { title: string; subtitle?: s
   overview: { title: "Overview" },
   models: { title: "Models", subtitle: "Set up providers, choose available models, and set the organization default." },
   connections: { title: "Connections", subtitle: "Manage connections and who can use them. Members connect their own accounts for built-in services." },
-  privacy: {
-    title: "Privacy",
-    subtitle: "Choose whether personal data is detected, blocked, or redacted before the agent uses it, and review scan results."
-  },
   skills: { title: "Skills", subtitle: "Review, release, and limit the skills people can use." },
   capabilities: { title: "Agent behavior", subtitle: "Set approvals, command execution, built-in tools, and organization instructions." },
   policy: {

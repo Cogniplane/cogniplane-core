@@ -8,7 +8,6 @@ import { adminSessionsListQuerySchema } from "./admin-route-schemas.js";
 type FakeRow = Record<string, unknown>;
 
 type AlertRows = {
-  pii?: FakeRow[];
   approvals?: FakeRow[];
   errors?: FakeRow[];
   usage?: FakeRow[];
@@ -31,9 +30,6 @@ function makeFakeDb(
       }
       if (text.includes("FROM sessions s")) {
         return { rows: sessionRows, rowCount: sessionRows.length };
-      }
-      if (text.includes("FROM pii_scan_runs")) {
-        return { rows: alertRows.pii ?? [], rowCount: alertRows.pii?.length ?? 0 };
       }
       if (text.includes("FROM approvals")) {
         return { rows: alertRows.approvals ?? [], rowCount: alertRows.approvals?.length ?? 0 };
@@ -248,7 +244,7 @@ test("admin sessions list — accepts comma-separated alert filter", async () =>
   const { app } = await buildApp({ isAdmin: true });
   const res = await app.inject({
     method: "GET",
-    url: "/admin/sessions?alert=pii-blocked,pii-transformed,errored"
+    url: "/admin/sessions?alert=approval-rejected,approval-pending,errored"
   });
   expect(res.statusCode).toBe(200);
   await app.close();
@@ -307,8 +303,10 @@ test("admin sessions list — populates alerts from the derivation service", asy
       }
     ],
     alerts: {
-      pii: [{ source_session_id: "sess-1", kind: "pii-blocked", count: 2 }],
-      approvals: [{ session_id: "sess-1", kind: "approval-pending", count: 1 }],
+      approvals: [
+        { session_id: "sess-1", kind: "approval-rejected", count: 2 },
+        { session_id: "sess-1", kind: "approval-pending", count: 1 }
+      ],
       errors: [{ session_id: "sess-1", count: 1 }]
     }
   });
@@ -317,7 +315,7 @@ test("admin sessions list — populates alerts from the derivation service", asy
   const body = res.json();
   expect(body.items.length).toBe(1);
   expect(body.items[0].alerts).toEqual([
-        { kind: "pii-blocked", count: 2 },
+        { kind: "approval-rejected", count: 2 },
         { kind: "approval-pending", count: 1 },
         { kind: "errored", count: 1 }
       ]);
@@ -325,6 +323,6 @@ test("admin sessions list — populates alerts from the derivation service", asy
 });
 
 test("adminSessionsListQuerySchema deduplicates alert kinds", () => {
-  const parsed = adminSessionsListQuerySchema.parse({ alert: "pii-blocked,pii-blocked,errored" });
-  expect(parsed.alert).toEqual(["pii-blocked", "errored"]);
+  const parsed = adminSessionsListQuerySchema.parse({ alert: "approval-pending,approval-pending,errored" });
+  expect(parsed.alert).toEqual(["approval-pending", "errored"]);
 });

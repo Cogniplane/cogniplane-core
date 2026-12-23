@@ -1,4 +1,4 @@
-import { DEFAULT_PII_PROTECTION, z } from "@cogniplane/shared-types";
+import { z } from "@cogniplane/shared-types";
 import { describe, it, vi, beforeEach, expect, expectTypeOf } from "vitest";
 
 import {
@@ -12,7 +12,6 @@ import {
   replaceSession,
   requestEmpty,
   requestJson,
-  requestJsonOptionalOn404,
   REFRESH_TIME_LIMIT_MS,
   SESSION_CHANGE_TIME_LIMIT_MS,
   SessionChangeTimeoutError,
@@ -512,34 +511,6 @@ describe("the session-change gate", () => {
   });
 });
 
-describe("requestJsonOptionalOn404", () => {
-  it("returns null for an HTTP 404 even when the message has no status", async () => {
-    const { fetch } = stubFetch([() => jsonResponse(404, { message: "Route missing" })]);
-    // @ts-expect-error — stub
-    global.fetch = fetch;
-
-    await expect(requestJsonOptionalOn404("/missing", OkSchema)).resolves.toBeUndefined();
-  });
-
-  it("preserves a successful JSON null response", async () => {
-    const { fetch } = stubFetch([() => jsonResponse(200, null)]);
-    // @ts-expect-error — stub
-    global.fetch = fetch;
-
-    await expect(requestJsonOptionalOn404("/nullable", z.null())).resolves.toBeNull();
-  });
-
-  it("rethrows non-404 ApiErrors", async () => {
-    const { fetch } = stubFetch([() => jsonResponse(500, { message: "Route failed" })]);
-    // @ts-expect-error — stub
-    global.fetch = fetch;
-
-    const result = requestJsonOptionalOn404("/broken", OkSchema);
-    await expect(result).rejects.toBeInstanceOf(ApiError);
-    await expect(result).rejects.toMatchObject({ status: 500 });
-  });
-});
-
 describe("createApiHeaders", () => {
   beforeEach(() => setAccessToken(null));
 
@@ -618,10 +589,9 @@ describe("provider contracts", () => {
   it("reads tenant and runtime responses and updates keys without legacy aliases", async () => {
     const providerKeys = { anthropic: true, openai: false, google: false, openrouter: false, zai: false };
     const tenant = {
-      tenantId: "t-1", tenantName: "Test", slug: "test", ssoProvider: null, plan: "pro",
+      tenantId: "t-1", tenantName: "Test", slug: "test", plan: "pro",
       settings: {
         providerKeys, skillMarketplaceManifestUrl: null,
-        piiProtection: DEFAULT_PII_PROTECTION,
         github: { configured: false }
       },
       createdAt: "2026-09-04T00:00:00Z", updatedAt: "2026-09-04T00:00:00Z"
@@ -645,11 +615,10 @@ describe("provider contracts", () => {
   it("reads a tenant response that has settings this schema does not name", async () => {
     // An older backend can send more settings. The frontend must accept them.
     const tenant = {
-      tenantId: "t-1", tenantName: "Test", slug: "test", ssoProvider: null, plan: "pro",
+      tenantId: "t-1", tenantName: "Test", slug: "test", plan: "pro",
       settings: {
         providerKeys: { anthropic: true, openai: false, google: false, openrouter: false, zai: false },
         skillMarketplaceManifestUrl: null,
-        piiProtection: DEFAULT_PII_PROTECTION,
         github: { configured: true },
         legacyIntegration: { configured: false }
       },
@@ -1059,34 +1028,19 @@ describe("sign-out in the session-change queue", () => {
     setAccessToken("current");
   });
 
-  it("cancels the running and queued callbacks, keeps the normal change ahead of it, and keeps a later callback", async () => {
+  it("runs after the changes ahead of it and before a later change", async () => {
     const sent: string[] = [];
-    let callbackSignal: AbortSignal | undefined;
-    const normalAnswer = deferred<void>();
-
-    const callback = changeSession(async (_request, signal) => {
-      sent.push("callback");
-      callbackSignal = signal;
-      await new Promise<never>(() => {});
-    }, undefined, { interruptible: true });
-    const normal = changeSession(async () => { sent.push("normal"); await normalAnswer.promise; });
-    const queued = changeSession(async () => { sent.push("queued callback"); }, undefined, { interruptible: true });
-    await settle();
-    expect(sent).toEqual(["callback"]);
-
+    const answer = deferred<void>();
+    const running = changeSession(async () => { sent.push("running"); await answer.promise; });
+    const queued = changeSession(async () => { sent.push("queued"); });
     const signOut = changeSession(async () => { sent.push("sign-out"); }, () => null, { stopRefresh: true });
-    const later = changeSession(async () => { sent.push("later callback"); }, undefined, { interruptible: true });
-    await expect(callback).rejects.toThrow("Sign-out cancelled the callback");
-    expect(callbackSignal?.aborted).toBe(true);
+    const later = changeSession(async () => { sent.push("later"); });
     await settle();
-    expect(sent).toEqual(["callback", "normal"]);
+    expect(sent).toEqual(["running"]);
 
-    normalAnswer.resolve();
-    await expect(normal).resolves.toBeUndefined();
-    await expect(queued).rejects.toThrow("Sign-out cancelled the callback");
-    await signOut;
-    await later;
-    expect(sent).toEqual(["callback", "normal", "sign-out", "later callback"]);
+    answer.resolve();
+    await Promise.all([running, queued, signOut, later]);
+    expect(sent).toEqual(["running", "queued", "sign-out", "later"]);
     expect(getAccessToken()).toBeNull();
   });
 

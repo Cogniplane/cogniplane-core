@@ -47,9 +47,8 @@ Standard A2UI v1.0 catalog `cogniplane/standard@1`, rendered by CopilotKit.
   `generativeUiContext` with `generativeUiTransport: "tool"`.
 - `POST /messages` bounds the context (`MAX_GENERATIVE_UI_CONTEXT_LENGTH`; this
   and the `MAX_RENDER_UI_*` limits below are in
-  `packages/shared-types/src/schemas/message.ts`), checks session access, and
-  applies the chat PII policy to it before it saves a prompt or spends quota. A
-  block returns 422.
+  `packages/shared-types/src/schemas/message.ts`), and checks session access
+  before it saves a prompt or spends quota.
 - The runtime adds the context as a user message just before the current prompt,
   for this turn only (`services/pi-durable/pi-extensions.ts`). It is not
   persisted to durable storage. Scheduled turns and subagents get no UI context
@@ -83,7 +82,7 @@ an invalid prop shows the SDK fallback.
 
 | Component | Behavior |
 |---|---|
-| `ArtifactCard` | The model sets only `artifactId` (UUID). The card reads name, status and PII label from the session's artifact list, offers Preview only for a ready, allowed file, and cannot download, change or select files. |
+| `ArtifactCard` | The model sets only `artifactId` (UUID). The card reads name and status from the session's artifact list, offers Preview only for a ready file, and cannot download, change or select files. |
 | `Checklist` | `checked` and `notes` are writable when bound to data paths. "Use in reply" writes a text summary into the message box and sends nothing. |
 | `ComparisonTable` | Shows values as given; no ranking or highlight. |
 | `StatusSummary` | Fixed status set; computes no counts or percentages. |

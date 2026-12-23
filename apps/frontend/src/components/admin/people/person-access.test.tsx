@@ -2,16 +2,19 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
 import type { AdminUser } from "@cogniplane/shared-types";
 
 const push = vi.hoisted(() => vi.fn());
 const admin = vi.hoisted(() => ({ removeMember: vi.fn(), changeMemberRole: vi.fn(), setUserBetaTester: vi.fn() }));
 const localApi = vi.hoisted(() => ({ stepUp: vi.fn(), fetchMySecurity: vi.fn() }));
-const SECURITY = { loginType: "local", passwordChangedAt: null, totpEnabled: false, recoveryCodesRemaining: 0, mfaRequired: false };
+const mode = vi.hoisted(() => ({ dev: false }));
+const SECURITY = { passwordChangedAt: null, totpEnabled: false, recoveryCodesRemaining: 0, mfaRequired: false };
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push }) }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn() } }));
 vi.mock("../../../lib/admin-api", () => admin);
+vi.mock("../../../lib/dev-mode", () => ({ get DEV_MODE() { return mode.dev; } }));
 vi.mock("../../../lib/local-auth-api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../../lib/local-auth-api")>();
   return { ...actual, ...localApi };
@@ -36,6 +39,7 @@ function renderAccess(target: AdminUser) {
 afterEach(() => {
   cleanup();
   vi.resetAllMocks();
+  mode.dev = false;
 });
 
 describe("PersonAccess removal", () => {
@@ -57,11 +61,31 @@ describe("PersonAccess removal", () => {
     await waitFor(() => expect(push).toHaveBeenCalledWith("/admin/users"));
   });
 
-  it("removes a WorkOS member with the plain confirmation, no password", async () => {
-    renderAccess(person({ accountStatus: null }));
+  it("reports a member who is already gone as such, and leaves the page", async () => {
+    localApi.stepUp.mockResolvedValue("step-up-token");
+    localApi.fetchMySecurity.mockResolvedValue(SECURITY);
+    admin.removeMember.mockRejectedValue(new ApiError({
+      status: 404, code: "member_not_found", method: "DELETE", path: "/tenant/members/dana", message: "member_not_found"
+    }));
+    renderAccess(person({ accountStatus: "active" }));
+
     fireEvent.click(screen.getByRole("button", { name: /remove from organization/i }));
-    const dialog = await screen.findByRole("alertdialog");
-    expect(within(dialog).queryByLabelText("Your password")).toBeNull();
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(await within(dialog).findByLabelText("Your password"), { target: { value: "manager password" } });
+    const confirm = within(dialog).getByRole("button", { name: "Remove from organization" }) as HTMLButtonElement;
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fireEvent.click(confirm);
+
+    await waitFor(() => expect(push).toHaveBeenCalledWith("/admin/users"));
+    expect(toast.success).toHaveBeenCalledWith("Dana is no longer a member of the organization.");
+  });
+
+  it("offers no role change or removal in development mode, which has no sign-in", () => {
+    mode.dev = true;
+    renderAccess(person({ accountStatus: "active" }));
+    expect(screen.queryByRole("button", { name: "Change role" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /remove from organization/i })).toBeNull();
+    expect(screen.getAllByText(/not available in development mode/i).length).toBeGreaterThan(0);
   });
 });
 
@@ -112,16 +136,5 @@ describe("PersonAccess role change", () => {
 
     const roleDialog = await screen.findByRole("alertdialog");
     expect((await within(roleDialog).findByRole("alert")).textContent).toBe("Only a person with an active account can become an owner.");
-  });
-
-  it("changes a WorkOS member's role with the plain confirmation, no password", async () => {
-    admin.changeMemberRole.mockResolvedValue(undefined);
-    renderAccess(person({ accountStatus: null }));
-
-    await pickRole("Admin", "Change to admin");
-
-    await waitFor(() => expect(admin.changeMemberRole).toHaveBeenCalledWith("dana", "admin"));
-    expect(localApi.stepUp).not.toHaveBeenCalled();
-    expect(screen.queryByLabelText("Your password")).toBeNull();
   });
 });

@@ -207,7 +207,6 @@ describe.skipIf(!adminDatabaseUrl())("approved saves and overwrites", () => {
     const user = await seedPerson(tenantId);
     const colleague = await seedPerson(tenantId);
     const otherTenant = await seedTenant();
-    await seedMembership(otherTenant, user, "member"); // the same person in a second organization
     const sessionA = await seedSession(tenantId, user);
     const store = new MemoryStore(appPool());
     const name = slug();
@@ -230,7 +229,6 @@ describe.skipIf(!adminDatabaseUrl())("/me/memories isolation", () => {
     const otherTenantId = await seedTenant();
     const alice = await seedPerson(tenantId);
     const bob = await seedPerson(tenantId);
-    await seedMembership(otherTenantId, alice, "member");
     const store = new MemoryStore(appPool());
     const app = Fastify();
     let auth = { tenantId, userId: alice, role: "member" as const, isAdmin: false };

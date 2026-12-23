@@ -206,7 +206,6 @@ describe("custom event storage classification", () => {
       runtime_notice: "turn_transcript",
       approval_required: "approval_store",
       user_message_persisted: "message_store",
-      user_message_replaced: "message_store",
       turn_started: "transport_only",
       session_connection: "transport_only"
     });

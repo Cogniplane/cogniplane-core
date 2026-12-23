@@ -89,7 +89,7 @@ function jobFields(tenantId: string, userId: string, jobId: string, enabled: boo
     settingsSnapshot: {},
     enabled,
     nextRunAt: enabled ? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString() : null,
-    ownerSecurityVersion: null
+    ownerSecurityVersion: 0
   };
 }
 

@@ -13,32 +13,24 @@ vi.mock("../../lib/passkey-browser", async (importOriginal) => ({
 
 afterEach(() => cleanup());
 
-const CONFIG = { mode: "jwt" as const, loginTypes: ["workos" as const], passwordRecovery: false, passkeys: false };
+const CONFIG = { mode: "jwt" as const, passwordRecovery: false, passkeys: false };
 
 it.each([
-  { method: "company", error: new Error("Sign-in is unavailable right now (502)."), message: /company sign-in is unavailable/i },
-  { method: "organization", error: new Error("Synthetic unavailable"), message: /organization identifier/i },
   { method: "password", error: new Error("Sample failure"), message: /sign-in is unavailable/i },
   { method: "password", error: new LocalAuthError("invalid_credentials", 401), message: /email or password is not correct/i },
   { method: "password", error: new LocalAuthError("too_many_attempts", 401), message: /too many attempts/i },
   { method: "passkey", error: new LocalAuthError("passkey_cancelled", 0), message: /passkey/i }
 ])("keeps $method failure beside its owner, preserves input and permits retry: $error", async ({ method, error, message }) => {
-  const login = vi.fn().mockRejectedValueOnce(error).mockImplementation(() => new Promise<void>(() => {}));
   const signInWithPassword = vi.fn().mockRejectedValueOnce(error).mockImplementation(() => new Promise<never>(() => {}));
   const signInWithPasskey = vi.fn().mockRejectedValueOnce(error).mockImplementation(() => new Promise<never>(() => {}));
   const onSignedIn = vi.fn();
-  render(<LoginView config={{ ...CONFIG, loginTypes: ["local", "workos"], passkeys: true }} configError={false}
-    onConfigRetry={vi.fn()} onSignedIn={onSignedIn} login={login}
+  render(<LoginView config={{ ...CONFIG, passkeys: true }} configError={false}
+    onConfigRetry={vi.fn()} onSignedIn={onSignedIn}
     actions={{ ...authFlowActions, signInWithPassword, signInWithPasskey }} />);
-  screen.getByText("Have an organization identifier?").closest("details")?.setAttribute("open", "");
-  const input = screen.getByLabelText("Organization identifier") as HTMLInputElement;
-  fireEvent.change(input, { target: { value: "synthetic-org" } });
-  fireEvent.change(screen.getByLabelText("Email"), { target: { value: "sample@example.test" } });
+  const input = screen.getByLabelText("Email") as HTMLInputElement;
+  fireEvent.change(input, { target: { value: "sample@example.test" } });
   fireEvent.change(screen.getByLabelText("Password"), { target: { value: "sample-password" } });
-  const names = {
-    company: "Continue with your company account", organization: "Continue with organization",
-    password: "Sign in", passkey: "Sign in with a passkey"
-  };
+  const names = { password: "Sign in", passkey: "Sign in with a passkey" };
   const button = screen.getByRole("button", { name: names[method as keyof typeof names] }) as HTMLButtonElement;
   button.focus(); fireEvent.click(button);
   const alert = await screen.findByRole("alert");
@@ -50,7 +42,7 @@ it.each([
   }
   expect(document.activeElement).toBe(button);
   expect(button.disabled).toBe(false);
-  expect(input.value).toBe("synthetic-org");
+  expect(input.value).toBe("sample@example.test");
   expect(onSignedIn).not.toHaveBeenCalled();
   fireEvent.click(button);
   await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
@@ -58,15 +50,24 @@ it.each([
   expect(button.getAttribute("aria-disabled")).toBe("true");
   expect(button.getAttribute("aria-busy")).toBe("true");
   fireEvent.click(button);
-  const request = method === "password" ? signInWithPassword : method === "passkey" ? signInWithPasskey : login;
+  const request = method === "password" ? signInWithPassword : signInWithPasskey;
   expect(request).toHaveBeenCalledTimes(2);
   expect(onSignedIn).not.toHaveBeenCalled();
+});
+
+it("shows no form in development mode, only the way to the workspace", () => {
+  render(<LoginView config={{ ...CONFIG, mode: "dev-headers" }} configError={false}
+    onConfigRetry={vi.fn()} onSignedIn={vi.fn()} actions={authFlowActions} />);
+  expect(screen.queryByLabelText("Password")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Sign in" })).toBeNull();
+  expect(screen.getByText(/development mode has no sign-in/i)).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Open the workspace" }).getAttribute("href")).toBe("/");
 });
 
 it("keeps Try again focused while the sign-in options load again, then focuses the title", async () => {
   let finish!: () => void;
   const retry = vi.fn(() => new Promise<void>(done => { finish = done; }));
-  const props = { onConfigRetry: retry, onSignedIn: vi.fn(), login: vi.fn(), actions: authFlowActions };
+  const props = { onConfigRetry: retry, onSignedIn: vi.fn(), actions: authFlowActions };
   const { rerender } = render(<LoginView config={null} configError {...props} />);
   const button = screen.getByRole("button", { name: "Try again" });
   button.focus();
@@ -85,7 +86,7 @@ it("keeps Try again focused while the sign-in options load again, then focuses t
 it("keeps focus on Try again after another failure", async () => {
   let finish!: () => void;
   const retry = vi.fn(() => new Promise<void>(done => { finish = done; }));
-  const props = { onConfigRetry: retry, onSignedIn: vi.fn(), login: vi.fn(), actions: authFlowActions };
+  const props = { onConfigRetry: retry, onSignedIn: vi.fn(), actions: authFlowActions };
   const { rerender } = render(<LoginView config={null} configError {...props} />);
   const button = screen.getByRole("button", { name: "Try again" });
   button.focus();
@@ -100,7 +101,7 @@ it("keeps focus on Try again after another failure", async () => {
 it("does not take focus back from a control outside the sign-in card", async () => {
   let finish!: () => void;
   const retry = vi.fn(() => new Promise<void>(done => { finish = done; }));
-  const props = { onConfigRetry: retry, onSignedIn: vi.fn(), login: vi.fn(), actions: authFlowActions };
+  const props = { onConfigRetry: retry, onSignedIn: vi.fn(), actions: authFlowActions };
   const view = (config: typeof CONFIG | null, configError: boolean) => <><LoginView config={config} configError={configError} {...props} /><button type="button">Outside sample</button></>;
   const { rerender } = render(view(null, true));
   fireEvent.click(screen.getByRole("button", { name: "Try again" }));
@@ -115,7 +116,7 @@ it("does not take focus back from a control outside the sign-in card", async () 
 
 it("keeps a rejected retry inside the view, with focus on Try again", async () => {
   const retry = vi.fn().mockRejectedValue(new Error("Synthetic retry failure"));
-  render(<LoginView config={null} configError onConfigRetry={retry} onSignedIn={vi.fn()} login={vi.fn()} actions={authFlowActions} />);
+  render(<LoginView config={null} configError onConfigRetry={retry} onSignedIn={vi.fn()} actions={authFlowActions} />);
   const button = screen.getByRole("button", { name: "Try again" });
   button.focus();
   fireEvent.click(button);
@@ -135,8 +136,8 @@ it.each([
   const reload = vi.fn();
   render(<>
     <LoginView
-      config={{ ...CONFIG, loginTypes: ["local"], passkeys: true }} configError={false}
-      onConfigRetry={vi.fn()} onSignedIn={onSignedIn} login={vi.fn()} onReload={reload}
+      config={{ ...CONFIG, passkeys: true }} configError={false}
+      onConfigRetry={vi.fn()} onSignedIn={onSignedIn} onReload={reload}
       actions={{ ...authFlowActions, signInWithPassword, signInWithPasskey }}
     />
     <button type="button">Outside sample</button>

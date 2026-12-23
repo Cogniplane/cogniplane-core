@@ -8,12 +8,10 @@ import { FASTIFY_SHUTDOWN_OPTIONS, registerAppLifecycle, registerAppRoutes } fro
 import { buildAppDependencies, buildSchedulerWorker } from "./app-dependencies.js";
 import { SessionExecutionStore } from "./services/session-execution-store.js";
 import { RuntimeSessionStore } from "./services/runtime/runtime-session-store.js";
-import { type AppConfig, isLoginTypeEnabled, isMailEnabled, loadConfig } from "./config.js";
+import { type AppConfig, isMailEnabled, loadConfig } from "./config.js";
 import { localDevAuth } from "./lib/auth.js";
-import { getWorkOS } from "./lib/workos-client.js";
 import { jwtAuth } from "./lib/auth-jwt.js";
 import { buildLocalAuth } from "./services/auth/local-auth.js";
-import { buildWorkOsAuth } from "./services/auth/workos-membership-revalidation.js";
 import { stopActiveWork } from "./services/auth/security-change.js";
 import { buildMailWorker } from "./services/mail/build-mail.js";
 import { MailOutbox } from "./services/mail/mail-outbox.js";
@@ -146,9 +144,8 @@ export function registerTrustProxyWarnings(
 
 /**
  * Admin requests of one tenant that run at the same time, per process, and
- * how many more wait. The PII dashboard runs six queries on six connections
- * per request, so three requests of one tenant can hold 18 of the 20 app
- * connections for at most the aggregate statement limit. The admin overview
+ * how many more wait. One request can use several connections, so the limit
+ * keeps app connections free for other tenants. The admin overview
  * sends about eight requests at once: the rest wait, they are not refused.
  */
 const ADMIN_IN_FLIGHT_LIMITS = { maxActivePerTenant: 3, maxWaitingPerTenant: 32, maxWaitMs: 15_000 };
@@ -272,10 +269,6 @@ export async function buildApp() {
     logger: app.log
   });
 
-  // With PDF OCR on, a missing tool or language stops the boot: PDF scans
-  // would otherwise all fail, and block mode would reject every PDF.
-  await deps.pdfOcr?.verify();
-
   // Subscribe to cross-replica policy cache invalidations before serving
   // traffic. Failure is logged inside start(); the rule-cache TTL is the
   // fallback, so boot proceeds either way.
@@ -287,11 +280,11 @@ export async function buildApp() {
   // chats. The tool-context check refuses their tool calls on every replica.
   const afterSecurityChange = stopActiveWork({ runtimes: deps.runtimeAdapter, logger: app.log });
 
-  // Local login: password sign-in, one-time links, step-up, manager actions.
+  // Accounts: password sign-in, one-time links, step-up, manager actions.
   // Lookups before the tenant is known use the privileged pool; everything
   // else uses the app_user pool under RLS.
   const localAuth =
-    config.AUTH_MODE === "jwt" && isLoginTypeEnabled(config, "local")
+    config.AUTH_MODE === "jwt"
       ? buildLocalAuth({
           config,
           db: app.db,
@@ -302,13 +295,11 @@ export async function buildApp() {
         })
       : undefined;
 
-  // Data routes (tenant settings that change where data goes): step-up for
-  // local sessions, refusal for WorkOS sessions without fresh proof, a notice
-  // to every owner when email is on, and the admin rate limit.
+  // Data routes (tenant settings that change where data goes): step-up, a
+  // notice to every owner when email is on, and the admin rate limit.
   const ownerNotices = isMailEnabled(config) ? new MailOutbox({ secret: config.DATA_ENCRYPTION_SECRET }) : null;
   const dataRoutes = new DataRouteControl({
     authMode: config.AUTH_MODE,
-    loginTypes: config.AUTH_LOGIN_TYPES,
     localAuth,
     ownerNotices,
     limits: deps.limits,
@@ -342,7 +333,6 @@ export async function buildApp() {
     githubConnections: deps.githubConnectionService,
     afterSecurityChange,
     integrationDescriptors: deps.integrationDescriptors,
-    piiImportScopes: deps.piiImportScopes,
     localAuth,
     dataRoutes
   });
@@ -384,20 +374,9 @@ export async function buildApp() {
     appDb: app.db,
     localAuth,
     authStates,
-    workosAuth: config.AUTH_MODE === "jwt" && isLoginTypeEnabled(config, "workos")
-      ? buildWorkOsAuth({
-          workos: getWorkOS(config),
-          lookupDb: privilegedDb,
-          db: app.db,
-          afterSecurityChange,
-          integrationDescriptors: deps.integrationDescriptors,
-          logger: app.log
-        })
-      : undefined,
     config,
     auditEvents: deps.auditEvents,
     limits: deps.limits,
-    ownerNotices,
     integrationDescriptors: deps.integrationDescriptors
   });
 
@@ -415,10 +394,6 @@ export async function buildApp() {
     customModels: deps.customModels,
     providerCredentials: deps.providerCredentials,
     auditEvents: deps.auditEvents,
-    piiProtection: deps.piiProtection,
-    piiScanRuns: deps.piiScanRuns,
-    piiScanJobs: deps.piiScanJobs,
-    piiScanJobHandler: deps.piiScanJobHandler,
     projectFiles: deps.projectFiles,
     projects: deps.projects,
     projectFileStorage: deps.artifactStorage,

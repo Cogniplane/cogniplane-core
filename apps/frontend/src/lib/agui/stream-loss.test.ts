@@ -312,32 +312,3 @@ describe("the end of a stream through @ag-ui/client", () => {
     expect(onTurnSettled).not.toHaveBeenCalled();
   });
 });
-
-it("keeps a transformed user message after later reply events complete the real agent run", async () => {
-  stubStream([
-    RUN_STARTED,
-    frame({ type: "CUSTOM", name: "user_message_replaced", value: {
-      messageId: "server-id", text: "my card is [REDACTED]"
-    } }),
-    frame({ type: "TEXT_MESSAGE_START", messageId: "a2", role: "assistant" }),
-    frame({ type: "TEXT_MESSAGE_CONTENT", messageId: "a2", delta: "Received safely" }),
-    frame({ type: "TEXT_MESSAGE_END", messageId: "a2" }),
-    frame({ type: "RUN_FINISHED", threadId: "s-1", runId: "r-1" })
-  ]);
-  // The browser agent applies the replacement itself; no hook is mounted.
-  const agent = new DeepAgentsBrowserAgent({ sessionId: "s-1" });
-  // An earlier turn and the optimistic user message of this send.
-  agent.setMessages([
-    { id: "u1", role: "user", content: "first" },
-    { id: "a1", role: "assistant", content: "reply" },
-    { id: "u2", role: "user", content: "my card is 4111 1111 1111 1111" }
-  ]);
-  await act(async () => { await agent.runAgent(); });
-
-  expect(agent.messages).toEqual([
-    { id: "u1", role: "user", content: "first" },
-    { id: "a1", role: "assistant", content: "reply" },
-    { id: "u2", role: "user", content: "my card is [REDACTED]" },
-    { id: "a2", role: "assistant", content: "Received safely" }
-  ]);
-});

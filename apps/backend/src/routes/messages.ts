@@ -10,11 +10,8 @@ import type { RuntimeAdapter } from "../runtime-contracts.js";
 import { apiError, notFoundError, requestError } from "../lib/http-errors.js";
 import { parseRequestInput } from "../lib/route-validation.js";
 import { openSseResponse } from "../lib/open-sse-response.js";
-import { EventType, type BaseEvent } from "@ag-ui/client";
-import { uuidv7 } from "../lib/uuid.js";
-import { isArtifactPiiEligible, type ArtifactRecord } from "../services/artifacts/artifact-store.js";
+import type { ArtifactRecord } from "../services/artifacts/artifact-store.js";
 import { toAvailableModel } from "../services/custom-model-store.js";
-import type { PiiDecision } from "../services/pii/pii-protection-service.js";
 import { resolveRuntimeModel } from "../services/runtime/runtime-model-resolver.js";
 import { streamAssistantReplyAGUI } from "../services/sse-stream-writer-agui.js";
 import { requestSecurityVersion } from "../services/auth/security-change.js";
@@ -27,12 +24,6 @@ import { ProjectFileError, type ProjectRuntimeFileSnapshot } from "../services/p
 import { generateSessionTitle } from "../services/session-titler.js";
 import { UtilityLlmClient } from "../services/utility-llm-client.js";
 import { calculateCostUsd } from "../services/token-cost-calculator.js";
-import {
-  gateChatPrompt,
-  type ChatPromptGateResult,
-  type PiiHandlerOutcome,
-  type PiiHandlerStores
-} from "../services/pii/chat-prompt-pii.js";
 import { AVAILABLE_MODELS } from "../domain/models.js";
 
 // Wire shape lives in `@cogniplane/shared-types`. `model` is a bounded string
@@ -65,8 +56,6 @@ export function buildMessageRouteStores(
     runtimeAdapter: deps.runtimeAdapter,
     hasProviderKey: extras.hasProviderKey,
     getTenantAnthropicApiKey: deps.getTenantAnthropicApiKey,
-    piiProtection: deps.piiProtection,
-    piiScanRuns: deps.piiScanRuns,
     auditEvents: deps.auditEvents,
     activeTurns: deps.activeTurns,
     turnBus: deps.turnBus,
@@ -91,8 +80,6 @@ export type MessageRouteStores = {
   runtimeAdapter: RuntimeAdapter;
   hasProviderKey: (tenantId: string, provider: ModelProvider) => Promise<boolean>;
   getTenantAnthropicApiKey: AppDependencies["getTenantAnthropicApiKey"];
-  piiProtection: Pick<NonNullable<AppDependencies["piiProtection"]>, "evaluateTextWithPolicy"> | undefined;
-  piiScanRuns: PiiHandlerStores["piiScanRuns"];
   auditEvents: Pick<AppDependencies["auditEvents"], "create">;
   activeTurns: AppDependencies["activeTurns"];
   turnBus?: AppDependencies["turnBus"];
@@ -127,7 +114,7 @@ export async function registerMessageRoutes(
       return notFoundError("session_not_found");
     }
     // Only a session in the current history format continues. For an older
-    // one, nothing below runs: no prompt is saved, scanned, or sent, and its
+    // one, nothing below runs: no prompt is saved or sent, and its
     // checkpoint is not loaded. Its rows stay stored and readable.
     if (session.transcriptFormat !== "current") {
       reply.code(409);
@@ -166,11 +153,8 @@ export async function registerMessageRoutes(
     // The rate limit comes before the local turn slot and the lease. A Redis
     // command waits at most REDIS_COMMAND_TIMEOUT_MS (lib/redis.ts), and its
     // failure throws RequestLimitsUnavailableError (503) here, while this
-    // request holds nothing. It also comes before the PII evaluation, so an
-    // over-limit user cannot start a PII provider call (an LLM call), and each
-    // probe of the PII filter costs a rate-limit token. The daily turn quota
-    // is consumed only AFTER the PII gate: a blocked turn (or a provider 503
-    // fail-closed) never burns quota for a turn that was never dispatched.
+    // request holds nothing. The daily turn quota is consumed only after the
+    // admission checks, so a refused turn never burns quota.
     const rateLimitError = await stores.limits.consumeRateLimit({
       resource: "message_turn",
       userId: request.auth.userId,
@@ -297,7 +281,7 @@ export async function registerMessageRoutes(
       if (currentSession.projectId && !project) {
         return reply.code(404).send(notFoundError("project_not_found"));
       }
-      let projectInstructions: ProjectInstructionsSnapshot | null = project ? {
+      const projectInstructions: ProjectInstructionsSnapshot | null = project ? {
         projectId: project.projectId, revision: project.instructionsRevision, instructions: project.instructions
       } : null;
       let projectFileSnapshot: ProjectRuntimeFileSnapshot | null = null;
@@ -318,69 +302,11 @@ export async function registerMessageRoutes(
       }
       const { readyArtifactById, selectedArtifactIds } = artifactScope;
 
-      const piiStores = {
-        piiProtection: stores.piiProtection,
-        piiScanRuns: stores.piiScanRuns,
-        auditEvents: stores.auditEvents,
-        logger: request.log
-      };
-      const piiOutcome = await gateChatPrompt(piiStores, {
-        tenantId, sessionId: input.sessionId, userId, rawText: input.text
-      });
-      if (piiOutcome.kind === "unavailable") {
-        return failClosed(request, reply, input.sessionId, tenantId, piiOutcome);
-      }
-
       const scopedArtifacts = selectedArtifactIds
         .map((artifactId) => readyArtifactById.get(artifactId))
         .filter((artifact): artifact is ArtifactRecord => Boolean(artifact));
 
-      if (piiOutcome.kind === "block") {
-        return respondWithPiiBlock({
-          app,
-          request,
-          reply,
-          stores,
-          tenantId,
-          sessionId: input.sessionId,
-          userId,
-          outcome: piiOutcome
-        });
-      }
-      const piiDecision = piiOutcome.decision;
-
-      if (projectInstructions?.instructions) {
-        const outcome = await gateChatPrompt(piiStores, {
-          tenantId, sessionId: input.sessionId, userId, rawText: projectInstructions.instructions,
-          projectInstructions: { projectId: projectInstructions.projectId, revision: projectInstructions.revision }
-        });
-        if (outcome.kind === "unavailable") {
-          return failClosed(request, reply, input.sessionId, tenantId, outcome);
-        }
-        if (outcome.kind === "block") {
-          return reply.code(422).send(apiError("project_instructions_blocked",
-            "Project instructions were blocked by organization policy. Edit them before sending another message."));
-        }
-        projectInstructions = { ...projectInstructions, instructions: outcome.runtimePrompt };
-      }
-
-      let generativeUiContext = input.generativeUiContext;
-      if (generativeUiContext) {
-        const outcome = await gateChatPrompt(piiStores, {
-          tenantId, sessionId: input.sessionId, userId, rawText: generativeUiContext
-        });
-        if (outcome.kind === "unavailable") {
-          return failClosed(request, reply, input.sessionId, tenantId, outcome);
-        }
-        if (outcome.kind === "block") {
-          return reply.code(422).send(apiError("generative_ui_context_blocked",
-            "Interactive UI context was blocked by organization policy. Start a new session or remove sensitive values before sending."));
-        }
-        generativeUiContext = outcome.runtimePrompt;
-      }
-
-      // Past the PII gate: this turn will actually be dispatched, so it now
-      // spends a daily-quota unit.
+      // This turn will be dispatched, so it now spends a daily-quota unit.
       assertLeaseHeld();
       const quotaError = await stores.limits.consumeTurnQuota({
         userId: request.auth.userId,
@@ -392,13 +318,13 @@ export async function registerMessageRoutes(
         return quotaError;
       }
 
-      const { persistedText: persistedUserText, runtimePrompt } = piiOutcome;
-      const { persistedUserMessage, userMessageReplacement } = await persistUserTurnMessage(stores, {
+      const { messageId: userMessageId } = await stores.messages.create({
         tenantId,
         sessionId: input.sessionId,
         userId,
-        piiOutcome,
-        piiDecision
+        role: "user",
+        status: "completed",
+        content: input.text
       });
 
       // The version that admits this turn: its tool context keeps it, so the
@@ -426,14 +352,14 @@ export async function registerMessageRoutes(
           userId,
           sessionId: input.sessionId,
           currentSessionName: session.sessionName,
-          firstMessage: persistedUserText,
+          firstMessage: input.text,
           logger: request.log
         });
       }
 
       await streamAssistantReplyAGUI({
         eventLog,
-        persistedUserMessage,
+        persistedUserMessage: { messageId: userMessageId, text: input.text },
         execution: lease?.execution,
         cancelSignal: stores.activeTurns?.cancelSignal(input.sessionId),
         startedAt: stores.activeTurns?.startedAt(input.sessionId),
@@ -451,9 +377,9 @@ export async function registerMessageRoutes(
         modelName: selectedModel.id,
         modelSupportsImageInput: selectedModel.supportsImageInput,
         effort: selectedEffort,
-        prompt: runtimePrompt,
+        prompt: input.text,
         projectInstructions,
-        generativeUiContext,
+        generativeUiContext: input.generativeUiContext,
         generativeUiTransport: input.generativeUiTransport,
         projectApprovalMode: project?.approvalMode,
         projectId: project?.projectId,
@@ -463,7 +389,6 @@ export async function registerMessageRoutes(
         artifactProcessor: stores.artifactProcessor,
         storage: stores.storage,
         selectedArtifactIds,
-        userMessageReplacement,
         turnContext: "interactive",
         ownerSecurityVersion,
         toolContextTtlMs: app.config.TOOL_CONTEXT_TTL_MS
@@ -483,10 +408,7 @@ export async function registerMessageRoutes(
   });
 }
 
-// An artifact is eligible for chat context only when `isArtifactPiiEligible`
-// accepts it: `ready`, and no PII verdict or a `scanned` or `transformed` one.
-// A scan that is not complete, a block and a failed scan keep the file out of
-// the prompt, even when the row is ready.
+// Only a `ready` artifact is eligible for chat context.
 async function resolveEligibleArtifacts(
   reply: FastifyReply,
   stores: MessageRouteStores,
@@ -503,7 +425,7 @@ async function resolveEligibleArtifacts(
     input.sessionId,
     input.userId
   );
-  const readyArtifacts = sessionArtifacts.filter(isArtifactPiiEligible);
+  const readyArtifacts = sessionArtifacts.filter((artifact) => artifact.status === "ready");
   const readyArtifactById = new Map(
     readyArtifacts.map((artifact) => [artifact.artifactId, artifact])
   );
@@ -525,111 +447,6 @@ async function resolveEligibleArtifacts(
   }
 
   return { ok: true, readyArtifactById, selectedArtifactIds };
-}
-
-// Fail closed when the PII provider is unavailable: a 503 is returned rather
-// than letting an unscanned prompt through.
-function failClosed(
-  request: FastifyRequest,
-  reply: FastifyReply,
-  sessionId: string,
-  tenantId: string,
-  outcome: Extract<ChatPromptGateResult, { kind: "unavailable" }>
-) {
-  request.log.warn({ err: outcome.error, tenantId, sessionId }, "PII provider unavailable; failing closed");
-  reply.code(outcome.permanent ? 422 : 503);
-  return apiError(outcome.error.code, outcome.error.message);
-}
-
-async function respondWithPiiBlock(args: {
-  app: FastifyInstance;
-  request: FastifyRequest;
-  reply: FastifyReply;
-  stores: MessageRouteStores;
-  tenantId: string;
-  sessionId: string;
-  userId: string;
-  outcome: Extract<PiiHandlerOutcome, { kind: "block" }>;
-}): Promise<void> {
-  const { app, request, reply, stores, tenantId, sessionId, userId, outcome } = args;
-
-  const blockMessage = "Message blocked by organization policy.";
-
-  // Persist a system message so the blocked event shows up in history —
-  // the raw user prompt is NOT persisted.
-  await stores.messages.create({
-    tenantId,
-    sessionId,
-    userId,
-    role: "system",
-    status: "completed",
-    content: blockMessage,
-    detail: {
-      pii: {
-        status: "blocked",
-        modeApplied: "block",
-        ...(outcome.policyRevision !== undefined ? { policyRevision: outcome.policyRevision } : {}),
-        blockReason: outcome.blockReason,
-        ...(outcome.scanRunId ? { scanRunId: outcome.scanRunId } : {})
-      }
-    }
-  });
-
-  openSseResponse(app, request, reply);
-
-  const runId = uuidv7();
-  const messageId = uuidv7();
-  const aguiFrame = (event: BaseEvent) => `data: ${JSON.stringify(event)}\n\n`;
-  reply.raw.write(aguiFrame({ type: EventType.RUN_STARTED, threadId: sessionId, runId } as BaseEvent));
-  reply.raw.write(
-    aguiFrame({ type: EventType.TEXT_MESSAGE_START, messageId, role: "assistant" } as BaseEvent)
-  );
-  reply.raw.write(
-    aguiFrame({ type: EventType.TEXT_MESSAGE_CONTENT, messageId, delta: blockMessage } as BaseEvent)
-  );
-  reply.raw.write(aguiFrame({ type: EventType.TEXT_MESSAGE_END, messageId } as BaseEvent));
-  reply.raw.write(aguiFrame({ type: EventType.RUN_FINISHED, threadId: sessionId, runId } as BaseEvent));
-  reply.raw.end();
-}
-
-async function persistUserTurnMessage(
-  stores: MessageRouteStores,
-  input: {
-    tenantId: string;
-    sessionId: string;
-    userId: string;
-    piiOutcome: Extract<PiiHandlerOutcome, { kind: "continue" }>;
-    piiDecision: PiiDecision | null;
-  }
-): Promise<{
-  persistedUserMessage: { messageId: string; text: string };
-  userMessageReplacement: { messageId: string; text: string; scanRunId?: string } | undefined;
-}> {
-  const { tenantId, sessionId, userId, piiOutcome, piiDecision } = input;
-
-  const persistedUserMessage = await stores.messages.create({
-    tenantId,
-    sessionId,
-    userId,
-    role: "user",
-    status: "completed",
-    content: piiOutcome.persistedText,
-    ...(piiOutcome.userDetail ? { detail: piiOutcome.userDetail } : {})
-  });
-
-  const userMessageReplacement =
-    piiDecision?.action === "transform"
-      ? {
-          messageId: persistedUserMessage.messageId,
-          text: piiOutcome.persistedText,
-          ...(piiOutcome.transformScanRunId ? { scanRunId: piiOutcome.transformScanRunId } : {})
-        }
-      : undefined;
-
-  return {
-    persistedUserMessage: { messageId: persistedUserMessage.messageId, text: piiOutcome.persistedText },
-    userMessageReplacement
-  };
 }
 
 async function titleSessionAsync(input: {

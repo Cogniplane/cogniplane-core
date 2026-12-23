@@ -6,7 +6,7 @@ import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
 import type { AppConfig } from "../../config.js";
-import { runBoundedBinary, type RunBinary } from "../pii/pdf-ocr.js";
+import { runBoundedBinary, type RunBinary } from "../../lib/bounded-binary.js";
 import type { ArtifactStorage } from "./artifact-storage.js";
 import { PdfPreviewSlots } from "./pdf-preview-slots.js";
 

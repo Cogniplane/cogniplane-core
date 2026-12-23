@@ -232,7 +232,6 @@ export function ApplicationsConsole() {
                     {ds.latestSnapshot?.qualityTier ? (
                       <span className="rounded-full bg-surface-container px-2 py-0.5 text-[11px] text-on-surface-variant">
                         {ds.latestSnapshot.qualityTier}
-                        {ds.latestSnapshot.piiSummary?.piiDetected ? " · PII tagged" : ""}
                       </span>
                     ) : null}
                   </div>

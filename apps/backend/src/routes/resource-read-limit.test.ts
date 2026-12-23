@@ -1,4 +1,3 @@
-import { skipUploadScan } from "../test-helpers/composition-stubs.js";
 import Fastify from "fastify";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 
@@ -62,7 +61,6 @@ async function appWithOneLimiter() {
     };
   });
   await registerArtifactRoutes(app, {
-    piiScanEnqueuer: skipUploadScan,
     sessions: {},
     artifacts: {
       async getReadable() {

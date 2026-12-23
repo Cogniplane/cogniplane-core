@@ -1,6 +1,7 @@
 import type { AdminUser, LinkEmailStatus, LocalAccountStatus } from "@cogniplane/shared-types";
 
-import type { Actor, MemberRole } from "./person-access.logic";
+import { DEV_MODE } from "../../../lib/dev-mode";
+import { DEV_MODE_LOCK, type Actor, type MemberRole } from "./person-access.logic";
 
 /*
  * Local accounts (docs/architecture/local-accounts.md). These
@@ -21,6 +22,7 @@ export function accountStatusOf(person: Pick<AdminUser, "accountStatus">): Exclu
 
 /** Why the actor cannot manage this person's sign-in, or null when they can. */
 export function signInLockReason(actor: Actor, target: Pick<AdminUser, "userId" | "role">): string | null {
+  if (DEV_MODE) return DEV_MODE_LOCK;
   if (actor.userId === target.userId) return "Manage your own sign-in in Settings › Sign-in & security.";
   if (actor.role !== "owner" && actor.role !== "admin") return "Only owners and admins can manage sign-in.";
   if (target.role === "owner") return "No one can reset or disable an owner's account here.";

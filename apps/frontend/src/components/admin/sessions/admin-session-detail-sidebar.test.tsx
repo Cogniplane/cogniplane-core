@@ -14,7 +14,7 @@ const detail: AdminSessionDetailResponse = {
     status: "active", trashed: false, trashedAt: null, projectId: null, projectName: null, runtimeProvider: "deep-agents", createdAt: "2026-09-26T00:00:00Z", lastActivityAt: "2026-09-26T00:00:00Z",
     messageCount: 0, totalCostUsd: 0, totalTokens: 0
   },
-  messages: [], approvals: [], piiRuns: [], auditEvents: [], toolEvents: [], messageToolResults: [], artifacts: [], skills: [], mcpServers: [],
+  messages: [], approvals: [], auditEvents: [], toolEvents: [], messageToolResults: [], artifacts: [], skills: [], mcpServers: [],
   nextCursors: { messages: null, messageToolResults: null, toolEvents: null }
 };
 
@@ -123,7 +123,7 @@ it("tells the admin that the alerts cover the loaded messages only", () => {
   const partial = { ...detail, overview: { ...detail.overview, messageCount: 250 }, messages: [message("m1", { status: "error" })] };
   render(<AdminSessionDetailSidebar detail={partial} timelines={complete({ messages: timeline({ hasMore: true }) })} />);
   expect(screen.getByRole("status").textContent).toBe(
-    "Message errors and links to messages cover the first 1 message of 250. Privacy scans and approvals are complete."
+    "Message errors and links to messages cover the first 1 message of 250. Approvals are complete."
   );
   expect(screen.getByRole("button", { name: "Load more messages" })).toBeTruthy();
 });
@@ -136,7 +136,7 @@ it("does not say that a session has no alerts while a failed message is not load
   expect(screen.queryByText("No alerts in this session.")).toBeNull();
   expect(screen.getByText("No alerts in the loaded part of this session.")).toBeTruthy();
   expect(screen.getByRole("status").textContent).toBe(
-    "Message errors and links to messages cover the first 1 message of 3,000. Privacy scans and approvals are complete. A message of this session failed. It is not in the loaded messages."
+    "Message errors and links to messages cover the first 1 message of 3,000. Approvals are complete. A message of this session failed. It is not in the loaded messages."
   );
 
   // All messages loaded and none failed: the statement is about the session again.

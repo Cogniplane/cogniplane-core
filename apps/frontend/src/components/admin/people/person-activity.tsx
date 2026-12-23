@@ -6,10 +6,9 @@ import type { AdminSessionRow, AdminSessionsListResponse } from "@cogniplane/sha
 
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { formatRelativeTime } from "../../../lib/admin-pii-utils";
 import { sessionDetailHref } from "../../../lib/admin-session-links";
 import { toErrorMessage } from "../../../lib/error-utils";
-import { formatTimestamp } from "../../../lib/time-format";
+import { formatRelativeTime, formatTimestamp } from "../../../lib/time-format";
 import type { MemberMonthUsage } from "../../../lib/token-usage-api";
 import { PILL_GRAY, PILL_RED, SECTION_LABEL } from "../../../lib/ui-tokens";
 import { fmtCost, fmtTokens, HBar } from "../../token-usage-chart-primitives";

@@ -28,7 +28,7 @@ const FINAL_MESSAGES: Record<string, string> = {
   office_preview_too_large: "This file is too large to preview. Download it to open it.",
   office_preview_failed: "This file could not be previewed. It can be damaged, protected with a password, or in a form that the preview cannot read. Download it to open it.",
   office_preview_unsupported: "This type of file has no preview. Download it to open it.",
-  artifact_not_ready: "This file is not available for preview. Its privacy check is not complete, or the check blocked it."
+  artifact_not_ready: "This file is not ready, so it has no preview."
 };
 
 /** Fixed text for each failure; the text of the error is not shown. */

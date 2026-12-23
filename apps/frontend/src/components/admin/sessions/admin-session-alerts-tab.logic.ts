@@ -1,52 +1,17 @@
-import { readPiiScanRunId } from "../../../lib/admin-session-pii-utils";
-import { summarizePiiRun } from "../../../lib/admin-session-pii-utils";
-import { shortId } from "../../../lib/admin-pii-utils";
 import type {
   AdminSessionDetailApproval,
-  AdminSessionDetailMessage,
-  AdminSessionDetailPiiRun
+  AdminSessionDetailMessage
 } from "@cogniplane/shared-types";
 
 export type AlertItem = {
   id: string;
   timestamp: string;
-  kind: "pii" | "approval" | "error";
-  iconColor: "red" | "green" | "blue" | "gray";
+  kind: "approval" | "error";
+  iconColor: "red" | "blue" | "gray";
   iconLabel: string;
   summary: string;
   jumpToMessageId: string | null;
 };
-
-
-export function buildPiiAlertItem(
-  run: AdminSessionDetailPiiRun,
-  messageIdByScanRunId: Map<string, string>
-): AlertItem {
-  // For message-bound PII, prefer the messageId resolved via detail_json.pii.scanRunId
-  // (canonical link). Fall back to subjectId only when subjectType === "message" and
-  // the scan was run after the message id existed.
-  const messageIdFromScan = messageIdByScanRunId.get(run.scanRunId) ?? null;
-  const linkedMessageId =
-    messageIdFromScan ?? (run.subjectType === "message" ? run.subjectId : null);
-  const targetLabel = linkedMessageId
-    ? `on message ${shortId(linkedMessageId)}`
-    : run.subjectType === "artifact"
-      ? `on artifact ${shortId(run.subjectId)}`
-      : "on session";
-  const color: AlertItem["iconColor"] =
-    // Same meaning as the session badge and the artifact chip: a redaction is
-    // a completed protection (green). A completed run can be clean, so it stays neutral.
-    run.status === "blocked" ? "red" : run.status === "transformed" ? "green" : "gray";
-  return {
-    id: `pii-${run.scanRunId}`,
-    timestamp: run.createdAt,
-    kind: "pii",
-    iconColor: color,
-    iconLabel: `PII ${run.status}`,
-    summary: `PII ${run.status} ${targetLabel}: ${summarizePiiRun(run)}`,
-    jumpToMessageId: linkedMessageId
-  };
-}
 
 export function buildApprovalAlertItem(approval: AdminSessionDetailApproval): AlertItem {
   const decisionPart = approval.decision ? ` (${approval.decision})` : "";
@@ -79,23 +44,15 @@ export function buildErrorAlertItem(message: AdminSessionDetailMessage): AlertIt
 
 /**
  * Build the unified, time-ordered alert list shown in the alerts tab.
- * Combines PII runs, approvals, and errored messages into one stream
- * sorted ascending by createdAt. Errored-message detection is hard-coded
- * to status `failed` or `error`.
+ * Combines approvals and errored messages into one stream sorted ascending
+ * by createdAt. Errored-message detection is hard-coded to status `failed` or
+ * `error`.
  */
 export function buildAlertItems(input: {
   messages: AdminSessionDetailMessage[];
   approvals: AdminSessionDetailApproval[];
-  piiRuns: AdminSessionDetailPiiRun[];
 }): AlertItem[] {
-  const messageIdByScanRunId = new Map<string, string>();
-  for (const message of input.messages) {
-    const scanId = readPiiScanRunId(message.detailJson);
-    if (scanId) messageIdByScanRunId.set(scanId, message.messageId);
-  }
-
   return [
-    ...input.piiRuns.map((run) => buildPiiAlertItem(run, messageIdByScanRunId)),
     ...input.approvals.map(buildApprovalAlertItem),
     ...input.messages
       .filter((m) => m.status === "failed" || m.status === "error")

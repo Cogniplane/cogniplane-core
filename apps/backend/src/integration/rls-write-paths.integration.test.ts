@@ -1,4 +1,3 @@
-import { disabledDraftPii } from "../test-helpers/composition-stubs.js";
 // Row-Level Security through the production write paths, for every tenant
 // table.
 //
@@ -48,7 +47,6 @@ import { ArtifactStore } from "../services/artifacts/artifact-store.js";
 import { AuditEventStore } from "../services/audit-event-store.js";
 import { ApprovalStore } from "../services/auth/approval-store.js";
 import { ToolExecutionContextStore } from "../services/auth/tool-execution-context-store.js";
-import { provisionTenantIdentity } from "../services/auth/workos-tenant-provisioning.js";
 import { CustomModelStore } from "../services/custom-model-store.js";
 import { GithubConnectionStore } from "../services/integrations/github/github-connection-store.js";
 import { IntegrationStateStore } from "../services/integrations/integration-state-store.js";
@@ -63,8 +61,6 @@ import { MemoryStore } from "../services/memory-store.js";
 import { MessageStore } from "../services/message-store.js";
 import { ModelSpendingStore } from "../services/model-spending-store.js";
 import { PersonalCapabilityStore } from "../services/personal-capability-store.js";
-import { PiiScanJobStore } from "../services/pii/pii-scan-job-store.js";
-import { PiiScanRunStore } from "../services/pii/pii-scan-run-store.js";
 import { PolicyDecisionStore } from "../services/policy/policy-decision-store.js";
 import { PolicyRuleStore } from "../services/policy/policy-rule-store.js";
 import { ProjectFileStore } from "../services/project-file-store.js";
@@ -90,7 +86,6 @@ import { SkillRevisionStore } from "../services/skills/skill-revision-store.js";
 import { ProjectSkillStore } from "../services/skills/project-skill-store.js";
 import { TenantOrgSettingsStore } from "../services/tenant-org-settings-store.js";
 import { TenantSettingsStore } from "../services/tenant-settings-store.js";
-import { endTenantMembership } from "../services/tenant-member-removal.js";
 import { ToolEventStore } from "../services/tool-event-store.js";
 import { UserSettingsStore } from "../services/user-settings-store.js";
 import { ApplicationActionStore } from "../services/applications/application-action-store.js";
@@ -136,11 +131,6 @@ type WritePath = {
    * tenant-root-delete.integration.test.ts tests the policy behind it.
    */
   noDeletePrivilege?: true;
-  /**
-   * The tenant that owns the row, when it is not the shared WorkOS owner:
-   * local accounts exist only in a tenant whose login type is local.
-   */
-  owner?: () => Promise<Member>;
   /** Writes the row as the owner tenant and returns its key. */
   write: () => Promise<RowKey>;
 } & (
@@ -165,71 +155,64 @@ function once<T>(make: () => Promise<T>): () => Promise<T> {
   return () => (made ??= make());
 }
 
-// Tenants and memberships come from the WorkOS sign-in path on the maintenance
-// pool, as in production. Everything else is written by stores on the app pool.
+// The operator command creates each tenant and its owner on the migration pool,
+// as in production. LocalAccountService creates the members on the app pool.
+// Everything else is written by stores on the app pool.
 
-type Member = { tenantId: string; userId: string };
+type Member = { tenantId: string; userId: string; securityVersion: number };
 
-async function signIn(organizationId: string, workosRoleSlug = "member"): Promise<Member> {
-  const identity = await provisionTenantIdentity(maintenancePool(), {
-    organizationId,
-    organizationName: `Organization ${organizationId}`,
-    workosUserId: unique("workos-user"),
-    email: `${randomUUID()}@example.test`,
-    displayName: "Integration member",
-    workosRoleSlug
-  });
-  return { tenantId: identity.tenantId, userId: identity.userId };
-}
+const ORIGIN = "https://app.test";
+const PASSWORD = "purple elephants dance quietly";
+const META = { ipAddress: null, userAgent: null };
+const tokenOf = (url: string) => url.split("#token=")[1]!;
 
-/** An authorized WorkOS admin bootstraps the owner; later sign-ins are members. */
-const people = once(async () => {
-  const organization = unique("org-owner");
-  const owner = await signIn(organization, "admin");
-  const member = await signIn(organization);
-  const peer = await signIn(unique("org-peer"), "admin");
-  return { owner, member, peer };
-});
-
-// A removal ends a membership, so it gets a WorkOS tenant of its own: the
-// cases that use people() keep their members.
-const removalOrganization = unique("org-removal");
-const removalOwner = once(async () => signIn(removalOrganization, "admin"));
-
-// Local accounts live in a local tenant. The operator command creates the
-// tenant (on the migration pool, as in production); the app pool writes the
-// accounts through LocalAccountService.
-const localTenant = once(async () =>
-  bootstrapLocalTenant(superuserPool(), "https://app.test", {
-    tenantName: "Local write paths",
-    ownerEmail: `${randomUUID()}@example.test`,
-    ownerName: null
-  })
-);
-const localOwner = once(async (): Promise<Member> => {
-  const tenant = await localTenant();
-  return { tenantId: tenant.tenantId, userId: tenant.userId };
-});
-const localAccounts = once(async () =>
-  new LocalAccountService({ afterSecurityChange: IGNORE_SECURITY_CHANGE,
+const accounts = once(async () =>
+  new LocalAccountService({
+    afterSecurityChange: IGNORE_SECURITY_CHANGE,
     db: appPool(),
     lookupDb: maintenancePool(),
     hasher: new PasswordHasher(2),
-    frontendOrigin: "https://app.test"
+    frontendOrigin: ORIGIN
   })
 );
-async function createLocalMember() {
-  const owner = await localOwner();
-  return (await localAccounts()).createMember({
+
+/** A new tenant with an owner whose account is active. */
+async function createOrganization(tenantName: string): Promise<Member> {
+  const { tenantId, userId, link } = await bootstrapLocalTenant(superuserPool(), ORIGIN, {
+    tenantName,
+    ownerEmail: `${randomUUID()}@example.test`,
+    ownerName: null
+  });
+  const setup = await (await accounts()).redeemLink("account_setup", tokenOf(link.url), PASSWORD, META);
+  return { tenantId, userId, securityVersion: setup.securityVersion };
+}
+
+/** A member of the owner's tenant that has not used the setup link. */
+async function createMember(owner: Member) {
+  return (await accounts()).createMember({
     tenantId: owner.tenantId,
     email: `${randomUUID()}@example.test`,
     displayName: null,
     role: "member",
     actorUserId: owner.userId,
-    meta: { ipAddress: null, userAgent: null }
+    meta: META
   });
 }
-const tokenOf = (url: string) => url.split("#token=")[1]!;
+
+/** A member of the owner's tenant with an active account. */
+async function createActiveMember(owner: Member): Promise<Member> {
+  const created = await createMember(owner);
+  const setup = await (await accounts()).redeemLink("account_setup", tokenOf(created.link!.url), PASSWORD, META);
+  return { tenantId: owner.tenantId, userId: created.userId, securityVersion: setup.securityVersion };
+}
+
+const people = once(async () => {
+  const owner = await createOrganization("Write paths");
+  const member = await createActiveMember(owner);
+  const peer = await createOrganization("Write paths peer");
+  return { owner, member, peer };
+});
+
 const localMfa = (now: () => number = Date.now) =>
   new LocalMfaService({ afterSecurityChange: IGNORE_SECURITY_CHANGE, db: appPool(), secret: "rls-write-paths-mfa-secret-at-least-32-chars", issuer: "Cogniplane", now });
 const PASSKEY_SITE = { origin: "https://app.example.test", rpId: "app.example.test" };
@@ -383,7 +366,7 @@ const projectSession = once(async () => {
 const artifact = once(async () => generateArtifact(await projectSession()));
 
 async function copyIntoProject(artifactId: string) {
-  return new ProjectFileStore(appPool(), createSilentLogger(), disabledDraftPii).createFromArtifact(
+  return new ProjectFileStore(appPool(), createSilentLogger()).createFromArtifact(
     await projectActor(),
     { artifactId, kind: "published", name: `${randomUUID()}.txt`, folderId: null, targetFileId: null, baseVersionId: null },
     await storage(),
@@ -427,23 +410,10 @@ const scheduledJob = once(async () => {
     enabled: true,
     // Not due during the run, so scheduler sweeps in other files leave it alone.
     nextRunAt: FAR_FUTURE().toISOString(),
-    ownerSecurityVersion: null
+    ownerSecurityVersion: owner.securityVersion
   }, { maxActive: 0 });
   if (created.status !== "created") throw new Error("createScheduledJob did not create the job");
   return created.job.jobId;
-});
-
-const piiScanRun = once(async () => {
-  const { owner } = await people();
-  const run = await new PiiScanRunStore(appPool()).create({
-    tenantId: owner.tenantId,
-    subjectType: "message",
-    subjectId: await message(),
-    sourceSessionId: await session(),
-    sourceUserId: owner.userId,
-    mode: "detect"
-  });
-  return run.scanRunId;
 });
 
 const managedServer = once(async () => {
@@ -539,7 +509,7 @@ async function connectJira(user: Member) {
       cloudId: "11111111-2222-4333-8444-555555555555",
       siteName: "Acme",
       siteUrl: "https://acme.atlassian.net",
-      ownerSecurityVersion: null
+      ownerSecurityVersion: user.securityVersion
     },
     identity
   );
@@ -573,7 +543,7 @@ const sessionCleanup = once(async () => {
 const expiredProjectFile = once(async () => {
   const actor = await projectActor();
   const file = await copyIntoProject((await generateArtifact(await projectSession())).artifactId);
-  await new ProjectFileStore(appPool(), createSilentLogger(), disabledDraftPii).trash(actor, file.fileId);
+  await new ProjectFileStore(appPool(), createSilentLogger()).trash(actor, file.fileId);
   await superuserPool().query(
     "UPDATE project_files SET trashed_at = NOW() - INTERVAL '31 days' WHERE tenant_id = $1 AND project_id = $2 AND file_id = $3",
     [actor.tenantId, actor.projectId, file.fileId]
@@ -588,7 +558,7 @@ const expiredProjectFile = once(async () => {
 
 const projectFileCleanup = once(async () => {
   const expired = await expiredProjectFile();
-  await new ProjectFileStore(appPool(), createSilentLogger(), disabledDraftPii, maintenancePool()).cleanupExpired(await storage(), 10_000);
+  await new ProjectFileStore(appPool(), createSilentLogger(), maintenancePool()).cleanupExpired(await storage(), 10_000);
   return expired;
 });
 
@@ -596,96 +566,67 @@ const projectFileCleanup = once(async () => {
 // call when production writes them in the same transaction.
 
 const WRITE_PATHS: Record<string, WritePath> = {
-  // Identity and membership: written at sign-in, before a tenant scope exists.
+  // Tenants, memberships and accounts.
   tenants: {
-    path: "provisionTenantIdentity (WorkOS callback)",
+    path: "bootstrapLocalTenant (auth:bootstrap)",
     writer: "maintenance",
     reason:
-      "The auth callback creates the tenant before any tenant scope exists, so production runs it " +
-      "on the BYPASSRLS maintenance pool (app.ts). The application pool is refused below.",
+      "The operator command creates the tenant on the migration pool. The runtime pools cannot " +
+      "create one; see below.",
     noDeletePrivilege: true,
     write: async () => ({})
   },
   tenant_memberships: {
-    path: "provisionTenantIdentity (WorkOS callback)",
-    writer: "maintenance",
-    reason: "Written in the same sign-in transaction as the tenant row.",
-    write: async () => ({ user_id: (await people()).member.userId })
-  },
-  tenant_member_removals: {
-    path: "endTenantMembership (DELETE /tenant/members/:userId)",
+    path: "LocalAccountService.createMember",
     writer: "app",
-    owner: removalOwner,
-    write: async () => {
-      const owner = await removalOwner();
-      const removed = await signIn(removalOrganization);
-      await withTenantScope(appPool(), owner.tenantId, (client) =>
-        endTenantMembership(client, { tenantId: owner.tenantId, userId: removed.userId, removedBy: owner.userId }));
-      return { user_id: removed.userId };
-    }
+    write: async () => ({ user_id: (await people()).member.userId })
   },
   local_identities: {
     path: "LocalAccountService.createMember",
     writer: "app",
-    owner: localOwner,
-    write: async () => ({ user_id: (await createLocalMember()).userId })
+    write: async () => ({ user_id: (await createMember((await people()).owner)).userId })
   },
   auth_action_tokens: {
     path: "LocalAccountService.createMember (setup link)",
     writer: "app",
-    owner: localOwner,
-    write: async () => ({ token_hash: hashActionToken(tokenOf((await createLocalMember()).link!.url)) })
+    write: async () => {
+      const created = await createMember((await people()).owner);
+      return { token_hash: hashActionToken(tokenOf(created.link!.url)) };
+    }
   },
   user_totp_factors: {
     path: "LocalMfaService.startTotpEnrollment",
     writer: "app",
-    owner: localOwner,
     write: async () => {
-      const created = await createLocalMember();
-      await (await localAccounts()).redeemLink(
-        "account_setup", tokenOf(created.link!.url), "purple elephants dance quietly", { ipAddress: null, userAgent: null }
-      );
-      const owner = await localOwner();
-      const version = (await superuserPool().query(`SELECT security_version FROM local_identities WHERE user_id = $1`, [created.userId])).rows[0].security_version;
-      await localMfa().startTotpEnrollment(owner.tenantId, created.userId, version);
-      return { user_id: created.userId };
+      const { tenantId, userId, securityVersion } = await createActiveMember((await people()).owner);
+      await localMfa().startTotpEnrollment(tenantId, userId, securityVersion);
+      return { user_id: userId };
     }
   },
   user_recovery_codes: {
     path: "LocalMfaService.regenerateRecoveryCodes (via confirmTotpEnrollment)",
     writer: "app",
-    owner: localOwner,
     write: async () => {
-      const created = await createLocalMember();
-      const accounts = await localAccounts();
-      await accounts.redeemLink("account_setup", tokenOf(created.link!.url), "purple elephants dance quietly", { ipAddress: null, userAgent: null });
-      const owner = await localOwner();
-      const versionOf = async () => (await superuserPool().query(`SELECT security_version FROM local_identities WHERE user_id = $1`, [created.userId])).rows[0].security_version as number;
+      const { tenantId, userId, securityVersion } = await createActiveMember((await people()).owner);
       const now = Date.now();
       const mfa = localMfa(() => now);
-      const started = await mfa.startTotpEnrollment(owner.tenantId, created.userId, await versionOf());
-      await mfa.confirmTotpEnrollment(owner.tenantId, created.userId, totpCode(base32Decode(started.secret), totpStep(now)), await versionOf(), { ipAddress: null, userAgent: null });
-      const hash = (await superuserPool().query(`SELECT code_hash FROM user_recovery_codes WHERE user_id = $1 LIMIT 1`, [created.userId])).rows[0].code_hash as string;
-      return { user_id: created.userId, code_hash: hash };
+      const started = await mfa.startTotpEnrollment(tenantId, userId, securityVersion);
+      await mfa.confirmTotpEnrollment(tenantId, userId, totpCode(base32Decode(started.secret), totpStep(now)), securityVersion, META);
+      const hash = (await superuserPool().query(`SELECT code_hash FROM user_recovery_codes WHERE user_id = $1 LIMIT 1`, [userId])).rows[0].code_hash as string;
+      return { user_id: userId, code_hash: hash };
     }
   },
   user_passkeys: {
     path: "LocalPasskeyService.register",
     writer: "app",
-    owner: localOwner,
     write: async () => {
-      const created = await createLocalMember();
-      await (await localAccounts()).redeemLink(
-        "account_setup", tokenOf(created.link!.url), "purple elephants dance quietly", { ipAddress: null, userAgent: null }
-      );
-      const owner = await localOwner();
-      const version = (await superuserPool().query(`SELECT security_version FROM local_identities WHERE user_id = $1`, [created.userId])).rows[0].security_version as number;
+      const { tenantId, userId, securityVersion } = await createActiveMember((await people()).owner);
       const passkeys = localPasskeys();
-      const options = await passkeys.registrationOptions(owner.tenantId, created.userId, version);
+      const options = await passkeys.registrationOptions(tenantId, userId, securityVersion);
       const authenticator = new SoftAuthenticator(PASSKEY_SITE);
       await passkeys.register({
-        tenantId: owner.tenantId, userId: created.userId, credential: authenticator.register(options), expectedChallenge: options.challenge,
-        expectedVersion: version, name: undefined, meta: { ipAddress: null, userAgent: null }
+        tenantId, userId, credential: authenticator.register(options), expectedChallenge: options.challenge,
+        expectedVersion: securityVersion, name: undefined, meta: META
       });
       return { credential_id: authenticator.id };
     }
@@ -693,33 +634,21 @@ const WRITE_PATHS: Record<string, WritePath> = {
   email_outbox: {
     path: "MailOutbox.queue (LocalAccountService.changeOwnPassword)",
     writer: "app",
-    owner: localOwner,
     write: async () => {
-      const created = await createLocalMember();
-      const meta = { ipAddress: null, userAgent: null };
-      const accounts = new LocalAccountService({ afterSecurityChange: IGNORE_SECURITY_CHANGE,
-        db: appPool(), lookupDb: maintenancePool(), hasher: new PasswordHasher(2), frontendOrigin: "https://app.test",
+      const { tenantId, userId, securityVersion } = await createActiveMember((await people()).owner);
+      const withNotices = new LocalAccountService({ afterSecurityChange: IGNORE_SECURITY_CHANGE,
+        db: appPool(), lookupDb: maintenancePool(), hasher: new PasswordHasher(2), frontendOrigin: ORIGIN,
         notices: new MailOutbox({ secret: "rls-write-paths-mail-secret-at-least-32-chars" })
       });
-      await accounts.redeemLink("account_setup", tokenOf(created.link!.url), "purple elephants dance quietly", meta);
-      const owner = await localOwner();
-      const version = (await superuserPool().query(`SELECT security_version FROM local_identities WHERE user_id = $1`, [created.userId])).rows[0].security_version as number;
-      await accounts.changeOwnPassword(owner.tenantId, created.userId, "purple elephants dance quietly", "seven orange kites drift slowly", version, meta);
-      const row = (await superuserPool().query(`SELECT email_id FROM email_outbox WHERE user_id = $1`, [created.userId])).rows[0];
+      await withNotices.changeOwnPassword(tenantId, userId, PASSWORD, "seven orange kites drift slowly", securityVersion, META);
+      const row = (await superuserPool().query(`SELECT email_id FROM email_outbox WHERE user_id = $1`, [userId])).rows[0];
       return { email_id: row.email_id as string };
     }
   },
   local_passwords: {
     path: "LocalAccountService.redeemLink (account setup)",
     writer: "app",
-    owner: localOwner,
-    write: async () => {
-      const created = await createLocalMember();
-      await (await localAccounts()).redeemLink(
-        "account_setup", tokenOf(created.link!.url), "purple elephants dance quietly", { ipAddress: null, userAgent: null }
-      );
-      return { user_id: created.userId };
-    }
+    write: async () => ({ user_id: (await createActiveMember((await people()).owner)).userId })
   },
 
   sessions: {
@@ -777,7 +706,7 @@ const WRITE_PATHS: Record<string, WritePath> = {
         runtimeId: await runtimeId(),
         runtimePolicyId: "default",
         messageId: await message(),
-        ownerSecurityVersion: null,
+        ownerSecurityVersion: owner.securityVersion,
         ttlMs: 10 * 60 * 1000
       });
       return { tool_context_id: context.toolContextId };
@@ -934,7 +863,7 @@ const WRITE_PATHS: Record<string, WritePath> = {
     reason:
       "The retention job selects expired sessions across every tenant, so production runs it on the " +
       "maintenance pool (scheduler worker). On the application pool it purges nothing; see below. " +
-      "A PII rejection (ArtifactStore.rejectStoredObject) also writes it, as app_user in the tenant " +
+      "ArtifactStore.deleteOwned also writes it, as app_user in the tenant " +
       "scope: storage-references.integration.test.ts runs that path.",
     write: async () => {
       const { sessionId, storageKey } = await sessionCleanup();
@@ -968,7 +897,7 @@ const WRITE_PATHS: Record<string, WritePath> = {
     writer: "app",
     write: async () => {
       const actor = await projectActor();
-      const folder = await new ProjectFileStore(appPool(), createSilentLogger(), disabledDraftPii).createFolder(actor, "Reports", null);
+      const folder = await new ProjectFileStore(appPool(), createSilentLogger()).createFolder(actor, "Reports", null);
       return { project_id: actor.projectId, folder_id: folder.folderId };
     }
   },
@@ -1280,31 +1209,6 @@ const WRITE_PATHS: Record<string, WritePath> = {
     }
   },
 
-  pii_scan_runs: {
-    path: "PiiScanRunStore.create",
-    writer: "app",
-    write: async () => ({ scan_run_id: await piiScanRun() })
-  },
-  pii_scan_jobs: {
-    path: "PiiScanJobStore.create",
-    writer: "app",
-    write: async () => {
-      const { owner } = await people();
-      const job = await new PiiScanJobStore(appPool(), maintenancePool()).create({
-        tenantId: owner.tenantId,
-        scanRunId: await piiScanRun(),
-        subjectType: "message",
-        subjectId: await message(),
-        sourceSessionId: await session(),
-        sourceUserId: owner.userId,
-        mode: "detect",
-        // Not due during the run, so claim sweeps in other files leave it alone.
-        runAfter: FAR_FUTURE()
-      });
-      return { job_id: job.jobId };
-    }
-  },
-
   user_settings_sections: {
     path: "UserSettingsStore.upsertSection",
     writer: "app",
@@ -1347,7 +1251,7 @@ const WRITE_PATHS: Record<string, WritePath> = {
         settingsSnapshot: {},
         enabled: true,
         nextRunAt: new Date(Date.now() - 60_000).toISOString(),
-        ownerSecurityVersion: null
+        ownerSecurityVersion: owner.securityVersion
       }, { maxActive: 0 });
       if (created.status !== "created") throw new Error("createScheduledJob did not create the job");
       const runId = randomUUID();
@@ -1377,7 +1281,7 @@ const WRITE_PATHS: Record<string, WritePath> = {
         refreshTokenEncrypted: null,
         refreshTokenExpiresAt: null,
         tokenLastRefreshedAt: null,
-        ownerSecurityVersion: null
+        ownerSecurityVersion: owner.securityVersion
       });
       return { user_id: owner.userId };
     }
@@ -1404,7 +1308,7 @@ const WRITE_PATHS: Record<string, WritePath> = {
         refreshTokenEncrypted: null,
         refreshTokenExpiresAt: null,
         tokenLastRefreshedAt: null,
-        ownerSecurityVersion: null
+        ownerSecurityVersion: owner.securityVersion
       });
       return { user_id: owner.userId };
     }
@@ -1683,7 +1587,7 @@ const applicationFixtures = once(async () => {
       userId: owner.userId,
       role: "owner",
       coolingOffMs: 0,
-      verifyLocalOrWorkOsStepUp: async () => "ok"
+      verifyStepUp: async () => true
     },
     { expectedRevisionHash: rel.revisionHash }
   );
@@ -1735,7 +1639,7 @@ const applicationFixtures = once(async () => {
     owner.tenantId, app.applicationId, { kind: "webhook", name: "RLS webhook" }, { userId: owner.userId, role: "owner" }
   );
   await triggerStore.storeWebhookEvent({
-    tenantId: owner.tenantId, triggerId: trigger.triggerId, webhookId: "rls-1", signedWith: secret!, payloadText: "{}", payloadBytes: 2, piiAction: "allow"
+    tenantId: owner.tenantId, triggerId: trigger.triggerId, webhookId: "rls-1", signedWith: secret!, payloadText: "{}", payloadBytes: 2
   });
   const { recentEvents } = await triggerStore.listTriggers(owner.tenantId, app.applicationId, { userId: owner.userId, role: "owner" });
   const events = await appStore.listRunEvents(owner.tenantId, app.applicationId, run.runId);
@@ -1938,10 +1842,6 @@ const piDurableFixtures = once(async () => {
 
 const CASES = Object.entries(WRITE_PATHS).map(([table, entry]) => ({ table, ...entry }));
 
-async function ownerOf(table: string): Promise<Member> {
-  return (await WRITE_PATHS[table]?.owner?.()) ?? (await people()).owner;
-}
-
 /** Each table's row is written once, then shared by every probe. */
 const written = new Map<string, Promise<RowKey>>();
 function rowOf(table: string): Promise<RowKey> {
@@ -1949,7 +1849,7 @@ function rowOf(table: string): Promise<RowKey> {
   if (!row) {
     const entry = WRITE_PATHS[table];
     if (!entry) throw new Error(`No write path for ${table}`);
-    row = (async () => ({ tenant_id: (await ownerOf(table)).tenantId, ...(await entry.write()) }))();
+    row = (async () => ({ tenant_id: (await people()).owner.tenantId, ...(await entry.write()) }))();
     written.set(table, row);
   }
   return row;
@@ -2053,17 +1953,17 @@ describe.skipIf(!adminDatabaseUrl())("RLS through production write paths", () =>
   // Before the per-table cases: those run the maintenance cleanup, which
   // removes the expired session and file these tests need.
   describe("lifecycle paths refuse the application pool", () => {
-    test("WorkOS provisioning cannot create a tenant without the maintenance pool", async () => {
-      const attempt = provisionTenantIdentity(appPool(), {
-        organizationId: unique("org-app-pool"),
-        organizationName: "Application pool",
-        workosUserId: unique("workos-user"),
-        email: `${randomUUID()}@example.test`,
-        displayName: "Application pool",
-        workosRoleSlug: null
-      });
-      await expect(attempt).rejects.toMatchObject({ code: INSUFFICIENT_PRIVILEGE });
-    });
+    test.each([["application", appPool], ["maintenance", maintenancePool]] as const)(
+      "the %s pool cannot create a tenant",
+      async (_role, pool) => {
+        const attempt = bootstrapLocalTenant(pool(), ORIGIN, {
+          tenantName: "Runtime pool",
+          ownerEmail: `${randomUUID()}@example.test`,
+          ownerName: null
+        });
+        await expect(attempt).rejects.toMatchObject({ code: INSUFFICIENT_PRIVILEGE });
+      }
+    );
 
     test("session Trash cleanup refuses the application pool", async () => {
       const { owner } = await people();
@@ -2079,7 +1979,7 @@ describe.skipIf(!adminDatabaseUrl())("RLS through production write paths", () =>
     test("project file cleanup refuses the application pool", async () => {
       const actor = await projectActor();
       const { fileId } = await expiredProjectFile();
-      await expect(new ProjectFileStore(appPool(), createSilentLogger(), disabledDraftPii).cleanupExpired(await storage(), 10_000))
+      await expect(new ProjectFileStore(appPool(), createSilentLogger()).cleanupExpired(await storage(), 10_000))
         .rejects.toMatchObject({ code: INSUFFICIENT_PRIVILEGE });
       expect(
         await countRows(superuserPool(), "project_files", {
@@ -2099,8 +1999,7 @@ describe.skipIf(!adminDatabaseUrl())("RLS through production write paths", () =>
     // In each test, not in beforeAll: a writer that throws must fail these
     // tests, not mark them skipped. rowOf() writes the row only once.
     beforeEach(async () => {
-      ({ peer } = await people());
-      owner = await ownerOf(table);
+      ({ owner, peer } = await people());
       key = await rowOf(table);
     });
 
@@ -2126,6 +2025,8 @@ describe.skipIf(!adminDatabaseUrl())("RLS through production write paths", () =>
       // for the row.
       const afterPeer = (statement: string, values: unknown[] = []) =>
         rolledBack(table, peer.tenantId, async (client) => {
+          // A membership needs its account, so the peer's own memberships go first.
+          if (table === "local_identities" && statement.startsWith("DELETE")) await client.query("DELETE FROM tenant_memberships");
           await client.query(statement, values);
           await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [owner.tenantId]);
           return countRows(client, table, key);
@@ -2167,8 +2068,8 @@ describe.skipIf(!adminDatabaseUrl())("RLS through production write paths", () =>
       // column name (admin_mcp_app_csp_* tables have a `source` column). Every other column is the
       // one the store wrote, so no NOT NULL or check constraint can fail
       // first, and RLS runs before unique and foreign key checks.
-      // Generated columns (tenant_memberships.local_tenant_id) take no
-      // explicit value, so the copy names only the ordinary columns.
+      // Generated columns take no explicit value, so the copy names only the
+      // ordinary columns.
       const columns = (await superuserPool().query<{ column_name: string }>(
         `SELECT column_name FROM information_schema.columns
          WHERE table_schema = 'public' AND table_name = $1 AND is_generated = 'NEVER'

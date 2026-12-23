@@ -310,7 +310,7 @@ describe("requestSecurityVersion", () => {
   test("takes the version from the session, and reads nothing", async () => {
     const readCurrent = vi.fn(async () => 9);
     expect(await requestSecurityVersion({ ...auth, session: { securityVersion: 4 } }, "jwt", readCurrent)).toBe(4);
-    // A WorkOS session carries no version.
+    // A session with no version gives no version.
     expect(await requestSecurityVersion({ ...auth, session: {} }, "jwt", readCurrent)).toBeNull();
     expect(readCurrent).not.toHaveBeenCalled();
   });

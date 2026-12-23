@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../../lib/api-client";
 
 const api = vi.hoisted(() => ({ createLocalMember: vi.fn(), stepUp: vi.fn(), fetchMySecurity: vi.fn() }));
-const SECURITY = { loginType: "local", passwordChangedAt: null, totpEnabled: false, recoveryCodesRemaining: 0, mfaRequired: false };
+const SECURITY = { passwordChangedAt: null, totpEnabled: false, recoveryCodesRemaining: 0, mfaRequired: false };
 vi.mock("../../../lib/local-auth-api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../../lib/local-auth-api")>();
   return { ...actual, ...api };

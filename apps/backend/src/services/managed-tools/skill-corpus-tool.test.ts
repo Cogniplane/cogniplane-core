@@ -3,7 +3,6 @@ import { test, expect } from "vitest";
 import type { Pool } from "../../lib/db.js";
 import type { DynamicConfigService } from "../dynamic-config-service.js";
 import type { MessageStore } from "../message-store.js";
-import type { PiiDecision, PiiProtectionService } from "../pii/pii-protection-service.js";
 import type { ToolExecutionContext } from "../auth/tool-execution-context-store.js";
 import { createSkillCorpusTool } from "./skill-corpus-tool.js";
 
@@ -50,7 +49,7 @@ const fakeDb = makeFakeDb().db;
 
 function deps(
   skills: Array<{ skillId: string; skillName: string; description: string | null; instructions: string; isInherited?: boolean }>,
-  options: { db?: Pool; piiProtection?: PiiProtectionService } = {}
+  options: { db?: Pool } = {}
 ) {
   return {
     db: options.db ?? fakeDb,
@@ -63,17 +62,8 @@ function deps(
       async listBySession() {
         return { messages: [], hasMore: false };
       }
-    } as unknown as MessageStore,
-    piiProtection: options.piiProtection
+    } as unknown as MessageStore
   };
-}
-
-function piiStub(decision: PiiDecision): PiiProtectionService {
-  return {
-    async evaluateText() {
-      return decision;
-    }
-  } as unknown as PiiProtectionService;
 }
 
 const oneSkill = [
@@ -155,43 +145,4 @@ test("read_skill_corpus scopes the session-discovery query to the calling user",
   expect(selectIndex).toBeGreaterThanOrEqual(0);
   expect(queries[selectIndex]).toContain("s.user_id = $4");
   expect(params[selectIndex][3]).toBe("u");
-});
-
-test("read_skill_corpus fails closed when PII protection blocks the corpus", async () => {
-  const def = tool(
-    deps(oneSkill, {
-      piiProtection: piiStub({
-        action: "block",
-        findings: [],
-        blockReason: "ssn",
-        providerType: "rule",
-        providerModel: null
-      })
-    })
-  );
-
-  await expect(
-    def.handler({ context: ctx(), arguments: { toolContextId: "ctx-1", skillId: "write-artifact" } })
-  ).rejects.toThrow(/blocked by PII protection/);
-});
-
-test("read_skill_corpus returns transformed text when PII protection transforms", async () => {
-  const def = tool(
-    deps(oneSkill, {
-      piiProtection: piiStub({
-        action: "transform",
-        transformedText: "REDACTED CORPUS",
-        findings: [],
-        providerType: "rule",
-        providerModel: null
-      })
-    })
-  );
-
-  const result = (await def.handler({
-    context: ctx(),
-    arguments: { toolContextId: "ctx-1", skillId: "write-artifact" }
-  })) as Record<string, unknown>;
-
-  expect(result.corpusMarkdown).toBe("REDACTED CORPUS");
 });

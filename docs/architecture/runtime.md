@@ -434,12 +434,11 @@ below apply to both, unless they say otherwise.
 - Failure counter (`consecutive_failures`): `finishJobRun` updates it in the
   transaction of the outcome. A success sets it to 0; a failure that counts
   adds 1. These failures do not count: a turn limit or an unavailable limit
-  store, a PII provider outage, an owner security change (before the turn, or
-  a stop of the running turn), a failure after shutdown began
-  (`refuseNewTurns`), and a job timeout before the runtime turn started. An
-  owner edit sets the counter to 0 and adds 1 to `scheduled_jobs.revision`. A
-  run keeps the revision of its claim; its outcome changes the counter only
-  while the job has that revision.
+  store, an owner security change (before the turn, or a stop of the running
+  turn), a failure after shutdown began (`refuseNewTurns`), and a job timeout before the
+  runtime turn started. An owner edit sets the counter to 0 and adds 1 to
+  `scheduled_jobs.revision`. A run keeps the revision of its claim; its outcome
+  changes the counter only while the job has that revision.
 - Auto-disable: the `finishJobRun` write that takes the counter to
   `SCHEDULER_MAX_CONSECUTIVE_FAILURES` also turns the job off, under the job
   row lock. No claim can start a run after that failure, and a delayed step of
@@ -449,11 +448,10 @@ below apply to both, unless they say otherwise.
   when the finish turned the job off.
 - Admission is the same as for an interactive turn, in this order: the session
   execution lease with the running-turn caps (`turn_context` is `scheduled` in
-  memory only), the prompt PII check, then one unit of the daily turn quota
-  (`TURN_QUOTA_PER_*_PER_DAY`). A blocked prompt spends no quota. The
-  `message_turn` rate limit applies to requests only. A refusal by a cap, the
-  quota or an unavailable limit store fails the run with a fixed message, and
-  the job runs again at its next time.
+  memory only), then one unit of the daily turn quota
+  (`TURN_QUOTA_PER_*_PER_DAY`). The `message_turn` rate limit applies to
+  requests only. A refusal by a cap, the quota or an unavailable limit store
+  fails the run with a fixed message, and the job runs again at its next time.
 - The worker keeps the lease, renewed by its heartbeat, until the runtime abort
   ends, then releases it. The abort names the execution, so it does not stop a
   newer turn of the session. When the heartbeat loses the lease (a stop, a
@@ -523,10 +521,9 @@ Save (`POST /me/scheduled-jobs` and `PUT /me/scheduled-jobs/:jobId`,
 - An update that leaves a project job on checks the access again. An update
   that turns the job off needs no access, so the creator can always turn the
   job off.
-- The organization rules of a personal job apply at each save: the PII policy
-  on the prompt, `SCHEDULED_JOB_CREATE_LIMIT_*` and
-  `SCHEDULED_JOB_MAX_ACTIVE_PER_USER`. A project job counts toward the cap of
-  its creator.
+- The organization rules of a personal job apply at each save:
+  `SCHEDULED_JOB_CREATE_LIMIT_*` and `SCHEDULED_JOB_MAX_ACTIVE_PER_USER`. A
+  project job counts toward the cap of its creator.
 - The list returns `projectId`, and `projectName` only while the creator can
   read the project.
 - The job form offers the projects of `GET /projects?editable=true`: the
@@ -542,12 +539,10 @@ Run (`SchedulerWorker.executeJob`):
   and each gateway call checks the role again
   (`sessionExecutionAccessSql`). The claim refuses a creator who left the
   tenant, as for a personal job.
-- Organization policy. The turn compiles the runtime configuration of the
-  tenant at that time, so the enabled tools, MCP servers and models are the
-  current ones. The PII policy checks the prompt and the project instructions
-  at each run. Policy Center decides each tool call with the turn context
-  `scheduled`. The running-turn caps and the daily turn quota count the turn
-  for the creator.
+- Organization policy. The turn compiles the runtime configuration of the tenant
+  at that time, so the enabled tools, MCP servers and models are the current
+  ones. Policy Center decides each tool call with the turn context `scheduled`.
+  The running-turn caps and the daily turn quota count the turn for the creator.
 - Project input. The worker reads what `POST /messages` reads for a project
   turn: the approval mode, the agent file mode, the instructions and a file
   snapshot with no selected file. The project file tools get the snapshot in
@@ -574,10 +569,9 @@ Run outcomes:
 |---|---|---|
 | The creator has no editor access to the project (no role, or a viewer role) | `failed`, fixed error (`PROJECT_STOP_RUN_ERRORS`). Before the turn: no model call, and no chat stays. During the turn: the lease ends, the worker stops the runtime, and the partial reply stays `interrupted` in the chat | Paused, `paused_reason = 'project_access'` |
 | The project is archived when the run takes its chat or its lease | `failed`, fixed error, no chat stays | Paused, `paused_reason = 'project_archived'` |
-| A turn limit, the daily quota, an unavailable limit store or an outage of the PII check refuses the turn | `failed`, the fixed error of a personal job; no chat stays. Does not count toward the failure limit | Stays on; runs again at its next time |
+| A turn limit, the daily quota or an unavailable limit store refuses the turn | `failed`, the fixed error of a personal job; no chat stays. Does not count toward the failure limit | Stays on; runs again at its next time |
 | The creator left the tenant | No run: the claim refuses the job | Member removal pauses the job (`security_change`) |
 | An organization connection has an expired or revoked credential | No special outcome. The upstream server refuses the call, the model gets a failed tool call, and the turn goes on ([tool errors](tools.md#tool-errors)); a server that fails at the start of the turn gives no tools. The run can complete without that data | Stays on |
-| The PII policy blocks the project instructions | `failed`, fixed error. Counts toward the failure limit | Stays on until the limit |
 
 - A pause for the project does not count toward
   `SCHEDULER_MAX_CONSECUTIVE_FAILURES`. It applies to the claimed revision of
@@ -661,16 +655,12 @@ Every backend instance runs these; `app-bootstrap.ts` starts all but idle
 teardown.
 
 - `SCHEDULER_ENABLED=false` stops scheduled jobs.
-- The scheduler worker still runs for the PII scan drain (on by default), the
-  retention jobs and the storage cleanup queues (always on;
-  `build-scheduler-worker.ts`).
-- Between ticks, the scheduler worker claims PII scan jobs for its free slots
-  every `PII_CLAIM_INTERVAL_MS` (2 seconds, `scheduler-worker.ts`). The
-  recovery of stalled scans stays on the tick ([PII](pii.md#scan-paths)).
+- The scheduler worker still runs for the retention jobs and the storage cleanup
+  queues (always on; `build-scheduler-worker.ts`).
 
 | Worker | Code | Runs |
 |---|---|---|
-| Scheduler: jobs, PII scan jobs, session trash, scheduled session, project file and dataset snapshot retention, storage cleanup queues ([stored objects](data.md#stored-objects)) | `services/scheduler-worker.ts`, `build-scheduler-worker.ts` | Every `SCHEDULER_POLL_INTERVAL_MS` |
+| Scheduler: jobs, session trash, scheduled session, project file and dataset snapshot retention, storage cleanup queues ([stored objects](data.md#stored-objects)) | `services/scheduler-worker.ts`, `build-scheduler-worker.ts` | Every `SCHEDULER_POLL_INTERVAL_MS` |
 | Mail outbox | `services/mail/mail-outbox-worker.ts` | Every `MAIL_POLL_INTERVAL_MS` (`MAIL_CLEANUP_INTERVAL_MS` with email off; code constants) |
 | Expired session execution leases, then replies left `pending` or `streaming` in a session that is not busy, with no write for `SESSION_EXECUTION_LEASE_MS` (`SessionExecutionStore.sweepOrphanedReplies`) | `app-bootstrap.ts` | At start, then every `SESSION_EXECUTION_HEARTBEAT_MS` |
 | `runtime_sessions` rows of a process that is gone: the process renews the owner stamp of its rows, and the sweep terminates rows not renewed for `RUNTIME_OWNER_STALE_MS`, or rows with no owner (older versions) not updated for `UNOWNED_RUNTIME_STALE_MS`. A row whose runtime holds a lease stays. | `app-bootstrap.ts`, `runtime-session-store.ts` | At start, then every `RUNTIME_OWNER_HEARTBEAT_MS` |

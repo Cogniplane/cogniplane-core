@@ -5,7 +5,6 @@ import { buildAppDependencies } from "./app-dependencies.js";
 import { Pool } from "./lib/db.js";
 import type { ToolExecutionContext } from "./services/auth/tool-execution-context-store.js";
 import type { ManagedToolFactoryDeps } from "./services/managed-tools/factory.js";
-import { FakePool } from "./test-helpers/fake-pool.js";
 import { createSilentLogger } from "./test-helpers/silent-logger.js";
 import { createTestConfig } from "./test-helpers/test-config.js";
 
@@ -67,25 +66,6 @@ const BUILTIN_FACTORY_ORDER = [
 const BUILTIN_CATALOG_ORDER = [
   "session", "skill-corpus", "write-artifact", "project", "memory", "interactive-ui", "github", "notion", "jira"
 ];
-
-test("the shared project store scans PDF drafts with the app's PII service and PDF extractor", async () => {
-  const db = new FakePool()
-    .onQuery("FOR UPDATE", () => ({ rows: [{ project_id: "project" }], rowCount: 1 }))
-    .onQuery("AS role", () => ({ rows: [{ role: "editor" }], rowCount: 1 }))
-    .onQuery("SELECT agent_file_mode", () => ({ rows: [{ agent_file_mode: "create-only" }], rowCount: 1 }));
-  const deps = build(db.asPool());
-  vi.spyOn(deps.artifactProcessor, "extractPdfText").mockResolvedValue("draft text");
-  const scan = vi.spyOn(deps.piiProtection, "evaluateArtifact").mockImplementation(async ({ artifact }) => {
-    expect(await artifact.readContent()).toBe("draft text");
-    return { action: "block", blockReason: "detected", findings: [], providerModel: null, providerType: null };
-  });
-  await expect(deps.projectFiles.createAgentDraftFromContent({
-    actor: { tenantId: "tenant", userId: "user", projectId: "project" },
-    name: "draft.pdf", mimeType: "application/pdf", content: Buffer.from("pdf"), maxBytes: 100,
-    folderId: null, targetFileId: null, baseVersionId: null, storage: { put: unused, delete: unused }
-  })).rejects.toMatchObject({ code: "pii_block" });
-  expect(scan).toHaveBeenCalledOnce();
-});
 
 test("built-in connectors put their OAuth callback paths in the app registry that the auth allowlist reads", () => {
   const deps = build();
@@ -209,8 +189,6 @@ test("all registries refuse late writes after overlay bootstrap", () => {
   expect(() => deps.managedToolFactoryRegistry.register("late", () => [])).toThrow(/frozen/);
   expect(() => deps.integrationDescriptors.register({ ...deps.integrationDescriptors.get("github")!, id: "late" })).toThrow(/frozen/);
   expect(() => deps.integrationDescriptors.setRuntimeWiring("github", {})).toThrow(/frozen/);
-  expect(() => deps.piiImportScopes.register({ subjectKind: "late_import", scopeKey: "lateImports", defaultOn: true }))
-    .toThrow(/frozen/);
 });
 
 test("the checks of a running turn use the turn control pool; admission and stop stay on the app pool", async () => {

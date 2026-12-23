@@ -107,8 +107,8 @@ export function operatorAccountService(
 }
 
 /**
- * Creates a local tenant and its first owner in one transaction, and returns
- * the owner's setup link. The tenant's login type is fixed from now on.
+ * Creates a tenant and its first owner in one transaction, and returns the
+ * owner's setup link.
  */
 export async function bootstrapLocalTenant(
   db: Pool,
@@ -120,7 +120,7 @@ export async function bootstrapLocalTenant(
     const tenantId = uuidv7();
     await client.query(`SELECT set_config('app.current_tenant_id', $1, true)`, [tenantId]);
     await client.query(
-      `INSERT INTO tenants (tenant_id, tenant_name, slug, login_type) VALUES ($1, $2, $3, 'local')`,
+      `INSERT INTO tenants (tenant_id, tenant_name, slug) VALUES ($1, $2, $3)`,
       [tenantId, args.tenantName, slugFor(args.tenantName)]
     );
     const created = await accounts.createMemberInTransaction(client, {

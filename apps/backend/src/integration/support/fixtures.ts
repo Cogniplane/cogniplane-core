@@ -43,15 +43,30 @@ export async function seedUser(): Promise<string> {
   return userId;
 }
 
+/** A member with an active account, as every member has. */
 export async function seedMembership(
   tenantId: string,
   userId: string,
   role: "owner" | "admin" | "member" = "member"
 ): Promise<void> {
+  await seedAccount(tenantId, userId);
   await superuserPool().query(
     `INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, $3)`,
     [tenantId, userId, role]
   );
+}
+
+/** An active account at security version 0. */
+export async function seedAccount(tenantId: string, userId: string): Promise<void> {
+  await superuserPool().query(
+    `INSERT INTO local_identities (tenant_id, user_id, status) VALUES ($1, $2, 'active') ON CONFLICT (tenant_id, user_id) DO NOTHING`,
+    [tenantId, userId]
+  );
+}
+
+/** Production code writes `ready` and `deleted` only; a test sets another status here. */
+export async function setArtifactStatus(artifactId: string, status: "ready" | "failed" | "deleted"): Promise<void> {
+  await superuserPool().query("UPDATE artifacts SET status = $2, updated_at = NOW() WHERE artifact_id = $1", [artifactId, status]);
 }
 
 export async function seedSession(tenantId: string, userId: string): Promise<string> {
@@ -229,8 +244,8 @@ export async function seedScheduledJob(input: {
     `
       INSERT INTO scheduled_jobs
         (job_id, tenant_id, user_id, job_name, cron_expression, time_zone,
-         enabled, consecutive_failures, next_run_at)
-      VALUES ($1, $2, $3, 'integration job', '0 0 1 1 *', 'UTC', TRUE, $4,
+         enabled, consecutive_failures, owner_security_version, next_run_at)
+      VALUES ($1, $2, $3, 'integration job', '0 0 1 1 *', 'UTC', TRUE, $4, 0,
               CASE WHEN $5::boolean THEN NOW() - INTERVAL '1 minute' ELSE NOW() + INTERVAL '1 day' END)
     `,
     [jobId, input.tenantId, input.userId, input.consecutiveFailures ?? 0, input.due ?? true]
@@ -258,65 +273,6 @@ export async function seedScheduledJobRun(input: {
     [runId, input.tenantId, input.jobId, input.userId, input.ageMs ?? 60 * 60 * 1000]
   );
   return runId;
-}
-
-export async function seedPiiScanRun(input: {
-  tenantId: string;
-  userId: string;
-  sessionId: string;
-}): Promise<string> {
-  const scanRunId = id("scanrun");
-  await superuserPool().query(
-    `
-      INSERT INTO pii_scan_runs
-        (tenant_id, scan_run_id, subject_type, subject_id, source_session_id, source_user_id, mode)
-      VALUES ($1, $2, 'message', $3, $4, $5, 'detect')
-    `,
-    [input.tenantId, scanRunId, id("subject"), input.sessionId, input.userId]
-  );
-  return scanRunId;
-}
-
-export async function seedPiiScanJob(input: {
-  tenantId: string;
-  userId: string;
-  sessionId: string;
-  scanRunId: string;
-  /** `claimed` and stale, so `sweepStaleClaims` matches. */
-  staleClaimAgeMs?: number;
-}): Promise<string> {
-  const jobId = id("piijob");
-  if (input.staleClaimAgeMs === undefined) {
-    await superuserPool().query(
-      `
-        INSERT INTO pii_scan_jobs
-          (tenant_id, job_id, scan_run_id, subject_type, subject_id,
-           source_session_id, source_user_id, mode, status, run_after)
-        VALUES ($1, $2, $3, 'message', $4, $5, $6, 'detect', 'queued', NOW() - INTERVAL '1 minute')
-      `,
-      [input.tenantId, jobId, input.scanRunId, id("subject"), input.sessionId, input.userId]
-    );
-  } else {
-    await superuserPool().query(
-      `
-        INSERT INTO pii_scan_jobs
-          (tenant_id, job_id, scan_run_id, subject_type, subject_id,
-           source_session_id, source_user_id, mode, status, claimed_at)
-        VALUES ($1, $2, $3, 'message', $4, $5, $6, 'detect', 'claimed',
-                NOW() - ($7::bigint * INTERVAL '1 millisecond'))
-      `,
-      [
-        input.tenantId,
-        jobId,
-        input.scanRunId,
-        id("subject"),
-        input.sessionId,
-        input.userId,
-        input.staleClaimAgeMs
-      ]
-    );
-  }
-  return jobId;
 }
 
 /** One tenant with a full object graph, for the isolation tests. */

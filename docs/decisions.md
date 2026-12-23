@@ -46,11 +46,11 @@ and stable as tenants add skills, and keeps skill files out of the sandbox.
 
 ### D8. Policy Center: small rule model, tenant-level enforcement
 
-Operators must reason about rules under incident pressure. Connector, role, PII
-and per-rule enforcement concepts added state faster than control, so they were
-removed. One tenant switch (monitor or enforce) lets admins test a whole rule
-set on real traffic, then enforce it at once. Policy Center approvals use the
-runtime's native approval wait, not a held HTTP response.
+Operators must reason about rules under incident pressure. Connector, role,
+personal-data and per-rule enforcement concepts added state faster than control,
+so they were removed. One tenant switch (monitor or enforce) lets admins test a
+whole rule set on real traffic, then enforce it at once. Policy Center approvals
+use the runtime's native approval wait, not a held HTTP response.
 
 ### D9. Pi Durable is the only runtime
 
@@ -80,35 +80,28 @@ Every tenant query has an explicit `tenant_id` predicate and also runs under
 RLS, so one missing layer does not expose another tenant's rows. Mechanism:
 [data](architecture/data.md#tenant-isolation).
 
-### D13. Local accounts beside WorkOS; Redis with `jwt`
+### D13. Local accounts are the only sign-in; Redis with `jwt`
 
-Tenants without an identity provider need sign-in, so local accounts exist next
-to WorkOS, with one sign-in type per tenant. Revocable refresh tokens, sign-in
-flows and throttles must be shared by all replicas, so `jwt` mode requires
-Redis.
+Core has one sign-in path. A second path with an external identity provider made
+each security rule exist twice: revocation, step-up, member removal and owner
+bootstrap. One path gives every member a security version and every protected
+change a fresh proof. The cost is no single sign-on. Revocable refresh tokens,
+sign-in flows and throttles must be shared by all replicas, so `jwt` mode
+requires Redis.
 
 ### D14. Step-up and owner notices for sensitive changes
 
-A stolen admin token must not make a lasting change unseen. Step-up blocks it
-for local sessions: a covered change needs a fresh proof bound to the action.
-Cogniplane has no supported way to get a fresh proof from WorkOS, so a
-protected data-route change, a weaker control and a skill release from a
-WorkOS session are refused (403 `workos_step_up_unavailable`). With email on,
-each covered change that commits queues an owner notice; with email off, the
-audit event is the only record. A notice does not replace the proof.
-Rules and limits: [sensitive changes](architecture/sensitive-changes.md).
+A stolen admin token must not make a lasting change unseen. Step-up blocks it: a
+covered change needs a fresh proof bound to the action. With email on, each
+covered change that commits queues an owner notice; with email off, the audit
+event is the only record. A notice does not replace the proof. Rules and limits:
+[sensitive changes](architecture/sensitive-changes.md).
 
 ### D15. Model spending is reserved before calls
 
 Provider invoices arrive late and failed calls do not always report usage, so
 admission reserves an estimate per turn and unknown usage blocks new turns until
 an admin reconciles it. Rules: [model spending](architecture/model-spending.md).
-
-### D16. PII checks fail closed on provider errors
-
-When a tenant asks to block or transform personal data, a provider error must
-not let that data through, so the check fails in those modes. Behavior per mode:
-[PII](architecture/pii.md).
 
 ### D17. Admins read project sessions, with an audit record
 
@@ -203,14 +196,12 @@ through an explicit **release** approval:
   gives the grant. If such a manager did not count, a data owner could approve
   alone by not giving access to anyone. The same rule applies to the approval of
   an external action (D21).
-- **Cooling-off for new roles:** because a WorkOS role change requires no
-  step-up, a member newly promoted to `owner` or `admin` enters a cooling-off
-  window (and triggers an owner notice) before they may approve a release.
-- **One-admin tenants:** a local tenant with a single eligible owner/admin uses
-  action-bound local step-up (`application.release_approve`). A WorkOS tenant
-  with a single eligible approver cannot publish until a second eligible
-  approver exists or a verified fresh WorkOS reauthentication flow exists
-  (follow-up spike; see D14).
+- **Cooling-off for new roles:** a member newly promoted to `owner` or `admin`
+  enters a cooling-off window (and triggers an owner notice) before they may
+  approve a release. So one stolen owner account cannot make its own second
+  approver and publish at once.
+- **One-admin tenants:** a tenant with a single eligible owner/admin uses
+  action-bound step-up (`application.release_approve`).
 - **Admission and rollback:** every run re-checks the active release against
   current mandate and Policy Center restrictions before executing and before
   publishing outputs. Rolling back to an earlier release requires a new
@@ -228,9 +219,9 @@ in the application PostgreSQL database, and running heavy analytical queries on
 the operational pool would contend with chat turns:
 
 - **Immutable snapshots in object storage:** raw uploads and curated snapshots
-  are stored as immutable objects (Parquet preferred; CSV uploads undergo RFC-4180
-  shape, type, and tenant PII upload checks) in `ArtifactStorage` (`artifact_object`),
-  with `datasets` and `dataset_snapshots` tables in PostgreSQL tracking version,
+  are stored as immutable objects (Parquet preferred; CSV uploads undergo
+  RFC-4180 shape and type checks) in `ArtifactStorage` (`artifact_object`), with
+  `datasets` and `dataset_snapshots` tables in PostgreSQL tracking version,
   schema, SHA-256 checksum, row count, byte size, `source_snapshot_at` and
   freshness limits.
 - **Size-capped Gold outputs:** small tabular Gold results (`application_run_outputs`)
@@ -252,12 +243,11 @@ the operational pool would contend with chat turns:
   structural descriptions and run/output references without duplicating raw
   dataset rows.
 - **Backend abstraction:** the `Dataset` catalog contract now supports Phase 2
-  `source_kind = 'proxy_mcp'` incremental ingestion, Bronze -> Silver PII
-  tagging (`pii_summary_json` with multi-window CSV sampling), `restricted`
-  dataset access grants, an opt-in `local_duckdb` interim executor alongside
-  default `e2b_duckdb` (`APPLICATION_LOCAL_EXECUTOR_ENABLED=false`), and the
-  extension interface for in-place warehouse reads and Apache Iceberg / DuckLake
-  tables ([dataset-warehouse-and-lakehouse.md](architecture/dataset-warehouse-and-lakehouse.md)).
+  `source_kind = 'proxy_mcp'` incremental ingestion, `restricted` dataset access
+  grants, an opt-in `local_duckdb` interim executor alongside default
+  `e2b_duckdb` (`APPLICATION_LOCAL_EXECUTOR_ENABLED=false`), and the extension
+  interface for in-place warehouse reads and Apache Iceberg / DuckLake tables
+  ([dataset-warehouse-and-lakehouse.md](architecture/dataset-warehouse-and-lakehouse.md)).
 
 ### D21. Autonomous application execution and Policy Center kill-switch
 
@@ -306,4 +296,6 @@ offer durable workflows for this. We use PostgreSQL rows instead:
 | Per-skill capability profiles | `tenant_settings` (2026-04), then D8 |
 | Forwarding user tokens to external MCP servers | Removed 2026-09: service credentials, member credentials, signed proxy headers |
 | Claude Code as a second runtime | D9 |
+| WorkOS single sign-on beside local accounts | D13 (2026-12) |
+| Detection of personal data in prompts and files; checks that fail closed | Removed 2026-12: too much state for its value in autonomous work. An upload is `ready` at once |
 | Bundles installed into the runtime workspace; Codex-verified installs | D7 |

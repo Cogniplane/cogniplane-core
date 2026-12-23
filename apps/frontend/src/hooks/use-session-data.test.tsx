@@ -7,10 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // vitest runs with globals:false, so RTL cannot auto-register its cleanup.
 afterEach(cleanup);
 
-import type { Approval, Artifact, Message } from "@cogniplane/shared-types";
+import type { Approval, Message } from "@cogniplane/shared-types";
 
 import { nextReadOrder } from "../lib/agui/read-order";
-import { queryKeys } from "../lib/query-keys";
 import { useSessionData } from "./use-session-data";
 
 // One settler per pending listMessages call, so resolve and reject can never
@@ -21,7 +20,7 @@ type MessageSettler = {
 };
 const apiState = vi.hoisted(() => ({
   pendingMessageLoads: [] as MessageSettler[],
-  artifactResponses: [] as Array<Promise<unknown[]>>,
+  artifacts: [] as unknown[],
   approvals: [] as unknown[]
 }));
 
@@ -40,7 +39,7 @@ vi.mock("../lib/message-api", () => ({
 }));
 
 vi.mock("../lib/artifact-api", () => ({
-  listArtifacts: vi.fn(() => apiState.artifactResponses.shift() ?? Promise.resolve([]))
+  listArtifacts: vi.fn(async () => apiState.artifacts)
 }));
 
 vi.mock("../lib/session-api", () => ({
@@ -62,14 +61,9 @@ function serverMessage(messageId: string, content: string): Message {
     modelName: null,
     costUsd: null,
     feedbackRating: null,
-    piiScanRunId: null,
     createdAt: "2026-01-01T00:00:00Z",
     updatedAt: "2026-01-01T00:00:00Z"
   };
-}
-
-function artifact(artifactId: string, status: Artifact["status"]): Artifact {
-  return { artifactId, artifactName: artifactId, status } as Artifact;
 }
 
 function approval(approvalId: string, sessionId: string): Approval {
@@ -82,14 +76,6 @@ function approval(approvalId: string, sessionId: string): Approval {
     summary: "Pending action",
     status: "pending"
   };
-}
-
-function deferredArtifacts() {
-  let resolve!: (artifacts: Artifact[]) => void;
-  const promise = new Promise<Artifact[]>((settle) => {
-    resolve = settle;
-  });
-  return { promise, resolve };
 }
 
 function renderSessionData(initialSessionId: string | null = "s-1") {
@@ -128,7 +114,7 @@ async function settleInitialLoad(
 describe("useSessionData: refreshSessionData vs in-flight sends", () => {
   beforeEach(() => {
     apiState.pendingMessageLoads.length = 0;
-    apiState.artifactResponses.length = 0;
+    apiState.artifacts = [];
     apiState.approvals = [];
   });
 
@@ -327,15 +313,17 @@ describe("useSessionData: a failed post-switch refetch falls back to the cache",
 describe("useSessionData: session-scoped ownership", () => {
   beforeEach(() => {
     apiState.pendingMessageLoads.length = 0;
-    apiState.artifactResponses.length = 0;
+    apiState.artifacts = [];
     apiState.approvals = [];
   });
 
   it("clears rows, readiness, and approvals when the selection becomes null", async () => {
     const pendingApproval = approval("a-1", "s-1");
     apiState.approvals = [pendingApproval];
+    apiState.artifacts = [{ artifactId: "f-1" }];
     const { result, rerender } = renderSessionData();
     await settleInitialLoad(result, [serverMessage("m-1", "loaded")]);
+    expect(result.current.artifacts).toEqual([{ artifactId: "f-1" }]);
     expect(result.current.savedApprovals).toEqual([pendingApproval]);
 
     rerender({ sessionId: null });
@@ -410,164 +398,12 @@ describe("useSessionData: session-scoped ownership", () => {
     );
   });
 
-  it("writes completed artifact polling into the rendered session cache", async () => {
-    const poll = deferredArtifacts();
-    apiState.artifactResponses.push(
-      Promise.resolve([artifact("pending", "processing")]),
-      poll.promise
-    );
-    const { result } = renderSessionData();
-    await settleInitialLoad(result, []);
-
-    await act(async () => {
-      poll.resolve([artifact("ready", "ready")]);
-    });
-
-    await waitFor(() =>
-      expect(result.current.artifacts.map((item) => item.artifactId)).toEqual(["ready"])
-    );
-  });
-
-  it("does not update session detail for an unchanged artifact poll", async () => {
-    apiState.artifactResponses.push(
-      Promise.resolve([artifact("a-1", "processing")]),
-      Promise.resolve([artifact("a-1", "processing")])
-    );
-    const { result, queryClient } = renderSessionData();
-    await settleInitialLoad(result, []);
-    await waitFor(() => expect(apiState.artifactResponses).toHaveLength(0));
-
-    const detailKey = queryKeys.sessions.detail("s-1");
-    const pollKey = queryKeys.sessions.artifacts("s-1");
-    const updateCount = queryClient.getQueryState(detailKey)?.dataUpdateCount;
-    apiState.artifactResponses.push(Promise.resolve([artifact("a-1", "processing")]));
-    await act(async () => {
-      await queryClient.refetchQueries({ queryKey: pollKey, exact: true });
-    });
-    expect(queryClient.getQueryState(detailKey)?.dataUpdateCount).toBe(updateCount);
-
-    apiState.artifactResponses.push(Promise.resolve([artifact("a-1", "ready")]));
-    await act(async () => {
-      await queryClient.refetchQueries({ queryKey: pollKey, exact: true });
-    });
-    await waitFor(() => expect(result.current.artifacts[0]?.status).toBe("ready"));
-    expect(queryClient.getQueryState(detailKey)?.dataUpdateCount).toBe(updateCount! + 1);
-  });
-
-  it("discards a poll that started before a newer full refresh settled", async () => {
-    const poll = deferredArtifacts();
-    apiState.artifactResponses.push(
-      Promise.resolve([artifact("pending", "processing")]),
-      poll.promise
-    );
-    const { result } = renderSessionData();
-    await settleInitialLoad(result, []);
-
-    apiState.artifactResponses.push(Promise.resolve([artifact("fresh", "ready")]));
-    let refresh!: Promise<void>;
-    act(() => {
-      refresh = result.current.refreshSessionData("s-1");
-    });
-    await waitFor(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
-    await act(async () => {
-      apiState.pendingMessageLoads.shift()?.resolve([]);
-      await refresh;
-    });
-    await waitFor(() =>
-      expect(result.current.artifacts.map((item) => item.artifactId)).toEqual(["fresh"])
-    );
-
-    await act(async () => {
-      poll.resolve([artifact("stale", "ready")]);
-    });
-    expect(result.current.artifacts.map((item) => item.artifactId)).toEqual(["fresh"]);
-  });
-
-  it("does not let a switch-back poll mark a stale transcript ready", async () => {
-    apiState.artifactResponses.push(
-      Promise.resolve([artifact("pending-a", "processing")]),
-      Promise.resolve([artifact("pending-a", "processing")])
-    );
-    const { result, rerender } = renderSessionData("s-1");
-    await settleInitialLoad(result, [serverMessage("a-1", "cached A")]);
-    await waitFor(() => expect(apiState.artifactResponses).toHaveLength(0));
-
-    apiState.artifactResponses.push(Promise.resolve([]));
-    rerender({ sessionId: "s-2" });
-    await act(async () => {
-      apiState.pendingMessageLoads.shift()?.resolve([serverMessage("b-1", "session B")]);
-    });
-    await waitFor(() => expect(result.current.saved).toBeDefined());
-
-    const switchBackPoll = deferredArtifacts();
-    apiState.artifactResponses.push(
-      Promise.resolve([artifact("pending-a", "processing")]),
-      switchBackPoll.promise
-    );
-    rerender({ sessionId: "s-1" });
-    await waitFor(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
-    await act(async () => {
-      switchBackPoll.resolve([artifact("stale-poll", "ready")]);
-    });
-
-    expect(result.current.saved).toBeUndefined();
-    expect(result.current.messages.map((message) => message.content)).toEqual(["cached A"]);
-
-    await act(async () => {
-      apiState.pendingMessageLoads.shift()?.resolve([serverMessage("a-2", "fresh A")]);
-    });
-    await waitFor(() => expect(result.current.saved).toBeDefined());
-    expect(result.current.messages.map((message) => message.content)).toEqual(["fresh A"]);
-  });
-
-  it("discards a poll that starts while a full refresh is in flight", async () => {
-    const fullArtifacts = deferredArtifacts();
-    const latePoll = deferredArtifacts();
-    apiState.artifactResponses.push(
-      Promise.resolve([artifact("pending", "processing")]),
-      Promise.resolve([artifact("pending", "processing")])
-    );
-    const { result, queryClient } = renderSessionData();
-    await settleInitialLoad(result, []);
-    await waitFor(() => expect(apiState.artifactResponses).toHaveLength(0));
-
-    apiState.artifactResponses.push(fullArtifacts.promise, latePoll.promise);
-    let refresh!: Promise<void>;
-    act(() => {
-      refresh = result.current.refreshSessionData("s-1");
-    });
-    await waitFor(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
-
-    let pollRefresh!: Promise<unknown>;
-    act(() => {
-      pollRefresh = queryClient.refetchQueries({
-        queryKey: queryKeys.sessions.artifacts("s-1"),
-        exact: true
-      });
-    });
-    await waitFor(() => expect(apiState.artifactResponses).toHaveLength(0));
-
-    await act(async () => {
-      fullArtifacts.resolve([artifact("fresh", "ready")]);
-      apiState.pendingMessageLoads.shift()?.resolve([]);
-      await refresh;
-    });
-    await waitFor(() =>
-      expect(result.current.artifacts.map((item) => item.artifactId)).toEqual(["fresh"])
-    );
-
-    await act(async () => {
-      latePoll.resolve([artifact("stale", "ready")]);
-      await pollRefresh;
-    });
-    expect(result.current.artifacts.map((item) => item.artifactId)).toEqual(["fresh"]);
-  });
 });
 
 describe("useSessionData: saved side state for the chat", () => {
   beforeEach(() => {
     apiState.pendingMessageLoads.length = 0;
-    apiState.artifactResponses.length = 0;
+    apiState.artifacts = [];
     apiState.approvals = [];
   });
 
@@ -593,19 +429,5 @@ describe("useSessionData: saved side state for the chat", () => {
       await refreshDone;
     });
     await waitFor(() => expect(result.current.saved?.readOrder).toBeGreaterThan(liveEvent));
-  });
-
-  it("keeps the same saved object when only an artifact poll changes the data", async () => {
-    const poll = deferredArtifacts();
-    apiState.artifactResponses.push(Promise.resolve([artifact("a-1", "processing")]), poll.promise);
-    const { result } = renderSessionData();
-    await settleInitialLoad(result, []);
-    const saved = result.current.saved;
-
-    await act(async () => {
-      poll.resolve([artifact("a-1", "ready")]);
-    });
-    await waitFor(() => expect(result.current.artifacts.map((item) => item.status)).toEqual(["ready"]));
-    expect(result.current.saved).toBe(saved);
   });
 });

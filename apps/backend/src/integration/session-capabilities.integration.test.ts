@@ -7,12 +7,12 @@ import { seedTenant, seedUser, seedMembership, seedSession, seedRuntimeSession, 
 describe.skipIf(!adminDatabaseUrl())("session capability persistence", () => {
   test("personal defaults follow the session owner and only normal standalone chats", async () => {
     const tenant = await seedTenant(), otherTenant = await seedTenant();
-    const owner = await seedUser(), colleague = await seedUser();
+    const owner = await seedUser(), colleague = await seedUser(), foreigner = await seedUser();
     await Promise.all([seedMembership(tenant, owner), seedMembership(tenant, colleague),
-      seedMembership(otherTenant, owner)]);
+      seedMembership(otherTenant, foreigner)]);
     const ownerSession = await seedSession(tenant, owner);
     const colleagueSession = await seedSession(tenant, colleague);
-    const otherTenantSession = await seedSession(otherTenant, owner);
+    const otherTenantSession = await seedSession(otherTenant, foreigner);
     const scheduled = await seedSession(tenant, owner);
     const skillImprovement = await seedSession(tenant, owner);
     await superuserPool().query("UPDATE sessions SET purpose='scheduled' WHERE session_id=$1", [scheduled]);
@@ -21,7 +21,7 @@ describe.skipIf(!adminDatabaseUrl())("session capability persistence", () => {
     const colleagueDefaults = { skillIds: [], connectorIds: ["docs"] };
     const empty = { skillIds: [], connectorIds: [] };
     for (const [tenantId, userId, selection] of [
-      [tenant, owner, ownerDefaults], [tenant, colleague, colleagueDefaults], [otherTenant, owner, empty]
+      [tenant, owner, ownerDefaults], [tenant, colleague, colleagueDefaults], [otherTenant, foreigner, empty]
     ] as const) {
       await superuserPool().query(
         "INSERT INTO personal_capability_defaults (tenant_id,user_id,capability_selection) VALUES ($1,$2,$3::jsonb)",
@@ -31,7 +31,7 @@ describe.skipIf(!adminDatabaseUrl())("session capability persistence", () => {
     const store = new SessionStore(appPool());
     expect(await store.getCapabilitySelection(tenant, ownerSession, owner)).toEqual(ownerDefaults);
     expect(await store.getCapabilitySelection(tenant, colleagueSession, colleague)).toEqual(colleagueDefaults);
-    expect(await store.getCapabilitySelection(otherTenant, otherTenantSession, owner)).toEqual(empty);
+    expect(await store.getCapabilitySelection(otherTenant, otherTenantSession, foreigner)).toEqual(empty);
     expect(await store.getCapabilitySelection(tenant, scheduled, owner)).toBeNull();
     expect(await store.getCapabilitySelection(tenant, skillImprovement, owner)).toBeNull();
     expect(await store.getCapabilities(tenant, ownerSession, owner)).toMatchObject({
@@ -179,7 +179,7 @@ describe.skipIf(!adminDatabaseUrl())("session capability persistence", () => {
     const tenant = await seedTenant(), otherTenant = await seedTenant();
     const owner = await seedUser(), editor = await seedUser(), outsider = await seedUser();
     await Promise.all([seedMembership(tenant, owner), seedMembership(tenant, editor),
-      seedMembership(tenant, outsider), seedMembership(otherTenant, owner)]);
+      seedMembership(tenant, outsider)]);
     const id = await seedSession(tenant, owner);
     const attachedId = await seedSession(tenant, owner);
     await superuserPool().query("UPDATE sessions SET capability_selection=$2::jsonb WHERE session_id=$1",

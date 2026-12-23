@@ -123,7 +123,7 @@ export function ModelBudgetPanel() {
             <ul className="mt-2 flex max-w-[70ch] list-disc flex-col gap-1.5 pl-5 text-on-surface-variant">
               <li>Estimated model cost from the product&apos;s price table. Provider invoices can differ.</li>
               <li>&quot;Charged or held&quot; includes the full hold of turns still running and of usage that is unknown. It can go above the limit, because a turn can finish a model call that started before its hold ran out.</li>
-              <li>Not counted: sandbox execution, storage, external tool services and PII processing.</li>
+              <li>Not counted: sandbox execution, storage and external tool services.</li>
               <li>Turns that start while there is no limit are not in this ledger. For estimates over a period, use the <a className="text-info underline underline-offset-4" href="#token-reports">token reports</a>.</li>
             </ul>
           </details>

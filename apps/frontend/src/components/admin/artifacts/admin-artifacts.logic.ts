@@ -54,18 +54,10 @@ export function hasAdminArtifactsFilter(state: AdminArtifactsFilterState): boole
 /**
  * Why a file cannot be downloaded, or null when it can. The backend decides
  * (`canDownload`); this only tells the admin the reason from the file's state.
- * The PII verdict comes first: a block also sets a pending upload to `failed`.
  */
-export function adminArtifactAvailability(row: Pick<AdminArtifactRow, "status" | "pii" | "canDownload">): string | null {
+export function adminArtifactAvailability(row: Pick<AdminArtifactRow, "status" | "canDownload">): string | null {
   if (row.canDownload) return null;
-  const verdict = row.pii?.status;
-  if (verdict === "blocked") return "Download is unavailable because the PII policy blocked this file.";
-  if (verdict === "failed") return "Download is unavailable because the PII scan did not complete.";
-  if (row.status === "pending" || row.status === "processing") {
-    return "Download will be available when the file is ready.";
-  }
   if (row.status === "failed") return "Download is unavailable for this failed file.";
-  if (verdict === "pending" || verdict === "scanning") return "Download will be available after the PII scan.";
   // The backend refused for a reason that this client does not know.
   return "Download is unavailable for this file.";
 }

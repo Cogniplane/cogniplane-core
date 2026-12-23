@@ -70,7 +70,7 @@ run event ledger, and retirement of `tool_events`. Decisions:
   deterministic DuckDB SQL, typed manifests (`requiredColumns`,
   `requiredNonNullColumns`, `columnTypes`, `outputColumns`, `limits`), metric
   definitions, and proposed test cases from an authorized chat session after
-  `redactSecrets()` and `PiiProtectionService` checks.
+  `redactSecrets()` removes the credentials.
 - **SQL AST validation (`analyzeApplicationSqlAst`):** parses queries with
   `pgsql-ast-parser` (MIT) and enforces single-statement read-only `SELECT`/`WITH`,
   top-level `ORDER BY`, strict wildcard and ambient-time bans, and lexical
@@ -88,7 +88,7 @@ run event ledger, and retirement of `tool_events`. Decisions:
   production capacity planning) to benchmark startup latency, execution duration,
   input/output volume, and estimated cost across 100 / 1,000 / 10,000 rows.
 
-## Phase 2 real data sources, PII silver tier, and interim local executor
+## Phase 2 real data sources and interim local executor
 
 - **Organization-owned proxy MCP ingestion (`DatasetIngestionService`):** `datasets`
   with `source_kind = 'proxy_mcp'` require step-up (`dataset.proxy_create`) + owner
@@ -107,12 +107,10 @@ run event ledger, and retirement of `tool_events`. Decisions:
   - **Limits:** a sync reads at most 250 pages (`DEFAULT_MAX_PAGES_PER_SYNC`)
     and a dataset holds at most 50,000 rows (`DEFAULT_MAX_ROWS_PER_SYNC`), so
     the default page size of 200 can fill it. The [upload size
-    limit](projects-and-files.md) also applies, and the [PII scan size
-    limit](pii.md) when the PII policy covers uploads. A sync over a limit
-    fails and saves no progress.
+    limit](projects-and-files.md) also applies. A sync over a limit fails and
+    saves no progress.
   - **No change:** a sync that finds no change, or that gives identical content
-    with the same PII verdict, publishes no snapshot. It records
-    `source_verified_at`.
+    (the same checksum), publishes no snapshot. It records `source_verified_at`.
   - **Retention:** the file of a replaced snapshot is deleted after 30 days
     by default; its row stays ([retention](data.md#retention-and-deletion)).
   - **Scheduling:** `ApplicationRunWorker.syncTick` runs due syncs apart from
@@ -125,16 +123,10 @@ run event ledger, and retirement of `tool_events`. Decisions:
     owner notice and audit event. Turning it off needs no step-up.
   - **Connector settings:** only managers and the dataset's `data_owner` read
     `sourceConfig` and the cursors.
-- **Bronze -> Silver PII classification and multi-window CSV sampling (`fact 12`):**
-  CSV uploads and synced snapshots run `PiiProtectionService.evaluateDatasetCsv`
-  (full-file `RuleBasedPiiDetector.detectCsv` locally plus a single bounded
-  multi-window `strategy: "sampled"` preview sent to any provider), stamping
-  `quality_tier = 'silver'` and `pii_summary_json` on `dataset_snapshots`
-  (legacy un-evaluated snapshots retain `'unclassified'`). In `transform` mode
-  the provider only reports findings: the redaction is local and literal, and it
-  fails closed on a reported value that no cell contains.
-  Silver normalization also verifies CSV structure and rejects `proxy_mcp`
-  redactions that mutate or collapse `idColumn` (`id_column_pii_conflict`).
+- **CSV checks and quality tier:** `DatasetStore.uploadCsvSnapshot` checks the
+  structure of each CSV (one header row, unique column names, the same number of
+  columns in each row), infers the column types, and stamps `quality_tier =
+  'silver'`. Older snapshots can have `'unclassified'`.
 - **Restricted dataset sensitivity & explicit grants (`fact 22` vs D17):**
   datasets with `sensitivity = 'restricted'` require an explicit row in
   `dataset_access_grants` (`data_owner` or `reader`, joined to live
@@ -227,10 +219,7 @@ The route has no session. It works in this order:
    256 KB (`413`).
 6. Credentials are removed with `redactSecrets()`, on the parsed JSON, so also
    by field name. A number with more than 15 digits is kept as a string.
-7. The [PII policy](pii.md) for uploads. A block gets `422` and an audit event,
-   and stores no payload. An error of the PII provider gets `503`, so the sender
-   tries again.
-8. The event is stored, if the secret that signed it is still valid (`401`
+7. The event is stored, if the secret that signed it is still valid (`401`
    otherwise). Only then the sender gets `202`.
 
 More rules:

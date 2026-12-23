@@ -25,14 +25,12 @@ import {
   type ArtifactBrowserFilterState
 } from "./artifact-browser.logic";
 import {
-  canDownloadArtifact,
   formatArtifactStatus,
   formatFileSize,
   getArtifactOrigin
 } from "./artifact-panel.logic";
 import { ArtifactBatchActions, useArtifactBatch } from "./artifact-batch-actions";
 import { MAX_BATCH_FILES } from "../lib/artifact-batch";
-import { PiiChip } from "./artifact-pii-chip";
 import { ArtifactTextMetadata } from "./artifact-text-metadata";
 import { ArtifactRelationshipsDialog } from "./artifact-relationships-dialog";
 import { ArtifactPreviewModal } from "./artifact-preview-modal";
@@ -62,12 +60,9 @@ function ArtifactBrowserRow(props: {
   onShowRelated: (artifactId: string) => void;
 }) {
   const { artifact } = props;
-  const pii = artifact.detail?.pii;
   const availabilityId = useId();
   const availability = artifact.status !== "ready"
-    ? artifact.status === "pending" || artifact.status === "processing"
-      ? "Preview and download will be available when the file is ready."
-      : `Preview and download are unavailable for this ${artifact.status} file.`
+    ? `Preview and download are unavailable for this ${artifact.status} file.`
     : !canPreviewArtifact(artifact)
       ? "Preview is not supported for this file format. You can download the file."
       : null;
@@ -95,7 +90,6 @@ function ArtifactBrowserRow(props: {
           {artifact.status !== "ready" ? (
             <span className={PILL_GRAY}>{formatArtifactStatus(artifact.status)}</span>
           ) : null}
-          {pii ? <span className="inline-flex rounded bg-surface-container-lowest"><PiiChip pii={pii} /></span> : null}
           <time className="text-xs text-on-surface-faint" dateTime={artifact.createdAt}>
             {new Date(artifact.createdAt).toLocaleDateString()}
           </time>
@@ -128,7 +122,7 @@ function ArtifactBrowserRow(props: {
           className="h-10 sm:h-8"
           aria-label={`${props.isDownloading ? "Downloading" : "Download"} ${artifact.artifactName}`}
           aria-describedby={availability ? availabilityId : undefined}
-          disabled={!canDownloadArtifact(artifact) || props.isDownloading}
+          disabled={artifact.status !== "ready" || props.isDownloading}
           onClick={() => props.onDownload(artifact.artifactId)}
         >
           {props.isDownloading ? "Downloading…" : "Download"}

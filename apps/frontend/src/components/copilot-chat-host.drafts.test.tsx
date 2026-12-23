@@ -235,7 +235,7 @@ describe("unsent composer recovery", () => {
     view.rerender(host("s-9")); await waitFor(() => expect(composer().value).toBe("Draft 9"));
   });
 
-  it.each(["Same words", "Redacted text"])("keeps an unconfirmed send after reload despite matching or rewritten history: %s", async (savedText) => {
+  it.each(["Same words", "Other words"])("keeps an unconfirmed send after reload, whatever the saved history has: %s", async (savedText) => {
     const earlier = { id: "old", role: "user", content: "Same words" };
     server.connect("s-1", idleHistory([earlier]));
     server.messageReplies = [() => {}];

@@ -10,7 +10,7 @@ import {
 } from "@cogniplane/shared-types";
 import { attachmentContentDisposition, validateArtifactFilename } from "../services/artifacts/artifact-filename.js";
 import { toArtifactResponse } from "../services/artifacts/artifact-response.js";
-import { ArtifactCursorError, isArtifactPiiEligible } from "../services/artifacts/artifact-store.js";
+import { ArtifactCursorError } from "../services/artifacts/artifact-store.js";
 import { ProjectAccessError } from "../services/project-access.js";
 import { SessionUploadAccessError } from "../services/session-upload-access.js";
 import { UploadAdmission } from "../services/artifacts/upload-admission.js";
@@ -24,7 +24,6 @@ import type { ArtifactStorage } from "../services/artifacts/artifact-storage.js"
 import type { ArtifactProcessor } from "../services/artifacts/artifact-processor.js";
 import type { OfficePreviewer } from "../services/artifacts/office-previewer.js";
 import type { PdfPagePreviewer, PdfPreviewContext } from "../services/artifacts/pdf-page-previewer.js";
-import type { PiiArtifactScanEnqueuer } from "../services/pii/pii-artifact-scan-enqueuer.js";
 import type { RequestLimitsInterface } from "../services/request-limits.js";
 import { ensureUser } from "../lib/db.js";
 import { apiError, notFoundError, requestError } from "../lib/http-errors.js";
@@ -35,7 +34,6 @@ import { callerClosedSignal } from "../lib/caller-closed-signal.js";
 import { consumePdfPagePreview, consumeResourceRead } from "../lib/resource-read-limit.js";
 import { artifactIdParams, sessionIdParams } from "../lib/route-schemas.js";
 import { ALLOWED_ARTIFACT_MIME_TYPES } from "../lib/allowed-mime-types.js";
-import { PERMANENT_PII_ERROR_CODES } from "../services/pii/pii-scan-job-handler.js";
 import {
   PDF_PREVIEW_NOT_A_PDF_MESSAGE,
   pdfPageNumberSchema,
@@ -99,7 +97,6 @@ export function buildArtifactRouteStores(deps: AppDependencies) {
     processor: deps.artifactProcessor,
     pdfPages: deps.pdfPagePreviewer,
     office: deps.officePreviewer,
-    piiScanEnqueuer: deps.piiScanEnqueuer,
     limits: deps.limits
   };
 }
@@ -113,7 +110,6 @@ export type ArtifactRouteStores = {
     | "getRelationships"
     | "listBySession"
     | "createUpload"
-    | "update"
     | "getReadable"
     | "createDownloadToken"
     | "peekDownloadToken"
@@ -123,7 +119,6 @@ export type ArtifactRouteStores = {
   processor: Pick<ArtifactProcessor, "extractArtifactText">;
   pdfPages: Pick<PdfPagePreviewer, "getInfo" | "renderPage">;
   office: Pick<OfficePreviewer, "preview">;
-  piiScanEnqueuer: Pick<PiiArtifactScanEnqueuer, "plan" | "enqueue">;
   limits: Pick<RequestLimitsInterface, "consumeRateLimit">;
 };
 
@@ -299,31 +294,18 @@ export async function registerArtifactRoutes(
       return apiError("invalid_filename", nameProblem);
     }
     const ticket = await admission.begin({ tenantId, sessionId: fields.sessionId, userId });
-    const result = await admission.admit(ticket, {
+    const artifact = await admission.admit(ticket, {
       artifactName,
       mimeType: file.mimetype,
       stream: Readable.from([buffer]),
-      source: "upload",
       detail: {
         fieldName: file.fieldname,
         encoding: file.encoding
       }
     });
-    if (result.kind === "blocked") {
-      reply.code(422);
-      return apiError("pii_block", `Upload blocked by organization policy (${result.blockReason}).`);
-    }
-    if (result.kind === "scan_failed") {
-      // Permanent client-side errors (oversize, unsupported MIME, missing
-      // artifact) should NOT use 503 — that signals a transient provider
-      // problem. Use 422 so the client knows retrying won't help.
-      const isClientError = PERMANENT_PII_ERROR_CODES.has(result.errorCode);
-      reply.code(isClientError ? 422 : 503);
-      return apiError(result.errorCode, result.errorMessage);
-    }
     reply.code(201);
     reply.header("cache-control", "private, no-store");
-    return { artifact: toArtifactResponse(result.artifact) };
+    return { artifact: toArtifactResponse(artifact) };
   });
 
   app.delete("/artifacts/:artifactId", async (request, reply) => {
@@ -333,7 +315,6 @@ export async function registerArtifactRoutes(
     try {
       const result = await stores.artifacts.deleteOwned(tenantId, params.value.artifactId, userId);
       if (result === "unavailable") return reply.code(404).send(notFoundError("artifact_not_found"));
-      if (result === "busy") return reply.code(409).send(apiError("artifact_busy", "Wait for processing to finish."));
       return reply.code(204).send();
     } catch (error) {
       if (error instanceof SessionUploadAccessError || error instanceof ProjectAccessError) {
@@ -357,10 +338,7 @@ export async function registerArtifactRoutes(
       return notFoundError("artifact_not_found");
     }
 
-    // An upload stays pending until its PII scan completes, and a blocked
-    // verdict can sit on a record that is already ready. Its raw bytes must not
-    // leave the store in either case.
-    if (!isArtifactPiiEligible(artifact)) {
+    if (artifact.status !== "ready") {
       reply.code(409);
       return apiError("artifact_not_ready");
     }
@@ -404,9 +382,8 @@ export async function registerArtifactRoutes(
       reply.code(422);
       return apiError("not_a_pdf");
     }
-    // Extracted text is the file's content: apply the download rule, so a
-    // blocked or unscanned verdict on a ready record withholds it too.
-    if (!isArtifactPiiEligible(artifact)) {
+    // Extracted text is the file's content: apply the download rule.
+    if (artifact.status !== "ready") {
       reply.code(422);
       return apiError("artifact_not_ready");
     }
@@ -419,16 +396,16 @@ export async function registerArtifactRoutes(
 
     const current = await stores.artifacts.getReadable(tenantId, artifact.artifactId, userId);
     if (!current) return reply.code(404).send(notFoundError("artifact_not_found"));
-    // A block can land while the text is being extracted.
-    if (!isArtifactPiiEligible(current)) return reply.code(422).send(apiError("artifact_not_ready"));
+    // The file can be deleted while the text is extracted.
+    if (current.status !== "ready") return reply.code(422).send(apiError("artifact_not_ready"));
     reply.header("cache-control", "private, no-store");
     return { text };
   });
 
   // Runs one page preview call on a PDF artifact that the caller can read.
   // Page images and the page count are content of the file, so the download
-  // rule applies before the call and again after it: access can end, or a
-  // block can land, while the tool runs.
+  // rule applies before the call and again after it: access can end
+  // while the tool runs.
   async function previewPdf<T>(
     request: FastifyRequest,
     reply: FastifyReply,
@@ -445,7 +422,7 @@ export async function registerArtifactRoutes(
       reply.code(422);
       return { ok: false, response: apiError("not_a_pdf", PDF_PREVIEW_NOT_A_PDF_MESSAGE) };
     }
-    if (!isArtifactPiiEligible(artifact)) {
+    if (artifact.status !== "ready") {
       reply.code(422);
       return { ok: false, response: apiError("artifact_not_ready") };
     }
@@ -463,7 +440,7 @@ export async function registerArtifactRoutes(
       reply.code(404);
       return { ok: false, response: notFoundError("artifact_not_found") };
     }
-    if (!isArtifactPiiEligible(current)) {
+    if (current.status !== "ready") {
       reply.code(422);
       return { ok: false, response: apiError("artifact_not_ready") };
     }
@@ -524,7 +501,7 @@ export async function registerArtifactRoutes(
       reply.code(422);
       return apiError("office_preview_unsupported", OFFICE_PREVIEW_UNSUPPORTED_MESSAGE);
     }
-    if (!isArtifactPiiEligible(artifact)) {
+    if (artifact.status !== "ready") {
       reply.code(422);
       return apiError("artifact_not_ready");
     }
@@ -542,8 +519,7 @@ export async function registerArtifactRoutes(
       reply.code(404);
       return notFoundError("artifact_not_found");
     }
-    // A block can land while the file is read.
-    if (!isArtifactPiiEligible(current)) {
+    if (current.status !== "ready") {
       reply.code(422);
       return apiError("artifact_not_ready");
     }

@@ -67,24 +67,6 @@ export type AdminSessionDetailApproval = {
   resolvedAt: string | null;
 };
 
-export type AdminSessionDetailPiiRun = {
-  scanRunId: string;
-  subjectType: "message" | "artifact" | "project_instructions";
-  instructionsRevision?: number | null;
-  subjectId: string;
-  sourceUserId: string | null;
-  mode: string;
-  providerType: string | null;
-  providerModel: string | null;
-  status: string;
-  findings: unknown[];
-  summaryText: string | null;
-  actionTaken: string | null;
-  errorMessage: string | null;
-  createdAt: string;
-  completedAt: string | null;
-};
-
 export type AdminSessionDetailAuditEvent = {
   eventType: string;
   userId: string;
@@ -116,7 +98,6 @@ export type AdminSessionDetailResponse = {
   overview: AdminSessionDetailOverview;
   messages: AdminSessionDetailMessage[];
   approvals: AdminSessionDetailApproval[];
-  piiRuns: AdminSessionDetailPiiRun[];
   auditEvents: AdminSessionDetailAuditEvent[];
   toolEvents: AdminSessionDetailToolEvent[];
   messageToolResults: AdminSessionDetailMessageToolResult[];
@@ -223,7 +204,6 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
         const [
           messagesPage,
           approvalsResult,
-          piiResult,
           auditResult,
           toolEventsPage,
           messageToolResultsPage,
@@ -241,19 +221,6 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
               FROM approvals
               WHERE tenant_id = $1 AND session_id = $2
               ORDER BY created_at ASC, id ASC
-            `,
-            [tenantId, sessionId]
-          ),
-          client.query(
-            `
-              SELECT
-                scan_run_id, subject_type, subject_id, instructions_revision, source_user_id, mode,
-                provider_type, provider_model, status, findings_json,
-                summary_text, action_taken, error_message,
-                created_at, completed_at
-              FROM pii_scan_runs
-              WHERE tenant_id = $1 AND source_session_id = $2
-              ORDER BY created_at ASC
             `,
             [tenantId, sessionId]
           ),
@@ -358,28 +325,6 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
           resolvedAt: toIsoOrNull(row.resolved_at)
         }));
 
-        const piiRuns: AdminSessionDetailPiiRun[] = piiResult.rows.map((row) => {
-          const parsed = toJson(row.findings_json);
-          const findings = Array.isArray(parsed) ? (parsed as unknown[]) : [];
-          return {
-            scanRunId: String(row.scan_run_id),
-            subjectType: String(row.subject_type) as AdminSessionDetailPiiRun["subjectType"],
-            subjectId: String(row.subject_id),
-            instructionsRevision: row.instructions_revision == null ? null : Number(row.instructions_revision),
-            sourceUserId: row.source_user_id == null ? null : String(row.source_user_id),
-            mode: String(row.mode),
-            providerType: row.provider_type == null ? null : String(row.provider_type),
-            providerModel: row.provider_model == null ? null : String(row.provider_model),
-            status: String(row.status),
-            findings,
-            summaryText: row.summary_text == null ? null : String(row.summary_text),
-            actionTaken: row.action_taken == null ? null : String(row.action_taken),
-            errorMessage: row.error_message == null ? null : String(row.error_message),
-            createdAt: toIso(row.created_at),
-            completedAt: toIsoOrNull(row.completed_at)
-          };
-        });
-
         const auditEvents: AdminSessionDetailAuditEvent[] = auditResult.rows.map((row) => ({
           eventType: String(row.event_type),
           userId: String(row.user_id),
@@ -415,7 +360,6 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
           overview,
           messages: messagesPage.items,
           approvals,
-          piiRuns,
           auditEvents,
           toolEvents: toolEventsPage.items,
           messageToolResults: messageToolResultsPage.items,

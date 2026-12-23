@@ -18,15 +18,15 @@ email is on: [startup rules](../configuration.md#startup-rules).
 
 ## Account emails
 
-- Security notices to local accounts: password changed, factor added or removed,
+- Security notices to accounts: password changed, factor added or removed,
   manager password reset, manager MFA reset. Notices have no link.
 - With email on, setup and reset links go only to the person; the manager's
   answer never holds the link. With email off, the manager gets the link.
   Operator commands always print the link.
-- Forgot password (`POST /auth/local/password/forgot`, local login and email
-  only): always `202` before any lookup. The work runs after the answer; when
-  too many requests wait or the process stops, the request is dropped and
-  logged, so a `202` does not promise an email. Each account has a cooldown
+- Forgot password (`POST /auth/local/password/forgot`, with email on only):
+  always `202` before any lookup. The work runs after the answer; when too many
+  requests wait or the process stops, the request is dropped and logged, so a
+  `202` does not promise an email. Each account has a cooldown
   (`SELF_RESET_COOLDOWN_MS` in `services/auth/local-account-service.ts`). The
   link sets the password only.
 

@@ -134,8 +134,6 @@ export const USER_ID_COLUMNS_WITHOUT_FOREIGN_KEY: readonly (readonly [table: str
   ["personal_capability_defaults", "user_id"],
   ["personal_skill_revisions", "user_id"],
   ["personal_skills", "user_id"],
-  ["pii_scan_jobs", "source_user_id"],
-  ["pii_scan_runs", "source_user_id"],
   ["policy_decision", "user_id"],
   ["policy_rule", "created_by"],
   ["project_skill_revisions", "created_by"],

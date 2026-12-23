@@ -134,7 +134,7 @@ describe.skipIf(!adminDatabaseUrl())("session history format", () => {
       makePiAssistantMessage([{ type: "text", text: "Saved reply." }])
     ]);
     const auth = { userId, admin: false };
-    const { app, stores: { sessions }, quota, evaluateTextWithPolicy, send: post } =
+    const { app, stores: { sessions }, quota, send: post } =
       await buildMessageApp({ tenantId, auth, models });
     await registerAdminSessionDetailRoute(app);
     const send = (sessionId: string) => post(sessionId, "Continue");
@@ -182,10 +182,9 @@ describe.skipIf(!adminDatabaseUrl())("session history format", () => {
       );
       expect(durable.rows[0]?.record).toContain(`old-${sessionId}`);
     }
-    // Nothing started: no model call, lease, quota, or PII scan.
+    // Nothing started: no model call, lease, or quota.
     expect(capturedContexts).toEqual([]);
     expect(quota).not.toHaveBeenCalled();
-    expect(evaluateTextWithPolicy).not.toHaveBeenCalled();
     const leases = await superuserPool().query("SELECT count(*)::int AS count FROM session_executions WHERE session_id = ANY($1)", [[legacy, unsupported]]);
     expect(leases.rows[0].count).toBe(0);
 

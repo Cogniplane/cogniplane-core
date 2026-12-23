@@ -3,7 +3,6 @@ import { Readable } from "node:stream";
 import {
   ApplicationManifestSchema,
   AuthorApplicationTestCaseProposalSchema,
-  isArtifactPiiEligible,
   type ApplicationManifest,
   type ApplicationRecord,
   type ApplicationReleaseRecord,
@@ -23,7 +22,6 @@ import type { ArtifactStorage } from "../artifacts/artifact-storage.js";
 import type { ArtifactRecord, ArtifactStore } from "../artifacts/artifact-store.js";
 import type { MessageRecord, MessageStore } from "../message-store.js";
 import type { ModelSpendingStore } from "../model-spending-store.js";
-import type { PiiProtectionService } from "../pii/pii-protection-service.js";
 import { canBrowseSessionContent } from "../session-access.js";
 import type { SessionStore } from "../session-store.js";
 import type { UtilityLlmClient } from "../utility-llm-client.js";
@@ -35,7 +33,6 @@ import {
   PILOT_STALE_TICKETS_SQL
 } from "./application-sql.js";
 import { ApplicationDomainError, type ApplicationStore, validateScheduleInputs } from "./application-store.js";
-import { classifyAndNormalizeDatasetCsv, DatasetPiiBlockedError, type DatasetPiiProtectionDep } from "./dataset-pii.js";
 import { type DatasetStore, inspectCsvBuffer } from "./dataset-store.js";
 
 const MAX_CONTEXT_CHARS = 12_000;
@@ -57,32 +54,6 @@ function serializeCsvCell(value: unknown): string {
 function hasAllPilotColumns(schema: DatasetColumn[]): boolean {
   const names = new Set(schema.map((c) => c.name));
   return PILOT_REQUIRED_COLUMN_NAMES.every((req) => names.has(req));
-}
-
-export async function assertPiiSafeTestFixtures(
-  piiProtection: Pick<PiiProtectionService, "evaluateText"> | undefined,
-  tenantId: string,
-  testCases: Array<{
-    fixtureInputs: Array<{ alias: string; format: "csv" | "parquet"; csvText: string }>;
-    expectedRows: Array<Record<string, unknown>>;
-  }>
-): Promise<void> {
-  if (!piiProtection || testCases.length === 0) return;
-  const serialized = JSON.stringify(
-    testCases.map((tc) => ({ fixtureInputs: tc.fixtureInputs, expectedRows: tc.expectedRows }))
-  );
-  const piiEval = await piiProtection.evaluateText({
-    tenantId,
-    text: serialized,
-    subject: { kind: "upload" }
-  });
-  if (piiEval.action === "block" || piiEval.action === "transform") {
-    throw new ApplicationDomainError(
-      422,
-      "pii_fixture_blocked",
-      "Test case fixture or expected output contains protected PII and cannot be stored."
-    );
-  }
 }
 
 const LlmProposalSchema = z.object({
@@ -280,7 +251,6 @@ export class ApplicationAuthoringService {
       artifactStorage: Pick<ArtifactStorage, "openReadStream">;
       datasets: DatasetStore;
       applications: ApplicationStore;
-      piiProtection?: DatasetPiiProtectionDep;
       modelSpending?: Pick<ModelSpendingStore, "hasLimit">;
       utilityClient?: UtilityLlmClient | null;
       getTenantAnthropicApiKey?: (tenantId: string) => Promise<string | null>;
@@ -290,8 +260,8 @@ export class ApplicationAuthoringService {
   private async readCsvArtifact(
     artifact: ArtifactRecord
   ): Promise<{ buffer: Buffer; schema: DatasetColumn[]; sourceSnapshotAt: Date } | { rejectionReason: string }> {
-    if (!isArtifactPiiEligible(artifact)) {
-      return { rejectionReason: `Artifact "${artifact.artifactName}" has not cleared PII eligibility scanning.` };
+    if (artifact.status !== "ready") {
+      return { rejectionReason: `Artifact "${artifact.artifactName}" is not ready.` };
     }
     if (!artifact.mimeType.includes("csv") && !artifact.artifactName.toLowerCase().endsWith(".csv")) {
       return { rejectionReason: "" };
@@ -316,7 +286,8 @@ export class ApplicationAuthoringService {
       }
       chunks.push(buf);
     }
-    const buffer = Buffer.concat(chunks);
+    // The dataset executor reads only valid UTF-8.
+    const buffer = Buffer.from(Buffer.concat(chunks).toString("utf8"), "utf8");
     try {
       const inspected = inspectCsvBuffer(buffer);
       return { buffer, schema: inspected.schema, sourceSnapshotAt: parsedArtifactTs };
@@ -325,24 +296,6 @@ export class ApplicationAuthoringService {
         rejectionReason: `CSV artifact "${artifact.artifactName}" is invalid (${err instanceof Error ? err.message : "parse error"}).`
       };
     }
-  }
-
-  private async evaluateTextProtection(
-    tenantId: string,
-    rawText: string,
-    subjectKind: "chat_prompt" | "upload"
-  ): Promise<string> {
-    const redacted = redactSecrets(rawText);
-    if (!this.deps.piiProtection) return redacted;
-    const pii = await this.deps.piiProtection.evaluateText({
-      tenantId,
-      text: redacted,
-      subject: { kind: subjectKind }
-    });
-    if (pii.action === "block") {
-      throw new ApplicationDomainError(422, "pii_prompt_blocked", pii.blockReason);
-    }
-    return pii.action === "transform" ? pii.transformedText : redacted;
   }
 
   private async tryLlmSynthesis(input: {
@@ -512,9 +465,8 @@ export class ApplicationAuthoringService {
     ];
     const defaultAlias = isPilotPattern ? "tickets" : "dataset_input";
 
-    // Sanitize the complete untrusted context (session + schema headers) BEFORE
-    // LLM synthesis or deterministic SQL snippet extraction so blocked content
-    // cannot leak into fallback SQL (M5).
+    // Remove credentials from the complete untrusted context (session + schema
+    // headers) before it goes to the model.
     const rawCombinedContext = [
       `Dataset alias: ${defaultAlias}`,
       `Detected schema: ${JSON.stringify(schema)}`,
@@ -523,7 +475,7 @@ export class ApplicationAuthoringService {
     ]
       .join("\n\n")
       .slice(0, MAX_CONTEXT_CHARS);
-    const sanitizedPrompt = await this.evaluateTextProtection(tenantId, rawCombinedContext, "chat_prompt");
+    const sanitizedPrompt = redactSecrets(rawCombinedContext);
 
     let synthesized: {
       name: string;
@@ -545,18 +497,12 @@ export class ApplicationAuthoringService {
         datasetAlias: defaultAlias
       });
       if (llm) {
-        await assertPiiSafeTestFixtures(this.deps.piiProtection, tenantId, llm.testCases);
         synthesized = { ...llm, synthesisSource: "llm" };
       }
     }
 
     if (!synthesized) {
-      const rawSqlBlocks = extractSqlBlocksFromMessages(messages);
-      const sqlBlocks: string[] = [];
-      for (const candidate of rawSqlBlocks) {
-        const sanitizedCandidate = await this.evaluateTextProtection(tenantId, candidate, "chat_prompt");
-        sqlBlocks.push(sanitizedCandidate);
-      }
+      const sqlBlocks = extractSqlBlocksFromMessages(messages).map((block) => redactSecrets(block));
 
       if (isPilotPattern) {
         const pilotManifest = buildPilotManifest(placeholderDatasetId);
@@ -633,7 +579,6 @@ export class ApplicationAuthoringService {
     }
 
     const astAnalysis: ApplicationSqlAstAnalysis = analyzeApplicationSqlAst(finalSql, finalManifest);
-    await assertPiiSafeTestFixtures(this.deps.piiProtection, tenantId, finalTestCases);
 
     const datasetName =
       targetDataset?.name ??
@@ -674,26 +619,6 @@ export class ApplicationAuthoringService {
     if (targetDataset) {
       resolvedDataset = targetDataset;
     } else {
-      let safeCsvBuf: Buffer | null = null;
-      let piiSummary = null;
-      if (csvSample?.buffer) {
-        try {
-          const classified = await classifyAndNormalizeDatasetCsv({
-            tenantId,
-            csvText: csvSample.buffer.toString("utf8"),
-            piiProtection: this.deps.piiProtection,
-            enforcePolicy: true
-          });
-          safeCsvBuf = Buffer.from(classified.silverCsvText, "utf8");
-          piiSummary = classified.piiSummary;
-        } catch (err) {
-          if (err instanceof DatasetPiiBlockedError) {
-            throw new ApplicationDomainError(422, "pii_upload_blocked", err.blockReason);
-          }
-          throw err;
-        }
-      }
-
       resolvedDataset = await this.deps.datasets.createDataset(
         tenantId,
         {
@@ -703,12 +628,10 @@ export class ApplicationAuthoringService {
         },
         userId
       );
-      if (safeCsvBuf) {
-        const snap = await this.deps.datasets.uploadCsvSnapshot(tenantId, resolvedDataset.datasetId, safeCsvBuf, {
-          sourceSnapshotAt: csvSample!.sourceSnapshotAt,
-          uploadedByUserId: userId,
-          qualityTier: "silver",
-          piiSummary
+      if (csvSample) {
+        const snap = await this.deps.datasets.uploadCsvSnapshot(tenantId, resolvedDataset.datasetId, csvSample.buffer, {
+          sourceSnapshotAt: csvSample.sourceSnapshotAt,
+          uploadedByUserId: userId
         });
         resolvedDataset = {
           ...resolvedDataset,
@@ -717,7 +640,6 @@ export class ApplicationAuthoringService {
             version: snap.version,
             sourceFormat: snap.sourceFormat,
             qualityTier: snap.qualityTier,
-            piiSummary: snap.piiSummary,
             rowCount: snap.rowCount,
             fileSizeBytes: snap.fileSizeBytes,
             checksumSha256: snap.checksumSha256,

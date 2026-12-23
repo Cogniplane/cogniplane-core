@@ -1,7 +1,6 @@
 import type { Pool } from "../../lib/db.js";
 import type { DynamicConfigService } from "../dynamic-config-service.js";
 import type { MessageStore } from "../message-store.js";
-import type { PiiProtectionService } from "../pii/pii-protection-service.js";
 import { gatherSkillCorpus } from "../skills/skill-improvement-corpus.js";
 import { ToolCallError } from "../../lib/tool-call-error.js";
 import { allRequiredObjectSchema, type ManagedToolDefinition } from "./types.js";
@@ -10,13 +9,6 @@ type SkillCorpusToolDeps = {
   db: Pool;
   dynamicConfig: Pick<DynamicConfigService, "listSkills">;
   messages: Pick<MessageStore, "listBySession">;
-  /**
-   * Optional PII gate forwarded to `gatherSkillCorpus`. When present, the
-   * assembled corpus is evaluated fail-closed before being returned — a
-   * `block` decision throws and the runtime sees a tool error, never the
-   * sensitive content.
-   */
-  piiProtection?: PiiProtectionService;
 };
 
 export const SKILL_CORPUS_TOOL_CATALOG: ReadonlyArray<{
@@ -78,8 +70,7 @@ export function createSkillCorpusTool(deps: SkillCorpusToolDeps): ManagedToolDef
             // Fans out over up to 200 sessions, so the store's read caps
             // (newest-N + truncated tool text) matter most here.
             loadMessagesForSession: async (tenantId, sessionId, userId) =>
-              (await deps.messages.listBySession(tenantId, sessionId, userId)).messages,
-            piiProtection: deps.piiProtection
+              (await deps.messages.listBySession(tenantId, sessionId, userId)).messages
           },
           {
             tenantId: context.tenantId,

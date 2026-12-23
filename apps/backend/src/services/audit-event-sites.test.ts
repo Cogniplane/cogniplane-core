@@ -15,9 +15,8 @@ import { describe, expect, test } from "vitest";
 //
 // - each SQL string that inserts into audit_events: only the canonical writer
 //   may, so redaction, the request columns and alsoInTransaction apply;
-// - each standalone write: `auditEvents.create(...)`,
-//   `auditEvents.createSystemEvent(...)` and `createAdminAuditEvent(...)`.
-//   Each one must be listed in STANDALONE_SITES with the reason why no
+// - each standalone write: `auditEvents.create(...)` and
+//   `createAdminAuditEvent(...)`. Each one must be listed in STANDALONE_SITES with the reason why no
 //   database change can share its transaction, and with the number of writes
 //   in its function. A new standalone write in a listed function changes the
 //   count, so it fails the test until someone gives it a reason too.
@@ -60,7 +59,7 @@ type StandaloneSite = { writes: number; reason: string };
  * share the events' transaction. Each reason is one of:
  *
  * - telemetry: the event records no change of governed state (a refusal, a
- *   detection, a sign-in observation, a reuse of an approval);
+ *   stop request, a reuse of an approval);
  * - outside PostgreSQL: the action is in Redis, the runtime or a remote
  *   service, so there is no transaction to join;
  * - summary: the event reports an operation of many transactions.
@@ -83,12 +82,6 @@ const STANDALONE_SITES: Record<string, Record<string, StandaloneSite>> = {
     auditReuse: { writes: 1, reason: "outside PostgreSQL: the refresh-token family is revoked in Redis; a Redis marker keeps a failed event" },
     auditKeptReuse: { writes: 1, reason: "outside PostgreSQL: the late event of a reuse that a Redis marker kept" }
   },
-  "apps/backend/src/routes/auth.ts": {
-    "POST /auth/callback": {
-      writes: 2,
-      reason: "telemetry: role_changed and role_sync_divergence observe the WorkOS role at sign-in; provisioning keeps the stored app role"
-    }
-  },
   "apps/backend/src/routes/sessions.ts": {
     "POST /sessions/:sessionId/interrupt": {
       writes: 2,
@@ -97,18 +90,6 @@ const STANDALONE_SITES: Record<string, Record<string, StandaloneSite>> = {
   },
   "apps/backend/src/services/mcp/gateway-admission.ts": {
     recordGatewayRejection: { writes: 1, reason: "telemetry: a refused gateway request changes nothing" }
-  },
-  "apps/backend/src/services/pii/chat-prompt-pii.ts": {
-    emitPiiAudit: { writes: 1, reason: "telemetry: a detection outcome; the verdict is on the message or the refusal" }
-  },
-  "apps/backend/src/services/pii/pii-artifact-scan-enqueuer.ts": {
-    "PiiArtifactScanEnqueuer.emitAudit": { writes: 1, reason: "telemetry: a detection outcome; the verdict is in the artifact's PII detail" }
-  },
-  "apps/backend/src/services/pii/pii-scan-job-handler.ts": {
-    "PiiScanJobHandler.emitAudit": {
-      writes: 2,
-      reason: "telemetry: a detection outcome, written once per scan run, as the source user or as the system; the verdict is in the PII detail"
-    }
   },
   "apps/backend/src/services/runtime/approval-coordinator.ts": {
     "ApprovalCoordinator.request": { writes: 1, reason: "telemetry: a remembered approval is reused; no row changes, and the approval has its own event" }
@@ -161,12 +142,12 @@ function enclosingName(node: ts.Node): string {
   return "(top level)";
 }
 
-/** True for `auditEvents.create(...)`, `this.deps.auditEvents?.createSystemEvent(...)` and the like. */
+/** True for `auditEvents.create(...)`, `this.deps.auditEvents?.create(...)` and the like. */
 function isStandaloneWrite(call: ts.CallExpression): boolean {
   const callee = call.expression;
   if (ts.isIdentifier(callee)) return callee.text === "createAdminAuditEvent";
   if (!ts.isPropertyAccessExpression(callee)) return false;
-  if (callee.name.text !== "create" && callee.name.text !== "createSystemEvent") return false;
+  if (callee.name.text !== "create") return false;
   const target = callee.expression;
   const name = ts.isIdentifier(target) ? target.text : ts.isPropertyAccessExpression(target) ? target.name.text : null;
   return name === "auditEvents";

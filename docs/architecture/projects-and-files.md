@@ -188,21 +188,12 @@ Limits:
   client): 5 seconds to connect, 30 seconds to the response headers (for an
   upload, this includes sending the body), and 30 seconds with no data on the
   socket while a body streams. A stalled download then frees its socket.
-- An upload stays `pending` until its [PII](pii.md) verdict. No download token
-  is issued before the artifact is `ready`.
 - One rule decides if an artifact can leave the store: chat context, runtime
   workspaces, downloads (token issue and redemption) and project library
-  imports. The artifact must be `ready`, and its PII verdict must be absent,
-  `scanned` or `transformed`. A `failed` scan and an unknown verdict are
-  refused, because PII checks fail closed
-  ([D16](../decisions.md#d16-pii-checks-fail-closed-on-provider-errors)).
-  `isArtifactPiiEligible` and its list `ARTIFACT_PII_ELIGIBLE_STATUSES` are in
-  `@cogniplane/shared-types` (`schemas/artifact.ts`). The backend builds its
-  SQL twin `artifactPiiEligibleSql` (`services/artifacts/artifact-store.ts`)
-  from the same list. The frontend (`lib/artifact-eligibility.ts`) uses the
-  same function to decide which files it selects automatically, and which
-  files it lets the user select, preview or download. The backend is the
-  boundary: it checks each request again.
+  imports. The artifact must be `ready`. The frontend uses the same rule to
+  decide which files it selects automatically, and which files it lets the user
+  select, preview or download. The backend is the boundary: it checks each
+  request again.
 - In the artifact library, **Related files** shows the selected file's source
   and up to 25 direct derivatives per page. Select a file to follow the next
   link. Derived records appear here when a stored source link exists. The main
@@ -290,13 +281,12 @@ for each request. The browser gets only images, so no PDF content runs in it.
   returns one page (`image/png`; 1 is the first page). A project file version
   has the same two routes below
   `/projects/:projectId/library/files/:fileId/versions/:versionId`.
-- Access: the artifact routes apply the download rule above (`getReadable`,
-  then `isArtifactPiiEligible`). The project routes apply the access rule of
-  the version content route (`ProjectFileStore.content`). Each route checks
-  before the tool runs and again after it, so a page is not sent when access
-  ends, a block lands, or the version changes (409 `project_file_changed`)
-  during the render. A page preview spends no download token and writes no
-  audit event, as for `preview-text`.
+- Access: the artifact routes apply the download rule above (`getReadable`, then
+  the status). The project routes apply the access rule of the version content
+  route (`ProjectFileStore.content`). Each route checks before the tool runs and
+  again after it, so a page is not sent when access ends or the version changes
+  (409 `project_file_changed`) during the render. A page preview spends no
+  download token and writes no audit event, as for `preview-text`.
 - Limits (constants in `services/artifacts/pdf-page-previewer.ts`, unless a
   link says otherwise):
   - `PDF_PREVIEW_MAX_SOURCE_BYTES`: a larger stored PDF gets 422
@@ -332,22 +322,18 @@ for each request. The browser gets only images, so no PDF content runs in it.
   only, never tool output, because it can quote the document. A tool that is
   not on the host gives the same answer, with `toolMissing: true` in the log;
   the backend does not check the tools at start.
-- Storage: the stored PDF is read and never changed. The copy and the page
-  image are in a private temporary directory that is removed before the
-  response. No page image is saved or cached (`cache-control: private,
-  no-store`), so each page request copies the stored object and renders again.
-- PII: the page preview adds no scan and no rule. A page image shows all that
-  is on the page, also embedded images and scanned pages that the PII scan did
-  not read ([PDF OCR](pii.md#pdf-ocr)). An eligible verdict means that the
-  file can be shown. It does not mean that each image in it was scanned.
+- Storage: the stored PDF is read and never changed. The copy and the page image
+  are in a private temporary directory that is removed before the response. No
+  page image is saved or cached (`cache-control: private, no-store`), so each
+  page request copies the stored object and renders again.
 - Viewer (`apps/frontend/src/components/pdf-page-viewer.tsx`): the preview
-  dialog uses it in chat, in the artifact browser, in **Related files** and
-  for project file versions. It has page navigation, zoom, a **Text** view
-  (the `preview-text` routes) and a download button. For
-  `pdf_preview_failed` and `pdf_preview_too_large` it shows the extracted
-  text and the reason. For other failures it offers a retry, the text and the
-  download. It holds the images of the pages shown last
-  (`PdfPageImageCache`, `apps/frontend/src/lib/pdf-page-preview.ts`).
+  dialog uses it in chat, in the artifact browser, in **Related files** and for
+  project file versions. It has page navigation, zoom, a **Text** view (the
+  `preview-text` routes) and a download button. For `pdf_preview_failed` and
+  `pdf_preview_too_large` it shows the extracted text and the reason. For other
+  failures it offers a retry, the text and the download. It holds the images of
+  the pages shown last (`PdfPageImageCache`,
+  `apps/frontend/src/lib/pdf-page-preview.ts`).
 
 ### Office preview
 
@@ -383,13 +369,11 @@ or image of the file reaches the page.
   `/projects/:projectId/library/files/:fileId/versions/:versionId`. A file of
   another type gets 422 `office_preview_unsupported`.
 - Access: as for the [PDF page preview](#pdf-page-preview). The artifact route
-  applies the download rule (`getReadable`, then `isArtifactPiiEligible`):
-  an upload that a PII verdict holds or blocked gets 422
-  `artifact_not_ready`, and no extraction runs. With the PII uploads scope
-  on, Office uploads are rejected (`unsupported_mime`, [PII](pii.md)), so
-  they are never previewed. The project route applies the access rule of the
-  version content route. Each route checks before the extraction and again
-  after it. A preview spends no download token and writes no audit event.
+  applies the download rule: a file that is not `ready` gets 422
+  `artifact_not_ready`, and no extraction runs. The project route applies the
+  access rule of the version content route. Each route checks before the
+  extraction and again after it. A preview spends no download token and writes
+  no audit event.
 - Limits (constants in `services/artifacts/office-previewer.ts` and
   `services/artifacts/office-preview-extract.ts`):
   - `OFFICE_PREVIEW_MAX_SOURCE_BYTES`: a larger stored file gets 422
@@ -491,18 +475,12 @@ copy](#the-workspace-copy-of-an-image).
   and reasons, in each turn that selects such an image. The notice is saved
   with the reply, so a reload shows it. The artifact panel shows a note before
   the turn when the selected model does not accept image input.
-- Cancellation: a stop or a lost lease aborts the storage read. The step is
-  part of the turn setup, so the turn timeout covers it
+- Cancellation: a stop or a lost lease aborts the storage read. The step is part
+  of the turn setup, so the turn timeout covers it
   ([runtime](runtime.md#sessions-and-turns)).
-- PII: an image has no PII scan, and image input adds no rule to the
-  eligibility rule above. With the uploads scope on, a new upload of an image
-  is rejected ([PII](pii.md#scan-paths)). An image with no verdict stays
-  eligible: one that `write_artifact` created, or one uploaded while the scope
-  was off. Such an image goes to the model provider without a scan when it is
-  selected. The prompt scope scans the message text only.
 - Limits of this feature: subagents do not get the images (the root agent gets
-  them). A failure of the provider for an accepted image fails the turn as
-  other provider errors do.
+  them). A failure of the provider for an accepted image fails the turn as other
+  provider errors do.
 
 #### The workspace copy of an image
 
@@ -558,14 +536,10 @@ it (`withAdmin`); a member gets 403 `admin_required`. The member browser (`GET
   that change can load its next page.
 - File states:
   - Deleted files and derived records are not listed.
-  - Pending, processing and failed files are listed with their status and
-    cannot be downloaded.
-  - A file that a PII verdict holds (pending, blocked, failed scan) is listed
-    with the verdict and cannot be downloaded. This includes a file whose
-    stored object was released after a rejection.
-  - The files of a chat in Trash (personal or project), and of a member who
-    was removed from the tenant, stay listed and can be downloaded. On the
-    member routes, the files of a project chat in Trash are not available.
+  - Failed files are listed with their status and cannot be downloaded.
+  - The files of a chat in Trash (personal or project), and of a member who was
+    removed from the tenant, stay listed and can be downloaded. On the member
+    routes, the files of a project chat in Trash are not available.
   - `canDownload` on a row is the download rule above at the time of the read.
     It does not show that the stored object exists.
 - Download: the row uses `POST /admin/artifacts/:artifactId/download-token`.
@@ -608,11 +582,11 @@ files stay selected. A complete export keeps the selection for a subsequent dele
   file gets its own `DELETE /artifacts/:artifactId` request. The file must
   belong to the current member and an active chat. For a project chat, the
   member also needs editor or owner access to the active project. Uploads and
-  generated files in the ready or failed state can be deleted, including files
-  blocked by PII policy. Each transaction marks the file and its internal derivatives
-  in that chat deleted, records `artifact.deleted`, and queues their storage
-  keys for reference-aware cleanup.
+  generated files in the ready or failed state can be deleted. Each transaction
+  marks the file and its internal derivatives in that chat deleted, records
+  `artifact.deleted`, and queues their storage keys for reference-aware cleanup.
   Existing copies in project libraries or workspaces are separate. Download
   tokens for the deleted artifact stop working. Repeating an authorized delete
   returns success without writing another event. Stopping finishes the current
-  request and skips the remaining files. A request that times out can be retried.
+  request and skips the remaining files. A request that times out can be
+  retried.

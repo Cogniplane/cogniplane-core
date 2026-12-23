@@ -30,7 +30,6 @@ import { SessionStore } from "../services/session-store.js";
 import { TenantDeletionService } from "../services/tenant-deletion-service.js";
 import type { LimitExceededErrorPayload } from "../services/request-limits.js";
 import { UserSettingsStore } from "../services/user-settings-store.js";
-import { disabledDraftPii } from "../test-helpers/composition-stubs.js";
 import { createSilentLogger } from "../test-helpers/silent-logger.js";
 import { adminDatabaseUrl, appPool, maintenancePool, superuserPool } from "./support/database.js";
 import { seedMembership, seedTenant, seedUser } from "./support/fixtures.js";
@@ -86,7 +85,7 @@ function jobFields(fixture: Fixture, overrides: { projectId?: string | null; ena
     settingsSnapshot: {},
     enabled: overrides.enabled ?? true,
     nextRunAt: PAST(),
-    ownerSecurityVersion: null,
+    ownerSecurityVersion: 0,
     projectId: overrides.projectId === undefined ? fixture.projectId : overrides.projectId
   };
 }
@@ -205,7 +204,7 @@ function scopedWorker(tenantId: string, options: {
     sessions: new SessionStore(appPool()),
     projectTurns: {
       projects: projectStore(),
-      files: new ProjectFileStore(appPool(), createSilentLogger(), disabledDraftPii, maintenancePool()),
+      files: new ProjectFileStore(appPool(), createSilentLogger(), maintenancePool()),
       sessions: new SessionStore(appPool(), maintenancePool())
     },
     messages: new MessageStore(appPool()),
@@ -277,8 +276,6 @@ describe.skipIf(!adminDatabaseUrl())("project scheduled jobs: saving", () => {
   test("a job cannot name a project of another tenant", async () => {
     const fixture = await projectWithEditor();
     const other = await projectWithEditor();
-    // The creator is a member of both tenants; the access check reads the job's tenant.
-    await seedMembership(other.tenantId, fixture.creator);
     await expect(settingsStore().createScheduledJob(
       jobFields(fixture, { projectId: other.projectId }), { maxActive: 0 }
     )).rejects.toMatchObject({ code: "project_not_found" });

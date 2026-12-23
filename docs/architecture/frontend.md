@@ -13,7 +13,7 @@ this Next.js version differs from older ones.
 | `/sessions/archived`, `/artifacts`, `/projects` | Archived sessions, files, projects |
 | `/settings/*` | Personal settings: overview, chat defaults (`capabilities`), connections, memories, scheduled jobs, security, skill updates, token usage, integration pages |
 | `/admin/*` | Owners and admins; the navigation is `app/admin/admin-sections.ts` |
-| `/login`, `/auth/*` | Sign-in, WorkOS callback, setup, forgot and reset password |
+| `/login`, `/auth/*` | Sign-in, setup, forgot and reset password |
 | `/mcp-app-sandbox.html` | MCP App sandbox page ([MCP Apps](mcp-apps.md)) |
 
 ## State and data

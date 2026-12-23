@@ -101,14 +101,14 @@ async function runningTurnWithSandbox(tenantId: string, userId: string) {
   return { released: { tenantId, userId, sessionId, sandboxId }, isCurrent: () => executions.isCurrent(execution) };
 }
 
-/** The tenant routes, called by the owner's local session, with a step-up that passes. */
+/** The tenant routes, called by the owner's session, with a step-up that passes. */
 async function tenantRoutes(t: Fixture, afterSecurityChange: AfterSecurityChange) {
   const app = Fastify();
   const ownerVersion = await versionOf(t.ownerId);
   app.addHook("preHandler", async (request) => {
     request.auth = {
       userId: t.ownerId, tenantId: t.tenantId, role: "owner", isAdmin: true,
-      session: { authSource: "local", familyId: "family-1", securityVersion: ownerVersion }
+      session: { familyId: "family-1", securityVersion: ownerVersion }
     };
   });
   const stepUp = {
@@ -214,7 +214,7 @@ const CASES: Record<SecurityChangeSite, Case> = {
       }
     };
   },
-  "DELETE /tenant/members/:userId": async (t, s) => {
+  "removeTenantMember": async (t, s) => {
     const app = await tenantRoutes(t, s.afterSecurityChange);
     return {
       changed: [t.memberId],

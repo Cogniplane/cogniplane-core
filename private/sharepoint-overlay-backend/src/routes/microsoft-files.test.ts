@@ -5,8 +5,6 @@ import Fastify from "fastify";
 import {
   MicrosoftConnectionRequiredError,
   MicrosoftGraphRequestError,
-  MicrosoftImportBlockedError,
-  MicrosoftImportPiiScanError,
   MicrosoftImportTooLargeError,
   MicrosoftUnsupportedImportError
 } from "../services/microsoft-files-service.js";
@@ -68,42 +66,6 @@ test("replyForMicrosoftError: graph error other status → 502", () => {
   expect(r.statusCode).toBe(502);
   expect((out as Record<string, unknown>).error).toBe("microsoft_graph_error");
 });
-
-test("replyForMicrosoftError: import blocked → 422 with reason+runId", () => {
-  const r = fakeReply();
-  const out = replyForMicrosoftError(
-    r.reply,
-    new MicrosoftImportBlockedError("pii_email", "run-1")
-  );
-  expect(r.statusCode).toBe(422);
-  const body = out as Record<string, unknown>;
-  expect(body.error).toBe("pii_block");
-  expect(body.blockReason).toBe("pii_email");
-  expect(body.scanRunId).toBe("run-1");
-});
-
-test("replyForMicrosoftError: PII scan error → 503 with code", () => {
-  const r = fakeReply();
-  const out = replyForMicrosoftError(
-    r.reply,
-    new MicrosoftImportPiiScanError("scan-broken", "scan-broke")
-  );
-  expect(r.statusCode).toBe(503);
-  expect((out as Record<string, unknown>).error).toBe("scan-broken");
-});
-
-test.each(["unsupported_mime", "pdf_extraction_failed"])(
-  "replyForMicrosoftError: a permanent PII rejection (%s) → 422 with its message",
-  (code) => {
-    const r = fakeReply();
-    const out = replyForMicrosoftError(
-      r.reply,
-      new MicrosoftImportPiiScanError(code, "PII protection cannot scan this file.")
-    );
-    expect(r.statusCode).toBe(422);
-    expect(out).toEqual({ error: code, message: "PII protection cannot scan this file." });
-  }
-);
 
 test("replyForMicrosoftError: unknown error type re-throws", () => {
   const r = fakeReply();

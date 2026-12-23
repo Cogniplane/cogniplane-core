@@ -31,7 +31,6 @@ describe("ApplicationAuthoringService (Turn this into an application)", () => {
     messages?: Array<{ role: "user" | "assistant"; content: string }>;
     csvArtifact?: string;
     utilityText?: string | null;
-    piiAction?: "allow" | "block";
     spendingLimited?: boolean;
   } = {}) {
     const datasets = {
@@ -195,7 +194,7 @@ describe("ApplicationAuthoringService (Turn this into an application)", () => {
                   storageKey: "k-csv",
                   fileSizeBytes: Buffer.byteLength(opts.csvArtifact),
                   status: "ready",
-                  detail: { pii: { status: "scanned" } },
+                  detail: {},
                   createdAt: NOW
                 }
               ]
@@ -209,13 +208,6 @@ describe("ApplicationAuthoringService (Turn this into an application)", () => {
       } as never,
       datasets: datasets as never,
       applications: applications as never,
-      piiProtection: {
-        evaluateText: vi.fn().mockResolvedValue(
-          opts.piiAction === "block"
-            ? { action: "block", blockReason: "Blocked PII" }
-            : { action: "allow", reason: "no_findings" }
-        )
-      },
       modelSpending: opts.spendingLimited !== undefined ? { hasLimit: vi.fn().mockResolvedValue(opts.spendingLimited) } : undefined,
       utilityClient
     });
@@ -358,103 +350,26 @@ describe("ApplicationAuthoringService (Turn this into an application)", () => {
       })
     ).rejects.toMatchObject({ statusCode: 404, code: "session_not_found" });
 
-    // H1/M5: blocked PII in session blocks authoring immediately instead of falling back to deterministic extraction
-    const piiBlocked = makeBaseDeps({ piiAction: "block" });
-    await expect(
-      piiBlocked.service.authorFromSession(TENANT_ID, USER_ID, {
-        sessionId: SESSION_ID,
-        scheduleTimezone: "UTC",
-        submitForApproval: false,
-        previewOnly: true
-      })
-    ).rejects.toMatchObject({ statusCode: 422, code: "pii_prompt_blocked" });
-
-    // M8: deterministic pilot synthetic fixtures do not emit email addresses that trigger email-blocking PII policies
-    expect(preview.testCases[0]?.fixtureInputs[0]?.csvText).not.toContain("@");
-    const pilotNoEmail = makeBaseDeps();
-    const pilotPrev = await pilotNoEmail.service.authorFromSession(TENANT_ID, USER_ID, {
-      sessionId: SESSION_ID,
-      scheduleTimezone: "UTC",
-      submitForApproval: false,
-      previewOnly: true
-    });
-    expect(pilotPrev.testCases.every((tc) => !tc.fixtureInputs[0]!.csvText.includes("@"))).toBe(true);
-
-    // H1 (PII transform): transformed SQL block uses sanitized text (never raw unsanitized SQL)
-    const transformDeps = makeBaseDeps({
+    // A credential in a chat SQL block is not kept.
+    const credential = "sk-live-" + "abcdefgh".repeat(4);
+    const redacted = await makeBaseDeps({
       sessionName: "Sales summary",
       messages: [
         {
           role: "assistant",
-          content: "```sql\nSELECT order_id, amount FROM dataset_input ORDER BY order_id ASC\n```"
+          content: `\`\`\`sql\nSELECT '${credential}' AS order_id, amount FROM dataset_input ORDER BY order_id ASC\n\`\`\``
         }
       ],
       csvArtifact: "order_id,amount\nORD-1,42\n"
-    });
-    const customTransformAuthoring = new ApplicationAuthoringService({
-      sessions: {
-        getReadable: vi.fn().mockResolvedValue({
-          sessionId: SESSION_ID,
-          sessionName: "Sales summary",
-          status: "active",
-          projectId: null
-        })
-      } as never,
-      messages: {
-        listBySession: vi.fn().mockResolvedValue({
-          messages: [
-            {
-              role: "assistant",
-              content:
-                "```sql\nSELECT 'raw_secret_email@pii.test' AS order_id, amount FROM dataset_input ORDER BY order_id ASC\n```",
-              toolResults: []
-            }
-          ],
-          hasMore: false
-        })
-      } as never,
-      artifacts: {
-        listBySession: vi.fn().mockResolvedValue([
-          {
-            artifactId: "art-1",
-            artifactName: "sales.csv",
-            mimeType: "text/csv",
-            storageKey: "k-csv",
-            fileSizeBytes: 30,
-            status: "ready",
-            detail: { pii: { status: "scanned" } },
-            createdAt: NOW
-          }
-        ])
-      } as never,
-      artifactStorage: {
-        openReadStream: vi.fn().mockResolvedValue({
-          stream: Readable.from(Buffer.from("order_id,amount\nORD-1,42\n", "utf8"))
-        })
-      } as never,
-      datasets: transformDeps.datasets as never,
-      applications: transformDeps.applications as never,
-      piiProtection: {
-        evaluateText: vi.fn().mockImplementation(async ({ text }: { text: string }) =>
-          text.includes("raw_secret_email@pii.test")
-            ? {
-                action: "transform",
-                transformedText: text.replaceAll("raw_secret_email@pii.test", "[REDACTED]")
-              }
-            : { action: "allow", reason: "no_findings" }
-        )
-      }
-    });
-    const transformedPreview = await customTransformAuthoring.authorFromSession(TENANT_ID, USER_ID, {
+    }).service.authorFromSession(TENANT_ID, USER_ID, {
       sessionId: SESSION_ID,
       scheduleTimezone: "UTC",
       submitForApproval: false,
       previewOnly: true
     });
-    expect(transformedPreview.previewOnly).toBe(true);
-    if (!transformedPreview.previewOnly) throw new Error("expected preview");
-    expect(transformedPreview.sqlQuery).toContain("[REDACTED]");
-    expect(transformedPreview.sqlQuery).not.toContain("raw_secret_email@pii.test");
+    if (!redacted.previewOnly) throw new Error("expected preview");
+    expect(redacted.sqlQuery).toMatch(/redacted/i);
+    expect(redacted.sqlQuery).not.toContain(credential);
   });
 });
 

@@ -69,6 +69,6 @@ audited in its transaction):
 
 ## Not covered
 
-Sandbox, storage, external tools, PII processing, and calls that tools or
-sandbox programs make with their own credentials are outside this ledger.
-Message-based token analytics are separate and follow transcript retention.
+Sandbox, storage, external tools, and calls that tools or sandbox programs make
+with their own credentials are outside this ledger. Message-based token
+analytics are separate and follow transcript retention.

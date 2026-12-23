@@ -34,11 +34,6 @@ import {
   type AdminPersonAccessRouteStores
 } from "./admin/admin-person-access-routes.js";
 import {
-  buildAdminPiiRouteStores,
-  registerAdminPiiRoutes,
-  type AdminPiiRouteStores
-} from "./admin/admin-pii-routes.js";
-import {
   buildAdminPolicyRouteStores,
   registerAdminPolicyRoutes,
   type PolicyRouteStores
@@ -84,7 +79,6 @@ export type AdminRouteFeatures = {
   modelSpending?: AdminModelSpendingRouteStores;
   runtime: AdminRuntimeRouteStores;
   /** Absent in a test: the routes are not registered. */
-  pii?: AdminPiiRouteStores;
   tenantSettings: TenantSettingsRouteStores;
   models: ModelAdminRouteStores;
   policy: PolicyRouteStores;
@@ -112,7 +106,6 @@ export function buildAdminRouteFeatures(
     personAccess: new PersonAccessService(deps),
     modelSpending: deps.modelSpending,
     runtime: buildAdminRuntimeRouteStores(deps),
-    pii: buildAdminPiiRouteStores(deps),
     tenantSettings: buildAdminTenantSettingsRouteStores(deps, extras),
     models: buildAdminModelRouteStores(deps),
     policy: buildAdminPolicyRouteStores(deps, extras),
@@ -136,7 +129,6 @@ export async function registerAdminRoutes(
   await registerAdminSessionTimelineRoutes(app);
   await registerAdminArtifactRoutes(app, features.artifacts);
   await registerAdminRuntimeRoutes(app, features.runtime);
-  if (features.pii) await registerAdminPiiRoutes(app, features.pii);
   await registerAdminTenantSettingsRoutes(app, features.tenantSettings);
   await registerAdminModelRoutes(app, features.models);
   await registerAdminPolicyRoutes(app, features.policy);

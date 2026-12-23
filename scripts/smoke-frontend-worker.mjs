@@ -63,9 +63,9 @@ try {
   const html = await response.text();
   assert.equal(response.status, 200, `/login returned HTTP ${response.status}: ${html.slice(0, 500)}`);
   assert.match(html, /Sign in to your workspace/, "The login page did not render.");
-  // The sign-in forms depend on GET /auth/config (WorkOS, local, or both), which
-  // the browser reads after the page loads; no backend runs here. The server
-  // renders the loading state in their place.
+  // The sign-in form depends on GET /auth/config (passkeys, password recovery),
+  // which the browser reads after the page loads; no backend runs here. The
+  // server renders the loading state in its place.
   assert.match(html, /Loading sign-in/, "The login page did not render its sign-in area.");
 
   const forgot = await fetch(`${origin}/auth/forgot-password`, {

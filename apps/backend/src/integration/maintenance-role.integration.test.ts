@@ -2,32 +2,28 @@ import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "vitest";
 
 import { assertApplicationRole, assertMaintenanceRole } from "../lib/maintenance-db.js";
-import { provisionTenantIdentity } from "../services/auth/workos-tenant-provisioning.js";
 import { TenantMemberStore } from "../services/tenant-member-store.js";
+import { bootstrapLocalTenant } from "../scripts/local-auth-commands-lib.js";
 import { ensureMaintenanceRole } from "../scripts/maintenance-role.js";
 import {
   adminDatabaseUrl, appPool, maintenancePool, superuserPool, runRoleName, APP_USER_PASSWORD
 } from "./support/database.js";
 
 describe.skipIf(!adminDatabaseUrl())("runtime maintenance authority", () => {
-  test("provisions and authenticates identities across tenants without migration authority", async () => {
+  test("reads the memberships of every tenant without migration authority", async () => {
     await assertMaintenanceRole(maintenancePool());
     await assertApplicationRole(appPool());
     const members = new TenantMemberStore(maintenancePool());
-    const identities = [];
+    const owners: { tenantId: string; userId: string }[] = [];
     for (let i = 0; i < 2; i++) {
-      const id = randomUUID();
-      const input = {
-        organizationId: `org_${id}`, organizationName: "Permission test",
-        workosUserId: `user_${id}`, email: `${id}@example.test`,
-        displayName: "Test member", workosRoleSlug: "admin"
-      };
-      const identity = await provisionTenantIdentity(maintenancePool(), input);
-      expect(await provisionTenantIdentity(maintenancePool(), input)).toMatchObject({ tenantId: identity.tenantId, userId: identity.userId, role: identity.role });
-      expect(await members.getRole(identity.tenantId, identity.userId)).toBe("owner");
-      identities.push(identity);
+      owners.push(await bootstrapLocalTenant(superuserPool(), "https://app.test", {
+        tenantName: "Permission test", ownerEmail: `${randomUUID()}@example.test`, ownerName: null
+      }));
     }
-    expect(await members.getRole(identities[0]!.tenantId, identities[1]!.userId)).toBeNull();
+    for (const owner of owners) {
+      expect(await members.getRole(owner.tenantId, owner.userId)).toBe("owner");
+    }
+    expect(await members.getRole(owners[0]!.tenantId, owners[1]!.userId)).toBeNull();
   });
 
   test.each([
@@ -41,7 +37,13 @@ describe.skipIf(!adminDatabaseUrl())("runtime maintenance authority", () => {
     "SET ROLE postgres",
     "SELECT * FROM public.schema_migrations",
     "UPDATE public.tenant_org_settings SET updated_at=NOW()",
+    "INSERT INTO public.tenants (tenant_id, tenant_name, slug) VALUES ('escape', 'Escape', 'escape')",
+    "UPDATE public.tenants SET tenant_name = 'Escape'",
     "DELETE FROM public.tenants",
+    "INSERT INTO public.users (user_id, email) VALUES ('escape', 'escape@example.test')",
+    "UPDATE public.users SET email = 'escape@example.test'",
+    "INSERT INTO public.tenant_memberships (tenant_id, user_id, role) VALUES ('escape', 'escape', 'owner')",
+    "UPDATE public.tenant_memberships SET role = 'owner'",
     "SELECT * FROM public.pi_durable_entries",
     "UPDATE public.pi_durable_sessions SET wake_active = false",
     "UPDATE public.dataset_snapshots SET storage_key = 'other'"

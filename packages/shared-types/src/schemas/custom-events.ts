@@ -72,14 +72,6 @@ export const CogniplaneCustomEventSchema = z.discriminatedUnion("name", [
     name: z.literal("user_message_persisted"),
     value: z.object({ messageId: z.string().min(1), text: z.string() })
   }),
-  z.object({
-    name: z.literal("user_message_replaced"),
-    value: z.object({
-      messageId: z.string().min(1),
-      text: z.string(),
-      scanRunId: z.string().nullable().optional()
-    })
-  }),
   // Sent once by `GET /sessions/:id/connect`, inside the run that carries the
   // saved history. `activeTurn` tells the browser what follows that run:
   // - "none": no turn runs, and the stream ends.

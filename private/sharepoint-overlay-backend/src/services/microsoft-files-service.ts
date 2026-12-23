@@ -58,36 +58,9 @@ export class MicrosoftUnsupportedImportError extends Error {
   }
 }
 
-// The PII import scope of this overlay. `bootstrap` registers it. All three
-// values are persisted (scan jobs, audit payloads, the tenant policy), so do
-// not change them.
-export const MICROSOFT_IMPORT_PII_SCOPE = {
-  subjectKind: "microsoft_import",
-  scopeKey: "microsoftImports",
-  defaultOn: true
-} as const;
-
-export class MicrosoftImportBlockedError extends Error {
-  readonly blockReason: string;
-  readonly scanRunId: string;
-  constructor(blockReason: string, scanRunId: string) {
-    super(`Import blocked by organization policy (${blockReason}).`);
-    this.blockReason = blockReason;
-    this.scanRunId = scanRunId;
-  }
-}
-
 export class MicrosoftImportTooLargeError extends Error {
   constructor(readonly maxBytes: number) {
     super(`Microsoft file exceeds the ${maxBytes}-byte import limit.`);
-  }
-}
-
-export class MicrosoftImportPiiScanError extends Error {
-  readonly code: string;
-  constructor(code: string, message: string) {
-    super(message);
-    this.code = code;
   }
 }
 
@@ -473,11 +446,10 @@ export class MicrosoftFilesService {
     }
 
     // Both storage backends discard partial bytes when the stream fails.
-    const result = await this.deps.uploadAdmission.admit(ticket, {
+    return this.deps.uploadAdmission.admit(ticket, {
       artifactName: name,
       mimeType,
       stream: Readable.from(limitBytes(Readable.fromWeb(response.body as never), this.deps.maxImportBytes)),
-      source: MICROSOFT_IMPORT_PII_SCOPE.subjectKind,
       createdByType: input.createdByType,
       createdByRef: input.createdByRef ?? null,
       detail: {
@@ -488,12 +460,5 @@ export class MicrosoftFilesService {
       },
       auditPayload: { source: "microsoft", driveId: input.driveId, itemId: input.itemId }
     });
-    if (result.kind === "blocked") {
-      throw new MicrosoftImportBlockedError(result.blockReason, result.scanRunId);
-    }
-    if (result.kind === "scan_failed") {
-      throw new MicrosoftImportPiiScanError(result.errorCode, result.errorMessage);
-    }
-    return result.artifact;
   }
 }

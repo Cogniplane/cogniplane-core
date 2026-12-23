@@ -168,11 +168,11 @@ it("names filter purposes and shows readable source values while preserving mult
   expect(screen.getByRole("menuitemcheckbox", { name: "Uploaded" }).getAttribute("aria-checked")).toBe("true");
 });
 
-it("explains unsupported formats separately from processing and keeps full contextual names", async () => {
+it("explains unsupported formats separately from failed files and keeps full contextual names", async () => {
   const fullName = "A very long supporting research archive with customer evidence.zip";
   api.browse.mockResolvedValue({ items: [
     { ...artifact, artifactName: fullName, mimeType: "application/zip" },
-    { ...artifact, artifactId: "processing", artifactName: "Processing.pdf", status: "processing" }
+    { ...artifact, artifactId: "failed", artifactName: "Failed.pdf", status: "failed" }
   ], nextCursor: null });
   mount();
   await screen.findByText(fullName);
@@ -180,7 +180,7 @@ it("explains unsupported formats separately from processing and keeps full conte
   expect(within(row).getByText(/Preview is not supported/)).toBeTruthy();
   expect((within(row).getByRole("button", { name: `Preview ${fullName}` }) as HTMLButtonElement).disabled).toBe(true);
   expect((within(row).getByRole("button", { name: `Download ${fullName}` }) as HTMLButtonElement).disabled).toBe(false);
-  expect(screen.getByText("Preview and download will be available when the file is ready.")).toBeTruthy();
+  expect(screen.getByText("Preview and download are unavailable for this failed file.")).toBeTruthy();
 });
 
 it("refuses an oversized text preview with download guidance, no retry, and a working download", async () => {

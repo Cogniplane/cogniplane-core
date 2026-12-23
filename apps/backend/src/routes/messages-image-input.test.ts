@@ -35,7 +35,7 @@ async function setup() {
 let nextKey = 0;
 async function storeImage(harness: TestApp, input: {
   sessionId: string; userId?: string; name: string; mimeType: string; bytes: Buffer;
-  status?: "ready" | "pending"; detail?: Record<string, unknown>; artifactType?: "upload" | "generated";
+  status?: "ready" | "failed"; artifactType?: "upload" | "generated";
 }) {
   const storageKey = `test-tenant/${input.userId ?? "platform-user"}/${input.sessionId}/image-${nextKey += 1}`;
   await harness.artifactStorage.put({ storageKey, stream: Readable.from([input.bytes]) });
@@ -50,8 +50,7 @@ async function storeImage(harness: TestApp, input: {
     fileSizeBytes: input.bytes.length,
     checksumSha256: "checksum",
     status: input.status ?? "ready",
-    createdByType: "user",
-    detail: input.detail
+    createdByType: "user"
   });
 }
 
@@ -165,12 +164,10 @@ test.each([
       const other = await h.sessions.create("test-tenant", "platform-user", "Other chat");
       return storeImage(h, { sessionId: other.sessionId, name: "elsewhere.png", mimeType: "image/png", bytes: pngBytes(8, 8) });
     } },
-  { label: "an image that PII policy blocked", make: (h: Awaited<ReturnType<typeof setup>>) =>
-      storeImage(h, { sessionId: h.session.sessionId, name: "blocked.png", mimeType: "image/png", bytes: pngBytes(8, 8), detail: { pii: { status: "blocked" } } }) },
-  { label: "an image with a failed PII scan", make: (h: Awaited<ReturnType<typeof setup>>) =>
-      storeImage(h, { sessionId: h.session.sessionId, name: "failed.png", mimeType: "image/png", bytes: pngBytes(8, 8), detail: { pii: { status: "failed" } } }) },
+  { label: "an image whose upload failed", make: (h: Awaited<ReturnType<typeof setup>>) =>
+      storeImage(h, { sessionId: h.session.sessionId, name: "failed.png", mimeType: "image/png", bytes: pngBytes(8, 8), status: "failed" }) },
   { label: "an image that is not ready", make: (h: Awaited<ReturnType<typeof setup>>) =>
-      storeImage(h, { sessionId: h.session.sessionId, name: "pending.png", mimeType: "image/png", bytes: pngBytes(8, 8), status: "pending" }) }
+      storeImage(h, { sessionId: h.session.sessionId, name: "pending.png", mimeType: "image/png", bytes: pngBytes(8, 8), status: "failed" }) }
 ])("refuses $label before the runtime runs", async ({ make }) => {
   const harness = await setup();
   const allowed = await storeImage(harness, {

@@ -27,7 +27,6 @@ async function buildMintApp(artifactRow: Record<string, unknown> = {}, options: 
           storage_backend: "local",
           storage_key: `tenant-A/${artifactId}.txt`,
           status: "ready",
-          detail_json: {},
           ...artifactRow
         }
       ],
@@ -112,14 +111,10 @@ describe("admin artifact download tokens", () => {
     await app.close();
   });
 
-  test.each(["blocked", "pending", "scanning"] as const)(
-    "refuses a ready artifact whose PII verdict is %s, without a token or an audit event",
-    async (piiStatus) => {
-      // The status column says ready; only the PII verdict says otherwise.
-      const { app, pool } = await buildMintApp({
-        status: "ready",
-        detail_json: { pii: { status: piiStatus } }
-      });
+  test.each(["failed"] as const)(
+    "refuses a %s artifact, without a token or an audit event",
+    async (status) => {
+      const { app, pool } = await buildMintApp({ status });
 
       const response = await app.inject({
         method: "POST",
@@ -134,22 +129,8 @@ describe("admin artifact download tokens", () => {
     }
   );
 
-  test("selects the PII verdict so the eligibility rule can read it", async () => {
+  test("mints a token for a ready artifact", async () => {
     const { app, pool } = await buildMintApp();
-
-    await app.inject({ method: "POST", url: `/admin/artifacts/${artifactId}/download-token` });
-
-    const select = pool.queries.find((query) => query.text.includes("FROM artifacts"));
-    expect(select?.text).toContain("a.detail_json");
-    await app.close();
-  });
-
-  test.each([
-    ["a detect-only verdict with findings", { pii: { status: "scanned", modeApplied: "detect", findingsCount: 4 } }],
-    ["a transformed verdict", { pii: { status: "transformed" } }],
-    ["no verdict", {}]
-  ])("still mints a token for a ready artifact with %s", async (_label, detail) => {
-    const { app, pool } = await buildMintApp({ detail_json: detail });
 
     const response = await app.inject({
       method: "POST",
@@ -159,22 +140,6 @@ describe("admin artifact download tokens", () => {
     expect(response.statusCode).toBe(200);
     expect(response.json().download.token).toBe("download-token");
     expect(mintedToken(pool)).toBe(true);
-    await app.close();
-  });
-
-  test("refuses an artifact that is not ready, whatever its PII verdict", async () => {
-    const { app, pool } = await buildMintApp({
-      status: "pending",
-      detail_json: { pii: { status: "scanned" } }
-    });
-
-    const response = await app.inject({
-      method: "POST",
-      url: `/admin/artifacts/${artifactId}/download-token`
-    });
-
-    expect(response.statusCode).toBe(409);
-    expect(mintedToken(pool)).toBe(false);
     await app.close();
   });
 });
@@ -260,7 +225,7 @@ describe("admin file index", () => {
       items: [{
         artifactId, sessionId: "session-1", sessionName: "Forecast chat", projectId: null, projectName: null, userId: "member-1",
         userEmail: "member-1@example.test", artifactType: "upload", artifactName: "report.txt", tags: ["finance"],
-        description: "Quarterly forecast", mimeType: "text/plain", fileSizeBytes: 12, status: "ready", pii: null,
+        description: "Quarterly forecast", mimeType: "text/plain", fileSizeBytes: 12, status: "ready",
         canDownload: true, createdAt: "2026-11-01T10:00:00.000Z", updatedAt: "2026-11-01T10:00:00.000Z"
       }],
       nextCursor: "next-page"
@@ -277,24 +242,16 @@ describe("admin file index", () => {
     expect(Object.keys(response.json().items[0])).not.toEqual(expect.arrayContaining(["storageKey", "storageBackend", "id"]));
   });
 
-  test.each<[string, Pick<ArtifactRecord, "status" | "detail">, boolean]>([
-    ["a pending upload", { status: "pending", detail: { pii: { status: "pending" } } }, false],
-    ["a file in processing", { status: "processing", detail: {} }, false],
-    ["a failed file", { status: "failed", detail: {} }, false],
-    ["a ready file with a blocked verdict", { status: "ready", detail: { pii: { status: "blocked", blockReason: "policy" } } }, false],
-    ["a ready file with a failed scan", { status: "ready", detail: { pii: { status: "failed" } } }, false],
-    ["a ready file with findings in detect mode", { status: "ready", detail: { pii: { status: "scanned", findingsCount: 3 } } }, true]
-  ])("lists %s with its state and the result of the download rule", async (_label, overrides, canDownload) => {
-    const app = await buildIndexApp(async () => ({ items: [indexRecord(overrides)], nextCursor: null }));
+  test.each<[string, ArtifactRecord["status"], boolean]>([
+    ["a failed file", "failed", false],
+    ["a ready file", "ready", true]
+  ])("lists %s with its state and the result of the download rule", async (_label, status, canDownload) => {
+    const app = await buildIndexApp(async () => ({ items: [indexRecord({ status })], nextCursor: null }));
 
     const response = await app.inject({ method: "GET", url: "/admin/artifacts" });
 
     expect(response.statusCode).toBe(200);
-    expect(response.json().items[0]).toMatchObject({
-      status: overrides.status,
-      pii: overrides.detail.pii ?? null,
-      canDownload
-    });
+    expect(response.json().items[0]).toMatchObject({ status, canDownload });
   });
 
   test.each(["malformed_cursor", "cursor_sort_filter_mismatch"] as const)("answers 400 %s for a cursor that the store refuses", async (reason) => {

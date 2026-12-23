@@ -33,6 +33,7 @@ import { PolicyRuleStore } from "../services/policy/policy-rule-store.js";
 import { TenantSettingsStore } from "../services/tenant-settings-store.js";
 import { createSilentLogger } from "../test-helpers/silent-logger.js";
 import { adminDatabaseUrl, appPool, maintenancePool, superuserPool } from "./support/database.js";
+import { seedAccount } from "./support/fixtures.js";
 
 // Phase 3 of governed applications, against the real database: an event that
 // arrives twice gives one run, and an approval that expired sends nothing.
@@ -75,6 +76,7 @@ type Setup = Awaited<ReturnType<typeof setup>>;
 async function addMember(tenantId: string, role: "owner" | "admin" | "member"): Promise<string> {
   const userId = `${role}-${randomUUID()}`;
   await superuserPool().query(`INSERT INTO users (user_id, email) VALUES ($1, $2)`, [userId, `${userId}@example.test`]);
+  await seedAccount(tenantId, userId);
   await superuserPool().query(
     `INSERT INTO tenant_memberships (tenant_id, user_id, role, role_granted_at) VALUES ($1, $2, $3, NOW() - INTERVAL '7 days')`,
     [tenantId, userId, role]
@@ -90,7 +92,7 @@ async function setup(options: {
 } = {}) {
   const tenantId = `app-ev-${randomUUID()}`;
   await superuserPool().query(
-    `INSERT INTO tenants (tenant_id, tenant_name, slug, login_type) VALUES ($1, 'Events Org', $1, 'workos')`,
+    `INSERT INTO tenants (tenant_id, tenant_name, slug) VALUES ($1, 'Events Org', $1)`,
     [tenantId]
   );
   const [owner, admin, member] = [await addMember(tenantId, "owner"), await addMember(tenantId, "admin"), await addMember(tenantId, "member")];
@@ -120,7 +122,7 @@ async function setup(options: {
       tenantId,
       app.applicationId,
       draft.releaseId,
-      { userId: admin, role: "admin", coolingOffMs: 0, verifyLocalOrWorkOsStepUp: async () => "ok" },
+      { userId: admin, role: "admin", coolingOffMs: 0, verifyStepUp: async () => true },
       { expectedRevisionHash: draft.revisionHash }
     );
     return draft.releaseId;
@@ -201,19 +203,18 @@ async function waitForBlocked(count: number): Promise<void> {
   );
 }
 
-/** `duringPii` runs in the PII check, between the signature check and the store. */
-async function webhookApp(s: Setup, duringPii?: () => Promise<void>) {
+/** `afterSignature` runs in the rate limit of the webhook, between the signature check and the store. */
+async function webhookApp(s: Setup, afterSignature?: () => Promise<void>) {
   const app = Fastify();
   onTestFinished(() => app.close());
   await registerApplicationWebhookRoutes(app, {
     triggers: s.triggers,
-    piiProtection: duringPii && {
-      evaluateText: async () => {
-        await duringPii();
-        return { action: "allow", findings: [] } as never;
+    limits: {
+      consumeRateLimit: async (key) => {
+        if (key.resource === "application_webhook") await afterSignature?.();
+        return null;
       }
-    },
-    limits: { consumeRateLimit: async () => null }
+    }
   });
   const deliver = (input: { path: string; secret: string; id: string; body?: string; at?: number }) => {
     const body = input.body ?? JSON.stringify({ type: "ticket.updated" });
@@ -350,7 +351,7 @@ describe.skipIf(!adminDatabaseUrl())("application events", () => {
     expect((await runsOf(s)).filter((run) => run.trigger_kind === "data_event")).toHaveLength(1);
   });
 
-  test("a request signed with a secret that is revoked during its PII check stores nothing", async () => {
+  test("a request signed with a secret that is revoked after the signature check stores nothing", async () => {
     const s = await setup();
     const hook = await createWebhook(s);
     const actor = { userId: s.owner, role: "owner" };
@@ -629,7 +630,7 @@ describe.skipIf(!adminDatabaseUrl())("application actions", () => {
       () => s.actions.decide(s.tenantId, action.actionId, { decision: "approve" }, actor),
       () => s.applications.approveRelease(
         s.tenantId, s.applicationId, draft.releaseId,
-        { ...actor, authorizeDatasets: true, verifyLocalOrWorkOsStepUp: async () => "ok" },
+        { ...actor, authorizeDatasets: true, verifyStepUp: async () => true },
         { expectedRevisionHash: draft.revisionHash }
       )
     ];
