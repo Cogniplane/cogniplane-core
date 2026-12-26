@@ -179,7 +179,7 @@ export async function lockAccountChats(db: Pick<PoolClient, "query">, tenantId: 
         ) OR EXISTS (
           SELECT 1 FROM pi_durable_sessions ps
           WHERE ps.tenant_id=s.tenant_id AND ps.session_id=s.session_id
-            AND (ps.wake_active=true OR ps.wake_at IS NOT NULL)
+            AND (ps.wake_active=true OR ps.wake_at IS NOT NULL OR ps.publication ? 'openMessageId')
         )
       )))
     ORDER BY s.session_id FOR UPDATE OF s`, [tenantId, userIds]);
@@ -214,10 +214,12 @@ export async function releaseAccountSandboxes(
   // worker cannot resume work that was stopped by a security change. Lock order
   // stays tenants -> sessions -> session_executions -> pi_durable_sessions.
   await db.query(`UPDATE pi_durable_sessions ps
-    SET wake_active=false, wake_at=NULL, wake_execution_id=NULL, wake_retry_after=NULL, updated_at=NOW()
+    SET wake_active=false, wake_at=NULL, wake_execution_id=NULL, wake_retry_after=NULL,
+        publication=CASE WHEN publication ? 'openMessageId'
+          THEN publication || '{"suppressReply":true}'::jsonb ELSE publication END, updated_at=NOW()
     FROM sessions s WHERE s.tenant_id=ps.tenant_id AND s.session_id=ps.session_id
       AND ps.tenant_id=$1 AND s.user_id = ANY($2::text[]) AND s.project_id IS NULL
-      AND (ps.wake_active=true OR ps.wake_at IS NOT NULL)`,
+      AND (ps.wake_active=true OR ps.wake_at IS NOT NULL OR ps.publication ? 'openMessageId')`,
   [tenantId, userIds]);
   const taken = await db.query<{ user_id: string; session_id: string; sandbox_id: string }>(
     `WITH taken AS (
@@ -330,7 +332,8 @@ export class SessionExecutionStore {
       ) AND status IN ('active','stopping') AND expires_at<=clock_timestamp()
       RETURNING tenant_id, session_id, expires_at
     ), interrupted AS (
-      UPDATE messages m SET status='interrupted', updated_at=NOW()
+      UPDATE messages m SET status='interrupted', updated_at=NOW(),
+        detail_json=COALESCE(detail_json, '{}'::jsonb) || '{"interruptedBySweep":true}'::jsonb
       FROM expired e WHERE m.tenant_id=e.tenant_id AND m.session_id=e.session_id
         AND m.role='assistant' AND m.status IN ('pending','streaming')
         AND m.created_at<=e.expires_at
@@ -350,7 +353,8 @@ export class SessionExecutionStore {
    */
   async sweepOrphanedReplies(olderThanMs: number, limit = 500): Promise<number> {
     const result = await this.pool.query(`WITH orphaned AS (
-      UPDATE messages SET status='interrupted', updated_at=NOW()
+      UPDATE messages SET status='interrupted', updated_at=NOW(),
+        detail_json=COALESCE(detail_json, '{}'::jsonb) || '{"interruptedBySweep":true}'::jsonb
       WHERE message_id IN (
         SELECT m.message_id FROM messages m
         WHERE m.role='assistant' AND m.status IN ('pending','streaming')
@@ -413,7 +417,8 @@ export class SessionExecutionStore {
           AND expires_at<=clock_timestamp()
         RETURNING expires_at
       ), interrupted AS (
-        UPDATE messages m SET status='interrupted', updated_at=NOW()
+        UPDATE messages m SET status='interrupted', updated_at=NOW(),
+        detail_json=COALESCE(detail_json, '{}'::jsonb) || '{"interruptedBySweep":true}'::jsonb
         FROM expired e WHERE m.tenant_id=$1 AND m.session_id=$2
           AND m.role='assistant' AND m.status IN ('pending','streaming')
           AND m.created_at<=e.expires_at
@@ -552,9 +557,11 @@ export class SessionExecutionStore {
       // Clear pending Pi Durable wakeups for this explicitly cancelled session
       // inside the same transaction so recovery cannot restart cancelled work.
       await db.query(`UPDATE pi_durable_sessions
-        SET wake_active=false, wake_at=NULL, wake_execution_id=NULL, wake_retry_after=NULL, updated_at=NOW()
+        SET wake_active=false, wake_at=NULL, wake_execution_id=NULL, wake_retry_after=NULL,
+        publication=CASE WHEN publication ? 'openMessageId'
+          THEN publication || '{"suppressReply":true}'::jsonb ELSE publication END, updated_at=NOW()
         WHERE tenant_id=$1 AND session_id=$2
-          AND (wake_active=true OR wake_at IS NOT NULL)`,
+          AND (wake_active=true OR wake_at IS NOT NULL OR publication ? 'openMessageId')`,
       [actor.tenantId, actor.sessionId]);
       await AuditEventStore.createInTransaction(db, {
         ...actor, type: "turn.interrupted",

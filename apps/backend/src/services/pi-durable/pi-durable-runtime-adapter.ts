@@ -532,7 +532,16 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       if (input.execution && this.stores.executions) {
         await this.stores.executions.bindRuntime(input.execution, existing.runtimeId);
         existing.execution = input.execution;
-        if (!existing.warmHarness) {
+        // A failed tool commit can leave pending writes. Never give those
+        // writes a new lease. Uploads for this execution arrive after binding.
+        if (existing.stateWorkspace?.peekMutations().length) {
+          existing.stateWorkspace = new StateWorkspace();
+          existing.workspace = new CompositeWorkspace(
+            existing.stateWorkspace,
+            createSkillsWorkspace(existing.skillsLibraryFiles)
+          );
+          existing.stateWorkspaceHydrated = false;
+        } else if (!existing.warmHarness) {
           existing.stateWorkspaceHydrated = false;
         }
       }
@@ -1223,7 +1232,11 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       }
 
       let runStarted = false;
+      let replyText = "";
       const emitEvent = (ev: BaseEvent) => {
+        if (ledgerUsage.active && input.assistantMessageId && ev.type === EventType.TEXT_MESSAGE_CONTENT) {
+          replyText += (ev as { delta?: string }).delta ?? "";
+        }
         if (runStarted) {
           queue.push(ev);
           return;
@@ -1320,10 +1333,19 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         let observation: Observation<ConversationView> | null = null;
         let bridge: PiLiveToAguiBridge | null = null;
         let wakeChain: Promise<void> = Promise.resolve();
-        let enqueueWake: ((wake: Wake) => void) | undefined;
         let resolveTurnWakeIdle: (() => void) | null = null;
+        const enqueueWake = (wake: Wake) => {
+          if (!wake.active) resolveTurnWakeIdle?.();
+          // Leave recovery due until the final reply and cursor commit.
+          if (!pgStorage || (!wake.active && wake.at === undefined)) return;
+          const storage = pgStorage;
+          wakeChain = wakeChain.then(() => storage.setWake(wake)).catch((err: unknown) => {
+            this.log.warn({ err, sessionId: state.sessionId }, "Failed to persist Pi Durable wake state");
+          });
+        };
         let activeWarmEntry: WarmHarnessEntry | null = null;
         let turnFailed = false;
+        let publicationPending = false;
         try {
           emitEvent({ type: EventType.RUN_STARTED, threadId: state.threadId, runId: responseId } as BaseEvent);
           if (turnAbort.signal.aborted) {
@@ -1658,19 +1680,6 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
                   ownerSecurityVersion: ownerIdentity?.securityVersion ?? null,
                   modelId
                 });
-                enqueueWake = (wake: Wake) => {
-                  if (!wake.active && resolveTurnWakeIdle) {
-                    const resolve = resolveTurnWakeIdle;
-                    resolveTurnWakeIdle = null;
-                    resolve();
-                  }
-                  const targetStorage = pgStorage!;
-                  wakeChain = wakeChain
-                    .then(() => targetStorage.setWake(wake))
-                    .catch((err: unknown) => {
-                      this.log.warn({ err, sessionId: state.sessionId }, "Failed to persist Pi Durable wake state");
-                    });
-                };
                 candidate.modelCtxRef.current = activeTurnModelCtx;
                 candidate.extCtxRef.current = activeTurnExtCtx;
                 candidate.wakeEnqueueRef.current = enqueueWake;
@@ -1716,22 +1725,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
             const extCtxRef: { current: ActiveTurnExtensionContext | null } = { current: null };
             const wakeEnqueueRef: { current: ((wake: Wake) => void) | null } = { current: null };
 
-            enqueueWake = pgStorage
-              ? (wake: Wake) => {
-                  if (!wake.active && resolveTurnWakeIdle) {
-                    const resolve = resolveTurnWakeIdle;
-                    resolveTurnWakeIdle = null;
-                    resolve();
-                  }
-                  const targetStorage = pgStorage!;
-                  wakeChain = wakeChain
-                    .then(() => targetStorage.setWake(wake))
-                    .catch((err: unknown) => {
-                      this.log.warn({ err, sessionId: state.sessionId }, "Failed to persist Pi Durable wake state");
-                    });
-                }
-              : undefined;
-            wakeEnqueueRef.current = enqueueWake ?? null;
+            wakeEnqueueRef.current = pgStorage ? enqueueWake : null;
 
             const registry = createRegistry();
             extensions = [
@@ -1952,9 +1946,11 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
           // tell its own output from output that no one published.
           const publicationStorage = !isProjectSession ? pgStorage : null;
           const turnExecutionId = checkpointFence?.executionId;
+          let answered = false;
           try {
             if (publicationStorage) {
               ledgerUsage.active = true;
+              publicationPending = true;
               try {
                 await this.reconcilePublication({
                   harness: activeHarness,
@@ -1964,6 +1960,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
                   openMessageId: responseId,
                   ctx: BACKGROUND_CONTEXT
                 });
+                publicationPending = false;
               } catch (err) {
                 this.log.warn({ err, sessionId: state.sessionId }, "Failed to publish Pi Durable output at turn start");
                 throw err;
@@ -2007,21 +2004,25 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
               const idleCtx = withAbortSignal(turnAbort.signal, BACKGROUND_CONTEXT);
               await root.waitForIdle(idleCtx);
               await activeHarness.waitForIdle(idleCtx);
+              answered = true;
             }
           } finally {
             if (turnAbort.signal.aborted) {
               await withUsageFlushDeadline(triggerRootAbort(), 2_000);
             }
-            // The user saw this turn's answer, failure or stop live, so a later
-            // publication must not show them again. Its usage goes on its row.
-            if (publicationStorage && turnExecutionId) {
+            // The writer can still be draining checkpoints. Save a successful
+            // reply before acknowledging its Pi entries.
+            if (publicationStorage && turnExecutionId && !publicationPending) {
               const finished = this.finishInteractivePublication({
                 harness: activeHarness,
                 root,
                 storage: publicationStorage,
                 state,
                 responseId,
+                reply: answered && input.assistantMessageId && !turnAbort.signal.aborted ? replyText : undefined,
                 executionId: turnExecutionId
+              }).then((published) => {
+                publicationPending = !published && answered && !turnAbort.signal.aborted;
               });
               await (turnAbort.signal.aborted ? withUsageFlushDeadline(finished, 2_000) : finished);
             }
@@ -2107,11 +2108,10 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
           if (activeWarmEntry) {
             activeWarmEntry.wakeEnqueueRef.current = null;
           }
-          // Drain any queued in-turn wake writes, then explicitly persist the final
-          // wake state before releasing control so an idle session never races with
-          // lease release and keeps a stale `wake_active = true`.
+          // A failed publication leaves the committed wake for the next worker.
+          // Otherwise clear idle work before the caller releases the lease.
           await wakeChain;
-          if (harness && pgStorage) {
+          if (harness && pgStorage && !publicationPending) {
             try {
               const finalWake = harness.wake();
               await pgStorage.setWake(finalWake, {
@@ -2499,7 +2499,6 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
     await input.storage.publish({ fenced: true }, async (client, locked) => {
       // The state only moves forward, so it is at or past the hint here.
       const current = publicationStartState(locked, seeded, snap);
-      const open = turnStart && final ? { openMessageId: input.openMessageId } : {};
       const texts = scan.texts.filter((t) => t.entryId > current.lastEntryId).map((t) => t.text);
       const lastEntryId = Math.max(current.lastEntryId, scan.maxEntryId);
       // Only the last round reports a failure: earlier rounds stop before Pi's newest entry.
@@ -2512,26 +2511,26 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       const hasUsage = delta.usage.totalTokens > 0;
       const status = notice ? "error" : "completed";
       let usageRecorded = false;
-      if (current.openMessageId) {
-        // The interactive turn of this row stopped before it recorded its end. A
-        // row that is still active gets the text. A terminal row was saved by
-        // its turn, so the user saw that text live.
-        if (content) {
-          await MessageStore.completeActiveAssistantInTransaction(client, {
-            tenantId: state.tenantId,
-            messageId: current.openMessageId,
-            userId: state.userId,
-            status,
-            content,
-            detail: { recoveredByWakeWorker: true, ...(notice ? { wakeRunFailure: failure.reason } : {}) }
-          });
-        }
+      let target = current.openMessageId;
+      if (target && content && !current.suppressReply) {
+        const result = await MessageStore.completeAssistantInTransaction(client, {
+          tenantId: state.tenantId,
+          sessionId: state.sessionId,
+          messageId: target,
+          userId: state.userId,
+          status,
+          content,
+          detail: { recoveredByWakeWorker: true, ...(notice ? { wakeRunFailure: failure.reason } : {}) }
+        });
+        if (result === "missing") target = undefined;
+      }
+      if (target) {
         if (hasUsage) {
           usageRecorded =
             (await MessageStore.addTokenUsageInTransaction(
               client,
               state.tenantId,
-              current.openMessageId,
+              target,
               state.userId,
               delta.usage,
               delta.modelName,
@@ -2566,13 +2565,19 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         );
       }
 
+      // A page may contain only tool calls. Keep the reply open until the
+      // answer arrives, and keep a cancellation across every page.
+      const keepOpen = !final && current.openMessageId && (!content || current.suppressReply);
       const next: PublicationState = {
         lastEntryId,
         ...((failure?.taskId ?? current.lastFailureTaskId) !== undefined
           ? { lastFailureTaskId: failure?.taskId ?? current.lastFailureTaskId }
           : {}),
         usage: usageRecorded ? maxUsage(current.usage, snap.usage) : current.usage,
-        ...open
+        ...(keepOpen
+          ? { openMessageId: current.openMessageId, suppressReply: current.suppressReply }
+          : {}),
+        ...(turnStart && final ? { openMessageId: input.openMessageId } : {})
       };
       return { next, result: undefined };
     });
@@ -2580,13 +2585,9 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
   }
 
   /**
-   * Records the end of an interactive turn (`turnEndPublication`): the state
-   * moves past the output that the user saw live, and the usage since the last
-   * record goes on the turn's row. It takes no execution fence, so it also runs
-   * after Stop. It locks the lease row instead, so it knows when a newer
-   * execution replaced the turn's lease; it then moves only over what this
-   * turn committed. Best effort: after a failure, the next publication
-   * records the usage on this row.
+   * A successful reply needs a live lease. Commit its text, usage and
+   * cursor together. The writer still owns duration and rich transcript
+   * details. A stopped or failed turn can settle usage after losing its lease.
    */
   private async finishInteractivePublication(input: {
     harness: Harness;
@@ -2594,15 +2595,19 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
     storage: PostgresDurableStorage;
     state: PiSessionState;
     responseId: string;
+    reply?: string;
     executionId: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
     const { state } = input;
     try {
       // Read before the lock. When the lease is still this turn's lease in the
       // transaction, no other execution wrote to Pi before this read.
       const snap = await this.readPiPublicationSnapshot(input.harness, input.root, BACKGROUND_CONTEXT);
       const ownBound = input.storage.committedIdBound(input.executionId);
-      await input.storage.publish({ fenced: false, executionId: input.executionId }, async (client, stored, lease) => {
+      const lock = input.reply === undefined
+        ? { fenced: false as const, executionId: input.executionId }
+        : { fenced: true as const };
+      const published = await input.storage.publish(lock, async (client, stored, lease) => {
         const plan = turnEndPublication({
           stored: stored.kind === "state" ? stored.state : null,
           responseId: input.responseId,
@@ -2615,7 +2620,19 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
             { sessionId: state.sessionId, superseded: lease.superseded },
             "Pi Durable turn end leaves the publication state to the next publication"
           );
-          return { next: null, result: undefined };
+          return { next: null, result: false };
+        }
+        if (input.reply !== undefined) {
+          const result = await MessageStore.completeAssistantInTransaction(client, {
+            tenantId: state.tenantId,
+            sessionId: state.sessionId,
+            userId: state.userId,
+            messageId: input.responseId,
+            status: "completed",
+            content: input.reply,
+            detail: {}
+          });
+          if (result === "missing") throw new Error("Missing assistant reply at publication");
         }
         const usage = plan.usage;
         const usageRecorded =
@@ -2630,10 +2647,12 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
             usage.delta.modelName,
             usage.delta.costUsd
           )) !== null;
-        return { next: usageRecorded ? { ...plan.next, usage: usage.after } : plan.next, result: undefined };
+        return { next: usageRecorded ? { ...plan.next, usage: usage.after } : plan.next, result: true };
       });
+      return published === true;
     } catch (err) {
       this.log.warn({ err, sessionId: state.sessionId }, "Failed to record the end of a Pi Durable turn");
+      return false;
     }
   }
 
