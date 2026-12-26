@@ -497,8 +497,8 @@ export async function streamAssistantReplyAGUI(input: StreamAssistantReplyAGUIIn
 
     finishTiming();
 
-    // Final text + status, then the rich transcript. Token usage + cost are
-    // written separately by the adapter (keyed on assistantMessageId).
+    // Confirm the outcome and save duration and rich content. For personal
+    // chats Pi can already have saved the reply with its usage and cursor.
     const finalized = await turn.finalize(undefined, durationMs);
     // The client refreshes history on termination, so commit the row first.
     await settleTurn();

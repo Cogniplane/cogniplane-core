@@ -94,6 +94,9 @@ at the next turn:
   before reusing it. If another replica or the wake worker committed in between,
   the stale `Harness` is closed and reopened cleanly, and virtual workspace
   files (`CogniplaneVirtualFilesDoc`) are re-hydrated including deletions.
+  A new lease discards uncommitted file changes from the previous execution
+  before it accepts uploads. This prevents a failed write or deletion from
+  overwriting a newer change on another replica.
 - Idle teardown keeps the session's durable history. Permanent session deletion
   purges it via `PostgresDurableStorage.purgeSession`, and composite foreign
   keys cascade on session and tenant deletion.
@@ -157,22 +160,23 @@ at the next turn:
     - Turn start (fenced): output that no one published yet is shown first,
       then the new turn's row becomes the open row. Usage with no new text
       waits for the turn's row. If this fails, the turn fails before it runs.
-    - Turn end (completed, failed, timed out or stopped; no fence, so it also
-      runs after Stop): only when the open row is still the turn's row. It
-      locks the lease row. While the lease is still the turn's lease, the
-      state moves past the turn's output and failure, which the user saw live,
-      and the usage since the last record goes on the turn's row. If a newer
-      execution replaced the lease, the state moves only over the records the
-      turn committed, and the next publication records the usage. Interactive
-      usage of personal sessions comes from this record, not from `onUsage`.
+    - When a turn succeeds, the adapter checks the execution lease and saves
+      the answer, usage and publication cursor in one transaction. If it fails,
+      the wake stays due so a worker can retry. The stream writer still saves
+      duration and the rich transcript.
+    - A failed or stopped turn can settle usage after it loses the lease.
+      If a newer execution replaced it, the cursor advances only over entries
+      the old turn committed. The next publication records the usage.
     - Wake, when the run is no longer live (fenced): the text of completed
       root answers, the new usage, and, when the run failed for a reason other
       than `aborted` or `reset`, a fixed notice with status `error`. If a turn
-      stopped before it recorded its end, this output goes into that turn's
-      row when the row is still active; a terminal row keeps its text and gets
-      only the usage. Else it goes into a new recovered row. Usage with no
-      text goes on the newest assistant row. Only after this commit does the
-      wake clear `wake_active`.
+      stopped before it recorded its end, recovery fills its open row even
+      if automatic cleanup marked it interrupted. Stop and account revocation
+      prevent recovery from restoring a cancelled answer. An already saved
+      reply keeps its text and receives only missing usage. If the row is
+      missing, recovery inserts a new row. Usage with no text goes on the
+      newest assistant row. Only after this commit does the wake clear
+      `wake_active`.
     - A session with no state starts after the seeded history
       (`CogniplaneSeedDoc`), so old replies are never published again. A
       session that migration `110` marked, or a state that is not valid,

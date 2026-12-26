@@ -8,9 +8,7 @@
 
 import { EventType, type BaseEvent } from "@ag-ui/client";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { AssistantMessage, Context, Model, Models } from "@earendil-works/pi-ai";
-import { createModels, createProvider } from "@earendil-works/pi-ai/models";
-import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
+import type { Models } from "@earendil-works/pi-ai";
 import { createRegistry, defineExtension, Harness } from "@earendil-works/pi-durable";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
@@ -33,115 +31,18 @@ import {
 } from "../services/session-execution-store.js";
 import { SessionStore } from "../services/session-store.js";
 import { TenantMemberStore } from "../services/tenant-member-store.js";
+import {
+  createScriptedPiModels as makeScriptedModels,
+  makePiAssistantMessage as makeAssistant
+} from "../test-helpers/pi-scripted-models.js";
 import { createSilentLogger } from "../test-helpers/silent-logger.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
 import { adminDatabaseUrl, appPool, maintenancePool, superuserPool } from "./support/database.js";
 import { seedMembership, seedSession, seedTenant, seedUser } from "./support/fixtures.js";
+import { buildMessageApp } from "./support/message-app.js";
 
-const MODEL_ID = "anthropic/claude-sonnet-4-6";
-const VENDOR_MODEL = "claude-sonnet-4-6";
-
-function makeAssistant(
-  content: AssistantMessage["content"],
-  overrides: Partial<AssistantMessage> = {}
-): AssistantMessage {
-  return {
-    role: "assistant",
-    content,
-    api: "anthropic-messages",
-    provider: "anthropic",
-    model: VENDOR_MODEL,
-    usage: {
-      input: 80,
-      output: 15,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 95,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }
-    },
-    stopReason: content.some((b) => b.type === "toolCall") ? "toolUse" : "stop",
-    timestamp: Date.now(),
-    ...overrides
-  };
-}
-
-type ScriptedResponse =
-  | AssistantMessage
-  | ((ctx: Context, callIndex: number, signal?: AbortSignal) => Promise<AssistantMessage> | AssistantMessage);
-
-function makeScriptedModels(responses: ScriptedResponse[]): {
-  models: Models;
-  capturedContexts: Context[];
-} {
-  const capturedContexts: Context[] = [];
-  let idx = 0;
-
-  const streamFn = (_model: Model<"anthropic-messages">, context: Context, opts?: { signal?: AbortSignal }) => {
-    const stream = createAssistantMessageEventStream();
-    const currentIdx = idx++;
-    capturedContexts.push(context);
-    void (async () => {
-      try {
-        const spec = responses[currentIdx] ?? makeAssistant([{ type: "text", text: "done" }]);
-        const msg = typeof spec === "function" ? await spec(context, currentIdx, opts?.signal) : spec;
-        if (opts?.signal?.aborted) {
-          const aborted = makeAssistant([], { stopReason: "aborted", errorMessage: "Aborted" });
-          stream.push({ type: "error", reason: "aborted", error: aborted });
-          stream.end();
-          return;
-        }
-        stream.push({ type: "start", partial: msg });
-        if (msg.stopReason === "error" || msg.stopReason === "aborted") {
-          stream.push({ type: "error", reason: msg.stopReason, error: msg });
-        } else {
-          stream.push({ type: "done", reason: msg.stopReason as "stop" | "length" | "toolUse", message: msg });
-        }
-        stream.end();
-      } catch (err) {
-        const failed = makeAssistant([], {
-          stopReason: "error",
-          errorMessage: err instanceof Error ? err.message : String(err)
-        });
-        stream.push({ type: "error", reason: "error", error: failed });
-        stream.end();
-      }
-    })();
-    return stream;
-  };
-
-  const models = createModels();
-  const testModel: Model<"anthropic-messages"> = {
-    id: VENDOR_MODEL,
-    name: VENDOR_MODEL,
-    api: "anthropic-messages",
-    provider: "anthropic",
-    baseUrl: "https://api.anthropic.com",
-    reasoning: true,
-    input: ["text", "image"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 200_000,
-    maxTokens: 16_384
-  };
-  models.setProvider(
-    createProvider({
-      id: "anthropic",
-      name: "anthropic",
-      baseUrl: testModel.baseUrl,
-      auth: {
-        apiKey: {
-          name: "Test API key",
-          resolve: async () => ({ auth: { apiKey: "test-key" } })
-        }
-      },
-      models: [testModel],
-      api: {
-        stream: (m, c, o) => streamFn(m as Model<"anthropic-messages">, c, o),
-        streamSimple: (m, c, o) => streamFn(m as Model<"anthropic-messages">, c, o)
-      }
-    })
-  );
-  return { models, capturedContexts };
-}
+const MODEL_ID = "deepagents/claude-sonnet-5-5";
+const VENDOR_MODEL = "claude-sonnet-5-5";
 
 function makeAdapter(input: {
   ownerId: string;
@@ -361,6 +262,7 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
     const replicaA = makeAdapter({ ownerId: "replica-a", models: scriptedA.models });
     const exec1 = await replicaA.executions.acquire(actor, 60_000);
     const refA = await replicaA.adapter.createSession({ tenantId, sessionId, userId, execution: exec1 });
+    await replicaA.adapter.writeRuntimeFile(sessionId, "/upload.txt", "current upload");
     const events1 = await collect(
       replicaA.adapter.runMessageAGUI(refA, {
         prompt: "Save a durable report",
@@ -408,6 +310,7 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
     const hydratedBytes = await replicaB.adapter.readRuntimeFile(sessionId, "/report.txt");
     expect(new TextDecoder().decode(hydratedBytes)).toBe("durable postgres payload");
 
+    expect(new TextDecoder().decode(await replicaB.adapter.readRuntimeFile(sessionId, "/upload.txt"))).toBe("current upload");
     const events2 = await collect(
       replicaB.adapter.runMessageAGUI(refB, {
         prompt: "Now read /report.txt",
@@ -1925,7 +1828,7 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
       })
     ).rejects.toThrow();
     expect(await countRows()).toBe(1);
-    // The unfenced turn-end record still moves the state after its lease ended.
+    // A stopped turn can still settle usage after its lease ends.
     await storage.publish({ fenced: false, executionId: exec.executionId }, async (_client, _stored, lease) => {
       expect(lease.superseded).toBe(false);
       return { next: { lastEntryId: 9, usage: {} }, result: undefined };
@@ -2145,13 +2048,8 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
 
     // The first turn records no publication state, as when the replica dies
     // between the seed commit and any later publication.
-    type PublicationMethods = {
-      reconcilePublication: () => Promise<void>;
-      finishInteractivePublication: () => Promise<void>;
-    };
-    const proto = PiDurableRuntimeAdapter.prototype as unknown as PublicationMethods;
-    const reconcile = vi.spyOn(proto, "reconcilePublication").mockResolvedValue(undefined);
-    const finish = vi.spyOn(proto, "finishInteractivePublication").mockResolvedValue(undefined);
+    const reconcile = vi.spyOn(publicationMethods, "reconcilePublication").mockResolvedValue(undefined);
+    const finish = vi.spyOn(publicationMethods, "finishInteractivePublication").mockResolvedValue(false);
     try {
       const turnModels = makeScriptedModels([
         makeAssistant([], { stopReason: "error", errorMessage: "model produced invalid output" })
@@ -2168,14 +2066,16 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
       const exec = await first.executions.acquire(actor, 60_000);
       try {
         const ref = await first.adapter.createSession({ ...actor, execution: exec });
-        await collect(
+        const events = await collect(
           first.adapter.runMessageAGUI(ref, {
             prompt: "What did I ask?",
             assistantMessageId: "m-new-asst",
             toolContextId: null,
             model: MODEL_ID
           })
-        ).catch(() => []);
+        );
+        expect(events).toContainEqual(expect.objectContaining({ type: EventType.RUN_ERROR }));
+        expect(turnModels.capturedContexts).toHaveLength(1);
       } finally {
         await first.executions.release(exec);
         await first.adapter.close();
@@ -2211,7 +2111,7 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter PostgreSQL integra
 
 type PublicationMethods = {
   reconcilePublication: (...args: unknown[]) => Promise<void>;
-  finishInteractivePublication: (...args: unknown[]) => Promise<void>;
+  finishInteractivePublication: (...args: unknown[]) => Promise<boolean>;
 };
 const publicationMethods = PiDurableRuntimeAdapter.prototype as unknown as PublicationMethods;
 
@@ -2295,9 +2195,62 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter publication state"
     const tenantId = await seedTenant();
     const userId = await seedUser();
     await seedMembership(tenantId, userId);
-    const sessionId = await seedSession(tenantId, userId);
+    const { sessionId } = await new SessionStore(appPool()).create(tenantId, userId, "Publication test");
     return { tenantId, sessionId, userId };
   }
+
+  test.each(["write_file", "delete"])("a failed %s cannot overwrite another replica's file on the next lease", async (name) => {
+    const actor = await seedActor();
+    const file = { file_path: "/report.txt" };
+    const write = (content: string) => makeAssistant([
+      { type: "toolCall", id: content, name: "write_file", arguments: { ...file, content } }
+    ]);
+    const done = makeAssistant([{ type: "text", text: "Done" }]);
+    const a = makeAdapter({
+      ownerId: "a",
+      models: makeScriptedModels([
+        name === "delete" ? makeAssistant([{ type: "toolCall", id: "delete", name, arguments: file }]) : write("old A"),
+        done
+      ]).models
+    });
+    const b = makeAdapter({ ownerId: "b", models: makeScriptedModels([write("seed"), done, write("new B"), done]).models });
+    const c = makeAdapter({ ownerId: "c", models: makeScriptedModels([]).models });
+    const read = async () => {
+      const execution = await c.executions.acquire(actor, 60_000);
+      try {
+        await c.adapter.createSession({ ...actor, execution });
+        return new TextDecoder().decode(await c.adapter.readRuntimeFile(actor.sessionId, file.file_path));
+      } finally {
+        await c.executions.release(execution);
+      }
+    };
+    try {
+      expect(textOf((await runTurnWithRow(b, actor, "Seed file")).events)).toBe("Done");
+      const original = PostgresDurableStorage.prototype.commit;
+      let injected = false;
+      const failure = vi.spyOn(PostgresDurableStorage.prototype, "commit").mockImplementation(async function (
+        this: PostgresDurableStorage, batches, receive, context
+      ) {
+        if (!injected && batches.some((batch) => batch.some((change) =>
+          change.type === "document.change" && JSON.stringify(change).includes(file.file_path)
+        ))) {
+          injected = true;
+          throw new Error("Failed to commit report");
+        }
+        return original.call(this, batches, receive, context);
+      });
+      const failed = await runTurnWithRow(a, actor, "Change file");
+      failure.mockRestore();
+      expect(injected).toBe(true);
+      expect(failed.events).toContainEqual(expect.objectContaining({ type: EventType.RUN_ERROR }));
+      expect(textOf((await runTurnWithRow(b, actor, "Replace file")).events)).toBe("Done");
+      expect(await read()).toBe("new B");
+      expect(textOf((await runTurnWithRow(a, actor, "No file operation")).events)).toBe("Done");
+      expect(await read()).toBe("new B");
+    } finally {
+      await Promise.all([a.adapter.close(), b.adapter.close(), c.adapter.close()]);
+    }
+  });
 
   test("an interactive turn shows background output that a crashed wake did not publish", async () => {
     const actor = await seedActor();
@@ -2362,7 +2315,7 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter publication state"
     const { tenantId, sessionId, userId } = actor;
 
     // Turn 1 answers and the stream writer saves the reply, but the end record is lost.
-    const finish = vi.spyOn(publicationMethods, "finishInteractivePublication").mockResolvedValueOnce(undefined);
+    const finish = vi.spyOn(publicationMethods, "finishInteractivePublication").mockResolvedValueOnce(false);
     const first = makeAdapter({
       ownerId: "replica-open-1",
       models: makeScriptedModels([makeAssistant([{ type: "text", text: "Answer A" }])]).models
@@ -2395,41 +2348,94 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter publication state"
     }
   });
 
-  test("a wake fills the row of a turn that stopped before it saved its answer", async () => {
+  test.each(["pending", "swept", "published"] as const)(
+    "recovery saves the answer and usage once when the writer stops with a %s reply",
+    async (stage) => {
+      const actor = await seedActor();
+      const { tenantId, sessionId, userId } = actor;
+      const { stores, send } = await buildMessageApp({
+        tenantId, auth: { userId },
+        models: makeScriptedModels([makeAssistant([{ type: "text", text: "Answer" }])]).models
+      });
+      // The writer cannot save checkpoints or final status after the initial insert.
+      vi.spyOn(stores.messages, "updateContent").mockRejectedValue(new Error("writer offline"));
+      if (stage !== "published") {
+        // Fail after saving the text. The transaction must roll back the text and cursor together.
+        vi.spyOn(MessageStore, "addTokenUsageInTransaction").mockRejectedValueOnce(new Error("usage write failed"));
+      }
+      const response = await send(sessionId, "Question");
+      expect(response.body).toContain("Answer");
+      expect(response.body).toContain("RUN_ERROR");
+      const replies = async () => (await stores.messages.listBySession(tenantId, sessionId, userId, { limit: 10 }))
+        .messages.filter((m) => m.role === "assistant");
+      const rowId = (await replies())[0]!.messageId;
+      if (stage === "published") {
+        expect(await replies()).toMatchObject([{ status: "completed", content: "Answer" }]);
+        await makeWakeDue(tenantId, sessionId);
+      } else {
+        expect(await replies()).toMatchObject([{ status: "pending", content: "" }]);
+        expect((await readPublicationColumn(tenantId, sessionId))?.openMessageId).toBe(rowId);
+        expect((await PostgresDurableStorage.readWakeMetadata(appPool(), tenantId, sessionId))?.wakeActive).toBe(true);
+      }
+      if (stage === "swept") {
+        await superuserPool().query(
+          "UPDATE messages SET updated_at = now() - interval '2 minutes' WHERE message_id = $1", [rowId]
+        );
+        await new SessionExecutionStore(maintenancePool()).sweepOrphanedReplies(60_000);
+        const [swept] = await replies();
+        expect(swept?.status).toBe("interrupted");
+        expect(swept?.detail).not.toHaveProperty("interruptedBySweep");
+      }
+      await runWake(actor, "first-retry", makeScriptedModels([]).models, { publicationScanEntries: 1 });
+      await makeWakeDue(tenantId, sessionId);
+      await runWake(actor, "second-retry", makeScriptedModels([]).models);
+      expect(await replies()).toMatchObject([{
+        messageId: rowId, status: "completed", content: "Answer", tokenUsage: { totalTokens: 95 }
+      }]);
+      expect((await readPublicationColumn(tenantId, sessionId))?.openMessageId).toBeUndefined();
+    }
+  );
+
+  test.each(["stop", "revocation"])("an orphan sweep cannot reopen a reply after %s", async (reason) => {
     const actor = await seedActor();
     const { tenantId, sessionId, userId } = actor;
-
-    // The replica dies after Pi commits the answer: no end record, and the row stays pending.
-    const finish = vi.spyOn(publicationMethods, "finishInteractivePublication").mockResolvedValueOnce(undefined);
     const first = makeAdapter({
-      ownerId: "replica-pending-1",
-      models: makeScriptedModels([makeAssistant([{ type: "text", text: "Answer saved by the wake" }])]).models
+      ownerId: "cancel-before-publication",
+      models: makeScriptedModels([makeAssistant([{ type: "text", text: "Cancelled answer" }])]).models
+    });
+    vi.spyOn(publicationMethods, "finishInteractivePublication").mockImplementationOnce(async () => {
+      if (reason === "stop") {
+        await first.executions.stopAndGetOwner(actor);
+      } else {
+        await withTenantScope(appPool(), tenantId, (db) => releaseAccountSandboxes(db, tenantId, [userId]));
+      }
+      return false;
     });
     let rowId: string;
     try {
       rowId = (await runTurnWithRow(first, actor, "Question")).messageId;
     } finally {
-      finish.mockRestore();
       await first.adapter.close();
     }
-
-    await makeWakeDue(tenantId, sessionId);
-    const wake = makeAdapter({ ownerId: "replica-pending-wake", models: makeScriptedModels([]).models });
-    const lease = await wake.executions.acquire(actor, 60_000, undefined, "scheduled");
+    expect((await PostgresDurableStorage.readWakeMetadata(appPool(), tenantId, sessionId))?.wakeActive).toBe(false);
+    await superuserPool().query(
+      "UPDATE messages SET updated_at = now() - interval '2 minutes' WHERE message_id = $1", [rowId]
+    );
+    await new SessionExecutionStore(maintenancePool()).sweepOrphanedReplies(60_000);
+    const next = makeAdapter({
+      ownerId: "after-cancellation", publicationScanEntries: 1,
+      models: makeScriptedModels([makeAssistant([{ type: "text", text: "Next answer" }])]).models
+    });
     try {
-      await wake.adapter.wakeDurableSession({ tenantId, sessionId, userId, execution: lease, model: MODEL_ID });
+      await runTurnWithRow(next, actor, "Next question");
+      const saved = await next.messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
+      expect(saved.messages).toMatchObject([
+        { messageId: rowId, status: "interrupted", content: "" },
+        { status: "completed", content: "Next answer" }
+      ]);
     } finally {
-      await wake.executions.release(lease);
-      await wake.adapter.close();
+      await next.adapter.close();
     }
-    const saved = await wake.messages.listBySession(tenantId, sessionId, userId, { limit: 10 });
-    const assistants = saved.messages.filter((m) => m.role === "assistant");
-    expect(assistants).toHaveLength(1);
-    expect(assistants[0]?.messageId).toBe(rowId);
-    expect(assistants[0]?.status).toBe("completed");
-    expect(assistants[0]?.content).toBe("Answer saved by the wake");
-    expect(assistants[0]?.tokenUsage?.totalTokens).toBe(95);
-    expect((await readPublicationColumn(tenantId, sessionId))?.openMessageId).toBeUndefined();
   });
 
   test("an interactive turn records the usage of a failed model call on its row", async () => {
@@ -2551,7 +2557,7 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter publication state"
     }
   });
 
-  test("a turn whose lease a newer execution replaced moves the state only over its own records", async () => {
+  test("a replaced lease leaves the answer and usage for the next publication", async () => {
     const actor = await seedActor();
     const { tenantId, sessionId, userId } = actor;
     // Before the turn end, a newer execution takes the session lease.
@@ -2578,8 +2584,8 @@ describe.skipIf(!adminDatabaseUrl())("PiDurableRuntimeAdapter publication state"
       await turn.adapter.close();
     }
     const state = await readPublicationColumn(tenantId, sessionId);
-    expect(state?.openMessageId).toBeUndefined();
-    expect(Number(state?.lastEntryId)).toBeGreaterThanOrEqual(await latestRootEntry(tenantId, sessionId));
+    expect(state?.openMessageId).toBe(rowId);
+    expect(Number(state?.lastEntryId)).toBeLessThan(await latestRootEntry(tenantId, sessionId));
     // The usage waits for the next publication.
     expect(state?.usage).toEqual({});
     let saved = await turn.messages.listBySession(tenantId, sessionId, userId, { limit: 10 });

@@ -158,7 +158,7 @@ function validDuration(value: unknown): number | null {
 
 function mapMessage(row: Record<string, unknown>): Omit<MessageRecord, "toolResults"> {
   // Expose measured duration and the stop reason only through the validated top-level fields.
-  const { durationMs, stopReason, projectInstructions, ...detail } = mapDetail(row.detail_json);
+  const { durationMs, stopReason, projectInstructions, interruptedBySweep: _sweep, ...detail } = mapDetail(row.detail_json);
   const reason = TurnStopReasonSchema.safeParse(stopReason);
   const snapshot = ProjectInstructionsSnapshotSchema.safeParse(projectInstructions);
   return {
@@ -644,29 +644,29 @@ export class MessageStore {
   }
 
   /**
-   * Saves recovered text and a terminal status on an assistant row that is still
-   * active (`pending` or `streaming`): the turn that owned it stopped before it
-   * saved its end. Returns false when the row is missing or already terminal.
-   * As `updateContent` does, a terminal status fails tool calls still in progress.
+   * Complete an open Pi reply, including one that cleanup mistook for an
+   * abandoned turn. Preserve intentional interruptions and saved outcomes.
    */
-  static async completeActiveAssistantInTransaction(
+  static async completeAssistantInTransaction(
     client: PoolClient,
     input: {
       tenantId: string;
+      sessionId: string;
       messageId: string;
       userId: string;
       status: "completed" | "error";
       content: string;
       detail: Record<string, unknown>;
     }
-  ): Promise<boolean> {
+  ): Promise<"saved" | "terminal" | "missing"> {
     const updated = await client.query(
       `
         UPDATE messages
         SET status = $4, content_text = $5, updated_at = NOW(),
-            detail_json = COALESCE(detail_json, '{}'::jsonb) || $6::jsonb
-        WHERE tenant_id = $1 AND message_id = $2 AND user_id = $3
-          AND role = 'assistant' AND status IN ('pending', 'streaming')
+            detail_json = (COALESCE(detail_json, '{}'::jsonb) - 'interruptedBySweep') || $6::jsonb
+        WHERE tenant_id = $1 AND message_id = $2 AND user_id = $3 AND session_id = $7
+          AND role = 'assistant' AND (status IN ('pending', 'streaming') OR
+            (status = 'interrupted' AND detail_json @> '{"interruptedBySweep":true}'::jsonb))
       `,
       [
         input.tenantId,
@@ -674,16 +674,24 @@ export class MessageStore {
         input.userId,
         input.status,
         truncateForStorage(redactSecrets(input.content), MAX_MESSAGE_CONTENT_LENGTH),
-        JSON.stringify(input.detail)
+        JSON.stringify(input.detail),
+        input.sessionId
       ]
     );
-    if (!updated.rowCount) return false;
+    if (!updated.rowCount) {
+      const row = await client.query(
+        `SELECT 1 FROM messages WHERE tenant_id=$1 AND message_id=$2 AND user_id=$3
+         AND session_id=$4 AND role='assistant'`,
+        [input.tenantId, input.messageId, input.userId, input.sessionId]
+      );
+      return row.rowCount ? "terminal" : "missing";
+    }
     await client.query(
       `UPDATE message_tool_results SET status = 'failed', updated_at = NOW()
        WHERE tenant_id = $1 AND message_id = $2 AND user_id = $3 AND status = 'in_progress'`,
       [input.tenantId, input.messageId, input.userId]
     );
-    return true;
+    return "saved";
   }
 
   /**
@@ -754,7 +762,7 @@ export class MessageStore {
         `
           UPDATE messages
           SET status = $4, content_text = $5, updated_at = NOW(),
-              detail_json = COALESCE(detail_json, '{}'::jsonb) || $6::jsonb
+              detail_json = (COALESCE(detail_json, '{}'::jsonb) - 'interruptedBySweep') || $6::jsonb
           WHERE tenant_id = $1 AND message_id = $2 AND user_id = $3
             ${activeRowOnly}
           RETURNING ${MESSAGE_RETURNING_COLUMNS}
@@ -1095,7 +1103,8 @@ export class MessageStore {
       `
         WITH interrupted AS (
           UPDATE messages
-          SET status = 'interrupted', updated_at = NOW()
+          SET status = 'interrupted', updated_at = NOW(),
+              detail_json = COALESCE(detail_json, '{}'::jsonb) || '{"interruptedBySweep":true}'::jsonb
           WHERE message_id IN (
             SELECT message_id
             FROM messages

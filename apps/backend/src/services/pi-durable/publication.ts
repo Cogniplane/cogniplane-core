@@ -36,6 +36,8 @@ export type PublicationState = {
    * before it recorded its end. Output and usage past this state belong to it.
    */
   openMessageId?: string;
+  /** Stop or account revocation cancelled the open reply before recovery. */
+  suppressReply?: boolean;
 };
 
 const COUNTER_KEYS = ["input", "output", "cacheRead", "cacheWrite", "totalTokens", "cost", "unpricedCalls"] as const;
@@ -97,6 +99,7 @@ export function parsePublicationState(raw: unknown): PublicationState | null {
     lastEntryId: value.lastEntryId,
     ...(typeof value.lastFailureTaskId === "string" ? { lastFailureTaskId: value.lastFailureTaskId } : {}),
     usage,
+    ...(value.suppressReply === true ? { suppressReply: true } : {}),
     ...(typeof value.openMessageId === "string" ? { openMessageId: value.openMessageId } : {})
   };
 }
@@ -192,8 +195,9 @@ export function usageDelta(
 }
 
 /**
- * What the end of interactive turn `responseId` records. The user saw the
- * turn's answer, failure or stop live, so the state moves past them.
+ * Plan the cursor and usage change for the open reply. For a successful
+ * answer, the caller saves the text in the same fenced transaction.
+ * A failed or stopped turn can settle usage even after the lease changes.
  *
  * - "skip", write nothing: the open row is not this turn's row (the turn start
  *   did not record it, or a later publication already took the row), or a newer
@@ -222,7 +226,7 @@ export function turnEndPublication(input: {
     } {
   const { stored, snapshot } = input;
   if (!stored || stored.openMessageId !== input.responseId) return { kind: "skip" };
-  const { openMessageId: _closed, ...rest } = stored;
+  const { openMessageId: _closed, suppressReply: _cancelled, ...rest } = stored;
   if (input.superseded) {
     if (input.ownBound === undefined) return { kind: "skip" };
     return { kind: "advance", next: { ...rest, lastEntryId: Math.max(stored.lastEntryId, input.ownBound) }, usage: null };
