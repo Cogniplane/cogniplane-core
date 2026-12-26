@@ -7,16 +7,30 @@ run event ledger, and retirement of `tool_events`. Decisions:
 
 ## Architecture
 
+A manual request, a schedule or an [event](#events-that-start-a-run) can
+start a run without a chat session or a model call. The queue records the
+active release and reference time. If the release changes before execution,
+the worker refuses the run.
+
+![An application worker checks the approved release and dataset snapshots, runs DuckDB, then publishes the report and records any email action.](./application-run.svg)
+
+Readers can open the report while an email waits for [approval](#approval).
+A reviewer can turn a [reported error into a regression test](#phase-1b-authoring-ast-verification-and-regression-loop).
+The author can then fix the SQL and test a candidate release without changing
+the active version.
+
 - **Enterprise ownership:** an application belongs to the `tenant` (not to an
   individual user account) with one enterprise scope. Multi-team per-audience
   slicing is deferred.
 - **Three-step execution:**
   1. Backend resolves pinned `dataset_snapshots` and checks the live release,
      mandate (`mandate_version`), and Policy Center kill-switch.
-  2. Isolated executor (E2B sandbox with `deny-all` egress network, no
-     credentials, hardened DuckDB with `enable_external_access=false` and
-     `lock_configuration=true`) runs the deterministic SQL over staged inputs
-     using a pinned `reference_time` and writes staged outputs.
+  2. The backend stages the inputs and keeps the credentials. DuckDB runs
+     the approved SQL with a fixed `reference_time`, `enable_external_access=false`
+     and `lock_configuration=true`. By default, the worker verifies that the
+     E2B sandbox blocks outbound traffic before uploading any data. The
+     [opt-in local executor](#phase-2-real-data-sources-and-interim-local-executor)
+     relies on the worker host for isolation.
   3. Backend validates outputs against the manifest schema/caps and publishes
      the result in a single PostgreSQL transaction fenced by `attempt_id` and
      `fencing_token`.
@@ -167,7 +181,7 @@ order](../operations.md#upgrade-to-application-events-and-actions-migration-116)
 - An event is a row in `application_events`. It exists before anything acts on
   it: the refresh event is written in the transaction that publishes the
   snapshot, and the webhook event is committed before the sender gets `202`.
-- **One event, one run:** the key (tenant, trigger, `dedup_key`) is unique. The
+- **At most one run per event:** the key (tenant, trigger, `dedup_key`) is unique. The
   `dedup_key` is the snapshot id or the `webhook-id` header. The key
   (tenant, `application_runs.trigger_event_id`) is unique too, so two workers
   cannot make two runs from one event.

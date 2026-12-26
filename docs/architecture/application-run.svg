@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="716" viewBox="0 0 900 716"
+     role="img" aria-labelledby="title description" lang="en">
+  <title id="title">How a governed application publishes a report</title>
+  <desc id="description">The worker takes a queued run, checks the approved release and verifies the input snapshots.
+    DuckDB runs the SQL in E2B or on an opt-in local worker. The backend checks the result and publishes
+    the report. Only the optional email can wait for action approval.</desc>
+  <defs>
+    <style>
+      text { font-family: Arial, Helvetica, sans-serif; fill: #243d52; font-size: 17px }
+      .heading { font-weight: 700; font-size: 20px; fill: #102d42 }
+      .label { font-weight: 700; font-size: 14px; letter-spacing: 1.4px; fill: #226252 }
+      .panel { fill: #fff; stroke: #bbcbd4; stroke-width: 1.4 }
+      .flow { fill: none; stroke: #45657b; stroke-width: 2; marker-end: url(#arrow) }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M0 0 10 5 0 10Z" fill="#45657b"/>
+    </marker>
+  </defs>
+  <rect width="900" height="716" rx="12" fill="#f3f7fa"/>
+  <g class="flow">
+    <path d="M157 151V184"/>
+    <path d="M450 151V184"/>
+    <path d="M743 151V184"/>
+    <path d="M450 275V308"/>
+    <path d="M450 417V450"/>
+    <path d="M450 542V558H230V575"/>
+    <path d="M450 558H670V575"/>
+  </g>
+  <g transform="translate(24 22)">
+    <rect class="panel" width="266" height="129" rx="9"/>
+    <text class="label" x="18" y="27">RELEASE</text>
+    <text class="heading" x="18" y="56">Approved version</text>
+    <text x="18" y="85">SQL, schemas, limits</text>
+    <text x="18" y="108">and optional email</text>
+  </g>
+  <g transform="translate(317 22)">
+    <rect class="panel" width="266" height="129" rx="9"/>
+    <text class="label" x="18" y="27">POSTGRESQL</text>
+    <text class="heading" x="18" y="56">Run queue</text>
+    <text x="18" y="85">Manual run or schedule</text>
+    <text x="18" y="108">Signed webhook or refresh</text>
+  </g>
+  <g transform="translate(610 22)">
+    <rect class="panel" width="266" height="129" rx="9"/>
+    <text class="label" x="18" y="27">DATASETS</text>
+    <text class="heading" x="18" y="56">Immutable snapshots</text>
+    <text x="18" y="85">CSV upload or sync via</text>
+    <text x="18" y="108">the tenant’s MCP proxy</text>
+  </g>
+  <g transform="translate(24 186)">
+    <rect width="852" height="89" rx="9" fill="#153a54"/>
+    <text x="426" y="34" text-anchor="middle" style="fill:white;font-weight:700;font-size:21px">Application worker</text>
+    <text x="426" y="63" text-anchor="middle" style="fill:#edf6ff">Claim a run. Check the release, mandate, Policy Center rules and input freshness.</text>
+  </g>
+  <g transform="translate(24 310)">
+    <rect width="852" height="107" rx="9" fill="#e4eff9" stroke="#92b4d3"/>
+    <text class="heading" x="426" y="30" text-anchor="middle">DuckDB executes the SQL at a fixed reference time</text>
+    <path d="M426 44V94" stroke="#92b4d3"/>
+    <text x="213" y="62" text-anchor="middle" font-weight="700">E2B sandbox (default)</text>
+    <text x="213" y="86" text-anchor="middle">Outbound traffic is blocked.</text>
+    <text x="639" y="62" text-anchor="middle" font-weight="700">Local worker (opt-in)</text>
+    <text x="639" y="86" text-anchor="middle">The host must provide isolation.</text>
+  </g>
+  <g transform="translate(24 452)">
+    <rect class="panel" width="852" height="90" rx="9"/>
+    <text class="heading" x="426" y="34" text-anchor="middle">Backend validates and publishes in one transaction</text>
+    <text x="426" y="63" text-anchor="middle">Check the output, attempt and permissions again. Keep the last valid report on failure.</text>
+  </g>
+  <g transform="translate(24 577)">
+    <rect width="412" height="117" rx="9" fill="#ddf3eb" stroke="#7fbdab"/>
+    <text class="heading" x="20" y="34">Report available immediately</text>
+    <text x="20" y="63">Each read checks current membership</text>
+    <text x="20" y="87">and access to restricted datasets.</text>
+  </g>
+  <g transform="translate(464 577)">
+    <rect width="412" height="117" rx="9" fill="#fff1d9" stroke="#d9b377"/>
+    <text class="heading" x="20" y="34">Optional email</text>
+    <text x="20" y="63">Wait for approval if required. Check each</text>
+    <text x="20" y="87">recipient before queuing the message.</text>
+  </g>
+</svg>
