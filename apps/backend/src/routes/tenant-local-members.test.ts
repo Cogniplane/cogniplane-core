@@ -28,7 +28,7 @@ async function buildHarness(
   const stepUp = new StepUpStore(redis);
   const accounts = {
     getMemberState: vi.fn(async () => ({ role: targetRole, status: "active" })),
-    createMember: vi.fn(async () => ({ userId: "new-user", link: LINK, email: null })),
+    createMember: vi.fn(async () => ({ invitationId: "new-invitation", revision: 1, link: LINK, email: null })),
     resetMemberPassword: vi.fn(async (): Promise<object> => ({ link: { ...LINK, purpose: "password_reset" }, email: null })),
     resendMemberLink: vi.fn(async () => ({ to: "target@example.com", expiresAt: LINK.expiresAt, purpose: "account_setup" })),
     disableMember: vi.fn(async () => undefined),
@@ -49,7 +49,7 @@ async function buildHarness(
     };
   });
   await registerLocalMemberRoutes(app, {
-    localAuth: { accounts, stepUp, refreshTokens, mfa } as unknown as LocalAuth
+    localAuth: { invitations: { issue: accounts.createMember }, accounts, stepUp, refreshTokens, mfa } as unknown as LocalAuth
   });
   const proof = async (
     action: StepUpAction,
@@ -70,12 +70,12 @@ describe("POST /tenant/members", () => {
       headers: { "x-step-up": token ?? await harness.proof("member.create") }
     });
 
-  test("an admin creates a member and gets the setup link once", async () => {
+  test("an admin invites a member and gets the private link once", async () => {
     const harness = await buildHarness(ADMIN);
     const { accounts } = harness;
     const res = await create(harness, "member");
     expect(res.statusCode).toBe(201);
-    expect(res.json()).toEqual({ userId: "new-user", link: LINK, email: null });
+    expect(res.json()).toEqual({ invitationId: "new-invitation", revision: 1, link: LINK, email: null });
     expect(accounts.createMember).toHaveBeenCalledWith(expect.objectContaining({ tenantId: "tenant-1", role: "member", actorUserId: "admin-1", actorVersion: 2 }));
   });
 

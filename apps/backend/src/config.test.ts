@@ -2,11 +2,6 @@ import { test, expect } from "vitest";
 
 import { isMailEnabled, loadConfig } from "./config.js";
 
-// E2B is required at boot, and the packaged default template id is a
-// placeholder. Any config that is expected to BOOT must carry a real
-// E2B_API_KEY and E2B_TEMPLATE_ID. `devConfig` is the dev-headers equivalent of
-// `jwtConfig` for bare-call tests that assert on a successful load rather
-// than an early validation throw.
 function devConfig(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return {
     E2B_API_KEY: "e2b-test-key",
@@ -14,6 +9,12 @@ function devConfig(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
     ...overrides
   };
 }
+
+test("the utility model requires an HTTP or HTTPS endpoint", () => {
+  expect(() => loadConfig(devConfig({ UTILITY_LLM_BASE_URL: "file:///tmp/model" }))).toThrow();
+  for (const url of ["http://localhost:11434", "https://model.example/v1"])
+    expect(loadConfig(devConfig({ UTILITY_LLM_BASE_URL: url })).UTILITY_LLM_BASE_URL).toBe(url);
+});
 
 test("MCP private addresses require an explicit operator opt-in", () => {
   expect(loadConfig(devConfig()).MCP_UPSTREAM_ALLOW_PRIVATE_ADDRESSES).toBe(false);
@@ -304,10 +305,6 @@ test("loadConfig accepts AUTH_MODE=jwt when NODE_ENV=production", () => {
   expect(config.API_HOST).toBe("0.0.0.0");
 });
 
-// The agent runtime executes shell and file tools only inside E2B, so E2B config is
-// validated at boot unconditionally — there is no in-process local execution
-// mode.
-
 test("loadConfig accepts a real E2B template", () => {
   const config = loadConfig({
     E2B_API_KEY: "e2b-test-key",
@@ -358,7 +355,7 @@ test("loadConfig skipRuntimeChecks bypasses RUNTIME_GATEWAY_BASE_URL loopback va
   expect(config.RUNTIME_GATEWAY_BASE_URL).toBe("https://api.example.com");
 });
 
-test("loadConfig refuses the placeholder E2B_TEMPLATE_ID default", () => {
+test("loadConfig refuses the legacy E2B_TEMPLATE_ID placeholder", () => {
   expect(() =>
     loadConfig({
       E2B_API_KEY: "e2b-test-key",
@@ -368,18 +365,30 @@ test("loadConfig refuses the placeholder E2B_TEMPLATE_ID default", () => {
   ).toThrow(/E2B_TEMPLATE_ID is not configured/);
 });
 
-test("loadConfig requires E2B_API_KEY (the runtime executes inside E2B)", () => {
-  expect(() => loadConfig({ E2B_API_KEY: undefined })).toThrow(
+test("the core can boot in JWT mode without mail, providers or execution", () => {
+  const core = jwtConfig({ E2B_API_KEY: undefined, E2B_TEMPLATE_ID: undefined });
+  const config = loadConfig(core);
+  expect(isMailEnabled(config)).toBe(false);
+  expect(config.APPLICATION_LOCAL_EXECUTOR_ENABLED).toBe(false);
+  expect(config.APPLICATION_WORKER_ENABLED).toBe(false);
+  expect(config.E2B_TEMPLATE_ID).toBe("");
+  expect(() => loadConfig({ ...core, RUNTIME_GATEWAY_BASE_URL: "https://external.example" })).toThrow(/loopback/);
+  expect(() => loadConfig({ ...core, REDIS_URL: undefined })).toThrow(/REDIS_URL/);
+  expect(() => loadConfig({ ...core, APPLICATION_WORKER_ENABLED: "true" })).toThrow(/application executor/);
+  expect(loadConfig({ ...core, APPLICATION_WORKER_ENABLED: "true", APPLICATION_LOCAL_EXECUTOR_ENABLED: "true" })
+    .E2B_API_KEY).toBeUndefined();
+});
+
+test("a key and a real template are required together", () => {
+  expect(() => loadConfig({ E2B_API_KEY: "key" })).toThrow(/E2B_TEMPLATE_ID/);
+  expect(() => loadConfig({ E2B_TEMPLATE_ID: "template" })).toThrow(
     /E2B_API_KEY is required/
   );
 });
 
 test("loadConfig skipRuntimeChecks bypasses E2B validation for the migration runner", () => {
-  // The migration runner only needs a DATABASE_URL — it must load with no E2B
-  // key/template, since those aren't present in the CI/deploy step that runs
-  // `pnpm db:migrate`.
   const config = loadConfig(
-    { E2B_API_KEY: undefined, E2B_TEMPLATE_ID: undefined },
+    { E2B_API_KEY: "partial", E2B_TEMPLATE_ID: undefined },
     undefined,
     { skipRuntimeChecks: true }
   );

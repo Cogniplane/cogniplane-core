@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 
+import {SessionReviews} from "../../../components/session-reviews";
 import { AdminSessionsSection } from "../../../components/admin/sessions/admin-sessions-section";
 import { AdminSessionsFilters } from "../../../components/admin/sessions/admin-sessions-filters";
 import {
@@ -24,6 +25,7 @@ export default function AdminSessionsPage() {
   const pathname = usePathname();
   const searchParams = useSearchParams();
 
+  const [reviewSession] = useState(() => searchParams.get("review") ?? undefined);
   const [state, setState] = useState<SessionsFilterState>(() => {
     const initial = parseStateFromSearchParams(new URLSearchParams(searchParams.toString()));
     if (!searchParamsHaveAnyFilter(new URLSearchParams(searchParams.toString()))) {
@@ -75,6 +77,7 @@ export default function AdminSessionsPage() {
 
   return (
     <section id="sessions" className="flex flex-col gap-5 pt-5">
+      <SessionReviews sessionId={reviewSession} />
       <AdminSessionsPresets state={state} onApply={setState} />
       <AdminSessionsFilters state={state} onChange={setState} onClear={handleClear} />
       <AdminSessionsSection

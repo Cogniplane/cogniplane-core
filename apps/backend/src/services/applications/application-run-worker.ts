@@ -1,4 +1,5 @@
-import type { DatasetColumn, PinnedInputSnapshot } from "@cogniplane/shared-types";
+import type { ApplicationExecutorKind, PinnedInputSnapshot } from "@cogniplane/shared-types";
+import { hasRequiredColumns, inputTypes, freshnessLimit } from "./input-contract.js";
 import type { FastifyBaseLogger } from "fastify";
 
 import { type Pool, withTransaction } from "../../lib/db.js";
@@ -17,6 +18,13 @@ import type { ApplicationStore } from "./application-store.js";
 import { type ApplicationTriggerStore, EVENT_PAYLOAD_RETENTION_DAYS } from "./application-trigger-store.js";
 import { CsvValidationError, type DatasetStore, validateInputCsvContent } from "./dataset-store.js";
 
+// Compare complete runtime tuples before the limit. A different worker
+// may still serve the release during an upgrade.
+const COMPATIBLE_RELEASE = `EXISTS (
+  SELECT FROM jsonb_to_recordset($2::jsonb) AS runtime(kind text, engine text, template text)
+   WHERE (rel.executor_kind,rel.engine_version,rel.template_version) = (runtime.kind,runtime.engine,runtime.template)
+)`;
+
 export type ApplicationRunWorkerDeps = {
   db: Pool;
   maintenanceDb: Pool;
@@ -27,6 +35,8 @@ export type ApplicationRunWorkerDeps = {
   /** Ends approval requests past their deadline. */
   actions?: Pick<ApplicationActionStore, "expireAction">;
   ingestion?: DatasetIngestionService;
+  executors: readonly ApplicationExecutorKind[];
+  healthyExecutors?: () => Promise<readonly ApplicationExecutorKind[]>;
   executor: ApplicationExecutor;
   policyGuard: ApplicationPolicyGuard;
   logger: Pick<FastifyBaseLogger, "info" | "warn" | "error" | "debug">;
@@ -55,6 +65,14 @@ export class ApplicationRunWorker {
   private readonly syncAbort = new AbortController();
 
   constructor(private readonly deps: ApplicationRunWorkerDeps) {}
+
+  private async healthyRuntimes() {
+    const kinds = await this.deps.healthyExecutors?.() ?? this.deps.executors;
+    return JSON.stringify(kinds.map(kind => {
+      const runtime = this.deps.executor.getRuntimeDescriptor?.(kind) ?? this.deps.executor;
+      return { kind, engine: runtime.engineVersion, template: runtime.templateVersion };
+    }));
+  }
 
   start(): void {
     if (this.timer || this.closed) return;
@@ -86,11 +104,13 @@ export class ApplicationRunWorker {
     this.running = true;
     try {
       const reclaimed = await this.reclaimExpiredLeases();
-      await this.drainSandboxCleanup();
+      if (this.deps.executors.includes("e2b_duckdb")) await this.drainSandboxCleanup();
       await this.expireDueActions();
       await this.clearOldEventPayloads();
-      const enqueued = (await this.enqueueDueScheduledApps()) + (await this.processDueEvents());
-      const processed = await this.processQueuedRuns();
+      const runtimes = await this.healthyRuntimes();
+      if (this.closed) return { enqueued: 0, reclaimed, processed: 0 };
+      const enqueued = (await this.enqueueDueScheduledApps(runtimes)) + (await this.processDueEvents(runtimes));
+      const processed = await this.processQueuedRuns(runtimes);
       return { enqueued, reclaimed, processed };
     } catch (error) {
       this.deps.logger.error({ err: error }, "application run worker tick failed");
@@ -285,7 +305,7 @@ export class ApplicationRunWorker {
     }
   }
 
-  private async enqueueDueScheduledApps(): Promise<number> {
+  private async enqueueDueScheduledApps(runtimes: string): Promise<number> {
     const due = await this.deps.maintenanceDb.query<{
       tenant_id: string;
       application_id: string;
@@ -294,12 +314,18 @@ export class ApplicationRunWorker {
        FROM applications
        WHERE status = 'active'
          AND active_release_id IS NOT NULL
+         AND report_state='active'
          AND schedule_cron IS NOT NULL
          AND next_run_at IS NOT NULL
          AND next_run_at <= NOW()
+         AND EXISTS (
+           SELECT 1 FROM application_releases rel
+           WHERE rel.tenant_id = applications.tenant_id AND rel.release_id = applications.active_release_id
+             AND ${COMPATIBLE_RELEASE}
+         )
        ORDER BY next_run_at ASC
        LIMIT $1`,
-      [BATCH_LIMIT]
+      [BATCH_LIMIT, runtimes]
     );
 
     let count = 0;
@@ -338,7 +364,7 @@ export class ApplicationRunWorker {
    * Turns due events into runs. The applications take turns, so the backlog of
    * one webhook does not delay the events of the others.
    */
-  private async processDueEvents(): Promise<number> {
+  private async processDueEvents(runtimes: string): Promise<number> {
     if (!this.deps.triggers) return 0;
     const due = await this.deps.maintenanceDb.query<{ tenant_id: string; event_id: string }>(
       `SELECT tenant_id, event_id
@@ -347,10 +373,16 @@ export class ApplicationRunWorker {
                 row_number() OVER (PARTITION BY tenant_id, application_id ORDER BY received_at, event_id) AS turn
          FROM application_events
          WHERE status = 'pending' AND next_attempt_at <= clock_timestamp()
+           AND EXISTS (
+             SELECT 1 FROM applications app
+             LEFT JOIN application_releases rel ON rel.tenant_id = app.tenant_id AND rel.release_id = app.active_release_id
+             WHERE app.tenant_id = application_events.tenant_id AND app.application_id = application_events.application_id
+               AND (rel.release_id IS NULL OR ${COMPATIBLE_RELEASE})
+           )
        ) waiting
        ORDER BY turn, received_at
        LIMIT $1`,
-      [EVENT_BATCH_LIMIT]
+      [EVENT_BATCH_LIMIT, runtimes]
     );
     let created = 0;
     for (const row of due.rows) {
@@ -380,21 +412,30 @@ export class ApplicationRunWorker {
     }
   }
 
-  private async processQueuedRuns(): Promise<number> {
+  private async processQueuedRuns(runtimes: string): Promise<number> {
     const queued = await this.deps.maintenanceDb.query<{ tenant_id: string; run_id: string }>(
       `SELECT tenant_id, run_id
        FROM application_runs
        WHERE status = 'queued'
+         AND EXISTS (
+           SELECT 1 FROM application_releases rel
+           WHERE rel.tenant_id = application_runs.tenant_id AND rel.release_id = application_runs.release_id
+             AND ${COMPATIBLE_RELEASE}
+         )
        ORDER BY created_at ASC
        LIMIT $1`,
-      [BATCH_LIMIT]
+      [BATCH_LIMIT, runtimes]
     );
 
     let processed = 0;
     const leaseDurationMs = this.deps.leaseDurationMs ?? DEFAULT_LEASE_DURATION_MS;
 
     for (const candidate of queued.rows) {
+      // A single calculation can outlast the health check interval. Rebuild
+      // the batch on the next tick if capacity changed since selection.
       if (this.closed) break;
+      const current = await this.healthyRuntimes();
+      if (this.closed || current !== runtimes) break;
       const claimed = await this.deps.applications.claimRunAttempt(
         candidate.tenant_id,
         candidate.run_id,
@@ -443,6 +484,8 @@ export class ApplicationRunWorker {
       if (
         application.status !== "active" ||
         application.mandateVersion !== run.mandateVersion ||
+        release.status !== "approved" ||
+        release.mandateVersion !== run.mandateVersion ||
         application.activeReleaseId !== release.releaseId
       ) {
         await this.deps.applications.failAttempt({
@@ -502,7 +545,7 @@ export class ApplicationRunWorker {
         const pinned = existingPinnedInputs?.[dsSpec.alias] ?? null;
         const snapshot = pinned
           ? await this.deps.datasets.getSnapshotById(run.tenantId, pinned.snapshotId)
-          : await this.deps.datasets.getLatestSnapshot(run.tenantId, dsSpec.datasetId);
+          : await this.deps.datasets.getLatestSnapshot(run.tenantId, dsSpec.datasetId, Boolean(application.builderDatasetId), new Date(run.referenceTime));
 
         if (!snapshot) {
           await this.deps.applications.failAttempt({
@@ -516,7 +559,12 @@ export class ApplicationRunWorker {
           });
           return;
         }
-        if (pinned && snapshot.checksumSha256 !== pinned.checksumSha256) {
+        if (
+          snapshot.datasetId !== dsSpec.datasetId ||
+          (pinned && (snapshot.checksumSha256 !== pinned.checksumSha256 ||
+            pinned.datasetId !== dsSpec.datasetId || pinned.snapshotId !== snapshot.snapshotId ||
+            pinned.version !== snapshot.version || pinned.sourceFormat !== snapshot.sourceFormat))
+        ) {
           await this.deps.applications.failAttempt({
             tenantId: run.tenantId,
             runId: run.runId,
@@ -563,10 +611,7 @@ export class ApplicationRunWorker {
           return;
         }
 
-        const ageCandidates = [dsSpec.maxAgeSeconds, datasetMeta?.maxFreshnessSeconds].filter(
-          (v): v is number => typeof v === "number" && v > 0
-        );
-        const effectiveMaxAgeSec = ageCandidates.length > 0 ? Math.min(...ageCandidates) : null;
+        const effectiveMaxAgeSec = freshnessLimit(dsSpec.maxAgeSeconds, datasetMeta?.maxFreshnessSeconds);
         if (effectiveMaxAgeSec !== null && refMs - freshAsOfMs > effectiveMaxAgeSec * 1000) {
           await this.deps.applications.failAttempt({
             tenantId: run.tenantId,
@@ -580,11 +625,7 @@ export class ApplicationRunWorker {
           return;
         }
 
-        const schemaByName = new Map<string, DatasetColumn["type"]>(
-          snapshot.schema.map((c) => [c.name, c.type])
-        );
-        const missingCols = dsSpec.requiredColumns.filter((c) => !schemaByName.has(c));
-        if (missingCols.length > 0) {
+        if (!hasRequiredColumns(dsSpec, snapshot.schema)) {
           await this.deps.applications.failAttempt({
             tenantId: run.tenantId,
             runId: run.runId,
@@ -650,11 +691,10 @@ export class ApplicationRunWorker {
           alias: dsSpec.alias,
           format: snapshot.sourceFormat,
           bytes,
+          expectedRowCount: snapshot.rowCount,
           requiredColumns: dsSpec.requiredColumns,
           requiredNonNullColumns: dsSpec.requiredNonNullColumns,
-          columnTypes: Object.fromEntries(
-            dsSpec.requiredColumns.map((col) => [col, dsSpec.columnTypes?.[col] ?? schemaByName.get(col) ?? "text"])
-          )
+          columnTypes: inputTypes(dsSpec, snapshot.schema)
         });
         if (!oldestSnapshotAt || snapTime < oldestSnapshotAt) {
           oldestSnapshotAt = snapTime;

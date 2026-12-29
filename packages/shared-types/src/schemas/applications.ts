@@ -117,7 +117,46 @@ export const DatasetProxyMcpSourceConfigSchema = z
   });
 export type DatasetProxyMcpSourceConfig = z.infer<typeof DatasetProxyMcpSourceConfigSchema>;
 
+export const WorkResourceSchema = z.object({
+  tenantId: z.string().min(1),
+  kind: z.enum(["dataset", "application", "project", "file", "artifact", "conversation", "job", "skill", "connection"]),
+  projectId: z.string().optional(),
+  id: z.string().min(1)
+});
+export const WorkActionSchema = z.enum(["manage_grants", "upload_csv", "create_application", "open", "draft", "submit", "run", "offer", "accept", "edit", "share", "manage"]);
+export const WorkAccessSchema = z.object({
+  resource: WorkResourceSchema,
+  decisions: z.array(z.object({
+    action: WorkActionSchema,
+    via: z.enum(["manager", "data_owner", "grant", "builder", "maintainer", "offer", "membership", "preset", "personal", "project", "organization", "team", "owner", "temporary"])
+  }))
+});
+export type WorkAccess = z.infer<typeof WorkAccessSchema>;
+export type WorkAction = z.infer<typeof WorkActionSchema>;
+
+export function permits(access: WorkAccess | undefined, action: WorkAction): boolean {
+  return access?.decisions.some(d => d.action === action) ?? false;
+}
+
+export const MaintenanceChangeSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("offer"), userId: z.string().min(1), version: z.number().int().positive() }).strict(),
+  z.object({ action: z.literal("cancel"), version: z.number().int().positive() }).strict(),
+  z.object({ action: z.literal("accept"), version: z.number().int().positive() }).strict()
+]);
+export type MaintenanceChange = z.infer<typeof MaintenanceChangeSchema>;
+export const GrantCandidatesSchema = z.object({
+  members: z.array(z.object({ userId: z.string(), name: z.string() }))
+});
+
+export const ReportStateSchema = z.enum(["active","paused","retired"]);
 export const DatasetSchema = z.object({
+  governedReports: z.array(z.object({
+    applicationId:z.string(),title:z.string(),revision:z.number().int().positive(),
+    state:ReportStateSchema, applicationStatus:ApplicationStatusSchema, audience:z.enum(["fixed","open","closed"]), replaced:z.boolean(),
+    lastDeliveredAt:z.iso.datetime().nullable(), sourceWithdrawn:z.boolean()
+  })).optional(),
+  continuingReports: z.array(z.object({ applicationId: z.string(), title: z.string(), closed: z.boolean() })).optional(),
+  access: WorkAccessSchema.optional(),
   datasetId: z.string(),
   tenantId: z.string(),
   name: z.string(),
@@ -179,7 +218,16 @@ export const DatasetSnapshotSchema = z.object({
 });
 export type DatasetSnapshotRecord = z.infer<typeof DatasetSnapshotSchema>;
 
+const csvPermissions = {
+  allowPresets: z.boolean().optional(),
+  canReview: z.boolean().optional(),
+  canUpload: z.boolean().optional(),
+  canBuild: z.boolean().optional(),
+  canSubmit: z.boolean().optional()
+};
+
 export const DatasetAccessGrantSchema = z.object({
+  ...csvPermissions,
   tenantId: z.string(),
   datasetId: z.string(),
   userId: z.string(),
@@ -281,6 +329,13 @@ export const ApplicationManifestSchema = z.object({
 export type ApplicationManifest = z.infer<typeof ApplicationManifestSchema>;
 
 export const ApplicationSchema = z.object({
+  access: WorkAccessSchema.optional(),
+  builderDatasetId: z.string().nullable().optional(),
+  maintainerUserId: z.string().nullable().optional(),
+  maintainerName: z.string().nullable().optional(),
+  responsibilityVersion: z.number().int().positive().optional(),
+  offeredTo: z.string().nullable().optional(),
+  offerBlocked: z.literal(true).optional(),
   applicationId: z.string(),
   tenantId: z.string(),
   slug: z.string(),
@@ -289,6 +344,7 @@ export const ApplicationSchema = z.object({
   status: ApplicationStatusSchema,
   mandateVersion: z.number().int().min(1),
   activeReleaseId: z.string().nullable(),
+  reportState: ReportStateSchema.optional(),
   scheduleCron: z.string().nullable(),
   scheduleTimezone: z.string(),
   nextRunAt: IsoDateSchema.nullable(),
@@ -405,6 +461,7 @@ export const ApplicationRunSchema = z.object({
   releaseId: z.string(),
   mandateVersion: z.number().int().min(1),
   triggerKind: ApplicationTriggerKindSchema,
+  internalOnly: z.literal(true).optional(),
   humanPresence: z.boolean(),
   initiatedByUserId: z.string().nullable(),
   referenceTime: IsoDateSchema,
@@ -447,6 +504,8 @@ export const ApplicationRunAttemptSchema = z.object({
 export type ApplicationRunAttemptRecord = z.infer<typeof ApplicationRunAttemptSchema>;
 
 export const ApplicationOutputSchema = z.object({
+  internalOnly: z.literal(true).optional(),
+  approvalChecked: z.boolean().optional(),
   outputId: z.string(),
   tenantId: z.string(),
   applicationId: z.string(),
@@ -529,9 +588,11 @@ export const CreateDatasetRequestSchema = z.object({
 export const UpdateDatasetSyncScheduleRequestSchema = z.object({ syncEnabled: z.boolean() }).strict();
 
 export const UpsertDatasetGrantRequestSchema = z.object({
+  ...csvPermissions,
   userId: z.string().trim().min(1),
   role: z.enum(["data_owner", "reader"]).default("reader")
-});
+}).refine(input => !input.canSubmit || input.canBuild, { message: "Submission needs Builder access." });
+export type DatasetGrantInput = z.infer<typeof UpsertDatasetGrantRequestSchema>;
 
 export const DatasetDetailResponseSchema = z.object({
   dataset: DatasetSchema,
@@ -548,6 +609,7 @@ export const DatasetSyncResponseSchema = z.object({
 export type DatasetSyncResponse = z.infer<typeof DatasetSyncResponseSchema>;
 
 export const CreateApplicationRequestSchema = z.object({
+  builderDatasetId: z.string().min(1).optional(),
   slug: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/),
   name: z.string().trim().min(1).max(120),
   description: z.string().trim().max(500).default(""),
@@ -568,6 +630,8 @@ export const ApproveApplicationReleaseRequestSchema = z.object({
 });
 
 export const TriggerApplicationRunRequestSchema = z.object({
+  internalOnly: z.literal(true).optional(),
+  retryRunId: z.string().min(1).optional(),
   referenceTime: IsoDateSchema.optional(),
   timezone: z.string().trim().min(1).max(64).optional()
 });
@@ -679,11 +743,40 @@ export const ReleaseTestSummarySchema = z.object({
 });
 export type ReleaseTestSummary = z.infer<typeof ReleaseTestSummarySchema>;
 
+export const RefreshProblemSchema = z.object({
+  applicationId: z.string(),
+  name: z.string(),
+  runId: z.string().nullable(),
+  referenceTime: IsoDateSchema.nullable(),
+  sourceVerifiedAt: IsoDateSchema.nullable(),
+  cause: z.enum(["access", "stale", "input", "review", "failed", "overdue"]),
+  sourceName: z.string().nullable(),
+  sourceOwner: z.string().nullable(),
+  canUpload: z.boolean(),
+  inputIssue: z.string().max(256).optional(),
+  failureAdvice: z.string().max(256).optional(),
+  needsReview: z.boolean().optional(),
+  retrying: z.boolean()
+}).strict();
+export type RefreshProblem = z.infer<typeof RefreshProblemSchema>;
+
+export const ReportTasksSchema = z.object({
+  assignments: z.array(ApplicationSchema.pick({
+    applicationId:true, name:true, reportState:true, scheduleCron:true, scheduleTimezone:true,
+    maintainerName:true, maintainerUserId:true, offeredTo:true, offerBlocked:true, responsibilityVersion:true, access:true
+  }).strict()),
+  refreshes: z.array(RefreshProblemSchema)
+}).strict();
+export type ReportTasks = z.infer<typeof ReportTasksSchema>;
+
 export const ApplicationDetailResponseSchema = z.object({
+  refreshProblem: RefreshProblemSchema.optional(),
+  executionAvailable: z.boolean().optional(),
   application: ApplicationSchema,
   activeRelease: ApplicationReleaseSchema.nullable(),
   releases: z.array(ApplicationReleaseSchema),
   currentOutput: ApplicationOutputSchema.nullable(),
+  currentPublicationId: z.string().optional(),
   recentRuns: z.array(ApplicationRunSchema),
   errorReports: z.array(ApplicationErrorReportSchema),
   testCases: z.array(ApplicationTestCaseSchema).default([]),

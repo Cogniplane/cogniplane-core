@@ -86,6 +86,8 @@ export function useAdminSessionDetailData(sessionId: string | null) {
       return getAdminSessionDetail(sessionId);
     },
     enabled: Boolean(sessionId),
+    gcTime: 0,
+    refetchOnWindowFocus: "always",
     retry: (failureCount, error) => {
       if (isSessionNotFound(error)) return false;
       return failureCount < 2;
@@ -95,7 +97,14 @@ export function useAdminSessionDetailData(sessionId: string | null) {
   const [retryFailure, setRetryFailure] = useState<{ scope: string | null; error: unknown } | null>(null);
   const scope = sessionId;
   const error = query.error ?? (query.isFetching && retryFailure?.scope === scope ? retryFailure.error : null);
-  const isNotFound = isSessionNotFound(error);
+  const until = query.data?.reviewUntil;
+  const [expired, setExpired] = useState<string | undefined>();
+  useEffect(() => {
+    if (!until) return;
+    const timer = setTimeout(() => setExpired(until), Math.max(0, Date.parse(until) - Date.now()));
+    return () => clearTimeout(timer);
+  }, [until]);
+  const isNotFound = isSessionNotFound(error) || (!!until && expired === until);
   const featureUnavailable =
     error && isRouteNotFoundError(error, "GET", "/admin/sessions");
   const available = !featureUnavailable;

@@ -3,11 +3,16 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { toast } from "sonner";
+import { fetchModels,requestJson,requestEmpty } from "../lib/api-client";
+import { queryKeys } from "../lib/query-keys";
 import { ProjectWorkspace } from "./project-workspace";
 import * as api from "../lib/project-api";
 import { listSessions, restoreSession, archiveSession, deleteSession, interruptSession } from "../lib/session-api";
 
 import type { Artifact, Project, Session } from "@cogniplane/shared-types";
+vi.mock("../lib/api-client", async original => ({
+  ...await original<typeof import("../lib/api-client")>(), fetchModels: vi.fn(),requestJson:vi.fn(),requestEmpty:vi.fn()
+}));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 vi.mock("./project-files", () => ({ ProjectFiles: ({ project }: { project: Project }) => <div data-testid="project-files">{project.archivedAt ? "Archived file library" : "File library"}</div> }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: vi.fn(), replace: vi.fn() }) }));
@@ -83,6 +88,8 @@ const reference: Artifact = {
 let client: QueryClient;
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.mocked(requestJson).mockResolvedValue([]);
+  vi.mocked(fetchModels).mockResolvedValue({ models: [], showEffortSelector: false, enabledToolIds: [] });
   vi.mocked(api.getProjectCapabilities).mockResolvedValue({ selection: null, version: 1, canEdit: true,
     skills: [], connectors: [] });
   vi.mocked(api.getProject).mockResolvedValue({
@@ -120,6 +127,41 @@ afterEach(() => {
   cleanup();
   client.clear();
 });
+it("offers a retry if checking the model list fails", async () => {
+  vi.mocked(fetchModels).mockRejectedValueOnce(new Error("offline"));
+  await open();
+  await screen.findByText(/Could not check model availability/);
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  await screen.findByText("New sessions need an available model.");
+  expect(fetchModels).toHaveBeenCalledTimes(2);
+});
+
+it("an editor can remove an edition link from this project",async()=>{
+  vi.mocked(requestJson).mockResolvedValueOnce([{reportId:"sales",publicationId:"week",referenceTime:time,title:"Sales",classification:"internal"}]);
+  const confirm=vi.spyOn(window,"confirm").mockReturnValue(true);
+  try {
+    await open();
+    fireEvent.click(await screen.findByRole("button",{name:"Remove link · Sales · Edition week"}));
+    await waitFor(()=>expect(requestEmpty).toHaveBeenCalledWith("/projects/p1/reports/week",{method:"DELETE"}));
+    await waitFor(()=>expect(screen.queryByText("Remove link")).toBeNull());
+  } finally { confirm.mockRestore(); }
+});
+
+it("keeps existing sessions visible and enables creation when models return", async () => {
+  await open();
+  await screen.findByText("New sessions need an available model.");
+  expect(screen.getByText("Research")).toBeTruthy();
+  const button = screen.getByRole("button", { name: "New session" }) as HTMLButtonElement;
+  expect(button.disabled).toBe(true);
+  fireEvent.click(button);
+  expect(api.createProjectSession).not.toHaveBeenCalled();
+  act(() => { client.setQueryData(queryKeys.models.list(), { models: [{ id: "configured" }] }); });
+  await waitFor(() => expect(button.disabled).toBe(false));
+  vi.mocked(api.createProjectSession).mockResolvedValue(session);
+  fireEvent.click(button);
+  await waitFor(() => expect(api.createProjectSession).toHaveBeenCalledWith(project.projectId));
+});
+
 async function open(view: "overview" | "settings" = "overview") {
   render(
     <QueryClientProvider client={client}>

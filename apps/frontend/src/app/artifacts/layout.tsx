@@ -13,7 +13,7 @@ export default function ArtifactsLayout({ children }: { children: ReactNode }) {
           className="mx-auto w-full max-w-6xl px-4 pt-4 md:px-8 md:pt-6"
           title="Artifacts"
           subtitle="Browse, preview, and download files across all your sessions."
-          destinations={["chat", "settings", "admin"]}
+          destinations={["home", "settings", "admin"]}
         />
         <div className="mx-auto w-full max-w-6xl px-4 pb-10 pt-4 md:px-8 md:pt-6">{children}</div>
       </main>

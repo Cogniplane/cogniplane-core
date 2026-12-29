@@ -238,7 +238,7 @@ export class ToolExecutionContextStore {
   async currentOwnerSecurityVersion(tenantId: string, userId: string): Promise<number | null> {
     return withTenantScope(this.db, tenantId, async (client) => {
       const result = await client.query<{ security_version: number }>(
-        `SELECT security_version FROM local_identities WHERE tenant_id = $1 AND user_id = $2`,
+        `SELECT security_version FROM accounts WHERE tenant_id = $1 AND user_id = $2`,
         [tenantId, userId]
       );
       return result.rows[0] ? Number(result.rows[0].security_version) : null;

@@ -129,6 +129,7 @@ function installBackend() {
     switch (`${method} ${path}`) {
       case "GET /auth/me":
         return { response: json(200, PERSON) };
+      case "GET /me/security/devices": return {response:json(200,{devices:[],enabled:false,available:false})};
       case "GET /me/security":
         return { response: json(200, {
           passwordChangedAt: null,

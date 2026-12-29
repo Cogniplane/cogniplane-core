@@ -1,3 +1,4 @@
+import {reviewSql} from "../../services/session-review.js";
 import type { FastifyRequest } from "fastify";
 import type { PoolClient } from "pg";
 
@@ -62,11 +63,11 @@ export function toAdminSessionReadSubject(row: Record<string, unknown>): AdminSe
 export async function findAdminSessionReadSubject(
   client: Pick<PoolClient, "query">,
   tenantId: string,
-  sessionId: string
+  sessionId: string,userId:string
 ): Promise<AdminSessionReadSubject | null> {
   const result = await client.query(
-    `SELECT ${ADMIN_SESSION_READ_SUBJECT_COLUMNS} FROM sessions s WHERE s.tenant_id = $1 AND s.session_id = $2`,
-    [tenantId, sessionId]
+    `SELECT ${ADMIN_SESSION_READ_SUBJECT_COLUMNS} FROM sessions s WHERE s.tenant_id = $1 AND s.session_id = $2 AND ${reviewSql("s","$3")}`,
+    [tenantId, sessionId,userId]
   );
   const row = result.rows[0];
   return row ? toAdminSessionReadSubject(row) : null;

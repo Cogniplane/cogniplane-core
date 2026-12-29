@@ -44,7 +44,7 @@ const PURGE_MAX_BATCHES = 20;
 const LINK_STILL_WORKS = `(
   email_outbox.token_hash IS NULL OR EXISTS (
     SELECT 1 FROM auth_action_tokens t
-    JOIN local_identities li ON li.tenant_id = t.tenant_id AND li.user_id = t.user_id
+    JOIN accounts li ON li.tenant_id = t.tenant_id AND li.user_id = t.user_id
     WHERE t.token_hash = email_outbox.token_hash AND t.used_at IS NULL AND t.expires_at > now()
       AND t.security_version = li.security_version
   )
@@ -171,29 +171,32 @@ export class MailOutboxWorker {
       `
         WITH waiting AS (
           SELECT tenant_id, email_id, next_attempt_at,
-                 kind IN ('password_reset_link', 'account_setup_link') AS is_link,
+                 kind IN ('password_reset_link', 'account_setup_link', 'invitation','login_code') AS is_link,
                  row_number() OVER (
                    PARTITION BY tenant_id
-                   ORDER BY kind IN ('password_reset_link', 'account_setup_link') DESC, next_attempt_at
+                   ORDER BY kind IN ('password_reset_link', 'account_setup_link', 'invitation','login_code') DESC, next_attempt_at,email_id
                  ) AS turn
           FROM email_outbox
           WHERE status = 'queued' AND next_attempt_at <= now() AND expires_at > now()
             AND ${LINK_STILL_WORKS}
         ),
         due AS (
-          SELECT o.tenant_id, o.email_id
+          SELECT o.tenant_id, o.email_id,w.is_link,w.turn,w.next_attempt_at
           FROM email_outbox o
           JOIN waiting w ON w.tenant_id = o.tenant_id AND w.email_id = o.email_id
           WHERE o.status = 'queued'
-          ORDER BY w.is_link DESC, w.turn, w.next_attempt_at
+          ORDER BY w.is_link DESC, w.turn, w.next_attempt_at,w.email_id
           LIMIT $1
           FOR UPDATE OF o SKIP LOCKED
-        )
+        ), claimed AS (
         UPDATE email_outbox o
         SET status = 'sending', attempts = o.attempts + 1, claim_token = $2, claimed_at = now(), updated_at = now()
         FROM due
         WHERE o.tenant_id = due.tenant_id AND o.email_id = due.email_id
         RETURNING o.tenant_id, o.email_id, o.kind, o.message_encrypted, o.attempts
+        )
+        SELECT claimed.* FROM claimed JOIN due USING(tenant_id,email_id)
+        ORDER BY due.is_link DESC,due.turn,due.next_attempt_at,due.email_id
       `,
       [BATCH_SIZE, claimToken]
     );
@@ -214,7 +217,7 @@ export class MailOutboxWorker {
     // Checked again just before the send: an earlier send of this batch can
     // take long, and the link can be replaced or used meanwhile, or the claim
     // can expire and pass to another process.
-    const state = await this.stateBeforeSend(row, claimToken);
+    const state = await this.stateBeforeSend(row, claimToken, mail.to);
     if (state === "not_ours") return;
     // stop() can come during that query: hand the claims back, send nothing.
     if (this.stopping) {
@@ -223,7 +226,7 @@ export class MailOutboxWorker {
     }
     if (state === "dead") {
       await this.finish(row, claimToken, { kind: "expired" });
-      this.deps.logger.info(log, "Mail not sent: its link no longer works or it expired");
+      this.deps.logger.info(log, "Mail not sent: its recipient changed, its link no longer works or it expired");
       return;
     }
     let failure: SendFailure | null = null;
@@ -246,14 +249,50 @@ export class MailOutboxWorker {
     this.deps.logger.warn({ ...log, code: failure.code }, "Mail send failed; will retry");
   }
 
-  private async stateBeforeSend(row: ClaimedRow, claimToken: string): Promise<"deliverable" | "dead" | "not_ours"> {
+  private async stateBeforeSend(row: ClaimedRow, claimToken: string, recipient: string): Promise<"deliverable" | "dead" | "not_ours"> {
+    // Some notices select recipients before the account lock is taken.
+    // Only the address-change warning goes to the previous mailbox, and
+    // only until another profile claims it. Never retarget encrypted mail.
     const result = await this.deps.db.query<{ deliverable: boolean }>(
       `
-        SELECT (expires_at > now() AND ${LINK_STILL_WORKS}) AS deliverable
+        SELECT (expires_at > now() AND ${LINK_STILL_WORKS} AND
+          CASE WHEN kind = 'invitation' THEN EXISTS (
+            SELECT 1 FROM invitations i
+            JOIN accounts a ON a.tenant_id=i.tenant_id AND a.user_id=i.issuer_id
+            JOIN tenant_memberships m ON m.tenant_id=a.tenant_id AND m.user_id=a.user_id
+            WHERE i.tenant_id=email_outbox.tenant_id AND i.email_id=email_outbox.email_id
+              AND i.token_hash IS NOT NULL AND i.expires_at > clock_timestamp() AND i.email_key=lower(btrim($4))
+              AND a.status='active' AND a.security_version=i.issuer_version
+              AND (m.role='owner' OR (m.role='admin' AND i.role='member' AND i.return_user_id IS NULL)
+                OR (m.can_invite AND i.project_id IS NOT NULL AND i.role='member' AND i.return_user_id IS NULL))
+              AND (i.project_id IS NULL OR EXISTS(SELECT FROM project_memberships pm JOIN projects p USING(tenant_id,project_id)
+                WHERE pm.tenant_id=i.tenant_id AND pm.project_id=i.project_id AND pm.user_id=i.issuer_id AND pm.role='owner' AND p.archived_at IS NULL))
+              AND CASE WHEN i.return_user_id IS NULL THEN
+                NOT EXISTS (SELECT FROM users u WHERE u.email_key=i.email_key)
+              ELSE EXISTS (
+                SELECT FROM accounts target JOIN account_email_claims c USING (tenant_id,user_id)
+                 WHERE target.tenant_id=i.tenant_id AND target.user_id=i.return_user_id AND target.status='removed'
+                   AND target.security_version=i.return_version AND c.email_key=i.email_key
+              ) END
+          ) WHEN kind IN ('application_action','application_approval_requested','test_email','tenant_setting_changed') THEN
+            EXISTS (SELECT FROM users u JOIN accounts a USING (user_id) JOIN tenant_memberships m USING (tenant_id,user_id)
+              WHERE a.tenant_id=email_outbox.tenant_id AND a.user_id=email_outbox.user_id AND u.email=$4
+                AND a.status='active' AND CASE email_outbox.kind
+                  WHEN 'application_action' THEN true
+                  WHEN 'tenant_setting_changed' THEN m.role='owner'
+                  ELSE m.role IN ('owner','admin') END)
+          WHEN kind='login_code' THEN EXISTS(SELECT FROM accounts a JOIN account_email_claims c USING(tenant_id,user_id)
+            WHERE a.tenant_id=email_outbox.tenant_id AND a.user_id=email_outbox.user_id AND a.status='active'
+            AND a.email_login_code AND c.email_key=lower(btrim($4)))
+          WHEN kind = 'email_changed' THEN
+            NOT EXISTS (SELECT 1 FROM users WHERE email_key = lower(btrim($4)))
+          ELSE
+            EXISTS (SELECT 1 FROM users u WHERE u.user_id = email_outbox.user_id AND u.email = $4)
+          END) AS deliverable
         FROM email_outbox
         WHERE tenant_id = $1 AND email_id = $2 AND claim_token = $3
       `,
-      [row.tenant_id, row.email_id, claimToken]
+      [row.tenant_id, row.email_id, claimToken, recipient]
     );
     const found = result.rows[0];
     if (!found) return "not_ours";

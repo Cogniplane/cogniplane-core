@@ -20,7 +20,7 @@ and accounts are in [auth](auth.md) and [local accounts](local-accounts.md).
   with `X-Step-Up`.
 - The actions are the keys of `STEP_UP_ROUTES`
   (`services/auth/step-up-routes.ts`): account and factor changes, manager
-  actions on a member, the MFA policy, the [data routes](#data-routes), [weaker
+  actions on a member, [team changes](auth.md#teams-and-permission-presets), the MFA policy, the [data routes](#data-routes), [weaker
   controls and skill releases](#weaker-controls-and-skill-releases), and the
   marketplace setting. The comments in that file give each condition; for
   example, a password change needs step-up only when the account has a second
@@ -53,6 +53,14 @@ checks and before the change:
   it is created, turned on or gets a new secret, not when it is turned off. A
   dataset refresh trigger needs none.
 - Data routes outside `/admin/` use the admin rate limit (`admin_query`).
+- [Publication decisions](applications.md#publication-review) use a dedicated
+  single-use action and queue an owner notice. A sole owner must supply a
+  second factor even if password-only sign-in is allowed. Development headers
+  cannot authorize the sole-owner exception.
+
+- A [report lifecycle change](applications.md#report-lifecycle) requires
+  its own single-use action and a current CSV owner grant. The decision,
+  audit record and configured owner notice commit together.
 
 ## Weaker controls and skill releases
 
@@ -77,7 +85,9 @@ every user, and every skill release:
 
 - `services/mail/setting-change-notices.ts` queues `tenant_setting_changed` for
   each data-route change, weaker change, skill release and tenant rename, to
-  every owner with an address, through the [email outbox](email.md). The notice
+  each active owner with an address, through the [email outbox](email.md).
+  The worker checks that the recipient is still an active owner before sending.
+  The notice
   is written in the transaction of the change's audit event, so it exists only
   if the change commits.
 - Fixed subject. It names who, which setting and object, which fields, and when;

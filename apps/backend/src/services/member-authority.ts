@@ -30,6 +30,9 @@ export type ManagerRightsError = "cannot_manage_self" | "cannot_manage_owner" | 
  * collision between a tenant and an email cannot make them one lock and
  * deadlock two requests.
  */
+export const TENANT_MEMBERSHIP_READ_LOCK_SQL =
+  `SELECT pg_advisory_xact_lock_shared(hashtext('tenant_membership_changes'), hashtext($1))`;
+
 export const TENANT_MEMBERSHIP_LOCK_SQL =
   `SELECT pg_advisory_xact_lock(hashtext('tenant_membership_changes'), hashtext($1))`;
 
@@ -64,13 +67,16 @@ export async function currentRole(client: PoolClient, tenantId: string, actor: M
   const expectedVersion = typeof actor === "string" ? undefined : actor.securityVersion;
   if (expectedVersion !== undefined) {
     const identity = await client.query<{ security_version: number }>(
-      `SELECT security_version FROM local_identities WHERE tenant_id = $1 AND user_id = $2 FOR SHARE`,
+      `SELECT security_version FROM accounts WHERE tenant_id = $1 AND user_id = $2 FOR SHARE`,
       [tenantId, userId]
     );
     if (identity.rows[0]?.security_version !== expectedVersion) return null;
   }
   const result = await client.query<{ actor_role: string }>(
-    `SELECT role AS actor_role FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2`,
+    `SELECT role AS actor_role FROM tenant_memberships
+       JOIN accounts USING (tenant_id, user_id)
+       WHERE tenant_id = $1 AND user_id = $2 AND accounts.status = 'active'
+       FOR SHARE OF accounts`,
     [tenantId, userId]
   );
   const role = result.rows[0]?.actor_role;
@@ -112,13 +118,9 @@ export function mayAssignRole(
 }
 
 /**
- * A manager gives the owner role only to an active local account, at creation
- * or by a role change. Nobody can reset, enable, demote, or remove an owner,
- * so an owner account that is not active stays locked, and only the operator
- * command auth:recover-owner can open it. A new account is pending_setup, so
- * a manager cannot create an owner: the person becomes an owner after setup.
- * The operator commands (auth:bootstrap, auth:recover-owner) do not use this
- * rule.
+ * The initial status check for promotion. The ownership review also
+ * requires enrolled methods, recovery codes and independent approval when
+ * available. Only an active owner can request their own step-down.
  */
 export function ownerRoleRefusal(
   role: TenantMembershipRole,

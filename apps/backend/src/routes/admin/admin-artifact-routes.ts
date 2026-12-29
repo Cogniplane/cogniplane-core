@@ -1,3 +1,4 @@
+import {reviewSql} from "../../services/session-review.js";
 import { randomBytes } from "node:crypto";
 
 import type { FastifyInstance } from "fastify";
@@ -32,12 +33,7 @@ export async function registerAdminArtifactRoutes(
   app: FastifyInstance,
   stores: AdminArtifactRouteStores
 ): Promise<void> {
-  // The admin file index: the files of every session of the caller's tenant,
-  // personal and project. An owner or admin needs no project role
-  // (docs/architecture/auth.md, "Admin access to session content").
-  // Read-only. The store owns the scope (the tenant) and the list rules; a
-  // download goes through the token route below, which checks the file again
-  // and writes the audit event.
+  // Review access is checked independently on list, mint and redemption.
   app.get(
     "/admin/artifacts",
     withAdmin(app, async (request, reply) => {
@@ -49,6 +45,7 @@ export async function registerAdminArtifactRoutes(
       const query = queryResult.value;
       try {
         const { items, nextCursor } = await stores.artifacts.listForAdmin(request.auth.tenantId, {
+          reviewerId:request.auth.userId,
           userId: query.userId,
           q: query.q,
           tag: query.tag,
@@ -92,10 +89,10 @@ export async function registerAdminArtifactRoutes(
               s.project_id
             FROM artifacts a
             JOIN sessions s ON s.tenant_id = a.tenant_id AND s.session_id = a.session_id
-            WHERE a.tenant_id = $1 AND a.artifact_id = $2
+            WHERE a.tenant_id = $1 AND a.artifact_id = $2 AND ${reviewSql("s","$3")}
             LIMIT 1 FOR SHARE OF s
           `,
-          [tenantId, artifactId]
+          [tenantId, artifactId,request.auth.userId]
         );
 
         const artifact = artifactRow.rows[0];
@@ -109,8 +106,8 @@ export async function registerAdminArtifactRoutes(
           return { kind: "not_ready" as const };
         }
 
-        // The file of a personal or of a project session: the owner or admin
-        // role is the access check, not a project role. The token names the
+        // The file of a personal or of a project session: the session review
+        // is the access check, not a project role. The token names the
         // artifact owner as its user and the admin as its issuer. The session
         // lock keeps the project of the audit event true until the commit: a
         // move into a project waits for it.

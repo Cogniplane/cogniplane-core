@@ -7,6 +7,7 @@ import type { LocalAuth } from "../services/auth/local-auth.js";
 import type { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 import type { RequestLimitsInterface } from "../services/request-limits.js";
 import type { PrivilegedAuthStateLookup } from "../services/tenant-member-store.js";
+import { installationOpen } from "../services/auth/installation-setup.js";
 import { type LocalAuthRoutes, registerLocalAuthRoutes } from "./auth-local.js";
 import { createRefreshTokenRotationService, registerSessionRoutes } from "./auth-session.js";
 
@@ -38,12 +39,16 @@ export async function registerAuthRoutes(app: FastifyInstance, deps: AuthRouteDe
   }
 
   // Public in every mode: the login page reads it before anyone signs in.
-  app.get("/auth/config", async () => ({
-    mode: config.AUTH_MODE,
-    // Self-service recovery sends a link by email.
-    passwordRecovery: isMailEnabled(config),
-    passkeys: arePasskeysEnabled(config)
-  }));
+  app.get("/auth/config", async (_request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const setupAvailable = config.AUTH_MODE === "jwt" && deps.appDb && await installationOpen(deps.appDb);
+    return {
+      mode: config.AUTH_MODE,
+      passwordRecovery: isMailEnabled(config),
+      passkeys: arePasskeysEnabled(config),
+      ...(setupAvailable ? { setupAvailable: true } : {})
+    };
+  });
 
   switch (config.AUTH_MODE) {
     case "dev-headers":

@@ -5,7 +5,7 @@
 // /auth/me. A member must not see the screen, and the screen must not ask the
 // backend for the list of projects.
 
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 vi.hoisted(() => { delete process.env.NEXT_PUBLIC_DEV_USER_ID; });
@@ -64,7 +64,8 @@ it("shows a member no recovery screen, no project name, and never asks for the l
   const calls = stubBackend("member");
   mount();
 
-  await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/"));
+  expect((await screen.findByRole("link", { name: "Go to Home" })).getAttribute("href")).toBe("/");
+  expect(router.replace).not.toHaveBeenCalled();
   expect(screen.queryByRole("heading", { name: "Projects without an owner" })).toBeNull();
   expect(screen.queryByText("Q3 planning")).toBeNull();
   expect(screen.queryByRole("navigation", { name: "Admin sections" })).toBeNull();

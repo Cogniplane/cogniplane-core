@@ -1,3 +1,4 @@
+import {seedSessionReview} from "./support/fixtures.js";
 import { randomUUID } from "node:crypto";
 
 import Fastify from "fastify";
@@ -28,6 +29,8 @@ async function seedArtifact(tenantId: string, userId: string, sessionId: string)
      VALUES ($1, $2, $3, $4, 'upload', $5, 'text/plain', 'local', $6, 'ready')`,
     [artifactId, tenantId, sessionId, userId, `${artifactId}.txt`, `${tenantId}/${artifactId}`]
   );
+  const admins=await superuserPool().query("SELECT user_id FROM tenant_memberships WHERE tenant_id=$1 AND role IN ('admin','owner')",[tenantId]);
+  for(const admin of admins.rows)await seedSessionReview(tenantId,admin.user_id,sessionId);
   return artifactId;
 }
 
@@ -96,6 +99,7 @@ describe.skipIf(!adminDatabaseUrl())("admin file index", () => {
   test("an admin and an owner find the files of two members; a member gets 403", async () => {
     const tenant = await seedTenantWithMembers();
     const admin = await seedMemberWithFile(tenant.tenantId, "admin");
+    for(const person of [tenant.owner,tenant.first,tenant.second])await seedSessionReview(tenant.tenantId,admin.userId,person.sessionId);
     const h = await indexApp();
 
     for (const [caller, role] of [[tenant.owner, "owner"], [admin, "admin"]] as const) {
@@ -154,7 +158,7 @@ describe.skipIf(!adminDatabaseUrl())("admin file index", () => {
     }
 
     // The store applies the tenant predicate for a caller with broader database rights too.
-    const broad = await new ArtifactStore(superuserPool()).listForAdmin(tenant.tenantId, { limit: 100 });
+    const broad = await new ArtifactStore(superuserPool()).listForAdmin(tenant.tenantId, {reviewerId:tenant.owner.userId, limit: 100 });
     expect(broad.items.map((item) => item.artifact.artifactId).sort()).toEqual(own);
   });
 
@@ -268,6 +272,7 @@ describe.skipIf(!adminDatabaseUrl())("admin file index", () => {
         storageKey: `project/${sessionId}`, fileSizeBytes: 4, checksumSha256: "test", status: "ready",
         createdByType: "user", detail: {}
       });
+      await seedSessionReview(tenant.tenantId,tenant.owner.userId,sessionId);
       return { projectId: project.projectId, artifactId: artifact.artifactId };
     };
     const privateFile = await projectFile("private");

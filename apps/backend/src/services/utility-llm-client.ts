@@ -91,6 +91,7 @@ export class UtilityLlmClient {
 
       const response = await this.fetchImpl(url, {
         method: "POST",
+        redirect: "error",
         headers,
         body: JSON.stringify(body),
         signal: controller.signal

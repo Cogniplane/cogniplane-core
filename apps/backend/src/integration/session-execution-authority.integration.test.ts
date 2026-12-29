@@ -1,3 +1,7 @@
+import type { TeamChange, ShareChange } from "@cogniplane/shared-types";
+import { TeamStore } from "../services/team-store.js";
+import { SharingStore } from "../services/sharing-store.js";
+import { ProjectMemberStore } from "../services/project-member-store.js";
 import { describe, expect, test } from "vitest";
 
 import { SessionExecutionStore } from "../services/session-execution-store.js";
@@ -24,6 +28,64 @@ const messageStatus = async (messageId: string) => (await superuserPool().query(
   "SELECT status FROM messages WHERE message_id=$1", [messageId])).rows[0]?.status;
 
 describe.skipIf(!adminDatabaseUrl())("session execution authority", () => {
+  test("a turn keeps overlapping editor grants but losing the last grant permanently stops its approval", async () => {
+    const tenantId = await seedTenant(), userId = await seedUser(), ownerId = await seedUser();
+    await seedMembership(tenantId, ownerId, "owner");
+    await seedMembership(tenantId, userId);
+    const projects = new ProjectStore(appPool());
+    const { projectId } = await projects.create(tenantId, ownerId, "Shared analysis");
+    const owner = { tenantId, userId: ownerId, projectId, securityVersion: 0 };
+    const teams = new TeamStore(appPool()), shares = new SharingStore(appPool());
+    const team = async (change: TeamChange) => {
+      const { version } = await teams.preview(tenantId, owner, change);
+      await teams.commit(tenantId, owner, change, version);
+    };
+    const share = async (change: ShareChange) => shares.change(owner, (await shares.audience(owner)).version, change);
+    for (const name of ["Sales", "East"]) await team({ kind: "create", name, preset: "consumer" });
+    const directory = (await teams.directory(tenantId, owner)).teams;
+    const sales = directory.find(t => t.name === "Sales")!.teamId;
+    const teamId = directory.find(t => t.name === "East")!.teamId;
+    const seat = { kind: "roster", teamId, duty: "member", userId } as const;
+    const parent = { kind: "parent", teamId, parentId: sales } as const;
+    await team(parent);
+    await team({ ...seat, action: "add" });
+    const grant = { kind: "grant", role: "editor", history: true, until: null } as const;
+    const named = { ...grant, target: "person", id: userId } as const;
+    await share({ ...grant, target: "team", id: sales, recursive: true });
+    await share(named);
+    const sessionId = (await projects.createSession(tenantId, userId, projectId, "Turn"))!;
+    const actor = { tenantId, sessionId, userId };
+    const store = new SessionExecutionStore(appPool(), "replica-a");
+    const turn = await store.acquire(actor, 60_000);
+    const runtimeId = await seedRuntimeSession(tenantId, userId, sessionId);
+    await store.bindRuntime(turn, runtimeId);
+    const approvalId = await seedApproval({ ...actor, runtimeId });
+    const approval = async () => (await superuserPool().query(
+      "SELECT status FROM approvals WHERE approval_id=$1", [approvalId])).rows[0].status;
+    const members = new ProjectMemberStore(appPool());
+    await members.setMember(owner, userId, "editor");
+    await members.setMember(owner, userId, "viewer", { confirmRetainedRole: "editor" });
+    const revokeNamed = async () => share({ kind: "revoke", id: (await shares.audience(owner)).shares
+      .find(s => s.userId === userId && s.state === "granted")!.id });
+    await revokeNamed();
+    expect(await store.isCurrent(turn)).toBe(true);
+    expect(await approval()).toBe("pending");
+    await team({ ...seat, action: "remove" });
+    await team({ ...seat, action: "add" });
+    expect(await lease(turn.executionId)).toEqual({ status: "stopped", stop_reason: "permission_changed" });
+    expect(await approval()).toBe("expired");
+    const second = await store.acquire(actor, 60_000);
+    await team({ ...parent, parentId: null });
+    await team(parent);
+    expect(await store.isCurrent(second)).toBe(false);
+    await team({ ...seat, action: "remove" });
+    await share(named);
+    const third = await store.acquire(actor, 60_000);
+    await revokeNamed();
+    await share(named);
+    expect(await store.isCurrent(third)).toBe(false);
+  });
+
   test("after a stop on another replica, the session stays busy until the owner releases the lease", async () => {
     const h = await personalSession();
     const owner = new SessionExecutionStore(appPool(), "replica-a");

@@ -49,7 +49,7 @@ describe("TenantMfaPolicy", () => {
     api.fetchTenantMfaPolicy.mockResolvedValue("required_for_all");
     renderPolicy("admin");
 
-    fireEvent.click(await screen.findByRole("radio", { name: /optional/i }));
+    fireEvent.click(await screen.findByRole("radio", { name: /required for owners/i }));
     expect((screen.getByRole("button", { name: "Save rule" }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByText(/only an owner/i)).toBeTruthy();
   });
@@ -58,10 +58,10 @@ describe("TenantMfaPolicy", () => {
     api.fetchTenantMfaPolicy.mockResolvedValue("required_for_all");
     api.fetchMySecurity.mockResolvedValue({ passwordChangedAt: null, totpEnabled: true, recoveryCodesRemaining: 10, mfaRequired: true });
     api.stepUp.mockResolvedValue("step-up-token");
-    api.saveTenantMfaPolicy.mockResolvedValue("optional");
+    api.saveTenantMfaPolicy.mockResolvedValue("required_for_admins");
     renderPolicy("owner");
 
-    fireEvent.click(await screen.findByRole("radio", { name: /optional/i }));
+    fireEvent.click(await screen.findByRole("radio", { name: /required for owners/i }));
     fireEvent.click(screen.getByRole("button", { name: "Save rule" }));
     const dialog = await screen.findByRole("dialog");
     fireEvent.change(await within(dialog).findByLabelText("Code from your authenticator app"), { target: { value: "123456" } });
@@ -69,7 +69,7 @@ describe("TenantMfaPolicy", () => {
     await waitFor(() => expect(confirm.disabled).toBe(false));
     fireEvent.click(confirm);
 
-    await waitFor(() => expect(api.saveTenantMfaPolicy).toHaveBeenCalledWith("optional", "step-up-token"));
+    await waitFor(() => expect(api.saveTenantMfaPolicy).toHaveBeenCalledWith("required_for_admins", "step-up-token"));
     expect(api.stepUp).toHaveBeenCalledWith("tenant.mfa_policy", { totpCode: "123456" });
   });
 });
@@ -107,7 +107,7 @@ it("keeps the last saved rule and draft separate after a failed refresh", async 
   fireEvent.click(await screen.findByRole("radio", { name: /required for everyone/i }));
   await act(async () => { await client.refetchQueries(); });
   expect((await screen.findByRole("alert")).textContent).toMatch(/last known saved rule/i);
-  expect(screen.getByText("Last known saved rule: Optional.")).toBeTruthy();
+  expect(screen.getByText("Last known saved rule: Required for owners and admins.")).toBeTruthy();
   expect((screen.getByRole("radio", { name: /required for everyone/i }) as HTMLInputElement).checked).toBe(true);
 });
 
@@ -120,7 +120,7 @@ it("retains a failed save choice and refetches the saved rule", async () => {
   await screen.findByRole("alert");
   expect(api.fetchTenantMfaPolicy).toHaveBeenCalledTimes(2);
   expect((screen.getByRole("radio", { name: /required for everyone/i }) as HTMLInputElement).checked).toBe(true);
-  expect(screen.getByText("Saved rule: Optional.")).toBeTruthy();
+  expect(screen.getByText("Saved rule: Required for owners and admins.")).toBeTruthy();
 });
 
 it("guards repeated saves synchronously and preserves a choice made during the request", async () => {

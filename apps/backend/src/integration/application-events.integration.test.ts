@@ -26,6 +26,7 @@ import { ApplicationTriggerStore } from "../services/applications/application-tr
 import { DatasetStore } from "../services/applications/dataset-store.js";
 import { signWebhook } from "../services/applications/webhook-signature.js";
 import { LocalArtifactStorage } from "../services/artifacts/artifact-storage.js";
+import { MailOutboxWorker } from "../services/mail/mail-outbox-worker.js";
 import { MailOutbox } from "../services/mail/mail-outbox.js";
 import { TENANT_MEMBERSHIP_LOCK_SQL } from "../services/member-authority.js";
 import { PolicyDecisionStore } from "../services/policy/policy-decision-store.js";
@@ -148,22 +149,24 @@ async function setup(options: {
     sandboxId: null, columns: COLUMNS, rows: [ROW], totalRowCount: 1, executorStartMs: 5, executorDurationMs: 5,
     inputBytes: 10, outputBytes: 10, estimatedCostMicrousd: 1
   }));
-  const worker = new ApplicationRunWorker({
+  const makeWorker = (executors: ("e2b_duckdb" | "local_duckdb")[], templateVersion = TEMPLATE) => new ApplicationRunWorker({
+    executors,
     db: appPool(), maintenanceDb: maintenancePool(), applications, triggers, actions,
     datasets,
-    executor: { engineVersion: APPLICATION_ENGINE_VERSION, templateVersion: TEMPLATE, executeDuckDb } as ApplicationExecutor,
+    executor: { engineVersion: APPLICATION_ENGINE_VERSION, templateVersion, executeDuckDb } as ApplicationExecutor,
     policyGuard: new ApplicationPolicyGuard({
       rules: new PolicyRuleStore(appPool()), decisions: new PolicyDecisionStore(appPool()), tenantSettings: new TenantSettingsStore(appPool())
     }),
     logger: createSilentLogger()
   });
+  const worker = makeWorker(["e2b_duckdb"]);
   const enqueue = (initiatedByUserId: string | null = null) =>
     applications.enqueueRun(tenantId, app.applicationId, {
       triggerKind: initiatedByUserId ? "manual" : "schedule", humanPresence: Boolean(initiatedByUserId), initiatedByUserId
     });
   return {
     tenantId, owner, admin, member, mail, datasets, applications, triggers, actions, dataset, upload, release, manifest,
-    applicationId: app.applicationId, executeDuckDb, worker, enqueue,
+    applicationId: app.applicationId, executeDuckDb, worker, makeWorker, enqueue,
     ownerActor: { userId: owner, role: "owner", coolingOffMs: 0 },
     adminActor: { userId: admin, role: "admin", coolingOffMs: 0 }
   };
@@ -243,6 +246,27 @@ const createRefreshTrigger = (s: Setup) =>
   );
 
 describe.skipIf(!adminDatabaseUrl())("application events", () => {
+  test("a worker without the required executor leaves due events and schedules for a compatible worker", async () => {
+    const s = await setup();
+    const hook = await createWebhook(s);
+    const deliver = await webhookApp(s);
+    expect((await deliver({ ...hook, id: "msg_wait" })).statusCode).toBe(202);
+    await superuserPool().query(
+      `UPDATE applications SET schedule_cron = '0 8 * * *', next_run_at = now() - interval '1 hour'
+       WHERE tenant_id = $1 AND application_id = $2`, [s.tenantId, s.applicationId]
+    );
+    const incompatible = s.makeWorker(["e2b_duckdb"], "another-template");
+    expect((await incompatible.tick()).enqueued).toBe(0);
+    const local = s.makeWorker(["local_duckdb"]);
+    await local.tick();
+    await local.tick();
+    expect(await runsOf(s)).toHaveLength(0);
+    expect(await eventsOf(s)).toMatchObject([{ status: "pending", attempts: 0 }]);
+    await s.worker.tick();
+    expect((await runsOf(s)).map(run => run.trigger_kind).sort()).toEqual(["schedule", "webhook"]);
+    expect(await eventsOf(s)).toMatchObject([{ status: "run_created" }]);
+  });
+
   test("a webhook that arrives twice, also at the same time, gives one event and one run", async () => {
     const s = await setup();
     const hook = await createWebhook(s);
@@ -723,6 +747,10 @@ describe.skipIf(!adminDatabaseUrl())("application actions", () => {
   test("a newer report, a new release and a revoked mandate end a waiting request without an email", async () => {
     const s = await setup({ action: {} });
     const first = await waitingAction(s);
+    await expect(s.applications.enqueueRun(s.tenantId, s.applicationId, {
+      triggerKind: "manual", humanPresence: true, initiatedByUserId: s.owner, internalOnly: true
+    })).rejects.toMatchObject({ code: "invalid_validation_run" });
+    expect(await runsOf(s)).toHaveLength(1);
     const second = await waitingAction(s);
     expect(second.actionId).not.toBe(first.actionId);
     expect((await runsOf(s)).map((run) => [run.status, run.error_code])).toEqual([
@@ -735,6 +763,25 @@ describe.skipIf(!adminDatabaseUrl())("application actions", () => {
     expect((await runsOf(s))[2]).toMatchObject({ status: "cancelled", error_code: "mandate_revoked" });
     expect(await mailsOf(s, "application_action")).toEqual([]);
     expect(await s.actions.listActions(s.tenantId, { view: "pending" }, s.ownerActor)).toEqual([]);
+  });
+
+  test("a queued application email expires if the recipient is suspended before delivery", async () => {
+    const s = await setup({ action: { requiresApproval: false } });
+    await s.enqueue();
+    await s.worker.tick();
+    const db = superuserPool();
+    await db.query("UPDATE accounts SET status='disabled' WHERE tenant_id=$1 AND user_id=$2", [s.tenantId,s.member]);
+    await db.query("UPDATE email_outbox SET next_attempt_at=now() WHERE tenant_id=$1", [s.tenantId]);
+    const sender = { send: vi.fn(async () => {}), close: () => {} };
+    const worker = new MailOutboxWorker({ db: maintenancePool(), sender, secret: SECRET, logger: createSilentLogger() });
+    // The worker shares a fair queue with every tenant in the suite.
+    const queued = await db.query("SELECT count(*)::int AS n FROM email_outbox WHERE status='queued'");
+    for (let i = 0; i < queued.rows[0].n; i++) {
+      await worker.tick();
+      if ((await mailsOf(s, "application_action")).every(m => m.status !== "queued")) break;
+    }
+    const mails = await mailsOf(s, "application_action");
+    expect(Object.fromEntries(mails.map(m => [m.user_id,m.status]))).toEqual({[s.admin]:"sent",[s.member]:"expired"});
   });
 
   test("a revoked mandate takes back emails that are not sent yet", async () => {

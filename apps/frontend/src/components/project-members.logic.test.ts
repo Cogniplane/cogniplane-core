@@ -42,6 +42,12 @@ describe("leavesNoOwner", () => {
 });
 
 describe("describeMemberChange", () => {
+  it("confirms a team editor grant that exceeds the organization baseline", () => {
+    const bo = { ...member("bo", "editor"), otherRole: "editor" as const };
+    const notice = describeMemberChange(access([bo], "organization"), { member: bo, role: null }, false);
+    expect(notice.confirmRetainedRole).toBe("editor");
+    expect(notice.details).toContain("Other grants still give bo edit access.");
+  });
   it("warns that the project will have no owner when the only owner leaves", () => {
     const members = [member("ana", "owner", "Ana"), member("bo", "editor")];
     const notice = describeMemberChange(access(members), { member: members[0]!, role: null }, true);

@@ -1031,10 +1031,11 @@ describe("SchedulerWorker", () => {
     expect(jobRunsCompleted[0].errorMessage).toMatch(/runtime adapter is not available/);
 
     // No runtime session, no message rows (resolution happens before them),
-    // and the poison counter sees a failure.
+    // and a missing provider does not count toward disabling the job.
     expect(runtimeSessionsCreated.length).toBe(0);
     expect(messagesCreated.length).toBe(0);
-    expect(recordOutcomeCalls).toEqual([{ tenantId: job.tenantId, jobId: job.jobId, succeeded: false }]);
+    expect(recordOutcomeCalls).toEqual([]);
+    expect(jobRunsCreated[0].sessionId).toBeNull();
     expect(auditEvents.find((e) => e.type === "scheduler.job.run.failed")).toBeTruthy();
   });
 
@@ -1999,7 +2000,7 @@ describe("SchedulerWorker run history", () => {
 
     const runId = fakes.claimsCalled[0]?.runId;
     expect(fakes.runSessionsAttached).toEqual([]);
-    expect(fakes.resolveRuntimeCalls).toEqual([]);
+    expect(fakes.resolveRuntimeCalls).toEqual(["test-tenant"]);
     expect(fakes.jobRunsCompleted).toEqual([
       expect.objectContaining({ runId, status: "failed", errorMessage: GENERIC_TURN_FAILURE })
     ]);
@@ -2032,7 +2033,7 @@ describe("SchedulerWorker run history", () => {
     expect(fakes.recordOutcomeCalls).toEqual([]);
   });
 
-  test("session creation that outlives the timeout fails the run before the runtime resolves", async () => {
+  test("session creation that outlives the timeout fails the run before a turn starts", async () => {
     vi.useFakeTimers();
     try {
       const fakes = createFakeDeps({ dueJobs: [makeFakeJob()] });
@@ -2049,7 +2050,7 @@ describe("SchedulerWorker run history", () => {
 
       // The session exists, so the run links it; nothing else starts.
       expect(fakes.runSessionsAttached).toEqual([expect.objectContaining({ sessionId: "session-1" })]);
-      expect(fakes.resolveRuntimeCalls).toEqual([]);
+      expect(fakes.resolveRuntimeCalls).toEqual(["test-tenant"]);
       expect(fakes.messagesCreated).toEqual([]);
       expect(fakes.jobRunsCompleted).toEqual([expect.objectContaining({
         runId: fakes.claimsCalled[0]?.runId, status: "failed", errorMessage: "Scheduled job timed out after 10ms"
@@ -2070,7 +2071,7 @@ describe("SchedulerWorker run history", () => {
 
     await new SchedulerWorker(fakes.deps, { maxConcurrentJobs: 1, jobTimeoutMs: 60_000 }).tick();
 
-    expect(fakes.resolveRuntimeCalls).toEqual([]);
+    expect(fakes.resolveRuntimeCalls).toEqual(["test-tenant"]);
     expect(fakes.runMessageCalls).toEqual([]);
     expect(fakes.jobRunsCompleted).toEqual([expect.objectContaining({ status: "failed", errorMessage: GENERIC_TURN_FAILURE })]);
     expect(warnings).toContain("Scheduled job was deleted during the run; outcome not saved");

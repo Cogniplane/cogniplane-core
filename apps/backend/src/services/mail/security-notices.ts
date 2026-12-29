@@ -9,6 +9,8 @@ export type SecondFactorMethod = "totp" | "passkey";
 
 export type SecurityNotice =
   | { kind: "password_changed" }
+  | { kind: "email_changed" }
+  | { kind: "owner_recovered" }
   | { kind: "factor_added"; method: SecondFactorMethod }
   | { kind: "factor_removed"; method: SecondFactorMethod }
   | { kind: "admin_password_reset" }
@@ -34,6 +36,16 @@ type Body = { subject: string; paragraphs: string[] };
 function body(notice: SecurityNotice, context: NoticeContext, when: string): Body {
   const account = `your ${context.organization} account (${context.to})`;
   switch (notice.kind) {
+    case "owner_recovered":
+      return {
+        subject: "An operator started account recovery",
+        paragraphs: [`An operator reset sign-in for ${account} on ${when}. All sessions ended. Set up a new verification method when you sign in.`, NOT_YOU]
+      };
+    case "email_changed":
+      return {
+        subject: "Your sign-in email was changed",
+        paragraphs: [`The sign-in address for ${account} was changed on ${when}.`, NOT_YOU]
+      };
     case "password_changed":
       return {
         subject: "Your password was changed",

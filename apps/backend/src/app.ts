@@ -28,6 +28,11 @@ import { apiError } from "./lib/http-errors.js";
 import { registerTenantInFlightLimit, TenantInFlightLimiter } from "./lib/tenant-in-flight-limiter.js";
 import { registerSecurityHeaders } from "./lib/security-headers.js";
 import { registerAuthRoutes } from "./routes/auth.js";
+import { SessionReview } from "./services/session-review.js";
+import { SharingStore } from "./services/sharing-store.js";
+import { WorkStore } from "./services/work-store.js";
+import { registerWorkRoutes } from "./routes/work.js";
+import { TeamStore } from "./services/team-store.js";
 import { registerTenantRoutes } from "./routes/tenant.js";
 import { PrivilegedAuthStateLookup } from "./services/tenant-member-store.js";
 import { ApprovalStore } from "./services/auth/approval-store.js";
@@ -316,7 +321,7 @@ export async function buildApp() {
   // gating here rejects unauthenticated callers before body parsing/validation.
   switch (config.AUTH_MODE) {
     case "jwt": {
-      app.addHook("onRequest", jwtAuth(config, authStates, deps.integrationDescriptors.oauthCallbackPaths()));
+      app.addHook("onRequest", jwtAuth(config, authStates, deps.integrationDescriptors.oauthCallbackPaths(),localAuth?.refreshTokens));
       break;
     }
     case "dev-headers":
@@ -327,7 +332,9 @@ export async function buildApp() {
       throw new Error(`Unknown AUTH_MODE: ${String(unknownMode)}`);
     }
   }
+  registerWorkRoutes(app, new WorkStore(app.db),new SharingStore(app.db),localAuth,new SessionReview(app.db),deps.mcpServers);
   await registerTenantRoutes(app, {
+    teams: new TeamStore(app.db, config.APPLICATION_APPROVER_COOLING_OFF_MS),
     db: app.db,
     tenantOrgSettings: deps.tenantOrgSettings,
     githubConnections: deps.githubConnectionService,
@@ -429,6 +436,8 @@ export async function buildApp() {
         triggers: deps.applicationTriggers,
         actions: deps.applicationActions,
         ingestion: deps.datasetIngestion,
+        executors: deps.capacity.configured,
+        healthyExecutors: deps.capacity.healthy,
         executor: deps.applicationExecutor,
         policyGuard: deps.applicationPolicyGuard,
         logger: app.log,

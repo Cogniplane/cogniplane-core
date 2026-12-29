@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 
-import { operatorSandboxes, parseBootstrapArguments, parseRecoverOwnerArguments } from "./local-auth-commands-lib.js";
+import { operatorSandboxes, parseBootstrapArguments, parseEmailArguments, parseRecoverOwnerArguments } from "./local-auth-commands-lib.js";
 
 describe("operator command arguments", () => {
   test("bootstrap reads the tenant name, owner email, and optional owner name", () => {
@@ -18,6 +18,17 @@ describe("operator command arguments", () => {
     ["a flag as a value", ["--tenant-name", "--owner-email", "a@b.co"]]
   ])("bootstrap refuses %s", (_case, argv) => {
     expect(() => parseBootstrapArguments(argv)).toThrow(/Usage: auth:bootstrap/);
+  });
+
+  test("address changes and releases need distinct confirmations and an exact version", () => {
+    const base = ["--tenant-id", "t", "--user-id", "u", "--email", "a@b.co", "--version", "2"];
+    const verify = ["--verified-email", "b@c.co", "--confirm", "identity-and-mailbox"];
+    const release = ["--confirm", "release-removed"];
+    expect(parseEmailArguments([...base, ...verify])).toMatchObject({ action: "verify", expectedVersion: 2, verifiedEmail: "b@c.co" });
+    expect(parseEmailArguments([...base, ...release])).toMatchObject({ action: "release" });
+    for (const invalid of [base, [...base, ...verify.slice(0, 2), ...release], [...base.slice(0, -1), "-1", ...verify]]) {
+      expect(() => parseEmailArguments(invalid)).toThrow(/Usage: auth:email/);
+    }
   });
 
   test("recover-owner needs both the tenant and the email", () => {

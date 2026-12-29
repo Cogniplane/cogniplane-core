@@ -54,9 +54,12 @@ export type DataSettingChange =
   | PolicyRuleChange
   | SkillReleaseChange
   | { setting: "skill_marketplace" }
+  | { setting: "report_lifecycle"; applicationId: string; action: "pause" | "resume" | "retire" | "replace" }
+  | { setting: "application_publication"; applicationId: string; revision: number }
   | { setting: "application_release"; applicationId: string; releaseId: string; action: "approved" | "rolled_back" | "mandate_revoked" }
   | { setting: "dataset_proxy"; datasetId: string; serverId: string; toolName: string; change: "created" | "sync_enabled" }
   | { setting: "application_webhook"; applicationId: string; triggerId: string; change: "created" | "enabled" | "secret_rotated" }
+  | { setting: "ownership_request"; targetUserId: string; role: string }
   | { setting: "member_role"; targetUserId: string; previousRole: string; role: string };
 
 const POLICY_RULE_CHANGES: Record<PolicyRuleChange["change"], string> = {
@@ -147,6 +150,18 @@ export function describeChange(change: DataSettingChange): Field[] {
       ];
     case "skill_marketplace":
       return [["Setting", "Skill marketplace address"], ["Change", "A new address was saved."]];
+    case "report_lifecycle":
+      return [
+        ["Setting", "Report delivery"],
+        ["Application ID", headerSafe(change.applicationId)],
+        ["Change", { pause: "Paused", resume: "Resumed", retire: "Retired", replace: "Replaced" }[change.action]]
+      ];
+    case "application_publication":
+      return [
+        ["Setting", "Publication review"],
+        ["Application ID", headerSafe(change.applicationId)],
+        ["Change", `A reviewer recorded a decision on revision ${change.revision}.`]
+      ];
     case "application_release":
       return [
         ["Setting", "Governed application release"],
@@ -180,6 +195,13 @@ export function describeChange(change: DataSettingChange): Field[] {
         ["Application ID", headerSafe(change.applicationId)],
         ["Webhook ID", headerSafe(change.triggerId)],
         ["Change", WEBHOOK_CHANGES[change.change]]
+      ];
+    case "ownership_request":
+      return [
+        ["Setting", "Ownership review requested"],
+        ["Member ID", headerSafe(change.targetUserId)],
+        ["Requested role", headerSafe(change.role)],
+        ["Review", "Open People and confirm the same change within 24 hours if you approve it."]
       ];
     case "member_role":
       return [

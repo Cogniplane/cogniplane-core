@@ -283,7 +283,7 @@ export class ApplicationTriggerStore {
         application_active: boolean;
       }>(
         `SELECT t.application_id, ${VALID_SECRETS},
-                (a.status = 'active' AND a.active_release_id IS NOT NULL) AS application_active
+                (a.status = 'active' AND a.report_state = 'active' AND a.active_release_id IS NOT NULL) AS application_active
          FROM application_triggers t
          JOIN applications a ON a.tenant_id = t.tenant_id AND a.application_id = t.application_id
          WHERE t.tenant_id = $1 AND t.trigger_id = $2 AND t.kind = 'webhook' AND t.enabled`,
@@ -402,12 +402,20 @@ export class ApplicationTriggerStore {
         const applicationId = peek.rows[0]!.application_id;
         await this.lockApplication(client, tenantId, applicationId);
         const res = await client.query<Record<string, unknown>>(
-          `SELECT ${EVENT_COLUMNS} FROM application_events
+          `SELECT ${EVENT_COLUMNS}, EXISTS (
+             SELECT FROM applications a WHERE a.tenant_id=e.tenant_id AND a.application_id=e.application_id
+               AND a.report_state='active' AND (a.report_resumed_at IS NULL OR e.received_at>=a.report_resumed_at)
+           ) AS delivery_enabled FROM application_events e
            WHERE tenant_id = $1 AND event_id = $2 AND status = 'pending' AND next_attempt_at <= clock_timestamp()
            FOR UPDATE SKIP LOCKED`,
           [tenantId, eventId]
         );
         if (res.rowCount === 0) return { kind: "skipped" };
+        // A concurrent upload or webhook can finish after the pending-event sweep.
+        if (!res.rows[0]!.delivery_enabled) {
+          await this.finishEvent(client, tenantId, eventId, "discarded", null, "report_paused");
+          return { kind: "discarded" };
+        }
         const event = mapEvent(res.rows[0]!);
         const trigger = await client.query<{ enabled: boolean }>(
           `SELECT enabled FROM application_triggers WHERE tenant_id = $1 AND trigger_id = $2`,
@@ -450,6 +458,8 @@ export class ApplicationTriggerStore {
         await this.postpone(tenantId, eventId, "event_processing_failed").catch(() => undefined);
         throw error;
       }
+      // A release change after selection can require a different worker.
+      if (error.code === "executor_not_configured") return { kind: "skipped" };
       if (WAITING_ERROR_CODES.has(error.code)) {
         await this.postpone(tenantId, eventId, error.code);
         return { kind: "waiting" };
@@ -549,13 +559,16 @@ export class ApplicationTriggerStore {
     viewer: DatasetViewer,
     action: string
   ): Promise<void> {
-    await assertReadableDatasetsInTx(
-      client,
-      tenantId,
-      await this.inputDatasetIds(client, tenantId, applicationId),
-      viewer,
-      { action, applicationId }
+    // Before the first draft the Builder source is already restricted.
+    // Dataset triggers still require an actual input of a release.
+    const source = await client.query<{ builder_dataset_id: string | null }>(
+      "SELECT builder_dataset_id FROM applications WHERE tenant_id=$1 AND application_id=$2",
+      [tenantId, applicationId]
     );
+    const ids = await this.inputDatasetIds(client, tenantId, applicationId);
+    const builderSource = source.rows[0]?.builder_dataset_id;
+    if (builderSource) ids.push(builderSource);
+    await assertReadableDatasetsInTx(client, tenantId, ids, viewer, { action, applicationId });
   }
 
   private async audit(

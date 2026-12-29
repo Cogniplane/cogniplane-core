@@ -245,7 +245,7 @@ it("reports the effective organization access after removing an explicit members
   renderMembers({ access: { visibility: "organization", organizationRole: "editor" } });
   fireEvent.click(screen.getByRole("button", { name: "Remove Bo" }));
   fireEvent.click(within(await dialog()).getByRole("button", { name: "Remove member" }));
-  await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Bo's explicit role was removed. Organization sharing still gives edit access."));
+  await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Bo's explicit role was removed. Other grants still give edit access."));
   expect(updateProjectMember).toHaveBeenCalledWith("p1", "bo", { role: null, confirmRetainedRole: "editor" });
 });
 
@@ -254,5 +254,5 @@ it("reports the effective organization baseline after an explicit demotion", asy
   renderMembers({ access: { visibility: "organization", organizationRole: "editor" } });
   fireEvent.change(screen.getByLabelText("Role of Bo"), { target: { value: "viewer" } });
   fireEvent.click(within(await dialog()).getByRole("button", { name: "Change role" }));
-  await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Bo's explicit role is now viewer. Organization sharing still gives edit access."));
+  await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Bo's explicit role is now viewer. Other grants still give edit access."));
 });

@@ -105,18 +105,13 @@ an admin reconciles it. Rules: [model spending](architecture/model-spending.md).
 
 ### D17. Admins read project sessions, with an audit record
 
-An owner or admin of a tenant reads the header, the transcript and the files
-of each session of the tenant, also in a private project that they have no
-role in. Owners and admins already read personal chats. If a private project
-were closed to them, a member could move a flagged chat into a private project
-and remove it from review, as a member could with Trash. The role is a
-governance role for the tenant, so a project does not limit it. The cost is
-that a private project is not private from the owners and admins of its tenant.
-To keep that cost visible, the access is read-only, it exists on the Admin
-routes only, and each read of a transcript and each file download writes an
-audit event that names the admin and the project. On every other route the
-project role decides. Rules for each action:
-[auth](architecture/auth.md#admin-access-to-session-content). By explicit Phase 2
+M2.6 replaces the original tenant-wide content permission. The session list
+retains operational metadata for incident triage. Content requires a bounded,
+audited [session review](architecture/auth.md#admin-access-to-session-content).
+A review stays with a conversation when its creator moves it to a project
+or to Trash. Project access on ordinary routes stays independent.
+
+By explicit Phase 2
 exception for Governed Applications (`datasets.sensitivity = 'restricted'`),
 ungranted tenant owners and admins do **not** bypass dataset access grants
 (`dataset_access_grants` joined to live `tenant_memberships`); every permitted
@@ -229,10 +224,11 @@ the operational pool would contend with chat turns:
   (capped at 10,000 rows per release), with the complete JSON result stored in
   `ArtifactStorage` (`output_storage_key`) and checksum-verified.
 - **Enterprise-owned single-scope access:** every application has one
-  enterprise scope (`tenant`-owned); multi-team per-audience execution slicing
-  and declassified cross-audience aggregates are deferred. Active tenant
-  members read outputs, and every read, export and download re-checks live
-  membership so removed or revoked members lose access immediately.
+  enterprise scope (`tenant`-owned). Reading the original output still
+  requires live membership and input access. A separate [reviewed
+  publication](architecture/applications.md#result-delivery-and-withdrawal)
+  can disclose one approved aggregate row to named readers. It grants no
+  access to the inputs or export. Multi-team execution remains deferred.
 - **Deletion and retention:** every storage locator column (`storage_key`,
   `output_storage_key`) is registered in `STORAGE_LOCATOR_COLUMNS` and drained
   through `application_storage_gc` and tenant deletion ([data](architecture/data.md#stored-objects)).

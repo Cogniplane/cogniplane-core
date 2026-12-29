@@ -54,7 +54,7 @@ async function finishWaitingRunInTx(
 ): Promise<void> {
   await client.query(
     `UPDATE application_runs
-     SET status = $3, finished_at = now(), error_code = $4, error_message = $5
+     SET status = $3, finished_at = clock_timestamp(), error_code = $4, error_message = $5
      WHERE tenant_id = $1 AND run_id = $2 AND status = 'awaiting_approval'`,
     [tenantId, runId, status, error?.code ?? null, error?.message ?? null]
   );
@@ -180,7 +180,7 @@ async function dispatchInTx(
     const recipients = await client.query<{ user_id: string }>(
       `SELECT m.user_id
        FROM tenant_memberships m
-       JOIN local_identities li ON li.tenant_id = m.tenant_id AND li.user_id = m.user_id
+       JOIN accounts li ON li.tenant_id = m.tenant_id AND li.user_id = m.user_id
        WHERE m.tenant_id = $1 AND m.user_id = ANY($2::text[]) AND li.status = 'active'
          AND ${readsAllDatasets("m", "$3")}
        ORDER BY m.user_id`,
@@ -242,6 +242,7 @@ export async function stageRunActionInTx(
     application: { applicationId: string; name: string; slug: string };
     release: Pick<ApplicationReleaseRecord, "releaseId" | "manifest">;
     run: { runId: string; referenceTime: string };
+    internalOnly?: boolean;
     rowCount: number;
     mail: ApplicationMailQueue | null;
   }
@@ -249,6 +250,7 @@ export async function stageRunActionInTx(
   const { tenantId, application, release, run, rowCount, mail } = input;
   // A newer report replaces an approval request for an older one.
   await cancelApplicationActionsInTx(client, tenantId, application.applicationId, "superseded_by_newer_run");
+  if (input.internalOnly) return "succeeded";
   const spec = release.manifest.actions?.[0];
   if (!spec) return "succeeded";
   if (spec.onlyWhenRows && rowCount === 0) {
@@ -340,7 +342,7 @@ export async function stageRunActionInTx(
   const approvers = await client.query<{ user_id: string }>(
     `SELECT m.user_id
      FROM tenant_memberships m
-     JOIN local_identities li ON li.tenant_id = m.tenant_id AND li.user_id = m.user_id
+     JOIN accounts li ON li.tenant_id = m.tenant_id AND li.user_id = m.user_id
      WHERE m.tenant_id = $1 AND m.role IN ('owner', 'admin') AND li.status = 'active'
        AND ${readsAllDatasets("m", "$2")}
      ORDER BY m.user_id`,
@@ -580,7 +582,7 @@ export class ApplicationActionStore {
     const managers = await client.query<{ user_id: string; role_granted_at: Date; reads_all: boolean }>(
       `SELECT m.user_id, m.role_granted_at, ${readsAllDatasets("m", "$2")} AS reads_all
        FROM tenant_memberships m
-       JOIN local_identities li ON li.tenant_id = m.tenant_id AND li.user_id = m.user_id
+       JOIN accounts li ON li.tenant_id = m.tenant_id AND li.user_id = m.user_id
        WHERE m.tenant_id = $1 AND m.role IN ('owner', 'admin') AND li.status = 'active'`,
       [tenantId, run.datasetIds]
     );

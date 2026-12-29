@@ -2,12 +2,13 @@ import { test, expect, vi } from "vitest";
 
 import { UtilityLlmClient } from "./utility-llm-client.js";
 
-type Captured = { headers: Headers; url: string; body: Record<string, unknown> };
+type Captured = { redirect?: RequestRedirect; headers: Headers; url: string; body: Record<string, unknown> };
 
 function fakeFetch(payload: unknown, opts: { ok?: boolean; capture?: Captured[] } = {}): typeof fetch {
   return (async (input: RequestInfo | URL, init?: RequestInit) => {
     opts.capture?.push({
       url: String(input),
+      redirect: init?.redirect,
       headers: new Headers(init?.headers),
       body: typeof init?.body === "string" ? JSON.parse(init.body) : {}
     });
@@ -52,6 +53,7 @@ test("ollama wire format posts to /api/chat and maps native token counts", async
     totalTokens: 61
   });
 
+  expect(capture[0].redirect).toBe("error");
   const body = capture[0].body;
   expect(capture[0].url).toBe("http://10.0.0.1:11434/api/chat");
   expect(body.think).toBe(false);

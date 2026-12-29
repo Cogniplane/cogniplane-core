@@ -73,7 +73,7 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
           <ConsolePageHeader
             title={ADMIN_SECTION_TITLES[activeSectionId].title}
             subtitle={ADMIN_SECTION_TITLES[activeSectionId].subtitle}
-            destinations={["chat", "artifacts", "settings"]}
+            destinations={["home", "artifacts", "settings"]}
           />
 
           {children}

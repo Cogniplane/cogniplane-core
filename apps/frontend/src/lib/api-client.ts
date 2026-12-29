@@ -69,6 +69,11 @@ export class StepUpCancelledError extends Error {
   }
 }
 
+/** requestJson and requestEmpty report prompt cancellation as an API error. */
+export function isStepUpCancelled(error: unknown): boolean {
+  return error instanceof ApiError && error.code === "step_up_cancelled";
+}
+
 let stepUpPrompt: StepUpPrompt | null = null;
 // One prompt at a time: a second refused request waits for the first.
 let stepUpQueue: Promise<unknown> = Promise.resolve();
@@ -268,12 +273,15 @@ async function fetchWithRefresh(
       cache: "no-store"
     });
 
+  // Reads can follow a new session after factor enrollment. Never replay a
+  // write if the session changed during the request or the refresh.
+  const epoch = getSessionEpoch();
+  const read = !init?.method || /^(GET|HEAD)$/i.test(init.method);
+  const canRetry = () => read || epoch === getSessionEpoch();
   let response = await doFetch();
-
-  // Auto-refresh on 401 and retry once
-  if (response.status === 401 && !DEV_USER_ID) {
+  if (response.status === 401 && !DEV_USER_ID && canRetry()) {
     const newToken = await refresh();
-    if (newToken) {
+    if (newToken && canRetry()) {
       response = await doFetch();
     }
   }

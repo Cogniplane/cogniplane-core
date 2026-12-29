@@ -1,3 +1,4 @@
+import {seedSessionReview} from "./support/fixtures.js";
 import { createSessionTools } from "../services/managed-tools/session-tools.js";
 import type { ToolExecutionContext } from "../services/auth/tool-execution-context-store.js";
 import Fastify from "fastify";
@@ -438,6 +439,7 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
     const h = await setup();
     const adminId = await seedUser();
     await seedMembership(h.tenantId, adminId, "admin");
+    await seedSessionReview(h.tenantId,adminId,h.sessionId);
     h.authenticate(adminId, h.tenantId, true);
     // The member routes still refuse an admin with no project role.
     expect((await h.app.inject({ method: "POST", url: `/artifacts/${h.artifact.artifactId}/download-token` })).statusCode).toBe(404);
@@ -484,6 +486,7 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
     expect((await h.app.inject(`/downloads/${token}`)).statusCode).toBe(200);
     const adminId = await seedUser();
     await seedMembership(h.tenantId, adminId, "admin");
+    await seedSessionReview(h.tenantId,adminId,personal.sessionId);
     h.authenticate(adminId, h.tenantId, true);
     const adminMint = await h.app.inject({ method: "POST", url: `/admin/artifacts/${artifact.artifactId}/download-token` });
     expect(adminMint.statusCode).toBe(200);
@@ -520,6 +523,7 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
     const artifact = await personalArtifact(h);
     const adminId = await seedUser();
     await seedMembership(h.tenantId, adminId, "admin");
+    await seedSessionReview(h.tenantId,adminId,artifact.sessionId);
     const userMint = () => {
       h.authenticate(h.userId);
       return h.app.inject({ method: "POST", url: `/artifacts/${artifact.artifactId}/download-token` });

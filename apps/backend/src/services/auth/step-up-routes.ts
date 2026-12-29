@@ -47,6 +47,12 @@ import type { StepUpAction } from "./step-up-store.js";
 // skills to the new members.
 
 export const STEP_UP_ROUTES = {
+  "POST /work/reviews": "review.session",
+  "POST /work/credentials": "team.credential",
+  "POST /me/security/devices": "self.device",
+  "POST /tenant/members/bulk": "member.bulk_invite",
+  "POST /work/changes": "project.access",
+  "POST /teams/changes": "team.change",
   "POST /tenant/members": "member.create",
   "PUT /tenant/members/:userId/role": "member.role_change",
   "POST /tenant/members/:userId/password-reset": "member.password_reset",
@@ -88,6 +94,8 @@ export const STEP_UP_ROUTES = {
   "POST /admin/skills/:skillId/publish": "skill.publish",
   "POST /admin/skill-submissions/:id/release": "skill.submission_release",
   "POST /projects/:projectId/skills/:skillId/action": "skill.project_release",
+  "POST /applications/:applicationId/publication/lifecycle": "application.report_lifecycle",
+  "POST /applications/:applicationId/publication/decisions": "application.publication_decide",
   "POST /applications/:applicationId/releases/:releaseId/approve": "application.release_approve",
   "POST /datasets": "dataset.proxy_create",
   // Turning scheduled sync on; turning it off needs no step-up.

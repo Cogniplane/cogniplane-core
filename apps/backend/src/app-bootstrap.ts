@@ -144,6 +144,7 @@ export async function registerAppRoutes(
   await registerMessageFeedbackRoutes(app, buildMessageFeedbackRouteStores(deps));
   await registerApprovalRoutes(app, buildApprovalRouteStores(deps));
   await registerApplicationRoutes(app, {
+    availableExecutors: deps.capacity.available,
     db: deps.db,
     datasets: deps.datasets,
     datasetIngestion: deps.datasetIngestion,
@@ -151,6 +152,8 @@ export async function registerAppRoutes(
     proxyToolMetadataCache: deps.proxyToolMetadataCache,
     applications: deps.applications,
     authoring: deps.applicationAuthoring,
+    reportModel: deps.applicationUtilityClient,
+    limits: deps.limits,
     testRunner: deps.applicationTestRunner,
     triggers: deps.applicationTriggers,
     actions: deps.applicationActions,

@@ -31,12 +31,14 @@ import { adminDatabaseUrl, appPool, superuserPool } from "./support/database.js"
  */
 const GLOBAL_TABLES = new Set([
   "users",
+  "installation_setup",
+  "installation_assignments", // Operator-only platform grants, separate from tenant roles.
   "platform_events",
   "schema_migrations",
   "tenant_deletion_cleanup",
   "tenant_deletion_receipts"
 ]);
-const OPERATOR_ONLY_TABLES = new Set(["tenant_deletion_cleanup", "tenant_deletion_receipts"]);
+const OPERATOR_ONLY_TABLES = new Set(["installation_setup", "installation_assignments", "tenant_deletion_cleanup", "tenant_deletion_receipts"]);
 
 type TableRow = {
   table_name: string;

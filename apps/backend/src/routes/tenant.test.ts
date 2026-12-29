@@ -243,6 +243,13 @@ function makeMembersDb(targetRole: string | null) {
         tracked.statements.push("lock_tenant");
         return { rows: [] };
       }
+      if (text.includes("ownership_request_at>")) return { rows: [
+        { user_id: "owner-user", role: "owner", ready: true }, { user_id: values[1], role: targetRole, ready: true }
+      ] };
+      if (text.includes("public.has_platform_assignment")) return { rows: [{ userId: values[1], role: targetRole, platform: false }] };
+      if (text.includes("SELECT job_id FROM scheduled_jobs") || text.includes("FROM projects p") || text.includes("FROM datasets d") || text.includes("FROM applications") ||
+          text.includes("AS kind,job_id") || text.includes("UPDATE approvals") || text.includes("UPDATE application_releases") ||
+          text.includes("WITH withdrawn") || text.includes("WITH github AS") || text.includes("UPDATE tenant_memberships SET ownership_request_by")) return { rows: [] };
       // The caller's role as committed now: the tests name callers by role.
       // The caller's own version, as the session carries it.
       if (text.includes("FOR SHARE") && text.includes("security_version")) return { rows: [{ security_version: 1 }] };
@@ -267,7 +274,7 @@ function makeMembersDb(targetRole: string | null) {
         tracked.statements.push("take_sandboxes");
         return { rows: [] };
       }
-      if (text.includes("FROM local_identities") && text.includes("FOR UPDATE")) {
+      if (text.includes("FROM accounts") && text.includes("FOR UPDATE")) {
         tracked.statements.push("lock_identity");
         return { rows: [{ status: tracked.accountStatus }], rowCount: 1 };
       }
@@ -279,8 +286,21 @@ function makeMembersDb(targetRole: string | null) {
         tracked.statements.push("cancel_links");
         return { rows: [] };
       }
+      if (text.includes("UPDATE session_reviews SET state='closed'")) {
+        tracked.statements.push("close_reviews");
+        return { rows: [] };
+      }
+      if (text.includes("UPDATE applications SET offered_by=NULL")) {
+        tracked.statements.push("cancel_handovers");
+        return { rows: [] };
+      }
+      if (text.includes("AS totp_enabled")) return { rows: [{ totp_enabled: true, passkeys: 0, codes_left: 10 }] };
       if (text.includes("SELECT mfa_policy FROM tenants")) return { rows: [{ mfa_policy: "optional" }] };
-      if (text.includes("UPDATE local_identities")) {
+      if (text.includes("UPDATE accounts SET email_login_code=false")) {
+        tracked.statements.push("disable_email_codes");
+        return { rows: [], rowCount: 1 };
+      }
+      if (text.includes("UPDATE accounts")) {
         tracked.statements.push("end_account");
         return { rows: [], rowCount: 1 };
       }
@@ -334,12 +354,12 @@ function makeMembersDb(targetRole: string | null) {
 
 /** The statements that end an account: removed status, password and links, then the second factors. */
 const END_ACCOUNT = [
-  "end_account", "delete_credentials", "delete_credentials", "delete_second_factors", "delete_second_factors", "delete_second_factors"
+  "end_account", "delete_credentials", "delete_credentials", "delete_second_factors", "delete_second_factors", "delete_second_factors", "disable_email_codes"
 ];
 
 function stepUpServices(valid: boolean) {
   return {
-    stepUp: { consume: vi.fn(async () => (valid ? ["pwd"] : null)) },
+    stepUp: { consume: vi.fn(async () => (valid ? ["otp"] : null)) },
     refreshTokens: { isActive: vi.fn(async () => true) },
     mfa: { hasSecondFactor: vi.fn(async () => false) }
   } as never;
@@ -421,7 +441,7 @@ test("DELETE member: an admin cannot remove another admin, but an owner can", as
   await registerTenantRoutes(ownerApp, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: owner.db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: stepUpServices(true) });
   await ownerApp.ready();
 
-  const ownerResponse = await ownerApp.inject({ method: "DELETE", url: "/tenant/members/other-admin" });
+  const ownerResponse = await ownerApp.inject({ method: "DELETE", payload: { emergency: true }, url: "/tenant/members/other-admin" });
 
   expect(ownerResponse.statusCode).toBe(200);
   expect(owner.tracked.deleteCalled).toBe(true);
@@ -448,7 +468,7 @@ test("DELETE member: happy path returns 200 and fires DELETE scoped to tenant + 
   await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: stepUpServices(true) });
   await app.ready();
 
-  const response = await app.inject({ method: "DELETE", url: "/tenant/members/member-user" });
+  const response = await app.inject({ method: "DELETE", payload: { emergency: true }, url: "/tenant/members/member-user" });
 
   expect(response.statusCode).toBe(200);
   expect(response.json()).toEqual({ ok: true });
@@ -461,7 +481,7 @@ test("DELETE member: happy path returns 200 and fires DELETE scoped to tenant + 
   // The transaction then takes the member's sandboxes.
   expect(tracked.statements.slice(-4)).toEqual(["audit", "lock_chats", "stop_leases", "take_sandboxes"]);
   expect(tracked.audits).toEqual([
-    { type: "tenant.member.removed", payload: { targetUserId: "member-user", previousRole: "member", projectRolesRemoved: 2 } }
+    { type: "tenant.member.removed", payload: { targetUserId: "member-user", previousRole: "member", projectRolesRemoved: 2, revision: expect.any(String), platformAssignmentEnded: false, cancelledReviews: 0, handover: { orphanedProjects: [] } } }
   ]);
 });
 
@@ -472,7 +492,7 @@ test("DELETE member: deletes the member's project roles between the membership l
   await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: stepUpServices(true) });
   await app.ready();
 
-  const response = await app.inject({ method: "DELETE", url: "/tenant/members/member-user" });
+  const response = await app.inject({ method: "DELETE", payload: { emergency: true }, url: "/tenant/members/member-user" });
 
   expect(response.statusCode).toBe(200);
   expect(tracked.projectRoleValues).toEqual(["tenant-1", "member-user"]);
@@ -489,7 +509,7 @@ test("DELETE member: a refused removal changes nothing", async () => {
   await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: stepUpServices(true) });
   await app.ready();
 
-  const response = await app.inject({ method: "DELETE", url: "/tenant/members/member-user" });
+  const response = await app.inject({ method: "DELETE", payload: { emergency: true }, url: "/tenant/members/member-user" });
 
   expect(response.statusCode).toBe(403);
   expect(tracked.statements).toEqual(["lock_tenant", "lock_identity", "lock_chats", "lock_membership"]);
@@ -507,7 +527,7 @@ test("DELETE member: ends the member's account in the removal transaction", asyn
   await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: securityChanges.after, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: stepUpServices(true) });
   await app.ready();
 
-  const response = await app.inject({ method: "DELETE", url: "/tenant/members/member-user", headers: { "x-step-up": "t".repeat(43) } });
+  const response = await app.inject({ method: "DELETE", payload: { emergency: true }, url: "/tenant/members/member-user", headers: { "x-step-up": "t".repeat(43) } });
 
   expect(response.statusCode).toBe(200);
   // Identity, then the member's chats, then membership, then jobs: the order
@@ -539,7 +559,7 @@ test("DELETE member: revokes the member's connections after the removal, and one
     }
   });
   const integrationDescriptors = {
-    list: () => [probe("github", new Error("provider down")), { id: "no-connection" }, probe("notion")]
+    list: () => [probe("overlay-one", new Error("provider down")), { id: "no-connection" }, probe("overlay-two")]
   } as never;
   const app = makeMembersApp("admin", "admin-user");
   onTestFinished(() => app.close());
@@ -554,7 +574,7 @@ test("DELETE member: revokes the member's connections after the removal, and one
   });
   await app.ready();
   const remove = () => app.inject({
-    method: "DELETE", url: "/tenant/members/member-user", headers: { "x-step-up": "t".repeat(43) }
+    method: "DELETE", payload: { emergency: true }, url: "/tenant/members/member-user", headers: { "x-step-up": "t".repeat(43) }
   });
 
   // A refused removal keeps the member's connections.
@@ -566,8 +586,8 @@ test("DELETE member: revokes the member's connections after the removal, and one
   expect(response.statusCode).toBe(200);
   expect(response.json()).toEqual({ ok: true });
   expect(revoked).toEqual([
-    { integration: "github", args: ["tenant-1", "member-user"], afterRemoval: true },
-    { integration: "notion", args: ["tenant-1", "member-user"], afterRemoval: true }
+    { integration: "overlay-one", args: ["tenant-1", "member-user"], afterRemoval: true },
+    { integration: "overlay-two", args: ["tenant-1", "member-user"], afterRemoval: true }
   ]);
 });
 
@@ -634,6 +654,21 @@ test.each(["pending_setup", "disabled"])("PUT member role: a member whose accoun
   expect(tracked.updateCalled).toBe(false);
 });
 
+test("ownership changes refuse password-only proof even if the manager has no enrolled factor", async () => {
+  const { db, tracked } = makeMembersDb("member");
+  const app = makeMembersApp("owner", "owner-user");
+  onTestFinished(() => app.close());
+  const localAuth = stepUpServices(true) as { stepUp: { consume: ReturnType<typeof vi.fn> } };
+  localAuth.stepUp.consume.mockResolvedValue(["pwd"]);
+  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(),
+    afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store,
+    localAuth: localAuth as never });
+  const response = await app.inject({ method: "PUT", url: "/tenant/members/member-user/role", payload: { role: "owner" } });
+  expect(response.statusCode).toBe(403);
+  expect(response.json()).toEqual({ error: "ownership_mfa_required" });
+  expect(tracked.updateCalled).toBe(false);
+});
+
 test("PUT member role: promoting a member locks the identity first and cancels open links", async () => {
   const { db, tracked } = makeMembersDb("member");
   const app = makeMembersApp("owner", "owner-user");
@@ -647,6 +682,7 @@ test("PUT member role: promoting a member locks the identity first and cancels o
 
   expect(response.statusCode).toBe(200);
   // A reset link an admin got for this member must not survive the promotion.
+  expect(tracked.statements).toContain("cancel_handovers");
   expect(tracked.statements.filter((step) => ["lock_tenant", "lock_identity", "lock_chats", "lock_membership", "cancel_links"].includes(step)))
     .toEqual(["lock_tenant", "lock_identity", "lock_chats", "lock_membership", "cancel_links"]);
 });
@@ -714,7 +750,7 @@ test("DELETE member: a refused removal stops nothing", async () => {
   });
   await app.ready();
 
-  const response = await app.inject({ method: "DELETE", url: "/tenant/members/member-user" });
+  const response = await app.inject({ method: "DELETE", payload: { emergency: true }, url: "/tenant/members/member-user" });
 
   expect(response.statusCode).toBe(403);
   expect(securityChanges.calls).toEqual([]);
@@ -727,7 +763,7 @@ test("DELETE member: disables the removed member's scheduled jobs in the same tr
   await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: stepUpServices(true) });
   await app.ready();
 
-  const response = await app.inject({ method: "DELETE", url: "/tenant/members/member-user" });
+  const response = await app.inject({ method: "DELETE", payload: { emergency: true }, url: "/tenant/members/member-user" });
 
   expect(response.statusCode).toBe(200);
   // Left enabled, these keep running as synthetic turns under the removed
@@ -851,6 +887,7 @@ test("PUT member role: an owner can demote an admin to member", async () => {
 
   expect(response.statusCode).toBe(200);
   expect(tracked.updateCalled).toBe(true);
+  expect(tracked.statements).toContain("close_reviews");
   expect(tracked.audits).toEqual([{
     type: "tenant.member.role_changed",
     payload: { targetUserId: "other-admin", previousRole: "admin", role: "member" }

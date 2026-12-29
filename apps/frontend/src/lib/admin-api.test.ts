@@ -138,12 +138,13 @@ it("sends the manager's step-up token with a role change and a removal", async (
   vi.mocked(request).mockResolvedValue({});
 
   await changeMemberRole("dana", "owner", "step-up-token");
-  await removeMember("lee", "other-token");
+  const plan = { revision: "v", successors: [] };
+  await removeMember("lee", "other-token", plan);
 
   expect(vi.mocked(request).mock.calls[0]).toEqual(["/tenant/members/dana/role", {
     method: "PUT", body: JSON.stringify({ role: "owner" }), headers: { "X-Step-Up": "step-up-token" }
   }]);
-  expect(vi.mocked(request).mock.calls[1]).toEqual(["/tenant/members/lee", { method: "DELETE", headers: { "X-Step-Up": "other-token" } }]);
+  expect(vi.mocked(request).mock.calls[1]).toEqual(["/tenant/members/lee", { method: "DELETE", body: JSON.stringify(plan), headers: { "X-Step-Up": "other-token" } }]);
 });
 
 // An edit saves the whole draft, so it names the saved version that the draft

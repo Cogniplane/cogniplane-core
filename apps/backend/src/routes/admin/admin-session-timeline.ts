@@ -362,7 +362,7 @@ function timelineHandler<T>(
       // The same rule as the detail route: a session of the tenant, found by
       // id, also when it is in Trash. A page of a session that does not exist
       // is a 404, not an empty list.
-      const subject = await findAdminSessionReadSubject(client, tenantId, sessionId);
+      const subject = await findAdminSessionReadSubject(client, tenantId, sessionId,request.auth.userId);
       if (!subject) return null;
       // Each page is a read of the transcript, so each page has its event
       // (admin-session-read-audit.ts).

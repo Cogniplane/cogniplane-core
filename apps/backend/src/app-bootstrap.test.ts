@@ -216,6 +216,7 @@ async function createRouteTestApp(options: FastifyServerOptions = {}) {
   });
 
   const deps = {
+    capacity: { available: async () => [] },
     integrationDescriptors: { get: () => null },
     sessions: {},
     messages: {},

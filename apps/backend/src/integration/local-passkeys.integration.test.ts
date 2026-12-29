@@ -44,7 +44,7 @@ function services() {
 }
 
 async function versionOf(userId: string): Promise<number> {
-  return (await superuserPool().query(`SELECT security_version FROM local_identities WHERE user_id = $1`, [userId])).rows[0].security_version;
+  return (await superuserPool().query(`SELECT security_version FROM accounts WHERE user_id = $1`, [userId])).rows[0].security_version;
 }
 
 /** A local tenant with an active owner and an active member. */
@@ -83,6 +83,24 @@ describe.skipIf(!adminDatabaseUrl())("local passkeys (migration 073)", () => {
     expect(await versionOf(t.memberId)).toBe(before + 1);
     expect(await mfa.factorState(t.tenantId, t.memberId)).toMatchObject({ passkeyCount: 2, recoveryCodesRemaining: 10 });
     expect(await mfa.hasSecondFactor(t.tenantId, t.memberId)).toBe(true);
+  });
+
+  test("a passkey-only account stays usable after reactivation and cannot lose its last sign-in method", async () => {
+    const t = await tenant();
+    const { accounts, passkeys, mfa } = services();
+    const { authenticator } = await addPasskey(passkeys, t.tenantId, t.memberId);
+    await superuserPool().query("DELETE FROM local_passwords WHERE user_id = $1", [t.memberId]);
+    await accounts.disableMember(t.tenantId, t.memberId, t.ownerId, META);
+    expect(await accounts.enableMember(t.tenantId, t.memberId, t.ownerId, META)).toBe("active");
+    const version = await versionOf(t.memberId);
+    expect(await codeOf(passkeys.remove(t.tenantId, t.memberId, authenticator.id, version, META))).toBe("last_sign_in_method");
+    expect(await codeOf(mfa.resetMemberFactors(t.tenantId, t.memberId, t.ownerId, META))).toBe("last_sign_in_method");
+    expect(await versionOf(t.memberId)).toBe(version);
+    expect(await mfa.factorState(t.tenantId, t.memberId)).toMatchObject({ passkeyCount: 1, recoveryCodesRemaining: 10 });
+    const { challenge } = await passkeys.authenticationOptions();
+    const signedIn = await passkeys.verifyAssertion({ credential: authenticator.assert(challenge), expectedChallenge: challenge, meta: META });
+    expect(signedIn.userId).toBe(t.memberId);
+    expect(signedIn.securityVersion).toBe(await versionOf(t.memberId));
   });
 
   test("passwordless sign-in finds the account by credential id and checks the user handle", async () => {

@@ -33,7 +33,7 @@ const CORE_LIVE_SECTIONS: readonly SettingsLiveSection[] = [
   { id: "capabilities", label: "Skills & connections", kind: "always", subtitle: "Manage private skills and choose defaults for your chats in this organization." },
   { id: "skill-updates", label: "Skill updates", kind: "always", subtitle: "Review decisions and releases for skills you submitted." },
   { id: "memories", label: "Memories", kind: "always", subtitle: "Review, edit and delete what the agent has saved about you." },
-  { id: "security", label: "Sign-in & security", kind: "local-account", subtitle: "Change your password and sign out of every device." },
+  { id: "security", label: "Sign-in & security", kind: "local-account", subtitle: "Manage your profile, sign-in methods, recovery codes and sessions." },
   { id: "github", label: "GitHub", kind: "integration", subtitle: "Connect repositories for the agent to work against." },
   { id: "notion", label: "Notion", kind: "integration", subtitle: "Connect a Notion workspace for the agent to read and update." },
   { id: "jira", label: "Jira", kind: "integration", subtitle: "Connect a Jira Cloud site for the agent to read." },

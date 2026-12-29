@@ -42,7 +42,7 @@ describe("withSecurityChange", () => {
     });
 
     const result = await withSecurityChange(pool, "tenant-1", after, async (client, change) => {
-      await client.query("UPDATE local_identities");
+      await client.query("UPDATE accounts");
       change.endActiveWork("user-1");
       change.endActiveWork("user-2");
       change.endActiveWork("user-1");
@@ -50,7 +50,7 @@ describe("withSecurityChange", () => {
     });
 
     expect(result).toBe("done");
-    expect(log).toEqual(["BEGIN", "SET TENANT", "UPDATE local_identities", ...RELEASE_STEPS, "COMMIT", "after tenant-1 user-1,user-2"]);
+    expect(log).toEqual(["BEGIN", "SET TENANT", "UPDATE accounts", ...RELEASE_STEPS, "COMMIT", "after tenant-1 user-1,user-2"]);
     expect(after).toHaveBeenCalledTimes(1);
   });
 

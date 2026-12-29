@@ -1,4 +1,6 @@
 import { type Pool, withTenantScope } from "../../lib/db.js";
+import { createAccount } from "./account-store.js";
+import { parseEmail } from "../../lib/email-address.js";
 import type { TenantMembershipRole } from "../tenant-member-store.js";
 
 /**
@@ -15,12 +17,9 @@ export async function ensureDevAccount(
   await withTenantScope(db, person.tenantId, async (client) => {
     await client.query(
       `INSERT INTO users (user_id, email, display_name) VALUES ($1, $2, $3) ON CONFLICT (user_id) DO NOTHING`,
-      [person.userId, person.email ?? null, person.displayName ?? null]
+      [person.userId, parseEmail(person.email), person.displayName ?? null]
     );
-    await client.query(
-      `INSERT INTO local_identities (tenant_id, user_id, status) VALUES ($1, $2, 'active') ON CONFLICT (tenant_id, user_id) DO NOTHING`,
-      [person.tenantId, person.userId]
-    );
+    await createAccount(client, person.tenantId, person.userId, "development");
     await client.query(
       `INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, $3) ON CONFLICT (tenant_id, user_id) DO NOTHING`,
       [person.tenantId, person.userId, person.role]

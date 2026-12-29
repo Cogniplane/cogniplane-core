@@ -42,9 +42,13 @@ describe.skipIf(!adminDatabaseUrl())("runtime maintenance authority", () => {
     "DELETE FROM public.tenants",
     "INSERT INTO public.users (user_id, email) VALUES ('escape', 'escape@example.test')",
     "UPDATE public.users SET email = 'escape@example.test'",
+    "SELECT proof FROM public.account_email_claims",
+    "UPDATE public.account_email_claims SET proof = 'mailbox_verified', proved_at = NOW()",
     "INSERT INTO public.tenant_memberships (tenant_id, user_id, role) VALUES ('escape', 'escape', 'owner')",
     "UPDATE public.tenant_memberships SET role = 'owner'",
     "SELECT * FROM public.pi_durable_entries",
+    "SELECT manifest_json FROM public.application_releases",
+    "SELECT sql_query FROM public.application_releases",
     "UPDATE public.pi_durable_sessions SET wake_active = false",
     "UPDATE public.dataset_snapshots SET storage_key = 'other'"
   ])("denies %s", async sql => {

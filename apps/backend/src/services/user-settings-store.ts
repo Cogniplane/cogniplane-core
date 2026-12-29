@@ -1018,7 +1018,7 @@ export class UserSettingsStore {
     const result = await this.schedulerDb.query<{ security_version: number }>(
       `
         SELECT security_version
-        FROM local_identities
+        FROM accounts
         WHERE tenant_id = $1 AND user_id = $2
       `,
       [tenantId, userId]

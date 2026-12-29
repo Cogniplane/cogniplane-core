@@ -59,7 +59,7 @@ export async function seedMembership(
 /** An active account at security version 0. */
 export async function seedAccount(tenantId: string, userId: string): Promise<void> {
   await superuserPool().query(
-    `INSERT INTO local_identities (tenant_id, user_id, status) VALUES ($1, $2, 'active') ON CONFLICT (tenant_id, user_id) DO NOTHING`,
+    `INSERT INTO accounts (tenant_id, user_id, status) VALUES ($1, $2, 'active') ON CONFLICT (tenant_id, user_id) DO NOTHING`,
     [tenantId, userId]
   );
 }
@@ -311,4 +311,11 @@ export async function seedTenantGraph(): Promise<TenantFixture> {
     memoryId,
     jobId
   };
+}
+
+/** Allow a test of the protected operation to start after the approval step. */
+export async function seedSessionReview(tenantId:string,userId:string,sessionId:string){
+  await superuserPool().query(`INSERT INTO session_reviews(tenant_id,user_id,session_id,review_id,security_version,purpose,state)
+    SELECT tenant_id,user_id,$3,gen_random_uuid()::text,security_version,'incident','approved' FROM accounts
+    WHERE tenant_id=$1 AND user_id=$2`,[tenantId,userId,sessionId]);
 }

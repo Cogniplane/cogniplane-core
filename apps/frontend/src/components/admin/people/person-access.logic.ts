@@ -45,7 +45,7 @@ export const DEV_MODE_LOCK = "Not available in development mode: it has no sign-
 export function roleLockReason(actor: Actor, target: Pick<AdminUser, "userId" | "role">): string | null {
   if (DEV_MODE) return DEV_MODE_LOCK;
   if (actor.userId === target.userId) return "You cannot change your own role.";
-  if (target.role === "owner") return "An owner keeps the owner role. No one can demote an owner.";
+  if (target.role === "owner") return "An owner can step down with approval from another owner.";
   if (actor.role !== "owner") return "Only owners can change roles.";
   return null;
 }
@@ -64,7 +64,7 @@ export function roleChangeEffects(from: MemberRole, to: MemberRole, name: string
   const effects: string[] = [];
   if (to === "owner") {
     effects.push(`${name} gets all admin access, and can change roles and owner-only settings.`);
-    effects.push("You cannot undo this. No one, including other owners, can demote or remove an owner.");
+    effects.push("This requires a second factor and recovery codes. Another active owner must confirm when available. Owners must request their own step-down.");
   } else if (to === "admin") {
     effects.push(`${name} can open the admin area and change organization setup.`);
     effects.push(`${name} can remove members.`);
@@ -77,20 +77,14 @@ export function roleChangeEffects(from: MemberRole, to: MemberRole, name: string
   return effects;
 }
 
-export const REMOVAL_EFFECTS = [
-  "They lose access to this organization on their next request.",
-  "Their scheduled jobs are turned off, and agent runs in progress stop.",
-  "Their personal skills, personal tool choices, and saved credentials for organization connections are deleted.",
-  "The system tries to delete their connected accounts, such as GitHub or Notion. It cannot guarantee revocation at the external service."
-];
-
-export const REMOVAL_LIMITS =
-  "Their past sessions are not deleted. You cannot undo this. To give access again, they must be added to the organization again.";
-
 export const TEST_ACCESS_SCOPE =
   "Test users can use skill releases and connections that an admin released to test users. Unreleased drafts stay hidden.";
 
 const ERROR_MESSAGES: Record<string, string> = {
+  ownership_mfa_required: "Set up a passkey or authenticator before changing ownership.",
+  ownership_last_owner: "Another active owner needs a second factor and recovery codes before you can step down.",
+  ownership_recovery_required: "The new owner needs a second factor and recovery codes.",
+  ownership_invalid: "No current step-down request is available for approval.",
   only_owner_can_assign_owner: "Only owners can make someone an owner.",
   only_owner_can_assign_admin: "Only owners can make someone an admin.",
   only_owner_can_change_admin_role: "Only owners can change an admin's role.",

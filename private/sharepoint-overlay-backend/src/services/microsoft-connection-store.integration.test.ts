@@ -197,12 +197,12 @@ describe.skipIf(!adminDatabaseUrl())("MicrosoftConnectionStore.upsert under RLS"
     });
     const owner = { tenantId: boot.tenantId, userId: boot.userId };
     const versionNow = async () => (await superuserPool().query<{ security_version: number }>(
-      "SELECT security_version FROM local_identities WHERE tenant_id = $1 AND user_id = $2", [owner.tenantId, owner.userId]
+      "SELECT security_version FROM accounts WHERE tenant_id = $1 AND user_id = $2", [owner.tenantId, owner.userId]
     )).rows[0]!.security_version;
     // Every security change increments the version and sets updated_at.
     const securityChange = async () => {
       await superuserPool().query(
-        "UPDATE local_identities SET security_version = security_version + 1, updated_at = now() WHERE tenant_id = $1 AND user_id = $2",
+        "UPDATE accounts SET security_version = security_version + 1, updated_at = now() WHERE tenant_id = $1 AND user_id = $2",
         [owner.tenantId, owner.userId]);
       return versionNow();
     };

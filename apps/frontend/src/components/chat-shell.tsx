@@ -2,6 +2,7 @@
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import dynamic from "next/dynamic";
+import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { GripVerticalIcon } from "lucide-react";
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
@@ -78,6 +79,7 @@ export function ChatShell() {
     enabled: !authIsLoading && Boolean(user)
   });
   const allModels = modelsQuery.data?.models ?? [];
+  const canStartSession = allModels.length > 0;
   const projectList = useProjectList({ enabled: !authIsLoading && Boolean(user) });
   const projects = projectList.projects;
   const showEffortSelector = modelsQuery.data?.showEffortSelector ?? false;
@@ -268,7 +270,7 @@ export function ChatShell() {
   // The workspace owns New session, so its shortcut works while the phone drawer is closed.
   const [createDialog, setCreateDialog] = useState({ open: false, key: 0 });
   const openCreateDialog = useCallback(() => setCreateDialog((current) => ({ open: true, key: current.key + 1 })), []);
-  useShortcut(SHORTCUTS.newSession, openCreateDialog, true, SESSION_DRAWER);
+  useShortcut(SHORTCUTS.newSession, openCreateDialog, canStartSession, SESSION_DRAWER);
   // The error pages link here to leave a session that fails to render. The
   // session list then restores no session, and New session opens once.
   const [seenNewSessionRequest, setSeenNewSessionRequest] = useState(false);
@@ -595,6 +597,7 @@ export function ChatShell() {
             onSelect: selectSession,
             onCreate: sessionList.createSession,
             onNewSession: openCreateDialog,
+            canStartSession,
             isCreating: sessionList.isCreatingSession
           }}
           rename={{
@@ -619,11 +622,11 @@ export function ChatShell() {
       </WorkspaceSidebarFrame>
       <SessionCreateDialog
         key={createDialog.key}
-        open={createDialog.open}
+        open={createDialog.open && canStartSession}
         onOpenChange={(open) => setCreateDialog((current) => ({ ...current, open }))}
         projects={projects}
         projectPages={projectList}
-        isCreating={sessionList.isCreatingSession}
+        isCreating={!canStartSession || sessionList.isCreatingSession}
         onCreate={sessionList.createSession}
       />
       <SessionDeleteDialog
@@ -661,7 +664,7 @@ export function ChatShell() {
             onArchive: selectedDisplaySession.canEdit === false ? undefined : () => sessionList.archiveSession(selectedDisplaySession.sessionId),
             onDelete: selectedDisplaySession.canEdit === false ? undefined : () => sessionList.deleteSession(selectedDisplaySession.sessionId)
           } : undefined}
-          destinations={["artifacts", "settings", "admin"]}
+          destinations={["home", "artifacts", "settings", "admin"]}
           sessionStatus={selectedDisplaySession ? resolveSessionStatus({
             pendingApproval: attentionSessionIds.has(selectedDisplaySession.sessionId),
             failed: hasTurnFailed,
@@ -684,6 +687,11 @@ export function ChatShell() {
           hasPendingApprovals={liveApprovalCount > 0}
         />
 
+        {sessionList.missingLink ? (
+          <div role="alert" className="shrink-0 border-b border-outline-variant px-4 py-3 text-sm">
+            This chat is unavailable or you no longer have access. <Link className="underline" href="/">Go to Home</Link>
+          </div>
+        ) : null}
         {bannerError ? (
           <div role="alert" className="shrink-0 border-b border-outline-variant bg-danger-surface px-4 py-3 text-sm text-danger">
             {bannerError}
@@ -734,7 +742,7 @@ export function ChatShell() {
               // The chat reopens only sessions in the current history format.
               <TranscriptFormatNotice
                 format={selectedRawSession.transcriptFormat}
-                isCreating={sessionList.isCreatingSession}
+                isCreating={!canStartSession || sessionList.isCreatingSession}
                 onNewSession={() => {
                   void sessionList.createSession(selectedRawSession.canEdit === false ? null : projectId).catch(() => {});
                 }}
@@ -748,7 +756,7 @@ export function ChatShell() {
               // outside the boundary and keep working.
               <ChatRenderBoundary
                 key={sessionList.selectedSessionId}
-                isCreating={sessionList.isCreatingSession}
+                isCreating={!canStartSession || sessionList.isCreatingSession}
                 onNewSession={() => {
                   // Same project as the failed session, as the transcript notice does.
                   void sessionList.createSession(selectedRawSession?.canEdit === false ? null : projectId).catch(() => {
@@ -812,7 +820,7 @@ export function ChatShell() {
             ) : (
               <WorkspaceNoSession
                 hasSessions={sessionList.sessions.length > 0}
-                isCreating={sessionList.isCreatingSession}
+                isCreating={!canStartSession || sessionList.isCreatingSession}
                 onNewSession={() => {
                   void sessionList.createSession().catch(() => {
                     // The session list shows a failed create in the workspace banner.

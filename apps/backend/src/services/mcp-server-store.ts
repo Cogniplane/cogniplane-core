@@ -539,6 +539,8 @@ export class McpServerStore {
             version = version + 1,
             updated_at = NOW(),
             credential_scope = $14,
+            managing_team_id = CASE WHEN upstream_url IS DISTINCT FROM $7 OR credential_scope<>$14
+              OR upstream_auth_type<>$8 OR upstream_auth_name IS DISTINCT FROM $9 THEN NULL ELSE managing_team_id END,
             credential_binding_id = $15
           WHERE server_id = $1
             AND tenant_id = $13

@@ -12,6 +12,12 @@ type TaskHeadingLevel = 2 | 3 | 4;
 // page h1, h4 under a settings h3.
 const TaskHeadingLevel = createContext<TaskHeadingLevel>(2);
 
+// Installation branding is public and independent of the submitted email.
+// Use only bundled assets to avoid contacting another origin at sign-in.
+const brand = process.env.NEXT_PUBLIC_LOGIN_NAME?.trim() || "Cogniplane";
+const logo = process.env.NEXT_PUBLIC_LOGIN_LOGO ?? "";
+const brandImage = /^\/brand\/[a-zA-Z0-9_-]+\.(?:png|webp|svg)$/.test(logo) ? logo : "/brand/cogniplane.svg";
+
 export function AuthFrame({ title, children, focusKey, headingRef }: {
   title: string;
   children: ReactNode;
@@ -30,8 +36,8 @@ export function AuthFrame({ title, children, focusKey, headingRef }: {
     <main className="flex min-h-svh items-start justify-center bg-background px-4 py-12 sm:py-20">
       <div {...{ [AUTH_SCOPE_ATTRIBUTE]: "" }} className="w-full max-w-md rounded-2xl border border-outline-variant bg-surface-container-lowest p-6 sm:p-8">
         <div className="mb-7 flex items-center gap-2.5">
-          <Image src="/brand/cogniplane.svg" alt="" width={32} height={32} priority />
-          <span className="font-heading text-sm font-semibold text-on-surface">Cogniplane</span>
+          <Image className="size-8 shrink-0 object-contain" src={brandImage} alt="" width={32} height={32} priority />
+          <span className="break-words font-heading text-sm font-semibold text-on-surface">{brand}</span>
         </div>
         <h1 ref={heading} tabIndex={-1} className={cn("mb-6 w-fit max-w-full rounded-sm text-2xl font-semibold tracking-tight text-on-surface", AUTH_FOCUS_RING)}>{title}</h1>
         <TaskHeadingLevel.Provider value={2}>{children}</TaskHeadingLevel.Provider>

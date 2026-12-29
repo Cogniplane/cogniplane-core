@@ -38,7 +38,7 @@ function submission(): OrganizationSkillSubmission {
 vi.mock("../../../lib/admin-history-api", () => ({ listAdminHistory: async () => ({ items: [], nextCursor: null }) }));
 
 beforeEach(() => {
-  vi.mocked(useAuth).mockReturnValue({ user: { ...scope, email: "admin@example.test", displayName: "Admin", role: "admin" }, accessToken: null, isLoading: false, logout: vi.fn(), refreshToken: vi.fn(), completeLogin: vi.fn(), adoptSession: vi.fn() });
+  vi.mocked(useAuth).mockReturnValue({ user: { ...scope, email: "admin@example.test", displayName: "Admin", role: "admin" }, accessToken: null, isLoading: false, sessionUnavailable: false, retrySession: vi.fn(), updateDisplayName: vi.fn(), logout: vi.fn(), dismissSetup: vi.fn(), refreshToken: vi.fn(), completeLogin: vi.fn(), adoptSession: vi.fn() });
   vi.mocked(getTenantSettings).mockResolvedValue(makeTenantSettings({ policyEnforcementMode: "monitor" }));
   vi.mocked(getAdminModelCatalog).mockResolvedValue({ models: [], providers: [] });
   vi.mocked(listAdminMcpServers).mockResolvedValue([]);

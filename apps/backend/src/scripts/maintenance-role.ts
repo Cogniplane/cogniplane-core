@@ -7,7 +7,7 @@ export const DEFAULT_MAINTENANCE_ROLE = "maintenance_user";
 // Only queries executed through the cross-tenant pool belong here. Tenant
 // workers use app_user again after claiming a tenant's work.
 export const MAINTENANCE_GRANTS = {
-  // local_identities, auth_action_tokens, user_passkeys: sign-in looks an
+  // accounts, auth_action_tokens, user_passkeys: sign-in looks an
   // account up by email, by link, or by passkey credential id before the
   // tenant is known. Read only; every write goes through app_user in the
   // tenant's scope.
@@ -17,7 +17,7 @@ export const MAINTENANCE_GRANTS = {
   // across tenants before acquiring a fenced app_user execution lease.
   "SELECT": [
     "tenants", "users", "tenant_memberships", "tenant_org_settings", "artifacts", "projects", "project_memberships",
-    "local_identities", "auth_action_tokens", "user_passkeys",
+    "accounts", "auth_action_tokens", "user_passkeys",
     "admin_skill_revisions", "pi_durable_sessions",
     "datasets", "dataset_snapshots", "dataset_sync_runs", "application_run_outputs", "applications", "application_runs", "application_run_attempts",
     "application_run_actions"
@@ -46,7 +46,20 @@ export const MAINTENANCE_GRANTS = {
 
 // Snapshot retention (applications/dataset-snapshot-retention.ts) marks the row
 // whose file it deletes. No other column of a snapshot can change.
-export const MAINTENANCE_COLUMN_GRANTS = ["GRANT UPDATE (storage_released_at) ON public.dataset_snapshots"] as const;
+export const MAINTENANCE_COLUMN_GRANTS = [
+  "GRANT UPDATE (storage_released_at) ON public.dataset_snapshots",
+  // Download handles recheck only the live scope, never a purpose or a request message.
+  "GRANT SELECT (tenant_id,user_id,session_id,state,expires_at,security_version) ON public.session_reviews",
+  "GRANT SELECT (tenant_id,user_id,team_id,project_id,state,expires_at,role,include_children) ON public.project_shares",
+  "GRANT SELECT (tenant_id,user_id,team_id,duty,pending) ON public.team_assignments",
+  "GRANT SELECT (tenant_id,team_id,parent_id) ON public.teams",
+  // Locate the tenant by digest and validate queued invitation deliveries.
+  "GRANT SELECT (tenant_id, token_hash, email_id, email_key, return_user_id, return_version, issuer_id, issuer_version, role, expires_at, project_id) ON public.invitations",
+  // Read proof only after the lookup, under the account's tenant scope.
+  "GRANT SELECT (tenant_id, user_id, email_key) ON public.account_email_claims",
+  // Cross-tenant discovery needs only the release key and its pinned runtime.
+  "GRANT SELECT (tenant_id, release_id, executor_kind, engine_version, template_version) ON public.application_releases"
+] as const;
 
 export async function ensureMaintenanceRole(
   client: PoolClient,

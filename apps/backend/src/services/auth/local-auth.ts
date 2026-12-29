@@ -5,6 +5,9 @@ import type { Pool } from "../../lib/db.js";
 import type { AuthMethod } from "../../lib/jwt.js";
 import { PasswordHasher } from "../../lib/password-hash.js";
 import { MailOutbox } from "../mail/mail-outbox.js";
+import { Devices } from "./devices.js";
+import { Invitations } from "./invitations.js";
+import { InstallationSetup } from "./installation-setup.js";
 import { LocalAccountService } from "./local-account-service.js";
 import { LocalMfaService } from "./local-mfa-service.js";
 import { LocalPasskeyService } from "./local-passkey-service.js";
@@ -19,6 +22,10 @@ import { type StepUpAction, StepUpStore } from "./step-up-store.js";
 /** Everything local login needs, built once per app. */
 export type LocalAuth = {
   accounts: LocalAccountService;
+  invitations: Invitations;
+  devices:Devices;
+  mail: MailOutbox | null;
+  setup: InstallationSetup;
   mfa: LocalMfaService;
   /** Null when passkeys are off (no WEBAUTHN_RP_ID). */
   passkeys: LocalPasskeyService | null;
@@ -49,8 +56,17 @@ export function buildLocalAuth(input: {
   const hasher = new PasswordHasher(input.config.LOCAL_AUTH_HASH_CONCURRENCY);
   // Without email, no notice is queued: there is nothing to send it with.
   const notices = isMailEnabled(input.config) ? new MailOutbox({ secret: input.config.DATA_ENCRYPTION_SECRET }) : null;
+  const invitations = new Invitations({ db: input.db, lookupDb: input.lookupDb, origin: input.config.API_ORIGIN, mail: notices });
   return {
-    hasher,
+    devices:new Devices(input.db,input.refreshTokens,notices,input.config.DATA_ENCRYPTION_SECRET),
+    hasher, invitations, mail: notices,
+    setup: new InstallationSetup({
+      invitations,
+      db: input.db, hasher, secret: input.config.DATA_ENCRYPTION_SECRET,
+      site: arePasskeysEnabled(input.config)
+        ? { rpId: input.config.WEBAUTHN_RP_ID!, rpName: input.config.WEBAUTHN_RP_NAME, origin: input.config.API_ORIGIN }
+        : undefined
+    }),
     accounts: new LocalAccountService({
       db: input.db,
       lookupDb: input.lookupDb,

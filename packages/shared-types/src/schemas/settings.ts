@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { ApplicationExecutorKindSchema } from "./applications.js";
 import { IsoDateSchema } from "./_helpers.js";
 
 import { EFFORT_LEVELS, MODEL_PROVIDERS } from "../primitives.js";
@@ -30,6 +31,12 @@ export type Model = z.infer<typeof ModelSchema>;
 
 export const ModelsListResponseSchema = z.object({
   models: z.array(ModelSchema),
+  // Optional during rolling upgrades. No keys, template ids or worker details.
+  workspace: z.object({
+    mail: z.boolean(),
+    sandbox: z.boolean(),
+    applicationExecutors: z.array(ApplicationExecutorKindSchema)
+  }).optional(),
   showEffortSelector: z.boolean(),
   // Capabilities visible to authenticated users, used by project actions
   // that need to avoid offering a disabled managed tool.

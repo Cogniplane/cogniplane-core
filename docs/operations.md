@@ -7,7 +7,9 @@ deletion and monitoring of a production install. Deployment is in
 ## Upgrade
 
 1. Back up ([Backups and restore](#backups-and-restore)).
-2. Run the migration job of the new release.
+2. Check the [account](#upgrade-v2-accounts-from-migration-118) and
+   [report](#upgrade-to-report-audience-closure) upgrade steps. Stop older
+   processes before migrations that require it. Run the migration job of the new release.
 3. Roll out the new backends, then the new frontend.
 4. Run a new file in `apps/backend/db/deferred/` only when its own header
    condition holds, usually after every backend runs the new release
@@ -47,6 +49,67 @@ are not tested against a newer schema. If the new backends fail `/ready`, fix
 forward, or stop the backends, restore the backup from step 1 and redeploy the
 previous images.
 
+### Upgrade to report audience closure
+
+Before serving requests with [migration 142](../apps/backend/db/migrations/142_publication_audience_closures.sql),
+[migration 143](../apps/backend/db/migrations/143_report_lifecycle.sql) or
+[migration 144](../apps/backend/db/migrations/144_project_execution_access.sql),
+drain all older API and worker processes. Run the migration and update the
+application role grants. Start the new backends and workers, then the
+frontend. Older processes ignore closed audiences, delivery settings or changes to team access during a turn. After the first change,
+keep those processes offline even during recovery.
+
+### Upgrade v2 accounts from migration 118
+
+If your database is at migration 117, the same upgrade applies.
+Migration 118 adds the executor type to existing releases.
+Drain and stop all old API and worker processes before applying migration
+`119`. It renames a table that older processes query. Run the migration
+job with the new grants, then start the new processes. This step preserves
+v2 account IDs, credentials, membership and versions. The separate
+[pre-v2 restriction](#start-v2-with-an-empty-database) still applies.
+
+Migrated addresses are reserved and unverified. Outstanding password reset
+links sent through the outbox expire. Existing setup links can still set a
+password but cannot establish mailbox ownership. Use the [operator
+command](architecture/local-accounts.md#verify-change-or-release-an-address)
+to verify an address before enabling recovery by email. With SMTP on,
+a manager reset for an unverified address also fails. It leaves sessions
+active. Suspend the account if you need to end access immediately.
+
+[Migration 124](../apps/backend/db/migrations/124_privileged_enrollment_and_test_mail.sql)
+ends password-only sessions for active owners and admins who previously
+had no enrollment requirement. Those people must enroll on their next
+sign-in. Review paused jobs and personal connections after the upgrade.
+
+### Publish a report from an existing application
+
+[Migration 125](../apps/backend/db/migrations/125_scoped_builders.sql)
+leaves existing applications without a linked CSV dataset. Applications
+created from chat also lack this link. A new release cannot add it.
+
+For a report based on one CSV, follow these steps.
+
+1. Open **Applications** and select **Manage access** on the dataset.
+   Check that a data owner is assigned. For independent review, choose
+   a data owner to review the audience and grant **Review calculations
+   for publication** to a different member. Neither reviewer can create
+   the application, author the release or submit either proposal.
+   Check the [reviewer waiting period and sole-owner policy](architecture/applications.md#publication-review).
+2. Select **Create application** on the dataset. Recreate the calculation
+   and its tests. Obtain release and publication approval.
+3. Verify a new edition with an approved reader. Check the old application's
+   external actions separately. CSV reports cannot run those actions.
+4. Check who can still read the old application's saved results. The new
+   audience only controls the new report. Organization members who meet
+   the old application's dataset access requirements keep access to its
+   results even after revocation.
+5. If the old application can stop permanently, an organization owner or
+   admin can select **Revoke mandate** on its page. You cannot restart
+   the suspended application. Revocation cancels queued and running work,
+   pending events and actions, and withdraws unsent action emails. It cannot
+   recall messages already sent.
+
 ### Upgrade to required runtime-token claims
 
 The MCP gateway now refuses a runtime token without an ISO 8601 UTC expiry or
@@ -70,8 +133,9 @@ if a file waits for a scan. If it runs, a file that a PII scan blocked can
 become readable.
 
 Reset the database, the file storage and Redis. Then run the migration job and
-create each tenant with `auth:bootstrap` ([operator
-commands](architecture/local-accounts.md#operator-commands)).
+complete [first setup](architecture/local-accounts.md#first-setup).
+Use `auth:create-organization` for each additional tenant.
+Use the CLI from the same release as the migrated database.
 
 ### Upgrade to execution stopping and the checkpoint fence
 

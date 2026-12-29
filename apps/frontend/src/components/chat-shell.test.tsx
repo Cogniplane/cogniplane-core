@@ -832,6 +832,18 @@ describe("ChatShell persisted approvals", () => {
 });
 
 describe("ChatShell empty model catalog", () => {
+  it("disables the new session shortcut until a model is available", async () => {
+    shellState.hasModels = false;
+    const view = render(<ChatShell />);
+    const shortcut = () => fireEvent.keyDown(window, { key: "O", ctrlKey: true, shiftKey: true });
+    shortcut();
+    expect(screen.queryByRole("dialog", { name: "New session" })).toBeNull();
+    shellState.hasModels = true;
+    view.rerender(<ChatShell />);
+    shortcut();
+    expect(await screen.findByRole("dialog", { name: "New session" })).toBeTruthy();
+  });
+
   it("directs admins to check credentials and model enablement", () => {
     shellState.hasModels = false;
     render(<ChatShell />);
@@ -1347,7 +1359,8 @@ describe("ChatShell chat area without a chat", () => {
       agent.subscriber?.onCustomEvent?.({ event: { name: "tool_status", value: { toolCallId: "call-failed", toolName: "search", status: "failed" } }, messages: [], input });
     });
     expect(await screen.findByRole("button", { name: "Approve once" })).toBeTruthy();
-    expect(screen.getByTestId("approval-attention").textContent).toBe("pending");
+    // The host reports its approval count to the shell after rendering the button.
+    await waitFor(() => expect(screen.getByTestId("approval-attention").textContent).toBe("pending"));
 
     shellState.sessionData = "ready";
     view.rerender(<ChatShell />);

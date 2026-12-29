@@ -51,7 +51,7 @@ export function OwnerlessProjects() {
   const list = useMemo(() => projects.data ?? [], [projects.data]);
   const people = useQuery({ queryKey: queryKeys.admin.users(), queryFn: listAdminUsers, enabled: list.length > 0 });
   const choices = useMemo(
-    () => [...(people.data ?? [])].sort((a, b) => displayName(a).localeCompare(displayName(b))),
+    () => (people.data ?? []).filter(person => !person.accountStatus || person.accountStatus === "active").sort((a, b) => displayName(a).localeCompare(displayName(b))),
     [people.data]
   );
   const [picked, setPicked] = useState<Record<string, string>>({});
@@ -100,7 +100,7 @@ export function OwnerlessProjects() {
       <div className="border-b border-outline-variant pb-4">
         <h2 ref={heading} tabIndex={-1} id="ownerless-heading" className="outline-none focus-visible:ring-2 focus-visible:ring-brand text-xl font-semibold tracking-tight text-on-surface">Projects without an owner</h2>
         <p className="mt-1 max-w-3xl text-sm text-on-surface-variant">
-          A project has no owner when its last owner left or lost the role. Its members keep their access,
+          A project needs an active owner when all its owners have left, lost the role or been suspended. Its members keep their access,
           but nobody can change owner-only settings such as sharing. Choose a person to make the owner.
           This screen shows project names only. It does not give you access to a project or its content.
         </p>

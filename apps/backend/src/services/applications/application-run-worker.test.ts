@@ -83,6 +83,21 @@ describe("DatasetStore and CSV validation edge cases", () => {
       validateInputCsvContent(Buffer.from("n\nabc\n"), { columnTypes: { n: "integer" } })
     ).toThrow(/valid integer/i);
     expect(() =>
+      validateInputCsvContent(Buffer.from("Amount,amount,state\n9000,120000,Booked\n"), { columnTypes: { amount: "number" } })
+    ).toThrow(/duplicate column/i);
+    expect(() =>
+      validateInputCsvContent(Buffer.from("day\n2026-11-30T09:00Z\n"), { columnTypes: { day: "timestamp" } })
+    ).toThrow(/valid timestamp/i);
+    expect(() =>
+      validateInputCsvContent(Buffer.from("day\n2026-11-30T09:00:00+01:00\n"), { columnTypes: { day: "timestamp" } })
+    ).not.toThrow();
+    expect(() =>
+      validateInputCsvContent(Buffer.from("day\n2026-02-31\n"), { columnTypes: { day: "timestamp" } })
+    ).toThrow(/valid timestamp/i);
+    expect(() =>
+      validateInputCsvContent(Buffer.from("id,n\nA,   \n"), { columnTypes: { n: "number" } })
+    ).toThrow(/valid number/i);
+    expect(() =>
       validateInputCsvContent(Buffer.from("n\n12.3x\n"), { columnTypes: { n: "number" } })
     ).toThrow(/valid number/i);
     expect(() =>
@@ -100,6 +115,7 @@ describe("DatasetStore and CSV validation edge cases", () => {
       rows: [
         {
           dataset_id: DS_ID,
+          source_kind: "csv_upload",
           tenant_id: TENANT_ID,
           name: "Tickets",
           description: "",
@@ -120,6 +136,7 @@ describe("DatasetStore and CSV validation edge cases", () => {
       ],
       rowCount: 1
     }));
+    pool.onQuery("role AS actor_role", () => ({ rows: [{ actor_role: "owner" }], rowCount: 1 }));
     pool.onQuery("INSERT INTO datasets", () => ({
       rows: [
         {
@@ -231,6 +248,11 @@ describe("DatasetStore and CSV validation edge cases", () => {
 
     // Failed DB insert after storage.put deletes orphaned blob
     const failPool = new FakePool();
+    failPool.onQuery("role AS actor_role", () => ({ rows: [{ actor_role: "owner" }], rowCount: 1 }));
+    failPool.onQuery("FROM datasets d", () => ({
+      rows: [{ dataset_id: DS_ID, tenant_id: TENANT_ID, source_kind: "csv_upload" }],
+      rowCount: 1
+    }));
     failPool.onQuery("FROM datasets WHERE tenant_id = $1 AND dataset_id = $2", () => ({
       rows: [{ dataset_id: DS_ID }],
       rowCount: 1
@@ -523,6 +545,7 @@ describe("ApplicationRunWorker", () => {
     } as unknown as ApplicationPolicyGuard;
 
     const worker = new ApplicationRunWorker({
+      executors: ["e2b_duckdb"],
       db,
       maintenanceDb,
       applications,
@@ -613,6 +636,7 @@ describe("ApplicationRunWorker", () => {
       } as unknown as ApplicationPolicyGuard;
 
       const worker = new ApplicationRunWorker({
+        executors: ["e2b_duckdb"],
         db: new FakePool().asPool(),
         maintenanceDb: mDb.asPool(),
         applications,
@@ -751,6 +775,7 @@ describe("ApplicationRunWorker", () => {
     maintenanceDb.onQuery(/.*/, () => ({ rows: [], rowCount: 0 }));
     const calls: SyncCall[] = [];
     const worker = new ApplicationRunWorker({
+      executors: ["e2b_duckdb"],
       db: new FakePool().asPool(),
       maintenanceDb: maintenanceDb.asPool(),
       applications: {} as ApplicationStore,

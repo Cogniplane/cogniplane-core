@@ -117,6 +117,8 @@ function buildTestApp(role: "owner" | "admin" | "member" = "owner") {
   } as unknown as DatasetStore;
 
   const applications = {
+    supportsRelease: vi.fn().mockReturnValue(false),
+    assertExecutorConfigured: vi.fn(),
     listApplications: vi.fn().mockResolvedValue([sampleAppRecord()]),
     getApplicationDetail: vi.fn().mockResolvedValue({
       application: sampleAppRecord(),
@@ -213,6 +215,7 @@ function buildTestApp(role: "owner" | "admin" | "member" = "owner") {
 
   void app.register((instance) =>
     registerApplicationRoutes(instance, {
+      availableExecutors: async () => ["local_duckdb"],
       db,
       datasets,
       applications,
@@ -225,7 +228,22 @@ function buildTestApp(role: "owner" | "admin" | "member" = "owner") {
 }
 
 describe("Application HTTP routes", () => {
-  test("members can read applications, queue manual runs, and report errors, but cannot create datasets", async () => {
+  test("a missing executor prevents sample writes and reports paused execution without blocking reads", async () => {
+    const { app, applications, datasets } = buildTestApp();
+    vi.mocked(applications.assertExecutorConfigured).mockImplementation(() => {
+      throw new ApplicationDomainError(503, "executor_not_configured", "Executor unavailable.");
+    });
+    const result = await app.inject({ method: "POST", url: "/applications/pilot-seed" });
+    expect(result.statusCode).toBe(503);
+    expect(result.json().error).toBe("executor_not_configured");
+    expect(datasets.createDataset).not.toHaveBeenCalled();
+    const detail = await app.inject({ method: "GET", url: "/applications/app-1" });
+    expect(detail.statusCode).toBe(200);
+    expect(detail.json().executionAvailable).toBe(false);
+    await app.close();
+  });
+
+  test("members can read existing applications and report errors but cannot run them or create datasets", async () => {
     const { app } = buildTestApp("member");
     const listRes = await app.inject({ method: "GET", url: "/applications" });
     expect(listRes.statusCode).toBe(200);
@@ -234,7 +252,8 @@ describe("Application HTTP routes", () => {
     expect(createDs.statusCode).toBe(403);
 
     const runRes = await app.inject({ method: "POST", url: "/applications/app-1/runs", payload: {} });
-    expect(runRes.statusCode).toBe(202);
+    expect(runRes.statusCode).toBe(403);
+    expect(runRes.json().error).toBe("forbidden");
 
     const repRes = await app.inject({
       method: "POST",
@@ -343,6 +362,8 @@ describe("Application HTTP routes", () => {
     // Rollback & revoke mandate
     expect((await app.inject({ method: "POST", url: "/applications/app-1/releases/rel-1/rollback" })).statusCode).toBe(200);
     expect((await app.inject({ method: "POST", url: "/applications/app-1/revoke-mandate" })).statusCode).toBe(200);
+
+    expect(applications.queueSandboxCleanup).toHaveBeenCalledWith("t-1", "sbx-1", expect.any(String));
 
     // Events (owner keeps attributes) & output 200
     vi.mocked(applications.listRunEvents).mockResolvedValueOnce([

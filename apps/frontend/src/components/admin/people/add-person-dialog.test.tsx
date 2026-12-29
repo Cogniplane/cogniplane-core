@@ -17,7 +17,7 @@ import { AddPersonButton } from "./add-person-dialog";
 function openDialog(actor: { userId: string; role: "owner" | "admin" }) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(<QueryClientProvider client={client}><AddPersonButton actor={actor} /></QueryClientProvider>);
-  fireEvent.click(screen.getByRole("button", { name: "Add person" }));
+  fireEvent.click(screen.getByRole("button", { name: "Invite person" }));
   return screen.getByRole("dialog");
 }
 
@@ -25,13 +25,13 @@ function openDialog(actor: { userId: string; role: "owner" | "admin" }) {
 async function submitForm(dialog: HTMLElement, email: string, role?: string) {
   fireEvent.change(within(dialog).getByLabelText("Email"), { target: { value: email } });
   if (role) fireEvent.change(within(dialog).getByLabelText("Role"), { target: { value: role } });
-  fireEvent.click(within(dialog).getByRole("button", { name: "Add person" }));
-  return screen.findByRole("dialog", { name: /^Add .*\?$/ });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Invite person" }));
+  return screen.findByRole("dialog", { name: /^Invite .*\?$/ });
 }
 
 async function confirmWithPassword(stepUpDialog: HTMLElement) {
   fireEvent.change(await within(stepUpDialog).findByLabelText("Your password"), { target: { value: "manager password" } });
-  const confirm = within(stepUpDialog).getByRole("button", { name: "Add person" }) as HTMLButtonElement;
+  const confirm = within(stepUpDialog).getByRole("button", { name: "Invite person" }) as HTMLButtonElement;
   await waitFor(() => expect(confirm.disabled).toBe(false));
   fireEvent.click(confirm);
 }
@@ -42,6 +42,32 @@ afterEach(() => {
 });
 
 describe("AddPersonButton", () => {
+  it("keeps the revision that supplied the draft across a background refresh", async () => {
+    api.fetchMySecurity.mockResolvedValue(SECURITY);
+    api.stepUp.mockResolvedValue("proof");
+    api.createLocalMember.mockRejectedValue(new ApiError({status:409, code:"concurrent_change", method:"POST", path:"/tenant/members", message:"Changed"}));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = (revision: number) => <QueryClientProvider client={client}>
+      <AddPersonButton actor={{ userId: "owner", role: "owner" }} previous={{
+        invitationId: "old", revision, role: "member", status: "pending", delivery: "manual",
+        email: "first@example.test", displayName: null, expiresAt: "2026-12-31", destination: "/"
+      }} />
+    </QueryClientProvider>;
+    const { rerender } = render(view(1));
+    fireEvent.click(screen.getByRole("button", {name:"Reissue"}));
+    rerender(view(2));
+    fireEvent.change(screen.getByLabelText(/Page after sign-in/), {target: {value: "/projects?view=list&project=x"}});
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", {name:"Reissue"}));
+    const dialog = await screen.findByRole("dialog", {name:/Invite first/});
+    fireEvent.change(await within(dialog).findByLabelText("Your password"), {target:{value:"manager password"}});
+    const button = within(dialog).getByRole("button", {name:"Reissue"}) as HTMLButtonElement;
+    await waitFor(() => expect(button.disabled).toBe(false));
+    fireEvent.click(button);
+    await waitFor(() => expect(api.createLocalMember).toHaveBeenCalledWith(expect.objectContaining({
+      destination: "/projects?project=x&view=list", replace: {invitationId:"old",revision:1}
+    }), "proof"));
+  });
+
   it("offers an owner the member and admin roles, never owner", () => {
     const dialog = openDialog({ userId: "owner", role: "owner" });
     const options = within(within(dialog).getByLabelText("Role")).getAllByRole("option");
@@ -64,7 +90,7 @@ describe("AddPersonButton", () => {
     await confirmWithPassword(stepUpDialog);
 
     await waitFor(() => expect(api.createLocalMember).toHaveBeenCalledWith(
-      { email: "new@example.test", displayName: undefined, role: "admin" }, "step-up-token"
+      { email: "new@example.test", displayName: undefined, role: "admin", destination: "/", replace: undefined }, "step-up-token"
     ));
     expect(api.stepUp).toHaveBeenCalledWith("member.create", { password: "manager password" });
     expect((await screen.findByLabelText("One-time link") as HTMLInputElement).value).toContain("#token=x");
@@ -79,7 +105,7 @@ describe("AddPersonButton", () => {
     const stepUpDialog = await submitForm(openDialog({ userId: "owner", role: "owner" }), "new@example.test");
     await confirmWithPassword(stepUpDialog);
     expect((await within(stepUpDialog).findByRole("alert")).textContent).toBe("Confirm your password again, then repeat the action.");
-    expect(screen.queryByRole("dialog", { name: "Add a person" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Invite a person" })).toBeNull();
   });
 
   it("shows the refusal of a new owner as a plain message, back in the form", async () => {
@@ -91,7 +117,7 @@ describe("AddPersonButton", () => {
     );
     const stepUpDialog = await submitForm(openDialog({ userId: "owner", role: "owner" }), "new@example.test");
     await confirmWithPassword(stepUpDialog);
-    const form = await screen.findByRole("dialog", { name: "Add a person" });
+    const form = await screen.findByRole("dialog", { name: "Invite a person" });
     expect((await within(form).findByRole("alert")).textContent)
       .toBe("A new person cannot be an owner. Make them an owner after they set up their account.");
     // The form keeps what the manager typed.

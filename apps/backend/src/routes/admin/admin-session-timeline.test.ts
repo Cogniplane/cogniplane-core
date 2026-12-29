@@ -198,7 +198,7 @@ describe.each(ROUTES)("GET /admin/sessions/:sessionId/%s", (route) => {
     expect(response.statusCode).toBe(404);
     expect(response.json()).toMatchObject({ error: "session_not_found" });
     const sessionQuery = captured.find((query) => query.text.includes("FROM sessions s"))!;
-    expect(sessionQuery.values).toEqual(["tenant-a", SESSION_ID]);
+    expect(sessionQuery.values).toEqual(["tenant-a", SESSION_ID,"admin-1"]);
     expect(captured.filter((query) => query.text.includes("LIMIT $3"))).toEqual([]);
     await app.close();
   });

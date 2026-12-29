@@ -58,7 +58,7 @@ async function seedTenant(): Promise<Tenant> {
   await db.query(`INSERT INTO tenants (tenant_id, tenant_name, slug) VALUES ($1, 'Acme', $1)`, [tenantId]);
   for (const [userId, role] of [[ownerId, "owner"], [adminId, "admin"]] as const) {
     await db.query(`INSERT INTO users (user_id, email, display_name) VALUES ($1, $2, $3)`, [userId, `${userId}@example.test`, role]);
-    await db.query(`INSERT INTO local_identities (tenant_id, user_id, status, security_version) VALUES ($1, $2, 'active', 1)`, [tenantId, userId]);
+    await db.query(`INSERT INTO accounts (tenant_id, user_id, status, security_version) VALUES ($1, $2, 'active', 1)`, [tenantId, userId]);
     await db.query(`INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, $3)`, [tenantId, userId, role]);
   }
   return { tenantId, ownerId, adminId };

@@ -37,7 +37,7 @@ describe("role choices", () => {
 
   it("explains why the role is locked", () => {
     expect(roleLockReason(admin, target("member"))).toBe("Only owners can change roles.");
-    expect(roleLockReason(owner, target("owner"))).toMatch(/No one can demote an owner/);
+    expect(roleLockReason(owner, target("owner"))).toMatch(/step down with approval/);
   });
 });
 
@@ -65,7 +65,7 @@ describe("removal", () => {
 
 describe("role change effects", () => {
   it("states that owner elevation cannot be undone", () => {
-    expect(roleChangeEffects("admin", "owner", "Dana").join(" ")).toMatch(/cannot undo this.*demote or remove an owner/i);
+    expect(roleChangeEffects("admin", "owner", "Dana").join(" ")).toMatch(/another active owner must confirm/i);
   });
 
   it("states that only an owner can change an admin later", () => {

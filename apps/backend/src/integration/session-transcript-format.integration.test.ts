@@ -11,7 +11,7 @@ import { ProjectStore } from "../services/project-store.js";
 import { CURRENT_TRANSCRIPT_FORMAT, SessionStore } from "../services/session-store.js";
 import { createScriptedPiModels, makePiAssistantMessage } from "../test-helpers/pi-scripted-models.js";
 import { adminDatabaseUrl, appPool, superuserPool } from "./support/database.js";
-import { seedMembership, seedMessage, seedSession, seedTenant, seedUser } from "./support/fixtures.js";
+import { seedSessionReview, seedMembership, seedMessage, seedSession, seedTenant, seedUser } from "./support/fixtures.js";
 import { buildMessageApp } from "./support/message-app.js";
 import { withStagedDatabase } from "./support/staged-migrations.js";
 
@@ -188,7 +188,11 @@ describe.skipIf(!adminDatabaseUrl())("session history format", () => {
     const leases = await superuserPool().query("SELECT count(*)::int AS count FROM session_executions WHERE session_id = ANY($1)", [[legacy, unsupported]]);
     expect(leases.rows[0].count).toBe(0);
 
-    // An admin still reads the old transcript through the audit route.
+    // An approved review can read an old transcript.
+    const reviewer = await seedUser();
+    await seedMembership(tenantId, reviewer, "admin");
+    await seedSessionReview(tenantId, reviewer, legacy);
+    auth.userId = reviewer;
     auth.admin = true;
     const audit = await app.inject({ method: "GET", url: `/admin/sessions/${legacy}` });
     expect(audit.statusCode).toBe(200);

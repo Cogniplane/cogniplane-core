@@ -472,6 +472,10 @@ after the rollout, run `apps/backend/db/deferred/project-artifact-activity.sql`
   `apps/backend/src/integration/rls-catalog.integration.test.ts`; every other
   table is tenant-owned and must have RLS.
 - `pi_durable_*` tables in `public` hold per-session durable runtime state under RLS ([runtime](runtime.md#durable-storage-and-wake-worker)).
+- `installation_setup` and `installation_assignments` are global with forced
+  RLS and no direct runtime grants. [First setup](local-accounts.md#first-setup)
+  uses [restricted functions](../database-roles.md#account-grants). [Accounts and email claims](local-accounts.md#accounts-and-methods)
+  use the home tenant's scope.
 - `platform_events` is global, without RLS (`services/platform-event-store.ts`).
   It holds tenant-agnostic events; write no tenant data to it.
 - `001_init.sql` is the consolidated baseline; `002_seed_system_data.sql` seeds
@@ -541,6 +545,7 @@ environment its own Redis database: `tenant:delete --flush-redis` flushes it
 | Refresh token families and rotation | `lib/refresh-token-store.ts` | Every user signs in again |
 | Sign-in flows, step-up tokens, passkey challenges, login throttle | `services/auth/` (`login-flow-store.ts`, `step-up-store.ts`, `passkey-challenge-store.ts`, `login-throttle.ts`) | Started flows and step-ups must restart; throttle counts reset |
 | Integration OAuth states | `services/integrations/integration-oauth-state-store.ts` | A connect in progress fails; the member retries |
+| Standalone worker availability | `services/applications/execution-capacity.ts` | Manual runs wait for the next worker heartbeat |
 | Rate limit and quota counters | `services/redis-request-limits.ts` | Counters reset |
 | Turn event streams and stop signals | `services/turn-coordination-bus.ts` | Another replica cannot replay a running turn. A stop still takes effect: the database fences the turn at once, and the owner replica aborts it at its next heartbeat ([reconnect and stop](runtime.md#reconnect-and-stop)) |
 | Policy rule cache invalidation (pub/sub) | `services/policy/policy-cache-invalidation.ts` | Other replicas keep cached rules until `ruleCacheTtlMs` |

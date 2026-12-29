@@ -7,7 +7,7 @@ import type { RuntimeAdapter } from "../../runtime-contracts.js";
 import { lockAccountChats, type ReleasedAccountSandbox, releaseAccountSandboxes } from "../session-execution-store.js";
 
 // A security change of a local account increments
-// local_identities.security_version: password change or reset, manager reset,
+// accounts.security_version: password change or reset, manager reset,
 // disable, enable, sign out everywhere, removal, operator recovery, a factor
 // change, a stricter MFA rule. The new version ends the account's sessions
 // (lib/auth-admission.ts). Work that already started under the old version
@@ -266,12 +266,12 @@ export async function requestSecurityVersion(
  * `owner_security_version`. A security change increments the version, so every
  * row of the account's older sessions stops matching at once, on every
  * replica, in the same commit as the change. A null version is a mismatch. One
- * read of local_identities by its primary key. `row` must be a constant table name or alias with the
+ * read of accounts by its primary key. `row` must be a constant table name or alias with the
  * columns `tenant_id`, `user_id` and `owner_security_version`; never pass
  * input. `NOT ownerSecurityVersionSql(row)` is "suspended".
  */
 export function ownerSecurityVersionSql(row: string): string {
-  return `EXISTS (SELECT 1 FROM local_identities owner_identity
+  return `EXISTS (SELECT 1 FROM accounts owner_identity
     WHERE owner_identity.tenant_id=${row}.tenant_id AND owner_identity.user_id=${row}.user_id
       AND owner_identity.security_version=${row}.owner_security_version)`;
 }
@@ -301,7 +301,7 @@ export async function assertOwnerSecurityVersion(
   expected: number | null
 ): Promise<void> {
   const result = await client.query<{ security_version: number }>(
-    `SELECT security_version FROM local_identities WHERE tenant_id = $1 AND user_id = $2 FOR SHARE`,
+    `SELECT security_version FROM accounts WHERE tenant_id = $1 AND user_id = $2 FOR SHARE`,
     [tenantId, userId]
   );
   const account = result.rows[0];
@@ -312,7 +312,7 @@ export async function assertOwnerSecurityVersion(
 export async function currentLocalSecurityVersion(db: Pool, tenantId: string, userId: string): Promise<number | null> {
   return withTenantScope(db, tenantId, async (client) => {
     const result = await client.query<{ security_version: number }>(
-      `SELECT security_version FROM local_identities WHERE tenant_id = $1 AND user_id = $2`,
+      `SELECT security_version FROM accounts WHERE tenant_id = $1 AND user_id = $2`,
       [tenantId, userId]
     );
     return result.rows[0] ? Number(result.rows[0].security_version) : null;

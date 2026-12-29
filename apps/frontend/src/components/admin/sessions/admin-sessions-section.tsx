@@ -33,7 +33,7 @@ export function isSessionRowClickable(_row: AdminSessionRow): boolean {
 }
 
 const SECTION_DESCRIPTION =
-  "Inspect chat sessions across the tenant. Filter by user, date, and alert type to investigate incidents.";
+  "Filter session activity by user, date and alert. Request temporary access before opening a transcript.";
 
 function SessionsHeader(props: { count?: number; hasMore?: boolean }) {
   return (

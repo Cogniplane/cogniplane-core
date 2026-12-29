@@ -20,8 +20,8 @@ the environment variables named here.
     `requireExecution`, `requireLiveToolContext`, and `SpendingMeter` across
     root generations, subagents, and compaction.
   - State: see [Session types](#session-types).
-  - Sandbox: `E2bWorkspace` (`services/pi-durable/workspace/e2b-workspace.ts`) when the
-    tenant allows command execution. Otherwise there is no sandbox and no
+  - Sandbox: `E2bWorkspace` (`services/pi-durable/workspace/e2b-workspace.ts`) when
+    E2B is configured and the tenant allows command execution. Otherwise there is no sandbox and no
     `execute` tool, and file tools use `StateWorkspace`
     (`services/pi-durable/workspace/state-workspace.ts`), persisted in
     `CogniplaneVirtualFilesDoc`.
@@ -114,7 +114,7 @@ at the next turn:
     `wake_retry_after IS NULL OR wake_retry_after <= now()` via read-only
     `SELECT` on `pi_durable_sessions` using `privilegedDb` (`maintenance_user`),
     excluding active/`stopping` executions, cancelled or security-stopped wake
-    executions, disabled or rotated `local_identities` accounts, users at a
+    executions, disabled or rotated `accounts` accounts, users at a
     running-turn cap and sessions already running on this worker (both before
     the row limit), with round-robin per-tenant candidate selection.
   - Account security changes (`releaseAccountSandboxes`) and explicit stops
@@ -237,6 +237,12 @@ A turn writes durable storage only while its execution holds the session lease.
   lease is active or stopping. The renewal and the other lease checks of a
   running turn use the turn control pool, not the app pool
   ([database pools](data.md#database-pools)).
+- Project turns need effective editor or owner access. The database calculates
+  the role from direct membership, organization visibility, named shares and
+  team shares, including eligible subteams. Removing one grant keeps the turn
+  active if another still permits editing. Removing the last editor grant
+  stops the lease and expires its pending approvals in the same transaction.
+  Restoring access permits a new turn. It cannot restart the old one.
 - Interactive and scheduled turns share the lease code
   (`services/turn-execution.ts`): `TurnExecutionLease` takes the lease, renews
   it and releases it once, and `bindTurnToolContext` creates the turn's tool
@@ -574,6 +580,7 @@ Run outcomes:
 | The creator has no editor access to the project (no role, or a viewer role) | `failed`, fixed error (`PROJECT_STOP_RUN_ERRORS`). Before the turn: no model call, and no chat stays. During the turn: the lease ends, the worker stops the runtime, and the partial reply stays `interrupted` in the chat | Paused, `paused_reason = 'project_access'` |
 | The project is archived when the run takes its chat or its lease | `failed`, fixed error, no chat stays | Paused, `paused_reason = 'project_archived'` |
 | A turn limit, the daily quota or an unavailable limit store refuses the turn | `failed`, the fixed error of a personal job; no chat stays. Does not count toward the failure limit | Stays on; runs again at its next time |
+| No model provider is available | The interval records a failure without creating a chat | The job stays enabled. The failure does not count toward automatic shutdown. |
 | The creator left the tenant | No run: the claim refuses the job | Member removal pauses the job (`security_change`) |
 | An organization connection has an expired or revoked credential | No special outcome. The upstream server refuses the call, the model gets a failed tool call, and the turn goes on ([tool errors](tools.md#tool-errors)); a server that fails at the start of the turn gives no tools. The run can complete without that data | Stays on |
 

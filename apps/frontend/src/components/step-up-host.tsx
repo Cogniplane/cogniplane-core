@@ -10,8 +10,7 @@ import { StepUpDialog } from "./admin/people/step-up-dialog";
 // backend refuses a request with a 403 that names a step-up action, the
 // request layer asks here for a fresh proof, gets a single-use token for that
 // action, and sends the same request once more with it. One prompt per save.
-// The actions with copy here are the organization changes that email every
-// owner: data settings, weaker controls, and skill releases.
+// Each prompt describes the effect of the change and any owner notification.
 
 type Copy = { title: string; confirmLabel: string; description: string };
 
@@ -25,6 +24,12 @@ const DATASET_SYNC = "Scheduled sync copies data from the MCP server into this o
 const APPLICATION_WEBHOOK = "A system outside Cogniplane that has the signing secret can start this application. All owners get an email about this change.";
 
 const COPY: Partial<Record<StepUpAction, Copy>> = {
+  "review.session":{title:"Confirm exceptional access",confirmLabel:"Confirm review",description:"Verify with your passkey or authenticator to request or decide access to one session."},
+  "team.credential":{title:"Replace the organization credential",confirmLabel:"Replace credential",description:"Verify with your passkey or authenticator. This affects everyone using the connection."},
+  "self.device":{title:"Confirm sign-in settings",confirmLabel:"Confirm change",description:"Verify your identity to update your sign-in settings."},
+  "member.bulk_invite":{title:"Confirm member invitations",confirmLabel:"Send invitations",description:"Verify your identity to invite the listed people as members."},
+  "project.access": { title:"Confirm project access", confirmLabel:"Confirm change",description:"Verify your identity to change access to this project and its history." },
+  "team.change": { title: "Confirm the team change", confirmLabel: "Confirm change", description: "Verify your identity to apply the change you reviewed." },
   "tenant.provider_key": { title: "Change the provider API key", confirmLabel: "Save key", description: DATA_SETTING },
   "tenant.settings": { title: "Save the organization settings", confirmLabel: "Save", description: DATA_SETTING },
   "mcp_server.create": { title: "Add the MCP server", confirmLabel: "Add", description: DATA_SETTING },
@@ -45,6 +50,8 @@ const COPY: Partial<Record<StepUpAction, Copy>> = {
   "skill.publish": { title: "Release this skill to all members", confirmLabel: "Release", description: SKILL_RELEASE },
   "skill.submission_release": { title: "Release the submitted skill", confirmLabel: "Release", description: SKILL_RELEASE },
   "skill.project_release": { title: "Release this project skill", confirmLabel: "Release", description: PROJECT_SKILL_RELEASE },
+  "application.report_lifecycle": { title: "Confirm the report change", confirmLabel: "Confirm change", description: "Verify your identity to change report delivery." },
+  "application.publication_decide": { title: "Confirm this publication decision", confirmLabel: "Record decision", description: "Confirm the reviewed calculation and audience. A sole owner must use a passkey or authenticator app." },
   "application.release_approve": { title: "Approve this application release", confirmLabel: "Approve & activate", description: APPLICATION_RELEASE },
   "dataset.proxy_create": { title: "Connect this dataset to an MCP server", confirmLabel: "Connect", description: DATASET_SYNC },
   "dataset.sync_enable": { title: "Turn on scheduled sync", confirmLabel: "Turn on", description: DATASET_SYNC },

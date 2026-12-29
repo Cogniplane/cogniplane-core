@@ -84,6 +84,7 @@ export const ProjectMembersResponseSchema = z.object({
   organizationRole: z.enum(["viewer", "editor"]),
   members: z.array(z.object({
     userId: z.string(), role: ProjectRoleSchema,
+    otherRole: z.enum(["viewer", "editor"]).optional(),
     displayName: z.string().nullable(), email: z.string().nullable()
   }))
 });

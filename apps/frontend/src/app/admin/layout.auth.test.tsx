@@ -45,6 +45,7 @@ function mount() {
 const adminShell = () => screen.queryByRole("navigation", { name: "Admin sections" });
 
 beforeEach(() => {
+  window.history.replaceState(null, "", "/admin/overview");
   setAccessToken(null);
   router.replace.mockClear();
   document.cookie = `${HINT}=1; Path=/`;
@@ -55,15 +56,18 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   for (const name of [HINT, "role"]) document.cookie = `${name}=; Path=/; Max-Age=0`;
+  window.history.replaceState(null, "", "/");
   localStorage.clear();
 });
 
-function expectNoAdminUi() {
+function expectNoAdminUi(denied = false) {
   expect(adminShell()).toBeNull();
   expect(screen.queryByRole("link", { name: "Skip to content" })).toBeNull();
   expect(document.getElementById("admin-content")).toBeNull();
   expect(screen.queryByTestId("admin-page")).toBeNull();
-  expect(screen.queryByRole("heading", { level: 1 })).toBeNull();
+  const heading = screen.queryByRole("heading", { level: 1 });
+  if (denied) expect(heading?.textContent).toBe("Page unavailable");
+  else expect(heading).toBeNull();
   expect(screen.queryByText(/Admin page content|Overview|Jump to/)).toBeNull();
 }
 
@@ -71,7 +75,7 @@ it("shows no admin UI to a visitor with a forged hint and no session", async () 
   stubAuthApi(() => json(401, { error: "invalid_refresh_token" }));
   mount();
 
-  await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/login"));
+  await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/login?returnTo=%2Fadmin%2Foverview"));
   expectNoAdminUi();
 });
 
@@ -84,7 +88,7 @@ it("shows only a loading state, and no admin UI, while the session check runs", 
   expect(await screen.findByText("Checking your session…")).toBeTruthy();
   expectNoAdminUi();
   answer();
-  await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/login"));
+  await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/login?returnTo=%2Fadmin%2Foverview"));
   expectNoAdminUi();
 });
 
@@ -92,16 +96,16 @@ it("shows no admin UI to a member, whatever the forged hint and role values say"
   stubAuthApi(() => json(200, { accessToken: "member-token" }), () => json(200, person("member")));
   mount();
 
-  await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/"));
-  expect(router.replace).not.toHaveBeenCalledWith("/login");
-  expectNoAdminUi();
+  expect((await screen.findByRole("link", { name: "Go to Home" })).getAttribute("href")).toBe("/");
+  expect(router.replace).not.toHaveBeenCalled();
+  expectNoAdminUi(true);
 });
 
 it("shows no admin UI when the server refuses the token", async () => {
   stubAuthApi(() => json(200, { accessToken: "stale" }), () => json(401, { error: "invalid_token" }));
   mount();
 
-  await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/login"));
+  await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/login?returnTo=%2Fadmin%2Foverview"));
   expectNoAdminUi();
 });
 

@@ -4,9 +4,9 @@
 # on one machine via `docker compose up`. It boots Postgres + Redis + the
 # backend + the frontend with sensible defaults (AUTH_MODE=dev-headers).
 #
-# Required env vars (export before `docker compose up`, or put in a .env file):
-#   E2B_API_KEY        — required at boot; the runtime executes inside E2B
-#   E2B_TEMPLATE_ID    — required at boot; run `make e2b-build` to create one
+# Optional services (host environment or .env):
+#   E2B_API_KEY and E2B_TEMPLATE_ID — set together for sandboxed execution
+#   APPLICATION_WORKER_ENABLED — set true with E2B to run applications here
 #   ANTHROPIC_API_KEY  — optional at boot; required for Anthropic model turns
 #   OPENAI_API_KEY, GOOGLE_API_KEY, OPENROUTER_API_KEY, ZAI_API_KEY — optional;
 #                        each one is a fallback for turns on its provider
@@ -191,9 +191,8 @@ services:
       REDIS_URL: redis://redis:6379
       ARTIFACT_STORAGE_ROOT: /var/lib/cogniplane/artifacts
       SKILL_BUNDLE_STORAGE_ROOT: /var/lib/cogniplane/skills
-      # Forwarded from host env / .env when non-empty. E2B_* are required at
-      # boot (config.ts fails fast). The provider keys are optional at boot: a
-      # turn needs the key of its provider, here or stored by the tenant.
+      # Chat can use a tenant provider key. Shell access requires the E2B pair.
+      APPLICATION_WORKER_ENABLED: ${APPLICATION_WORKER_ENABLED:-false}
       E2B_API_KEY:
       E2B_TEMPLATE_ID:
       ANTHROPIC_API_KEY:
@@ -220,6 +219,8 @@ services:
         # hostname, override these args (and rebuild) and set API_ORIGIN on
         # the backend to match.
         NEXT_PUBLIC_API_URL: http://localhost:3001
+        NEXT_PUBLIC_LOGIN_NAME: ${NEXT_PUBLIC_LOGIN_NAME:-}
+        NEXT_PUBLIC_LOGIN_LOGO: ${NEXT_PUBLIC_LOGIN_LOGO:-}
         NEXT_PUBLIC_DEV_USER_ID: local-dev-user
         NEXT_PUBLIC_DEV_TENANT_ID: local-dev-tenant
         NEXT_PUBLIC_DEV_AUTH_KEY: ${DEV_HEADERS_AUTH_KEY:-local-dev-headers-auth-key}

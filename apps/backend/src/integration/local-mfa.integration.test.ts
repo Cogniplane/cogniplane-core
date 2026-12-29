@@ -46,7 +46,7 @@ function services(now: () => number = Date.now) {
 }
 
 async function versionOf(userId: string): Promise<number> {
-  return (await superuserPool().query(`SELECT security_version FROM local_identities WHERE user_id = $1`, [userId])).rows[0].security_version;
+  return (await superuserPool().query(`SELECT security_version FROM accounts WHERE user_id = $1`, [userId])).rows[0].security_version;
 }
 
 /** A local tenant with an active owner and an active member. */
@@ -70,7 +70,7 @@ async function enrol(mfa: LocalMfaService, tenantId: string, userId: string, now
 describe.skipIf(!adminDatabaseUrl())("local second factors (migration 072)", () => {
   test("enrolment: an encrypted secret, ten hashed codes, a new version, the reset flag cleared", async () => {
     const t = await tenant();
-    await superuserPool().query(`UPDATE local_identities SET mfa_enrollment_required = true WHERE user_id = $1`, [t.memberId]);
+    await superuserPool().query(`UPDATE accounts SET mfa_enrollment_required = true WHERE user_id = $1`, [t.memberId]);
     const before = await versionOf(t.memberId);
     const now = Date.now();
     const { mfa } = services(() => now);
@@ -81,7 +81,7 @@ describe.skipIf(!adminDatabaseUrl())("local second factors (migration 072)", () 
     expect(recoveryCodes).toHaveLength(10);
     const row = (await superuserPool().query(
       `SELECT f.secret_encrypted, f.confirmed_at, f.pending_secret_encrypted, li.mfa_enrollment_required
-       FROM user_totp_factors f JOIN local_identities li USING (tenant_id, user_id) WHERE f.user_id = $1`,
+       FROM user_totp_factors f JOIN accounts li USING (tenant_id, user_id) WHERE f.user_id = $1`,
       [t.memberId]
     )).rows[0];
     expect(row.confirmed_at).not.toBeNull();
@@ -181,6 +181,22 @@ describe.skipIf(!adminDatabaseUrl())("local second factors (migration 072)", () 
     expect(pending.rows[0].pending_secret_encrypted).not.toBeNull();
   });
 
+  test("legacy optional policy still requires privileged enrollment and a last factor", async () => {
+    const t = await tenant();
+    const { mfa } = services();
+    expect((await mfa.factorState(t.tenantId, t.ownerId)).mfaRequired).toBe(true);
+    await enrol(mfa, t.tenantId, t.ownerId, Date.now());
+    await expect(mfa.removeOwnTotp(t.tenantId, t.ownerId, await versionOf(t.ownerId), META))
+      .rejects.toMatchObject({ code: "mfa_required" });
+    const before = await versionOf(t.memberId);
+    await withSecurityChange(appPool(), t.tenantId, IGNORE_SECURITY_CHANGE, async (client, change) => {
+      await client.query("UPDATE tenant_memberships SET role='admin' WHERE tenant_id=$1 AND user_id=$2", [t.tenantId,t.memberId]);
+      await LocalMfaService.applyPolicyToRoleChange(change, t.memberId, "member", "admin");
+    });
+    expect(await versionOf(t.memberId)).toBe(before + 1);
+    expect((await mfa.factorState(t.tenantId, t.memberId)).mfaRequired).toBe(true);
+  });
+
   test("the policy keeps a covered account from removing its factor", async () => {
     const t = await tenant();
     const now = Date.now();
@@ -238,7 +254,10 @@ describe.skipIf(!adminDatabaseUrl())("local second factors (migration 072)", () 
     await enrol(mfa, t.tenantId, t.memberId, now);
     const before = await versionOf(t.memberId);
 
+    await superuserPool().query("UPDATE accounts SET email_login_code=true WHERE user_id=$1", [t.memberId]);
     await mfa.resetMemberFactors(t.tenantId, t.memberId, t.ownerId, META);
+    expect((await superuserPool().query("SELECT email_login_code FROM accounts WHERE user_id=$1", [t.memberId])).rows)
+      .toEqual([{email_login_code:false}]);
 
     expect(await versionOf(t.memberId)).toBe(before + 1);
     expect(await mfa.factorState(t.tenantId, t.memberId)).toEqual({ totpEnabled: false, passkeyCount: 0, recoveryCodesRemaining: 0, mfaRequired: true });
@@ -308,7 +327,7 @@ describe.skipIf(!adminDatabaseUrl())("local second factors (migration 072)", () 
     const enrolment = await superuserPool().connect();
     try {
       await enrolment.query("BEGIN");
-      await enrolment.query(`SELECT 1 FROM local_identities WHERE tenant_id = $1 AND user_id = $2 FOR UPDATE`, [t.tenantId, t.memberId]);
+      await enrolment.query(`SELECT 1 FROM accounts WHERE tenant_id = $1 AND user_id = $2 FOR UPDATE`, [t.tenantId, t.memberId]);
       // The policy change reaches the member's identity and waits for it.
       const policy = codeOf(mfa.setPolicy(t.tenantId, t.ownerId, "required_for_all", META, NO_STEP_UP));
       expect(await settledWithin(policy, 300)).toBe("pending");
@@ -348,7 +367,7 @@ describe.skipIf(!adminDatabaseUrl())("local second factors (migration 072)", () 
     try {
       // The owner's own change (for example a first factor) is in progress.
       await holder.query("BEGIN");
-      await holder.query(`UPDATE local_identities SET security_version = security_version + 1 WHERE user_id = $1`, [t.ownerId]);
+      await holder.query(`UPDATE accounts SET security_version = security_version + 1 WHERE user_id = $1`, [t.ownerId]);
       const action = codeOf(accounts.disableMember(t.tenantId, t.memberId, actor, META));
       expect(await settledWithin(action, 300)).toBe("pending");
       await holder.query("COMMIT");
@@ -357,7 +376,7 @@ describe.skipIf(!adminDatabaseUrl())("local second factors (migration 072)", () 
       await holder.query("ROLLBACK").catch(() => undefined);
       holder.release();
     }
-    expect((await superuserPool().query(`SELECT status FROM local_identities WHERE user_id = $1`, [t.memberId])).rows[0].status).toBe("active");
+    expect((await superuserPool().query(`SELECT status FROM accounts WHERE user_id = $1`, [t.memberId])).rows[0].status).toBe("active");
   });
 
   test("a pending enrolment older than 15 minutes must be started again", async () => {

@@ -30,6 +30,7 @@ export type SessionSidebarListModel = {
   onCreate: (projectId: string | null) => Promise<void>;
   /** Opens the New session dialog, which the workspace owns. */
   onNewSession: () => void;
+  canStartSession?: boolean;
   isCreating?: boolean;
   search?: string;
   onSearch?: (value: string) => void;
@@ -250,7 +251,7 @@ export function SessionSidebar({ list, rename, deletion, pinning, archive, proje
       </div>
 
       <div className="px-3 pb-2">
-        <Button type="button" className="h-10 w-full md:h-9" aria-keyshortcuts={ariaKeyShortcut(SHORTCUTS.newSession, apple)} onClick={list.onNewSession}>
+        <Button type="button" className="h-10 w-full md:h-9" aria-keyshortcuts={ariaKeyShortcut(SHORTCUTS.newSession, apple)} disabled={list.canStartSession === false} onClick={list.onNewSession}>
           New session
         </Button>
       </div>
@@ -340,7 +341,7 @@ export function SessionSidebar({ list, rename, deletion, pinning, archive, proje
                       size="icon-xs"
                       aria-label={`New session in ${project.name}`}
                       className="size-10 md:size-6"
-                      disabled={list.isCreating}
+                      disabled={list.canStartSession === false || list.isCreating}
                       // createSession records failures in session-list state;
                       // ChatShell renders that state in the main error banner.
                       onClick={() => void Promise.resolve(list.onCreate(project.projectId)).catch(() => {})}

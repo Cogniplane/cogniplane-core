@@ -31,6 +31,11 @@ import { registerOrganizationSkillSubmissionRoutes, type SubmissionStores } from
 import { registerProjectSkillRoutes, type ProjectSkillStores } from "./project-skills.js";
 import { registerApplicationRoutes } from "./applications.js";
 import { ApplicationDomainError } from "../services/applications/application-store.js";
+import { TeamStore } from "../services/team-store.js";
+import { registerWorkRoutes } from "./work.js";
+import { WorkStore } from "../services/work-store.js";
+import { SessionReview } from "../services/session-review.js";
+import { SharingStore } from "../services/sharing-store.js";
 import { registerTenantRoutes } from "./tenant.js";
 import { IGNORE_SECURITY_CHANGE } from "../test-helpers/security-change.js";
 import type { PolicyRule } from "@cogniplane/shared-types";
@@ -108,6 +113,12 @@ const ALLOW_RULE: PolicyRule = { ...BLOCK_RULE, ruleId: "pol_census_allow", name
  * necessary for every route in the list.
  */
 const CASES: Record<StepUpRoute, Case> = {
+  "POST /work/reviews":{url:"/work/reviews",payload:{sessionId:"f2d99511-649a-4cac-80ce-3059824028c2",purpose:"incident"}},
+  "POST /work/credentials":{url:"/work/credentials",payload:{serverId:"demo",version:1,upstreamAuthSecret:"example"}},
+  "POST /me/security/devices": {url:"/me/security/devices",payload:{enabled:true}},
+  "POST /tenant/members/bulk": {url:"/tenant/members/bulk",payload:{emails:["member@example.com"]}},
+  "POST /work/changes": {url:"/work/changes",payload:{projectId:"project",version:"version",change:{kind:"revoke",id:"id"}}},
+  "POST /teams/changes": { url: "/teams/changes", payload: { change: { kind: "create", name: "Finance", preset: "consumer" }, version: "a".repeat(64) } },
   "POST /tenant/members": { url: "/tenant/members", payload: { email: "new@example.test", role: "admin" } },
   "PUT /tenant/members/:userId/role": { url: "/tenant/members/target-1/role", payload: { role: "owner" } },
   "POST /tenant/members/:userId/password-reset": { url: "/tenant/members/target-1/password-reset" },
@@ -164,6 +175,13 @@ const CASES: Record<StepUpRoute, Case> = {
   // A release; turning the skill off needs no step-up.
   "POST /projects/:projectId/skills/:skillId/action": {
     url: `/projects/${PROJECT_ID}/skills/${PROJECT_SKILL_ID}/action`, payload: { scope: PROJECT_SCOPE, version: 1, action: "release" }
+  },
+  "POST /applications/:applicationId/publication/lifecycle": {
+    url: "/applications/app-1/publication/lifecycle", payload: {action:"resume", version:"a".repeat(64), reason:"Checked schedule"}
+  },
+  "POST /applications/:applicationId/publication/decisions": {
+    url: "/applications/app-1/publication/decisions",
+    payload: { contractId:"contract-1", revision:1, kind:"audience", outcome:"approve", reason:"Verified readers" }
   },
   "POST /applications/:applicationId/releases/:releaseId/approve": {
     url: "/applications/app-1/releases/rel-1/approve", payload: { expectedRevisionHash: "a".repeat(64) }
@@ -222,6 +240,12 @@ const DATA_ROUTES: Partial<Record<StepUpRoute, DataSettingChange>> = {
   "POST /projects/:projectId/skills/:skillId/action": {
     setting: "skill_release", skillId: PROJECT_SKILL_ID, change: "project_released", audience: null, projectId: PROJECT_ID
   },
+  "POST /applications/:applicationId/publication/decisions": {
+    setting:"application_publication", applicationId:"app-1",revision:1
+  },
+  "POST /applications/:applicationId/publication/lifecycle": {
+    setting:"report_lifecycle",applicationId:"app-1",action:"resume"
+  },
   "POST /applications/:applicationId/releases/:releaseId/approve": {
     setting: "application_release", applicationId: "app-1", releaseId: "rel-1", action: "approved"
   },
@@ -244,7 +268,7 @@ const DATA_ROUTES: Partial<Record<StepUpRoute, DataSettingChange>> = {
 const DATA_ROUTE_KEYS = Object.keys(DATA_ROUTES) as StepUpRoute[];
 
 function isAccountRoute(route: string): boolean {
-  return route.includes(" /tenant/members") || route.includes(" /me/security") || route === "PUT /tenant/settings/security";
+  return route.startsWith("POST /work/") || route === "POST /teams/changes" || route.includes(" /tenant/members") || route.includes(" /me/security") || route === "PUT /tenant/settings/security";
 }
 
 /**
@@ -575,7 +599,7 @@ async function buildApp(options: { signedIn?: boolean } = {}) {
     remove: async () => ({ identity: IDENTITY, factorsLeft: true })
   });
   const localAuth = {
-    accounts, mfa, passkeys, stepUp, refreshTokens,
+    accounts, invitations: { issue: accounts.createMember }, mfa, passkeys, stepUp, refreshTokens,
     challenges: new PasskeyChallengeStore(redis),
     flows: new LoginFlowStore(redis),
     throttle: new InMemoryLoginThrottle()
@@ -622,7 +646,9 @@ async function buildApp(options: { signedIn?: boolean } = {}) {
     auditEvents: new InMemoryAuditEventStore() as never,
     authStates: new PrivilegedAuthStateLookup(pool.asPool())
   });
-  await registerTenantRoutes(app, { integrationDescriptors, afterSecurityChange: IGNORE_SECURITY_CHANGE,
+  registerWorkRoutes(app,new WorkStore(pool.asPool()),new SharingStore(pool.asPool()),localAuth,new SessionReview(pool.asPool()));
+  await registerTenantRoutes(app, {
+    teams: new TeamStore(pool.asPool()), integrationDescriptors, afterSecurityChange: IGNORE_SECURITY_CHANGE,
     db: pool.asPool(),
     tenantOrgSettings: recordingStore<TenantOrgSettingsStore>(calls, "tenantOrgSettings", {
       setApiKey: (...args) => commitChange(args, undefined),
@@ -698,6 +724,14 @@ async function buildApp(options: { signedIn?: boolean } = {}) {
       }
     }),
     applications: recordingStore(calls, "applications", {
+      changeReportLifecycle: async (...args: unknown[]) => {
+        const notice = args[4] as ((client: unknown) => Promise<void>) | undefined;
+        await notice?.(CHANGE_TRANSACTION);
+      },
+      decidePublication: async (...args: unknown[]) => {
+        const notice=args[5] as ((client:unknown)=>Promise<void>)|undefined;
+        await notice?.(CHANGE_TRANSACTION);
+      },
       approveRelease: async (...args: unknown[]) => {
         const [, applicationId, releaseId, actor] = args as [
           string,
@@ -753,6 +787,25 @@ async function send(app: FastifyInstance, route: StepUpRoute, stepUpToken?: stri
 }
 
 describe("step-up routes", () => {
+  test("sole-owner publication needs a single-use second-factor proof for the publication decision", async () => {
+    const { app, stepUp, notices } = await buildApp();
+    const binding = { userId: IDENTITY.userId, tenantId: IDENTITY.tenantId, familyId: "family-1",
+      securityVersion: IDENTITY.securityVersion, action: "application.publication_decide" as const };
+    const decide = (token: string) => app.inject({
+      method: "POST", url: "/applications/app-1/publication/decisions",
+      headers: { origin: ORIGIN, "x-step-up": token },
+      payload: { contractId: "contract-1", revision: 1, kind: "solo", outcome: "approve", reason: "Self only" }
+    });
+    const weak = await stepUp.create(binding, ["pwd"]);
+    expect((await decide(weak.token)).statusCode).toBe(403);
+    expect(notices).toHaveLength(0);
+    const strong = await stepUp.create(binding, ["pkey"]);
+    expect((await decide(strong.token)).statusCode).toBe(204);
+    expect((await decide(strong.token)).statusCode).toBe(403);
+    expect(notices).toHaveLength(1);
+    await app.close();
+  });
+
   test.each(Object.keys(STEP_UP_ROUTES) as StepUpRoute[])("%s refuses a request that carries only an access token", async (route) => {
     const { app, calls, consume, pool, notices, checkpoint } = await buildApp();
     const assertRedisUnchanged = checkpoint();

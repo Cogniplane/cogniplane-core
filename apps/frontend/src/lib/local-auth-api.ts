@@ -1,5 +1,9 @@
 import {
+  AccountProfileSchema, ArchivedAccountsSchema, InvitationsSchema, InvitationPreviewSchema, type InvitationRevision, type InvitationStart,
   AuthConfigResponseSchema,
+  InstallationChallengeSchema,
+  InstallationRecoverySchema,
+  type InstallationStart,
   type ZodType,
   AuthSessionResponseSchema,
   EnrollmentCompleteResponseSchema,
@@ -112,9 +116,56 @@ export async function fetchAuthConfig(): Promise<AuthConfigResponse> {
   return AuthConfigResponseSchema.parse(await response.json());
 }
 
+export async function previewInvitation(setupSecret: string, email: string) {
+  return InvitationPreviewSchema.parse(await postPublic("/auth/invitations/preview", { setupSecret, email }));
+}
+
+export async function startInvitation(input: InvitationStart) {
+  return InstallationChallengeSchema.parse(await postPublic("/auth/invitations/start", input));
+}
+
+export function listArchives(offset: number, search: string) {
+  const query = new URLSearchParams({ offset: String(offset), search });
+  return requestJson("/tenant/archives?" + query, ArchivedAccountsSchema);
+}
+
+export function listInvitations(history: boolean, offset: number, search: string) {
+  const query = new URLSearchParams({ history: history ? "1" : "0", offset: String(offset), search });
+  return requestJson("/tenant/invitations?" + query, InvitationsSchema);
+}
+
+export function revokeInvitation(revoke: InvitationRevision, stepUpToken: string) {
+  return requestEmpty("/tenant/members", { method: "POST", body: JSON.stringify({ revoke }), ...withStepUp(stepUpToken) });
+}
+
+export async function verifyInstallation(setupSecret: string) {
+  await postPublic("/auth/installation/verify", { setupSecret });
+}
+
+export async function startInstallation(input: InstallationStart) {
+  return InstallationChallengeSchema.parse(await postPublic("/auth/installation/start", input));
+}
+
+export async function confirmInstallationCode(enrollmentToken: string, code: string) {
+  return InstallationRecoverySchema.parse(await postPublic("/auth/installation/enroll", { method: "totp", enrollmentToken, code }));
+}
+
+export async function registerInstallationPasskey(enrollmentToken: string, options: Record<string, unknown>) {
+  const credential = await createPasskey(options);
+  return InstallationRecoverySchema.parse(await postPublic("/auth/installation/enroll", { method: "passkey", enrollmentToken, credential }));
+}
+
+export async function claimInstallation(claimToken: string) {
+  return AuthSessionResponseSchema.parse(await postPublicSessionChange("/auth/installation/claim", { claimToken, codesSaved: true }));
+}
+
 /** A session, or the next sign-in step (second factor or enrolment). */
 export function isNextStep(result: LocalSignInResponse): result is NextStepResponse {
   return "next" in result;
+}
+
+export async function submitEmailCode(code:string){
+  return LocalSignInResponseSchema.parse(await postPublicSessionChange("/auth/local/mfa/email",{code}));
 }
 
 export async function signInWithPassword(email: string, password: string): Promise<LocalSignInResponse> {
@@ -202,6 +253,14 @@ export async function stepUp(action: StepUpAction, proof: StepUpProof): Promise<
 }
 
 const withStepUp = (token?: string) => (token ? { headers: { "X-Step-Up": token } } : {});
+
+export function fetchProfile() {
+  return requestJson("/me/profile", AccountProfileSchema);
+}
+
+export function saveProfile(displayName: string) {
+  return requestJson("/me/profile", AccountProfileSchema, { method: "PATCH", body: JSON.stringify({ displayName }) });
+}
 
 export async function fetchMySecurity(): Promise<MySecurityResponse> {
   return await requestJson("/me/security", MySecurityResponseSchema);
@@ -353,6 +412,15 @@ export function localAuthErrorCode(error: unknown): string | null {
 }
 
 const MESSAGES: Record<string, string> = {
+  ownership_mfa_required: "Set up a passkey or authenticator before changing ownership.",
+  ownership_last_owner: "Another active owner needs a second factor and recovery codes before you can step down.",
+  ownership_recovery_required: "The new owner needs a second factor and recovery codes.",
+  ownership_invalid: "No current step-down request is available for approval.",
+  departure_review_required: "Responsibilities changed. Close this dialog and review the handover again.",
+  invitation_exists: "An invitation already exists for this email. Reissue it from People.",
+  setup_invalid: "This setup code or enrollment has expired or is invalid. Start again with the latest code.",
+  setup_closed: "Someone has completed setup. Reload this page to sign in.",
+  setup_unavailable: "Setup is unavailable. Check the installation and try again.",
   invalid_credentials: "The email or password is not correct.",
   too_many_attempts: "Too many attempts. Wait a moment, then try again.",
   busy: "Sign-in is busy. Try again in a moment.",
@@ -361,6 +429,8 @@ const MESSAGES: Record<string, string> = {
   limit_exceeded: "Too many requests from this network. Wait a moment, then try again.",
   email_off: "This organization does not send email. Use \u201cReset password\u201d to get a link to pass on.",
   link_sent_recently: "A link was sent less than a minute ago. Wait a moment, then try again.",
+  privileged_reset_requires_factor: "This administrator needs a passkey or authenticator before you can send a password reset by email.",
+  email_unverified: "An operator must verify this email address before you can send a password reset link.",
   no_email_address: "This account has no email address, so no link can be sent to it.",
   password_too_short: "Use at least 15 characters.",
   password_too_long: "Use at most 128 characters.",
@@ -383,6 +453,7 @@ const MESSAGES: Record<string, string> = {
   session_required: "This needs a signed-in session. Sign in again.",
   enrollment_not_started: "The setup took too long. Start again to get a new QR code.",
   mfa_required: "Your organization requires two-step verification, so you cannot turn it off.",
+  last_sign_in_method: "This would remove the only way to sign in. Set a password first.",
   no_second_factor: "Set up an authenticator app or a passkey first.",
   strong_step_up_required: "Confirm with your authenticator app or a passkey.",
   passkey_not_accepted: "This passkey was not accepted. Try again, or use another way to sign in.",

@@ -3,6 +3,8 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import type { NextStepResponse } from "@cogniplane/shared-types";
 
+import { Fingerprint } from "lucide-react";
+import { authHref } from "../../lib/auth-destination";
 import { isNextStep, localAuthMessage } from "../../lib/local-auth-api";
 import { passkeysSupported } from "../../lib/passkey-browser";
 import { AuthFrame } from "./auth-frame";
@@ -18,8 +20,10 @@ function SignInForm({
   onWorkspaceFailure,
   onSignedIn,
   passkeys,
-  passwordRecovery
+  passwordRecovery,
+  destination
 }: {
+  destination: string;
   actions: AuthFlowActions;
   onWorkspaceFailure: () => void;
   onSignedIn: (accessToken: string) => Promise<boolean>;
@@ -28,6 +32,8 @@ function SignInForm({
 }) {
   const emailId = useId();
   const passwordId = useId();
+  const passwordInput = useRef<HTMLInputElement>(null);
+  const [enterPassword, setEnterPassword] = useState(false);
   const passkeyErrorId = useId();
   const passwordErrorId = useId();
   const emailInput = useRef<HTMLInputElement>(null);
@@ -46,7 +52,8 @@ function SignInForm({
       restarted.current = false;
       focusIfOwned(emailInput.current);
     }
-  }, [nextStep]);
+    if (!nextStep && enterPassword) focusIfOwned(passwordInput.current);
+  }, [nextStep, enterPassword]);
 
   const finish = async (accessToken: string) => {
     if (!(await onSignedIn(accessToken))) onWorkspaceFailure();
@@ -54,6 +61,12 @@ function SignInForm({
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
+    if (busy) return;
+    if (!enterPassword) {
+      setError(null);
+      setEnterPassword(true);
+      return;
+    }
     void run("password", async () => {
       setError(null);
       try {
@@ -84,7 +97,7 @@ function SignInForm({
   };
 
   if (nextStep) {
-    return <SignInSteps actions={actions} first={nextStep} passkeys={passkeys} onSession={finish} onRestart={() => { restarted.current = true; setError(null); setNextStep(null); }} />;
+    return <SignInSteps actions={actions} first={nextStep} passkeys={passkeys} onSession={finish} onRestart={() => { restarted.current = true; setEnterPassword(false); setError(null); setNextStep(null); }} />;
   }
 
   const fieldsWait = pending === "password";
@@ -92,17 +105,30 @@ function SignInForm({
   return (
     <form onSubmit={submit} className="flex flex-col gap-3" aria-label="Sign in with email and password">
       <div className="flex flex-col gap-1.5">
-        <Label htmlFor={emailId}>Email</Label>
-        <Input ref={emailInput} id={emailId} type="email" autoComplete="username" required disabled={otherWaits} {...pendingFieldProps(fieldsWait)} value={email} onChange={(e) => { if (!busy) setEmail(e.target.value); }} />
+        <div className="flex items-center justify-between">
+          <Label htmlFor={emailId}>Email</Label>
+          {enterPassword && <button type="button" className="text-sm font-medium text-brand-strong underline underline-offset-4" disabled={busy} onClick={() => {
+            restarted.current = true;
+            setEnterPassword(false);
+            setPassword("");
+            setError(null);
+          }}>Change email</button>}
+        </div>
+        <Input ref={emailInput} id={emailId} type="email" autoComplete="username" required maxLength={320}
+          disabled={otherWaits} readOnly={enterPassword || fieldsWait} value={email} onChange={e => { if (!busy && !enterPassword) setEmail(e.target.value); }} />
       </div>
-      <div className="flex flex-col gap-1.5">
-        <Label htmlFor={passwordId}>Password</Label>
-        <Input id={passwordId} type="password" autoComplete="current-password" required disabled={otherWaits} {...pendingFieldProps(fieldsWait)} value={password} onChange={(e) => { if (!busy) setPassword(e.target.value); }} />
-      </div>
-      <PendingButton type="submit" pending={pending === "password"} pendingLabel="Signing in…" disabled={otherWaits} className="w-full" aria-describedby={error?.source === "password" ? passwordErrorId : undefined}>
-        Sign in
-      </PendingButton>
-      {error?.source === "password" ? <AuthMessage id={passwordErrorId} tone="error">{error.message}</AuthMessage> : null}
+      {enterPassword ? <>
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor={passwordId}>Password</Label>
+          <Input ref={passwordInput} id={passwordId} type="password" autoComplete="current-password" required disabled={otherWaits} {...pendingFieldProps(fieldsWait)} value={password} onChange={(e) => { if (!busy) setPassword(e.target.value); }} />
+        </div>
+        <PendingButton type="submit" pending={pending === "password"} pendingLabel="Signing in…" disabled={otherWaits} className="w-full" aria-describedby={error?.source === "password" ? passwordErrorId : undefined}>
+          Sign in
+        </PendingButton>
+        {error?.source === "password" ? <AuthMessage id={passwordErrorId} tone="error">{error.message}</AuthMessage> : null}
+      </> : (
+        <PendingButton type="submit" pending={false} pendingLabel="Continuing…" disabled={busy}>Continue</PendingButton>
+      )}
       {canUsePasskey ? (
         <>
           <PendingButton
@@ -115,14 +141,14 @@ function SignInForm({
             aria-describedby={error?.source === "passkey" ? passkeyErrorId : undefined}
             onClick={signInWithPasskeyNow}
           >
-            Sign in with a passkey
+            <Fingerprint aria-hidden="true" />Sign in with a passkey
           </PendingButton>
           {pending === "passkey" ? <AuthMessage tone="note">Follow the passkey prompt from your browser.</AuthMessage> : null}
           {error?.source === "passkey" ? <AuthMessage tone="error" id={passkeyErrorId}>{error.message}</AuthMessage> : null}
         </>
       ) : null}
       {passwordRecovery ? (
-        <AuthLink href="/auth/forgot-password">Forgot your password?</AuthLink>
+        <AuthLink href={authHref("/auth/forgot-password", destination)}>Forgot your password?</AuthLink>
       ) : (
         <p className="text-xs text-on-surface-variant">Forgot your password? Ask your administrator for a reset link.</p>
       )}
@@ -130,7 +156,8 @@ function SignInForm({
   );
 }
 
-export function LoginView({ config, configError, onConfigRetry, onSignedIn, onReload = () => window.location.reload(), actions = authFlowActions }: {
+export function LoginView({ destination = "/", config, configError, onConfigRetry, onSignedIn, onReload = () => window.location.reload(), actions = authFlowActions }: {
+  destination?: string;
   config: Awaited<ReturnType<AuthFlowActions["fetchAuthConfig"]>> | null;
   configError: boolean;
   onConfigRetry: () => unknown;
@@ -184,7 +211,7 @@ export function LoginView({ config, configError, onConfigRetry, onSignedIn, onRe
         ) : null}
 
         {config?.mode === "jwt" ? (
-          <SignInForm onWorkspaceFailure={() => setWorkspaceFailed(true)} actions={actions} onSignedIn={onSignedIn} passkeys={config.passkeys} passwordRecovery={config.passwordRecovery} />
+          <SignInForm destination={destination} onWorkspaceFailure={() => setWorkspaceFailed(true)} actions={actions} onSignedIn={onSignedIn} passkeys={config.passkeys} passwordRecovery={config.passwordRecovery} />
         ) : null}
     </AuthFrame>
   );

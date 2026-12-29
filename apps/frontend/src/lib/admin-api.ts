@@ -1,5 +1,6 @@
 import {
   z,
+  DepartureSchema, type ArchiveRequest,
   AdminManagedToolsListResponseSchema,
   AdminMcpServerEnvelopeSchema,
   AdminMcpConnectionTestResponseSchema,
@@ -343,17 +344,21 @@ export async function getAdminPersonAccess(
 // may change what (apps/backend/src/routes/tenant.ts); callers show only the
 // permitted actions and map the error codes for the rest.
 /** `stepUpToken`: required to change the role of a local account. */
-export async function changeMemberRole(userId: string, role: AdminUser["role"], stepUpToken: string): Promise<void> {
-  await requestEmpty(`/tenant/members/${encodeURIComponent(userId)}/role`, {
+export async function changeMemberRole(userId: string, role: AdminUser["role"], stepUpToken: string, stepDown?: true) {
+  return requestJson(`/tenant/members/${encodeURIComponent(userId)}/role`, z.object({ pending: z.boolean().optional() }), {
     method: "PUT",
-    body: JSON.stringify({ role }),
+    body: JSON.stringify({ role, stepDown }),
     headers: { "X-Step-Up": stepUpToken }
   });
 }
 
-export async function removeMember(userId: string, stepUpToken: string): Promise<void> {
+export function previewDeparture(userId: string) {
+  return requestJson(`/tenant/members/${encodeURIComponent(userId)}/departure`, DepartureSchema);
+}
+
+export async function removeMember(userId: string, stepUpToken: string, plan: ArchiveRequest): Promise<void> {
   await requestEmpty(`/tenant/members/${encodeURIComponent(userId)}`, {
-    method: "DELETE",
+    method: "DELETE", body: JSON.stringify(plan),
     headers: { "X-Step-Up": stepUpToken }
   });
 }

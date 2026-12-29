@@ -26,8 +26,9 @@ selections. Routes: `routes/projects.ts`, `project-files.ts`,
   `project_sharing_changed`.
 - Members: an owner sets an explicit role with `PUT
   /projects/:projectId/members/:userId` (`{ role }`; `null` removes it). A
-  member can remove their own role. When organization sharing still gives
-  access after the change, the body needs `confirmRetainedRole` with that role
+  member can remove their own role. When a team, named grant or organization
+  sharing retains more access, send the strongest remaining role in
+  `confirmRetainedRole`
   (409 `project_organization_access_retained`). When no owner stays after the
   change, the body needs `confirmNoOwner: true` (409
   `project_no_owner_confirmation_required`). The store counts the owners under
@@ -39,9 +40,9 @@ selections. Routes: `routes/projects.ts`, `project-files.ts`,
   member's explicit project roles in the same transaction, so they do not come
   back with a later membership ([roles](auth.md#roles)). A project whose only
   owner was removed becomes ownerless.
-- Ownerless project (no owner who is still a tenant member): a tenant owner or
+- Ownerless project (no active owner in the organization): a tenant owner or
   admin lists them in Admin > Project owners (`GET /admin/projects/ownerless`)
-  and makes a current member the owner (`POST
+  and makes an active member the owner (`POST
   /admin/projects/:projectId/recover-owner`, `{ userId }`; 409
   `project_has_owner` when an owner exists). Audit event:
   `project_owner_recovered` (`services/project-member-store.ts`).
@@ -211,8 +212,8 @@ Limits:
   opaque token (`ARTIFACT_DOWNLOAD_TTL_MS`). `GET /downloads/:token` is public;
   it checks the token's user, current membership and session access, then
   streams the object through the backend. A token that an owner or admin
-  issued on the admin route needs the issuer's current role in place of
-  session access ([admin file index](#admin-file-index)). No storage URL leaves the API. The
+  issued on the admin route requires the issuer’s current administrator role
+  and an approved review for that session ([admin file index](#admin-file-index)). No storage URL leaves the API. The
   token is spent and the `artifact_downloaded` event written in one
   transaction, before any byte goes out. When the event cannot be written, the
   route sends no file and the token stays usable.
@@ -499,6 +500,26 @@ E2B workspace finds the type from the file extension (`BINARY_EXTS` in
   just like other tool results, and it goes to the model again in later calls
   through `@earendil-works/pi-ai`.
 
+### Share a project
+
+From Access or project sharing, select a person or team, a viewer or editor
+role and an optional end date. Review the recipients and confirm access to
+the existing conversations, files and drafts. Only select subteams when the
+intended audience includes them. A link carries no permission. Project access
+does not grant rights to independent sources, credentials or reports.
+
+A member with access can request a role and explain why. Owners can decline,
+approve the requested scope, reduce the role or shorten the end date. The
+server rechecks the audience version and expiry. Removing one grant preserves
+independent grants. A transfer gives the new owner a direct assignment and
+changes the previous owner to editor. The departure page also transfers data
+ownership and application maintenance during archive.
+
+An organization owner can delegate invitations in Teams under Personal
+assignments. A delegate can invite a new member as a viewer of a project they
+own. Acceptance requires current delegation and project ownership. No account
+or project role exists for the recipient before acceptance.
+
 ### Admin file index
 
 Admin > Files (`GET /admin/artifacts`, `routes/admin/admin-artifact-routes.ts`)
@@ -506,13 +527,9 @@ lists files across the members of the caller's tenant. An owner or admin uses
 it (`withAdmin`); a member gets 403 `admin_required`. The member browser (`GET
 /artifacts`) stays limited to its caller.
 
-- Scope: the files of each session of the caller's tenant, for a personal
-  chat and for a project chat. The caller needs no project role, and the
-  visibility of the project changes nothing ([admin access to session
-  content](auth.md#admin-access-to-session-content)). The index, the admin
-  download route and the token gate have the tenant as their only scope, so
-  a file that the index shows is a file that the download route accepts. A
-  personal chat that its owner moves into a project stays in the index.
+- The index shows files from sessions with a [live review](auth.md#admin-access-to-session-content)
+  for the current administrator. The download route and token checks apply
+  the same rule. Moving a chat to a project keeps the original session ID.
 - A row of a project chat names its project (`projectId`, `projectName`;
   both null for a personal chat). The files of the project library
   (`project_files`) are not artifacts and are not in the index.
@@ -590,3 +607,15 @@ files stay selected. A complete export keeps the selection for a subsequent dele
   returns success without writing another event. Stopping finishes the current
   request and skips the remaining files. A request that times out can be
   retried.
+
+### Project invitation and request lifecycle
+
+A project owner who can invite members can reissue or revoke their own
+pending offers in Share. Reissue keeps the project, viewer role and email
+address. People identifies project invitations. An administrator can revoke
+one there. Reissuing it as a general invitation is blocked.
+
+Members can review and withdraw their pending requests in Inbox. Decisions
+appear for 30 days from the change. A grant that expires later produces an
+expiry notice. Team destinations include grants inherited from a parent
+through the selected team. An expired grant does not block team deletion.

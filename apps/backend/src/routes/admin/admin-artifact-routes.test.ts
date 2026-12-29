@@ -96,7 +96,7 @@ describe("admin artifact download tokens", () => {
     const lookup = pool.queries.find((query) => query.text.includes("FROM artifacts a"))!;
     expect(lookup.text).toContain("WHERE a.tenant_id = $1 AND a.artifact_id = $2");
     expect(lookup.text).not.toContain("project_id IS NULL");
-    expect(lookup.values).toEqual(["tenant-A", artifactId]);
+    expect(lookup.values).toEqual(["tenant-A", artifactId,"admin-user"]);
     await app.close();
   });
 
@@ -216,7 +216,7 @@ describe("admin file index", () => {
 
     expect(response.statusCode).toBe(200);
     // The tenant comes from the caller's session, never from the query.
-    expect(listForAdmin).toHaveBeenCalledExactlyOnceWith("tenant-A", {
+    expect(listForAdmin).toHaveBeenCalledExactlyOnceWith("tenant-A", {reviewerId:"caller",
       userId: "member-1", q: "forecast", tag: "finance", artifactType: ["upload"], status: ["ready", "failed"],
       mimeClass: ["text"], sort: "name_asc", limit: 10, cursor: "abc"
     });

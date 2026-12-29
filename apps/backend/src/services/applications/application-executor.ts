@@ -27,6 +27,7 @@ export type ExecutorInputDataset = {
   alias: string;
   format: "csv" | "parquet";
   bytes: Buffer;
+  expectedRowCount?: number;
   requiredColumns?: string[];
   requiredNonNullColumns?: string[];
   columnTypes?: Record<string, DatasetColumn["type"]>;
@@ -91,7 +92,7 @@ export class ApplicationExecutorError extends Error {
   }
 }
 
-const RUNNER_PYTHON_SCRIPT = `import json, math, os, sys
+const RUNNER_PYTHON_SCRIPT = `import csv, json, math, os, sys
 from datetime import date, datetime
 from decimal import Decimal
 import duckdb
@@ -129,7 +130,24 @@ for idx, item in enumerate(spec["inputs"]):
     if item["format"] == "parquet":
         con.execute(f'CREATE TEMP TABLE {quote_ident(raw_name)} AS SELECT * FROM read_parquet(?)', [path])
     else:
-        con.execute(f'CREATE TEMP TABLE {quote_ident(raw_name)} AS SELECT * FROM read_csv_auto(?, header=true, all_varchar=true)', [path])
+        # Reject renamed or reinterpreted headers, including legacy snapshots.
+        with open(path, encoding="utf-8-sig", newline="") as source:
+            headers = next((row for row in csv.reader(source) if row), [])
+        # Match the upload parser. Guessing comments or quotes silently
+        # drops records whose identifiers start with # or an apostrophe.
+        con.execute(f"""CREATE TEMP TABLE {quote_ident(raw_name)} AS SELECT * FROM read_csv_auto(
+            ?, delim=',', header=true, all_varchar=true, quote='"', escape='"', comment='', skip=0)""", [path])
+        description = con.execute(f'SELECT * FROM {quote_ident(raw_name)} LIMIT 0').description
+        if [column[0].strip() for column in description] != [name.strip() for name in headers]:
+            raise ValueError("CSV header names must be unambiguous")
+        # The upload parser ignores empty records, including a single
+        # quoted empty field. In one-column files DuckDB retains these.
+        if len(headers) == 1:
+            col = quote_ident(description[0][0])
+            con.execute(f"DELETE FROM {quote_ident(raw_name)} WHERE {col} IS NULL OR {col} = ''")
+        expected = item.get("expectedRowCount")
+        if expected is not None and con.execute(f'SELECT count(*) FROM {quote_ident(raw_name)}').fetchone()[0] != expected:
+            raise ValueError("CSV row count differs from the validated input")
     req_cols = item.get("requiredColumns") or []
     col_types = item.get("columnTypes") or {}
     if req_cols:
@@ -259,6 +277,8 @@ export class E2bApplicationExecutor implements ApplicationExecutor {
       networkRequestTimeoutMs: number;
       maxReadBytes: number;
       sandboxClass?: E2bSandboxClassLike;
+      onUnavailable?: () => void;
+      onStarted?: () => void;
     }
   ) {
     this.templateVersion = resolveExecutorTemplateVersion(deps.templateId);
@@ -286,26 +306,35 @@ export class E2bApplicationExecutor implements ApplicationExecutor {
     const denyAllPolicy = resolveSandboxNetworkPolicy([]);
     const e2bNetwork = toE2bCreateNetwork(denyAllPolicy);
 
-    const sandbox = await SandboxClass.create(
-      this.deps.templateId,
-      toE2bCreateOptions({
-        apiKey: this.deps.apiKey,
-        timeoutMs: Math.max(this.deps.sandboxTimeoutMs, input.limits.timeoutMs + 30_000),
-        metadata: {
-          cogniplane_kind: "application_run",
-          tenant_id: input.tenantId,
-          application_id: input.applicationId,
-          run_id: input.runId,
-          attempt_id: input.attemptId
-        },
-        network: e2bNetwork
-      })
-    );
+    // Only a failed start is safe to retry. Once a sandbox exists, an
+    // execution error must not cause the worker to replay the calculation.
+    let sandbox: E2bSandboxLike;
+    try {
+      sandbox = await SandboxClass.create(
+        this.deps.templateId,
+        toE2bCreateOptions({
+          apiKey: this.deps.apiKey,
+          timeoutMs: Math.max(this.deps.sandboxTimeoutMs, input.limits.timeoutMs + 30_000),
+          metadata: {
+            cogniplane_kind: "application_run",
+            tenant_id: input.tenantId,
+            application_id: input.applicationId,
+            run_id: input.runId,
+            attempt_id: input.attemptId
+          },
+          network: e2bNetwork
+        })
+      );
+    } catch {
+      this.deps.onUnavailable?.();
+      throw new ApplicationExecutorError("executor_unavailable", "The report executor is unavailable. Try again later.");
+    }
 
     const sandboxId = sandbox.sandboxId;
     const executorStartMs = Date.now() - startWall;
 
     try {
+      this.deps.onStarted?.();
       await input.onSandboxCreated?.(sandboxId);
 
       // Verify deny-all network policy before uploading any tenant data (Principle 2).
@@ -333,6 +362,7 @@ export class E2bApplicationExecutor implements ApplicationExecutor {
         alias: string;
         format: "csv" | "parquet";
         path: string;
+        expectedRowCount?: number;
         requiredColumns?: string[];
         requiredNonNullColumns?: string[];
         columnTypes?: Record<string, DatasetColumn["type"]>;
@@ -349,6 +379,7 @@ export class E2bApplicationExecutor implements ApplicationExecutor {
           alias: item.alias,
           format: item.format,
           path,
+          expectedRowCount: item.expectedRowCount,
           ...(item.requiredColumns ? { requiredColumns: item.requiredColumns } : {}),
           ...(item.requiredNonNullColumns ? { requiredNonNullColumns: item.requiredNonNullColumns } : {}),
           ...(item.columnTypes ? { columnTypes: item.columnTypes } : {})
@@ -378,6 +409,11 @@ export class E2bApplicationExecutor implements ApplicationExecutor {
       const cmdResult = await sandbox.commands.run(`python3 "${scriptPath}" "${specPath}" "${outputPath}"`, {
         cwd: workDir,
         timeoutMs: input.limits.timeoutMs
+      }).catch(async error => {
+        // The SDK throws on nonzero exit. Only the Python command's
+        // exit status is calculation evidence, never a transport error.
+        if (error instanceof (await import("e2b")).CommandExitError) return error;
+        throw error;
       });
       const executorDurationMs = Date.now() - execStart;
 
@@ -543,6 +579,7 @@ export class LocalDuckDbApplicationExecutor implements ApplicationExecutor {
         alias: string;
         format: string;
         path: string;
+        expectedRowCount?: number;
         requiredColumns?: string[];
         requiredNonNullColumns?: string[];
         columnTypes?: Record<string, DatasetColumn["type"]>;
@@ -559,6 +596,7 @@ export class LocalDuckDbApplicationExecutor implements ApplicationExecutor {
           alias: item.alias,
           format: item.format,
           path: filePath,
+          expectedRowCount: item.expectedRowCount,
           ...(item.requiredColumns ? { requiredColumns: item.requiredColumns } : {}),
           ...(item.requiredNonNullColumns ? { requiredNonNullColumns: item.requiredNonNullColumns } : {}),
           ...(item.columnTypes ? { columnTypes: item.columnTypes } : {})

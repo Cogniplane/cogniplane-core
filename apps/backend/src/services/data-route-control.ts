@@ -3,7 +3,7 @@ import type { PoolClient } from "pg";
 
 import type { AuthMode } from "../config.js";
 import type { RequestLimitsInterface } from "./request-limits.js";
-import { type LocalAuth, requireStepUpForAction } from "./auth/local-auth.js";
+import { type LocalAuth, isStrongProof, requireStepUpForAction } from "./auth/local-auth.js";
 import { type OverlayStepUpAction, STEP_UP_ROUTES, type StepUpRoute } from "./auth/step-up-routes.js";
 import type { StepUpAction } from "./auth/step-up-store.js";
 import type { OwnerNoticeQueue } from "./mail/mail-outbox.js";
@@ -56,6 +56,22 @@ export class DataRouteControl {
   /** Step-up check for a conditional action such as single-admin release approval. */
   requireStepUpForAction(request: FastifyRequest, reply: FastifyReply, action: StepUpAction): Promise<boolean> {
     return this.check(request, reply, action);
+  }
+
+  async publicationProof(request: FastifyRequest, reply: FastifyReply, solo: boolean) {
+    if (!(await this.withinRateLimit(request, reply))) return null;
+    const action = "application.publication_decide";
+    if (!this.deps.localAuth) {
+      if (!solo && this.deps.authMode === "dev-headers") return "development" as const;
+      reply.code(403).send({ error: "strong_step_up_required", action });
+      return null;
+    }
+    const methods = await requireStepUpForAction(request, reply, this.deps.localAuth, action);
+    if (!methods) return null;
+    if (isStrongProof(methods)) return "strong" as const;
+    if (!solo) return "step_up" as const;
+    reply.code(403).send({ error: "strong_step_up_required", action });
+    return null;
   }
 
   /** The same check for an overlay's data route, which the core list cannot name. */

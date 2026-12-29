@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useRouter } from "next/navigation";
+import { authDestination, authHref } from "../../lib/auth-destination";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { type NextStepResponse, PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH } from "@cogniplane/shared-types";
 
@@ -44,6 +45,7 @@ export function readLinkToken(hash: string): string | null {
 
 export function SetPasswordForm({ purpose }: { purpose: SetPasswordPurpose }) {
   const router = useRouter();
+  const destination = authDestination(useSearchParams());
   const { completeLogin } = useAuth();
   const [token, setToken] = useState<string | null | undefined>(undefined);
   // The effect clears the fragment, so it must read it only once. React
@@ -61,16 +63,18 @@ export function SetPasswordForm({ purpose }: { purpose: SetPasswordPurpose }) {
     setToken(captured.current);
   }, []);
 
-  return <SetPasswordContent purpose={purpose} token={token} completeLogin={completeLogin} navigate={(path) => router.replace(path)} />;
+  return <SetPasswordContent destination={destination} purpose={purpose} token={token} completeLogin={completeLogin} navigate={(path) => router.replace(path)} />;
 }
 
-export function SetPasswordContent({ purpose, token, completeLogin, navigate, actions = authFlowActions }: {
+export function SetPasswordContent({ purpose, token, completeLogin, navigate, destination = "/", actions = authFlowActions }: {
+  destination?: string;
   purpose: SetPasswordPurpose;
   token: string | null | undefined;
   completeLogin: (accessToken: string) => Promise<boolean>;
   navigate: (path: string) => void;
   actions?: AuthFlowActions;
 }) {
+  const login = authHref("/login", destination);
   const passwordId = useId();
   const confirmId = useId();
   const hintId = useId();
@@ -108,7 +112,7 @@ export function SetPasswordContent({ purpose, token, completeLogin, navigate, ac
   const startWorkspace = async (accessToken: string) => {
     try {
       if (await completeLogin(accessToken)) {
-        navigate("/");
+        navigate(destination);
         return;
       }
     } catch {
@@ -178,7 +182,7 @@ export function SetPasswordContent({ purpose, token, completeLogin, navigate, ac
   const linkEnded = token === null || terminalLink;
   const passwordError = fieldError?.field === "password" ? fieldError.message : null;
   const confirmError = fieldError?.field === "confirm" ? fieldError.message : null;
-  if (workspaceFailed) return <WorkspaceLoadFailure />;
+  if (workspaceFailed) return <WorkspaceLoadFailure login={login} />;
   return (
     <AuthFrame
       title={linkEnded ? terminalLink ? "Link expired or already used" : "Link incomplete" : done ? "Password changed" : nextStep ? "Finish account setup" : text.title}
@@ -194,12 +198,12 @@ export function SetPasswordContent({ purpose, token, completeLogin, navigate, ac
               <>
                 {/* No self-service: an administrator sends setup links. Sign-in is the only next step here. */}
                 <p className="text-sm text-on-surface-variant">Ask your administrator for a new account setup link. If you already set a password, go to sign-in.</p>
-                <Button asChild><Link href="/login">Go to sign-in</Link></Button>
+                <Button asChild><Link href={login}>Go to sign-in</Link></Button>
               </>
             ) : (
               <>
-                <Button asChild><Link href="/auth/forgot-password">Get a new reset link</Link></Button>
-                <AuthLink href="/login">Go to sign-in</AuthLink>
+                <Button asChild><Link href={authHref("/auth/forgot-password", destination)}>Get a new reset link</Link></Button>
+                <AuthLink href={login}>Go to sign-in</AuthLink>
               </>
             )}
           </div>
@@ -208,7 +212,7 @@ export function SetPasswordContent({ purpose, token, completeLogin, navigate, ac
         {done ? (
           <div className="mt-4 flex flex-col gap-4">
             <AuthMessage tone="success">Your password is changed. Sign in with your new password.</AuthMessage>
-            <Button asChild><Link href="/login">Sign in</Link></Button>
+            <Button asChild><Link href={login}>Sign in</Link></Button>
           </div>
         ) : null}
 
@@ -216,7 +220,7 @@ export function SetPasswordContent({ purpose, token, completeLogin, navigate, ac
           <div className="mt-4 flex flex-col gap-3">
             {/* The password is set; a restart is a normal sign-in. */}
             {stepsReady ? (
-              <SignInSteps actions={actions} first={nextStep} passkeys={passkeys ?? false} onSession={startWorkspace} onRestart={() => navigate("/login")} />
+              <SignInSteps actions={actions} first={nextStep} passkeys={passkeys ?? false} onSession={startWorkspace} onRestart={() => navigate(login)} />
             ) : (
               <AuthMessage tone="progress">Preparing the next step…</AuthMessage>
             )}

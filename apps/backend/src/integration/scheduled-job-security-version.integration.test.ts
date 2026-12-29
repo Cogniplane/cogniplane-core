@@ -413,7 +413,7 @@ describe.skipIf(!adminDatabaseUrl())("scheduled jobs after a security change of 
     });
     await app.ready();
     try {
-      const removed = await app.inject({ method: "DELETE", url: `/tenant/members/${memberId}` });
+      const removed = await app.inject({ method: "DELETE", url: `/tenant/members/${memberId}`, payload: { emergency: true } });
       expect(removed.statusCode).toBeLessThan(300);
     } finally {
       await app.close();
@@ -498,6 +498,10 @@ describe.skipIf(!adminDatabaseUrl())("migration 080: scheduled job owner securit
 
       // Jobs saved after the change keep running. The others are not claimed, so the worker pauses them for a review. The current
       // store needs the later migrations too.
+      // Keep this owner's security version stable across the privileged
+      // enrollment upgrade so this test isolates migration 080.
+      await db.query(`INSERT INTO user_totp_factors(tenant_id,user_id,secret_encrypted,confirmed_at)
+        VALUES ($1,$2,'fixture',now())`, [boot.tenantId,boot.userId]);
       await migrate((file) => Number.parseInt(file, 10) > 80);
       const migrated = new UserSettingsStore(db, db);
       const claimable = async (owner: { tenantId: string }, jobId: string) =>

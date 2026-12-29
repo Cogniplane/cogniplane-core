@@ -302,7 +302,7 @@ describe("a decision on an action", () => {
 });
 
 describe("a published run with an action", () => {
-  const stage = (t: ReturnType<typeof setup>, options: { spec?: Partial<ApplicationEmailAction> | null; rowCount?: number; mail?: null } = {}) =>
+  const stage = (t: ReturnType<typeof setup>, options: { spec?: Partial<ApplicationEmailAction> | null; rowCount?: number; mail?: null; internalOnly?: boolean } = {}) =>
     t.pool.connect().then((client: PoolClient) =>
       stageRunActionInTx(client, {
         tenantId: TENANT_ID,
@@ -312,6 +312,7 @@ describe("a published run with an action", () => {
           manifest: { ...MANIFEST, actions: options.spec === null ? [] : [{ ...SPEC, ...options.spec }] }
         },
         run: { runId: "run-1", referenceTime: NOW.toISOString() },
+        internalOnly: options.internalOnly,
         rowCount: options.rowCount ?? 3,
         mail: options.mail === null ? null : t.mail
       })
@@ -351,6 +352,15 @@ describe("a published run with an action", () => {
     const t = setup();
     expect(await stage(t, { mail: null })).toBe("succeeded");
     expect(t.runEvents()).toEqual(["action.failed"]);
+  });
+
+  test("internal validation cancels obsolete approvals without requesting or sending an email", async () => {
+    const t = setup({ pending: [actionRow({ run_id: "run-0" })] });
+    expect(await stage(t, { internalOnly: true })).toBe("succeeded");
+    expect(t.runEnds()).toEqual([["cancelled", "superseded_by_newer_run"]]);
+    expect(t.insertedAction()).toBeUndefined();
+    expect(t.queueApprovalRequest).not.toHaveBeenCalled();
+    expect(t.queueApplicationAction).not.toHaveBeenCalled();
   });
 
   test("a newer report ends the request of an older one", async () => {

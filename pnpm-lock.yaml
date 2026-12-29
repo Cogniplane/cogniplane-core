@@ -205,6 +205,9 @@ importers:
       '@ag-ui/core':
         specifier: 1.0.5
         version: 1.0.5(zod@4.6.7)
+      '@electric-sql/pglite':
+        specifier: 0.6.4
+        version: 0.6.4
       '@types/pg':
         specifier: 8.23.1
         version: 8.23.1
@@ -1067,6 +1070,9 @@ packages:
   '@earendil-works/pi-telemetry@1.10.0':
     resolution: {integrity: sha512-70R8gy/oSRns1e58w1JJQiQjOtWcUdd7+uw5JJmtwRXkPZRsQGsJsmrZVs2qzlzadUKv8eNS9H7E4odUTXIqHw==}
     engines: {node: '>=22.19.0'}
+
+  '@electric-sql/pglite@0.6.4':
+    resolution: {integrity: sha512-iRuBmkwJ0/vjJ9YQDJC1kk5s1eZI+hiNE9bvLXF7FaO0nvLyYc31l4sek+oDmBkBYz8rJp/XK6gg3SnTdNs0vQ==}
 
   '@emnapi/core@2.0.0-beta.2':
     resolution: {integrity: sha512-MzCVoWtcg4Pm2B3je5mMvYMvj3MmBKw+fU7vbsJc9/iT8ip6/eYIHo/Dsm/mr+wsHB6SEyJDuxB09Yy6r/8+4A==}
@@ -8143,6 +8149,8 @@ snapshots:
   '@earendil-works/pi-schema@1.10.0': {}
 
   '@earendil-works/pi-telemetry@1.10.0': {}
+
+  '@electric-sql/pglite@0.6.4': {}
 
   '@emnapi/core@2.0.0-beta.2':
     dependencies:

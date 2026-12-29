@@ -16,7 +16,7 @@ beforeEach(() => {
 // token (apps/backend/src/services/auth/step-up-routes.ts).
 describe("manager actions that need step-up", () => {
   it("member creation sends the step-up token", async () => {
-    vi.mocked(request).mockResolvedValue({ userId: "new-user", link: null, email: { to: "new@example.test", expiresAt: "2026-10-31T10:00:00.000Z", purpose: "account_setup" } });
+    vi.mocked(request).mockResolvedValue({ invitationId: "018f1234-1234-7123-8123-123456789abc", revision: 1, link: null, email: { to: "new@example.test", expiresAt: "2026-10-31T10:00:00.000Z", purpose: "account_setup" } });
     await createLocalMember({ email: "new@example.test", role: "member" }, "step-up-token");
     expect(vi.mocked(request)).toHaveBeenCalledWith("/tenant/members", expect.objectContaining({
       method: "POST", headers: { "X-Step-Up": "step-up-token" }

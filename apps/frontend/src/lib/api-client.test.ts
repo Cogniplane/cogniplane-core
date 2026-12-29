@@ -19,6 +19,7 @@ import {
   setStepUpPrompt,
   setTokenRefresher,
   StepUpCancelledError,
+  isStepUpCancelled,
   subscribeAccessToken,
   createApiHeaders,
   buildErrorMessage
@@ -108,6 +109,29 @@ describe("request: 401 → refresh → retry", () => {
     const retryAuth = new Headers(calls[1].init?.headers).get("Authorization");
     expect(firstAuth).toBe("Bearer stale-token");
     expect(retryAuth).toBe("Bearer fresh-token");
+  });
+
+  it.each(["request", "refresh"])("does not replay a profile edit after a session switch during the %s", async phase => {
+    replaceSession("first");
+    const renew = vi.fn(async () => {
+      replaceSession("second");
+      return "second";
+    });
+    setTokenRefresher(renew);
+    const { calls, fetch } = stubFetch([() => {
+      if (phase === "request") replaceSession("second");
+      return jsonResponse(401, { error: "unauthorized" });
+    }]);
+    vi.stubGlobal("fetch", fetch);
+    try {
+      await expect(requestEmpty("/me/profile", { method: "PATCH", body: JSON.stringify({ displayName: "First" }) }))
+        .rejects.toMatchObject({ status: 401 });
+      expect(calls).toHaveLength(1);
+      expect(renew).toHaveBeenCalledTimes(phase === "request" ? 0 : 1);
+      expect(getAccessToken()).toBe("second");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("does not retry when the refresher returns null", async () => {
@@ -686,6 +710,7 @@ describe("request: 403 step_up_required → proof → the same request once more
     const error = await requestEmpty("/admin/tenant-settings", { method: "PUT", body: "{}" }).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(ApiError);
     expect(error).toMatchObject({ status: 403, code: "step_up_cancelled" });
+    expect(isStepUpCancelled(error)).toBe(true);
     expect(calls).toHaveLength(1);
   });
 

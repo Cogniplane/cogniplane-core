@@ -65,8 +65,7 @@ function HeaderStrip(props: { overview: AdminSessionDetailOverview }) {
         ) : null}
         {overview.projectId ? (
           <p className="mt-2 text-sm text-on-surface-variant">
-            This is a project chat. As an owner or admin of the organization you can read it and download its files
-            here, also when you have no role in the project.
+            This is a project chat. Your temporary approval covers this session and its files, also when you have no role in the project.
           </p>
         ) : null}
         <p className={`mt-2 ${HINT}`}>
@@ -144,13 +143,14 @@ export function AdminSessionDetailView(props: {
       {!isLoading && isNotFound ? (
         <Card>
           <CardContent className="pt-6">
-            <p className="text-sm text-danger">Session not found or not in your tenant.</p>
+            <p className="text-sm text-danger">Session unavailable. Check the session ID and your review approval.</p>
           </CardContent>
         </Card>
       ) : null}
 
       {!isLoading && available && detail ? (
         <>
+          {detail.reviewUntil && <p>Review ends at {new Date(detail.reviewUntil).toLocaleTimeString()}.</p>}
           <HeaderStrip overview={detail.overview} />
 
           <AdminSessionDetailSidebar key={detail.overview.sessionId} detail={detail} timelines={timelines} />

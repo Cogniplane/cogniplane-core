@@ -66,6 +66,32 @@ The reset and new grants commit in one transaction. A failed grant rolls back
 the reset and fails the migration job. Do not run an older migration job after
 this upgrade, because it would restore the old blanket grants.
 
+## Account grants
+
+`app_user` can create and update accounts and their email claims under RLS.
+It cannot release a claim, change a global profile address or manage platform
+assignments. On `account_email_claims`, maintenance can read only the tenant
+ID, user ID and email key for sign-in lookup. The application checks proof under tenant RLS.
+The mail worker checks the invitation project and issuer. Download checks
+read the session review, team hierarchy, assignments and project grants
+through column grants. The maintenance role cannot read request reasons,
+review purposes or browser history.
+Only the operator can use [address operations](architecture/local-accounts.md#verify-change-or-release-an-address).
+Neither runtime role has direct access to `installation_setup` or
+`installation_assignments`. Migration 120 revokes public execution of its
+functions. Only `app_user` receives execution rights on `installation_open`
+(a boolean check) and `claim_installation` (the one-time tenant insert).
+These functions run with the migration owner's privileges and a fixed
+search path. A deferred trigger validates the owner and creates the first
+platform assignment at commit. See [first setup](architecture/local-accounts.md#first-setup).
+
+Migration 121 gives only `app_user` among runtime roles permission to call
+`set_account_display_name`. The function uses the migration owner's privileges
+and a fixed search path. It checks tenant scope, membership, active status
+and security version. Neither runtime role receives direct UPDATE on
+`users`. The [profile service](architecture/local-accounts.md#sign-in-and-profile)
+takes the identity lock and writes the audit event.
+
 ## Tenant deletion boundary
 
 Only the [tenant deletion command](operations.md#delete-a-tenant) deletes a
@@ -79,7 +105,8 @@ also the append-only `audit_events` rows. Two controls keep `app_user` out:
   DELETE to every role under RLS, also to a role that a bulk grant gave DELETE.
 
 `app_user` keeps SELECT and UPDATE on `tenants` for rename and MFA policy. It
-has no INSERT grant: tenant bootstrap uses the migration role.
+has no INSERT grant. The restricted function creates the first tenant.
+The operator creates later tenants with the migration role.
 `maintenance_user` has only SELECT on `tenants`, `users` and
 `tenant_memberships` (`MAINTENANCE_GRANTS`).
 
@@ -94,6 +121,9 @@ grep privilegedDb apps/backend/src`).
   its pending run together.
 - Retention relies on foreign-key cascades; the role has no direct DELETE on
   every child table.
+- Application workers select only `tenant_id`, `release_id` and the generated
+  `executor_kind`, `engine_version` and `template_version` from `application_releases` to find compatible work across
+  tenants. SQL and manifests remain under tenant scope.
 - `MAINTENANCE_COLUMN_GRANTS` permits UPDATE on
   `dataset_snapshots.storage_released_at` only, for [snapshot
   retention](architecture/data.md#retention-and-deletion). No runtime role can

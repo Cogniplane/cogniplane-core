@@ -1,3 +1,4 @@
+import {reviewSql} from "../session-review.js";
 import { sessionReadAccessSql, sessionContentReadAccessSql, artifactReadAccessSql } from "../session-access.js";
 import { randomBytes } from "node:crypto";
 import type { PoolClient } from "pg";
@@ -144,12 +145,8 @@ const DOWNLOAD_TOKEN_COLUMNS = `
 // or for an admin-minted token the issuing admin, who must still be an owner
 // or admin.
 //
-// A member's token also needs the token user's current read access to the
-// session. An admin-minted token does not: an owner or admin reads the files
-// of each session of the tenant, personal or project, also in Trash
-// (docs/architecture/auth.md, "Admin access to session content"). The role
-// check above is its access check, and the session must still be in the
-// token's tenant.
+// Check the member's current project access or the issuing administrator's
+// active review of this exact session on both peek and consume.
 //
 // The artifact must also be ready now, not only when the token was minted: a
 // deletion after issuance denies an outstanding token.
@@ -163,7 +160,7 @@ const DOWNLOAD_TOKEN_GATING = `
     WHERE token_session.tenant_id = artifact.tenant_id
       AND token_session.session_id = artifact.session_id
       AND CASE
-        WHEN download.issued_by_user_id IS NOT NULL THEN TRUE
+        WHEN download.issued_by_user_id IS NOT NULL THEN ${reviewSql("token_session","download.issued_by_user_id")}
         WHEN token_session.project_id IS NULL THEN token_session.user_id = download.user_id
         ELSE ${sessionReadAccessSql("token_session", "download.user_id")}
       END)
@@ -216,7 +213,7 @@ export type ArtifactListOptions = {
 };
 
 /** The admin index adds one filter: the member who owns the files. */
-export type AdminArtifactListOptions = ArtifactListOptions & { userId?: string };
+export type AdminArtifactListOptions = ArtifactListOptions & { userId?: string;reviewerId:string };
 
 /** One file of the admin index, with the names that an admin reads. */
 export type AdminArtifactIndexRecord = {
@@ -730,10 +727,8 @@ export class ArtifactStore {
   }
 
   /**
-   * Tenant-wide listing for the admin index: the files of every session of
-   * the tenant, personal and project, with the filters and keyset pages of
-   * `listForUser`. The caller must be an owner or admin (`withAdmin`); this
-   * method checks no role and no project role. The tenant is the caller's
+   * The index checks the administrator's current review for each session
+   * with the filters and keyset pages of `listForUser`. The tenant is the caller's
    * own: a cursor holds a position only, never a tenant or a member, and the
    * tenant predicate and RLS apply to every page.
    *
@@ -745,10 +740,8 @@ export class ArtifactStore {
     tenantId: string,
     opts: AdminArtifactListOptions
   ): Promise<{ items: AdminArtifactIndexRecord[]; nextCursor: string | null }> {
-    const values: unknown[] = [tenantId];
-    // The tenant is the scope. No session condition: the admin download route
-    // and the token gate accept each file that this list shows.
-    const conditions = ["tenant_id = $1"];
+    const values: unknown[] = [tenantId,opts.reviewerId];
+    const conditions = ["tenant_id = $1",reviewSql("artifacts","$2")];
     if (opts.userId) {
       values.push(opts.userId);
       conditions.push(`user_id = $${values.length}`);
@@ -999,7 +992,7 @@ export class ArtifactStore {
   // A member's project token requires the token user's current access. A
   // token of the /admin/artifacts/:artifactId/download-token route has the
   // artifact owner as the token user and the admin as the issuer; it requires
-  // the issuer's current owner or admin role, for a personal and for a
+  // the issuer's current role and live review, for a personal and for a
   // project session.
   async peekDownloadToken(input: { token: string }): Promise<ArtifactDownloadTokenRecord | null> {
     const tokenRows = await this.privilegedDb.query(

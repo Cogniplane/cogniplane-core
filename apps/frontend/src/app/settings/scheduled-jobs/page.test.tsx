@@ -8,6 +8,10 @@ import Page from "./page";
 import { queryKeys } from "../../../lib/query-keys";
 import { useScheduledJobsData } from "../../../hooks/use-scheduled-jobs-data";
 
+const fetchModels = vi.hoisted(() => vi.fn());
+vi.mock("../../../lib/api-client", async original => ({
+  ...await original<typeof import("../../../lib/api-client")>(), fetchModels
+}));
 const api = vi.hoisted(() => ({ list: vi.fn(), sections: vi.fn(), runs: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn(), defaults: vi.fn(), preview: vi.fn(), projects: vi.fn() }));
 vi.mock("../../../lib/project-api", () => ({ listProjects: api.projects }));
 vi.mock("../../../lib/settings-api", () => ({
@@ -45,6 +49,7 @@ async function openNew() {
 function change(label: string, value: string) { fireEvent.change(screen.getByLabelText(label), { target: { value } }); }
 beforeEach(() => {
   vi.resetAllMocks();
+  fetchModels.mockResolvedValue({ models: [{ id: "configured" }] });
   jobs = [job];
   section = { sectionKey: "scheduled_jobs", title: "Jobs", status: "live", version: 1,
     config: { defaultTimeZone: "America/Toronto", enableOnCreate: false }, updatedAt: null };
@@ -413,6 +418,78 @@ it("marks changed defaults as unsaved and lets the user cancel a failed save", a
   expect((screen.getByLabelText("Default time zone") as HTMLSelectElement).value).toBe("America/Toronto");
   expect(screen.queryByText("Defaults unavailable")).toBeNull();
   expect(screen.queryByText("Unsaved changes")).toBeNull();
+});
+
+it.each(["pending", "failed"])("keeps paused jobs off while the model lookup is %s", async state => {
+  jobs = [
+    { ...job, enabled: false, pausedReason: "security_change" },
+    { ...job, jobId: "paused", enabled: false },
+    { ...job, jobId: "running" }
+  ];
+  if (state === "pending") fetchModels.mockReturnValueOnce(new Promise(() => {}));
+  else fetchModels.mockRejectedValueOnce(new Error("Unavailable"));
+  mount();
+  await screen.findByText(state === "pending" ? /Checking model availability/ : /Could not check model availability/);
+  const enable = await screen.findByRole("button", { name: "Enable" });
+  expect(enable).toHaveProperty("disabled", true);
+  expect(screen.getByRole("button", { name: "New job" })).toHaveProperty("disabled", true);
+  expect(screen.getByRole("button", { name: "Disable" })).toHaveProperty("disabled", false);
+  fireEvent.click(screen.getByRole("button", { name: "Review" }));
+  const checkbox = screen.getByRole("checkbox", { name: /Enable this job when saved/ });
+  expect(checkbox).toHaveProperty("disabled", true);
+  expect(checkbox).toHaveProperty("checked", false);
+  if (state === "failed") {
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(checkbox).toHaveProperty("disabled", false));
+    expect(checkbox).toHaveProperty("checked", false);
+  }
+  fireEvent.click(screen.getByRole("button", { name: "Update job" }));
+  await waitFor(() => expect(api.update).toHaveBeenCalledWith("job-1", expect.objectContaining({ enabled: false })));
+});
+
+it("blocks activation after a failed model refresh even with a cached model", async () => {
+  jobs = [{ ...job, enabled: false }];
+  const client = mount();
+  const enable = await screen.findByRole("button", { name: "Enable" });
+  await waitFor(() => expect(enable).toHaveProperty("disabled", false));
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  const checkbox = screen.getByRole("checkbox", { name: /Enable this job when saved/ });
+  fireEvent.click(checkbox);
+  expect(checkbox).toHaveProperty("checked", true);
+  fetchModels.mockRejectedValueOnce(new Error("Unavailable"));
+  await act(async () => { await client.invalidateQueries({ queryKey: queryKeys.models.list() }); });
+  await screen.findByText(/Could not check model availability/);
+  expect(enable).toHaveProperty("disabled", true);
+  expect(checkbox).toHaveProperty("disabled", true);
+  expect(checkbox).toHaveProperty("checked", false);
+  fireEvent.click(screen.getByRole("button", { name: "Update job" }));
+  await waitFor(() => expect(api.update).toHaveBeenCalledWith("job-1", expect.objectContaining({ enabled: false })));
+});
+
+it.each(["Edit", "Review"])("keeps jobs paused in %s if models disappear while editing", async action => {
+  jobs = [{ ...job, enabled: false, pausedReason: action === "Review" ? "security_change" : null }];
+  const client = mount();
+  fireEvent.click(await screen.findByRole("button", { name: action }));
+  const checkbox = screen.getByRole("checkbox", { name: /Enable this job when saved/ }) as HTMLInputElement;
+  if (action === "Edit") fireEvent.click(checkbox);
+  expect(checkbox.checked).toBe(true);
+  act(() => { client.setQueryData(queryKeys.models.list(), { models: [] }); });
+  await waitFor(() => expect(checkbox.disabled).toBe(true));
+  expect(checkbox.checked).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "Update job" }));
+  await waitFor(() => expect(api.update).toHaveBeenCalledWith("job-1", expect.objectContaining({ enabled: false })));
+});
+
+it("allows disabling a running schedule even when models are unavailable", async () => {
+  fetchModels.mockResolvedValue({ models: [] });
+  mount();
+  await screen.findByText(/No model is available/);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+  const checkbox = screen.getByRole("checkbox", { name: /Enable this job when saved/ }) as HTMLInputElement;
+  expect(checkbox.disabled).toBe(false);
+  fireEvent.click(checkbox);
+  fireEvent.click(screen.getByRole("button", { name: "Update job" }));
+  await waitFor(() => expect(api.update).toHaveBeenCalledWith("job-1", expect.objectContaining({ enabled: false })));
 });
 
 it("explains a security pause and turns the job on again only after a review of its prompt", async () => {

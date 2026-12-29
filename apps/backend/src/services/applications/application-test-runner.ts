@@ -5,6 +5,7 @@ import type {
   ApplicationTestResultRecord
 } from "@cogniplane/shared-types";
 
+import { type applicationCapacity, requireExecutor } from "./execution-capacity.js";
 import { ApplicationExecutorError, type ApplicationExecutor } from "./application-executor.js";
 import type { ApplicationPolicyGuard } from "./application-policy.js";
 import {
@@ -13,16 +14,20 @@ import {
   verifyReleaseRuntimeAndHash
 } from "./application-sql.js";
 import { ApplicationDomainError, type ApplicationStore } from "./application-store.js";
-import { CsvValidationError, type DatasetViewer, validateInputCsvContent } from "./dataset-store.js";
+import { hasRequiredColumns, inputTypes, validTimestamp } from "./input-contract.js";
+import { inspectCsvBuffer, CsvValidationError, type DatasetViewer, validateInputCsvContent } from "./dataset-store.js";
 
 const MAX_TEST_SUITE_CASES = 20;
 
 function normalizeCellForCompare(value: unknown, colType: ApplicationTestCaseRecord["expectedColumns"][number]["type"]): unknown {
+  // DOUBLE has 15 reliable decimal digits. Compare number cells at the
+  // same precision as the report. Preserve integer values exactly.
+  if (colType === "number" && typeof value === "number" && !Number.isInteger(value)) {
+    return Number(value.toPrecision(15));
+  }
   if (colType === "timestamp" && typeof value === "string") {
-    const ms = Date.parse(value);
-    if (!Number.isNaN(ms)) {
-      return ms;
-    }
+    if (!validTimestamp(value)) throw new ApplicationOutputContractError("Invalid timestamp in the synthetic test.");
+    return Date.parse(value);
   }
   return value;
 }
@@ -136,6 +141,7 @@ export class ApplicationTestRunner {
             "getApplication" | "getApplicationDetail" | "attachTestSandbox" | "completeTestExecution" | "queueSandboxCleanup"
           >
         >;
+      capacity?: Pick<ReturnType<typeof applicationCapacity>, "configured" | "requireHealthy">;
       executor: ApplicationExecutor;
       policyGuard?: Pick<ApplicationPolicyGuard, "checkRunKillSwitch">;
       assertReadableDatasets?: (
@@ -187,6 +193,7 @@ export class ApplicationTestRunner {
       );
     }
 
+    if (this.deps.capacity) requireExecutor(this.deps.capacity.configured, release.manifest.executor);
     const integrity = verifyReleaseRuntimeAndHash(release, this.deps.executor);
     if (!integrity.ok) {
       throw new ApplicationDomainError(409, "runtime_version_mismatch", integrity.reason);
@@ -221,6 +228,9 @@ export class ApplicationTestRunner {
 
     const results: ApplicationTestResultRecord[] = [];
     for (const tc of runnableCases) {
+      // Check before reserving budget so a known provider outage cannot
+      // replace passing calculation evidence with a failed test.
+      await this.deps.capacity?.requireHealthy(release.manifest.executor);
       // Re-check policy kill-switch and atomically reserve mandate + active status
       // + daily budget right before each test case executes (H2, H3).
       if (this.deps.policyGuard && app) {
@@ -250,6 +260,7 @@ export class ApplicationTestRunner {
       const startMs = Date.now();
       let execStatus: "completed" | "failed" = "failed";
       let settledInRecord = false;
+      let startupFailed = false;
       try {
         const inputsByAlias = new Map(tc.fixtureInputs.map((f) => [f.alias, f]));
         const executorInputs = release.manifest.inputs.map((spec) => {
@@ -258,6 +269,10 @@ export class ApplicationTestRunner {
             throw new CsvValidationError(`Test case is missing fixture input for alias "${spec.alias}".`);
           }
           const bytes = Buffer.from(fixture.csvText, "utf8");
+          const inspected = inspectCsvBuffer(bytes);
+          if (!hasRequiredColumns(spec, inspected.schema)) {
+            throw new CsvValidationError(`Test input "${spec.alias}" is missing required columns. Check header spelling and case.`);
+          }
           validateInputCsvContent(bytes, {
             requiredNonNullColumns: spec.requiredNonNullColumns,
             columnTypes: spec.columnTypes
@@ -265,10 +280,11 @@ export class ApplicationTestRunner {
           return {
             alias: spec.alias,
             format: fixture.format,
+            expectedRowCount: inspected.rowCount,
             bytes,
             requiredColumns: spec.requiredColumns,
             requiredNonNullColumns: spec.requiredNonNullColumns,
-            columnTypes: spec.columnTypes
+            columnTypes: inputTypes(spec, inspected.schema)
           };
         });
 
@@ -324,6 +340,10 @@ export class ApplicationTestRunner {
         settledInRecord = true;
         results.push(saved);
       } catch (error) {
+        if (error instanceof ApplicationExecutorError && error.code === "executor_unavailable") {
+          startupFailed = true;
+          throw new ApplicationDomainError(503, error.code, "The report executor is unavailable. Try again later.");
+        }
         if (error instanceof ApplicationExecutorError && error.code === "executor_not_configured") {
           throw new ApplicationDomainError(
             503,
@@ -334,12 +354,16 @@ export class ApplicationTestRunner {
         if (error instanceof ApplicationDomainError) {
           throw error;
         }
-        const safeMessage =
-          error instanceof ApplicationOutputContractError ||
-          error instanceof CsvValidationError ||
-          error instanceof ApplicationExecutorError
-            ? error.message
-            : "Test execution failed.";
+        // Only a definitive fixture, calculation or output failure can
+        // invalidate passing evidence. A failed read, write or sandbox
+        // check gives no verdict. Settle elapsed time for a started test.
+        if (!(error instanceof ApplicationOutputContractError ||
+              error instanceof CsvValidationError ||
+              (error instanceof ApplicationExecutorError &&
+                (error.code === "duckdb_execution_failed" || error.code === "output_too_large")))) {
+          throw new ApplicationDomainError(503, "executor_unavailable", "Could not verify the test result. Try again later.");
+        }
+        const safeMessage = error.message;
         const saved = await this.deps.applications.recordTestResult(tenantId, {
           executionId: reservation.executionId,
           applicationId,
@@ -362,7 +386,7 @@ export class ApplicationTestRunner {
             tenantId,
             reservation.executionId,
             execStatus,
-            Math.max(0, Date.now() - startMs)
+            startupFailed ? 0 : Math.max(0, Date.now() - startMs)
           );
         }
       }

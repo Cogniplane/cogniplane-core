@@ -46,7 +46,7 @@ that apply to all subsystems are in [security](../security.md).
 | `apps/backend/src/services/skills/`, `artifacts/`, `mail/` | Skills, files, email outbox |
 | `apps/backend/src/services/*-store.ts` | Tenant-scoped persistence |
 | `apps/backend/src/lib/db.ts` | Database pools and `withTenantScope` |
-| `apps/backend/src/scripts/` | Migrations, `auth:bootstrap`, `auth:recover-owner`, `tenant:delete`, dev seed data |
+| `apps/backend/src/scripts/` | Migrations, [operator commands](local-accounts.md#operator-commands), `tenant:delete`, dev seed data |
 | `apps/backend/src/integration/` | Tests against real PostgreSQL and Redis |
 | `apps/backend/db/migrations/` | Authoritative SQL schema |
 | `apps/frontend/src/app/` | Routes ([frontend](frontend.md#routes-srcapp)) |

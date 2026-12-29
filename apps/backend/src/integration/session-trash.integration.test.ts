@@ -39,13 +39,14 @@ describe.skipIf(!adminDatabaseUrl())("session Trash retention", () => {
       [sessionId],
     );
 
-    const storageDelete = vi.fn(async () => undefined);
+    const storageDelete = vi.fn(async (_storageKey: string) => undefined);
     const purgeRuntime = vi.fn(async () => undefined);
     const result = await store.cleanupExpired({ delete: storageDelete }, { purgeRuntime });
 
-    expect(result).toMatchObject({ deletedSessions: 1, deletedObjects: 0, purgedRuntimes: 1 });
+    // The maintenance sweep also drains keys left by other integration suites.
+    expect(result).toMatchObject({ deletedSessions: 1, deletedObjects: storageDelete.mock.calls.length, purgedRuntimes: 1 });
     expect(purgeRuntime).toHaveBeenCalledWith({ tenantId: tenant, sessionId, userId: user });
-    expect(storageDelete).not.toHaveBeenCalled();
+    expect(storageDelete).not.toHaveBeenCalledWith(storageKey);
     expect((await superuserPool().query("SELECT 1 FROM sessions WHERE session_id=$1", [sessionId])).rowCount).toBe(0);
     expect((await superuserPool().query("SELECT 1 FROM messages WHERE message_id=$1", [messageId])).rowCount).toBe(0);
     expect((await superuserPool().query("SELECT 1 FROM runtime_sessions WHERE runtime_id=$1", [runtimeId])).rowCount).toBe(0);

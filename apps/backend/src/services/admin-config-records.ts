@@ -98,6 +98,7 @@ export type TenantMemberRecord = {
   createdAt: string;
   updatedAt: string;
   /** Absent when the query did not read the account. */
+  ownershipRequestedBy?: string;
   accountStatus?: "pending_setup" | "active" | "disabled" | "removed";
   /** A second factor (authenticator app or passkey) is set up. */
   mfaEnabled?: boolean;

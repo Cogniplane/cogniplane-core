@@ -19,7 +19,7 @@ import { formatExpiry } from "./local-account.logic";
 // With email on, the link went to the person and the
 // manager sees only where it went. With email off, the link shows once: the
 // backend stores only its hash, so the manager copies it now and sends it.
-export function IssuedLinkDialog({ delivery, name, onClose }: { delivery: MemberLinkResponse | null; name: string; onClose: () => void }) {
+export function IssuedLinkDialog({ delivery, name, onClose, invitation }: { invitation?: boolean; delivery: MemberLinkResponse | null; name: string; onClose: () => void }) {
   const [feedback, setFeedback] = useState<{ delivery: MemberLinkResponse | null; phase: "idle" | "pending" | "copied" | "failed" }>({ delivery, phase: "idle" });
   const request = useRef<object | null>(null);
   const feedbackId = useId();
@@ -52,10 +52,9 @@ export function IssuedLinkDialog({ delivery, name, onClose }: { delivery: Member
         {email ? (
           <>
             <DialogHeader>
-              <DialogTitle>{isSetup ? `Setup link sent to ${name}` : `Password reset link sent to ${name}`}</DialogTitle>
+              <DialogTitle>{invitation ? `Invitation queued for ${name}` : isSetup ? `Setup link sent to ${name}` : `Password reset link sent to ${name}`}</DialogTitle>
               <DialogDescription>
-                We emailed a one-time link to {email.to}. It works once and ends {formatExpiry(email.expiresAt)}.
-                You can see on their page when the email has gone out.
+                {invitation ? "Check delivery in People." : "We emailed a one-time link to " + email.to + "."} The link expires {formatExpiry(email.expiresAt)}.
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>
@@ -65,7 +64,7 @@ export function IssuedLinkDialog({ delivery, name, onClose }: { delivery: Member
         ) : (
           <>
             <DialogHeader>
-              <DialogTitle>{isSetup ? `Setup link for ${name}` : `Password reset link for ${name}`}</DialogTitle>
+              <DialogTitle>{invitation ? `Invitation for ${name}` : isSetup ? `Setup link for ${name}` : `Password reset link for ${name}`}</DialogTitle>
               <DialogDescription>
                 Send this link to {name} in a private message. It works once
                 {link ? ` and ends ${formatExpiry(link.expiresAt)}` : ""}. You cannot see it again after you close this window.
@@ -77,7 +76,7 @@ export function IssuedLinkDialog({ delivery, name, onClose }: { delivery: Member
                 {phase === "failed" ? "Could not copy the link. Select the link above and copy it manually before you close this window." : phase === "copied" ? "Copied." : phase === "pending" ? "Copying the link…" : ""}
               </p>
               <p className="text-xs text-on-surface-variant">
-                Anyone who has this link can set the password. Do not post it in a shared channel.
+                {invitation ? "Check the recipient before sharing. A manual link does not verify their email." : "Anyone who has this link can set the password. Do not post it in a shared channel."}
               </p>
             </div>
             <DialogFooter>

@@ -80,6 +80,8 @@ class ProjectWorld {
         this.capability = { selection: values[3] === null ? null : JSON.parse(String(values[3])), version: this.capability.version + 1 };
         return one({ capability_version: this.capability.version });
       })
+      .onQuery("pg_advisory_xact_lock", () => one({}))
+      .onQuery("SELECT a.user_id FROM accounts", () => one({}))
       .onQuery("INSERT INTO projects", (_sql, [, , projectId, name]) => one({
         project_id: projectId, name, instructions: "", instructions_revision: 0,
         approval_mode: "organization_default", agent_file_mode: "read-only", archived_at: null,

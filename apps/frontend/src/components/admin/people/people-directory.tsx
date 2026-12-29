@@ -3,7 +3,8 @@
 import Link from "next/link";
 import { useId, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import type { AdminUser } from "@cogniplane/shared-types";
+import {requestJson} from "../../../lib/api-client";
+import {TeamDirectorySchema,type AdminUser} from "@cogniplane/shared-types";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -14,6 +15,8 @@ import { DEV_MODE } from "../../../lib/dev-mode";
 import { toErrorMessage } from "../../../lib/error-utils";
 import { queryKeys } from "../../../lib/query-keys";
 import { PILL_BLUE, PILL_GRAY } from "../../../lib/ui-tokens";
+import {BulkInvite} from "./bulk-invite";
+import { InvitationList } from "./invitation-list";
 import { AddPersonButton } from "./add-person-dialog";
 import { ACCOUNT_STATUS_INFO, accountStatusOf } from "./local-account.logic";
 import { displayName } from "./person-access.logic";
@@ -47,6 +50,7 @@ function PersonRow({ user }: { user: AdminUser }) {
         </span>
         <span className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
           {status && status !== "active" ? <span className={PILL_GRAY}>{ACCOUNT_STATUS_INFO[status].label}</span> : null}
+          {user.ownershipRequestedBy && <span className={PILL_BLUE}>Ownership review</span>}
           {user.isBetaTester ? <span className={PILL_BLUE}>Test user</span> : null}
           <RolePill role={user.role} />
         </span>
@@ -62,9 +66,14 @@ export function PeopleDirectory() {
   const canAdd = !DEV_MODE && (me?.role === "owner" || me?.role === "admin");
   const [search, setSearch] = useState("");
   const searchId = useId();
-  const people = useQuery({ queryKey: queryKeys.admin.users(), queryFn: listAdminUsers });
+  const people = useQuery({ queryKey: queryKeys.admin.users(), queryFn: listAdminUsers, refetchInterval: canAdd ? 30_000 : false });
   const users = useMemo(() => people.data ?? [], [people.data]);
-  const shown = useMemo(() => users.filter((user) => matchesPerson(user, search)), [users, search]);
+  const [team,setTeam]=useState("");
+  const [status,setStatus]=useState("");
+  const [role,setRole]=useState("");
+  const teams=useQuery({queryKey:queryKeys.teams(me?.tenantId,me?.userId),queryFn:({signal})=>requestJson("/teams",TeamDirectorySchema,{signal}),enabled:!!me});
+  const roster=teams.data?.teams.find(t=>t.teamId===team);
+  const shown=users.filter(user=>matchesPerson(user,search)&&(!status||user.accountStatus===status)&&(!role||user.role===role)&&(!team||roster?.assignments.some(a=>a.userId===user.userId&&!a.pending&&a.duty==="member")));
   const testUsers = users.filter((user) => user.isBetaTester).length;
 
   return (
@@ -79,7 +88,9 @@ export function PeopleDirectory() {
             </p>
           ) : null}
         </div>
-        <div className="flex w-full items-center gap-2 sm:w-auto">
+        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+          <Button asChild variant="outline" size="sm"><Link href="/teams">Teams</Link></Button>
+          {canAdd&&<BulkInvite/>}
           {canAdd && me ? <AddPersonButton actor={{ userId: me.userId, role: me.role }} /> : null}
           <div className="w-full sm:w-72">
             <label htmlFor={searchId} className="sr-only">Search people</label>
@@ -95,6 +106,11 @@ export function PeopleDirectory() {
         </div>
       </div>
 
+      <div className="flex flex-wrap gap-4 text-sm">
+      <label>Team <select className="bg-surface" value={team} onChange={e=>setTeam(e.target.value)}><option value="">All teams</option>{teams.data?.teams.map(t=><option key={t.teamId} value={t.teamId}>{t.name}</option>)}</select></label>
+      <label>Status <select className="bg-surface" value={status} onChange={e=>setStatus(e.target.value)}><option value="">All statuses</option>{Object.entries(ACCOUNT_STATUS_INFO).map(([key,value])=><option key={key} value={key}>{value.label}</option>)}</select></label>
+      <label>Role <select className="bg-surface" value={role} onChange={e=>setRole(e.target.value)}><option value="">All roles</option><option>owner</option><option>admin</option><option>member</option></select></label></div>
+      {canAdd && me && <InvitationList actor={me} search={search} />}
       {people.isPending ? (
         <div role="status" aria-label="Loading people" className="flex flex-col gap-3">
           {[0, 1, 2, 3].map((i) => <Skeleton key={i} className="h-12" />)}
@@ -110,13 +126,13 @@ export function PeopleDirectory() {
 
       {people.data && users.length === 0 ? (
         <p className="py-6 text-sm text-on-surface-faint">
-          {canAdd ? "No one is here yet. Add a person to send them a setup link." : "No one has signed in yet. People appear here after their first sign-in."}
+          {canAdd ? "No one is here yet. Invite a person to join this workspace." : "No one has signed in yet. People appear here after their first sign-in."}
         </p>
       ) : null}
 
       {people.data && users.length > 0 ? (
         shown.length === 0 ? (
-          <p role="status" className="py-6 text-sm text-on-surface-variant">No one matches &quot;{search.trim()}&quot;.</p>
+          <p role="status" className="py-6 text-sm text-on-surface-variant">{search.trim() ? `No current member matches "${search.trim()}".` : "No current member matches these filters."}</p>
         ) : (
           <ul aria-label="People" className="divide-y divide-outline-variant">
             {shown.map((user) => <PersonRow key={user.userId} user={user} />)}

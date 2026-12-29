@@ -50,11 +50,11 @@ function ArchivedSessions() {
         className="mx-auto max-w-4xl px-4 pt-4 md:px-8 md:pt-6"
         title="Archived sessions"
         subtitle="Keep past conversations here. Restore a session to read its messages or continue chatting."
-        destinations={["chat", "artifacts", "settings", "admin"]}
+        destinations={["home", "artifacts", "settings", "admin"]}
       />
       <div className="mx-auto max-w-4xl space-y-6 px-4 py-6 md:px-8">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <Button asChild variant="ghost"><Link href="/"><ArrowLeftIcon />Back to chat</Link></Button>
+          <Button asChild variant="ghost"><Link href="/"><ArrowLeftIcon />Back to Home</Link></Button>
           <Input className="w-full sm:w-72" maxLength={200} aria-label="Search archived sessions" placeholder="Search archived sessions" value={search} onChange={(event) => setSearch(event.target.value)} />
         </div>
         {sessions.isPending ? <p role="status" className="text-sm text-on-surface-variant">Loading archived sessions...</p> : null}

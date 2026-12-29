@@ -14,6 +14,7 @@ const EXPECTED_SESSION_CHILDREN = [
   "runtime_sessions",
   "scheduled_job_runs",
   "session_executions",
+  "session_reviews",
   "tool_events",
   "tool_execution_contexts"
 ] as const;

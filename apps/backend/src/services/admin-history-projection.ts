@@ -12,8 +12,19 @@ export const HISTORY_EVENTS = {
   "admin.policy_rule.updated": entry("policies", "Policy rule updated", ["ruleId", "effect", "enabled"]),
   "admin.policy_rule.deleted": entry("policies", "Policy rule deleted", ["ruleId"]),
   "admin.policy_rule.reordered": entry("policies", "Policy rule order changed", ["ruleIds"]),
+  "tenant.ownership_requested": entry("people", "Ownership review requested", ["targetUserId", "role"]),
+  "auth.invitation_issued": entry("people", "Invitation issued", ["invitationId", "role", "delivery", "revision"]),
+  "auth.invitation_revoked": entry("people", "Invitation revoked", ["invitationId", "revision"]),
+  "auth.invitation_accepted": entry("people", "Invitation accepted", ["invitationId", "revision", "role", "issuerId", "reinstated"]),
+  "auth.return_attested": entry("people", "Returning person verified", ["targetUserId", "invitationId"]),
+  "admin.session_review":entry("people","Exceptional session review",["id","state","sessionId","purpose"]),
+  "tenant.team_changed": entry("people", "Team access changed", ["teamId", "targetUserId", "duty", "preset", "change"]),
   "tenant.member.role_changed": entry("people", "Member role changed", ["targetUserId", "previousRole", "role"]),
-  "tenant.member.removed": entry("people", "Member removed", ["targetUserId", "previousRole", "projectRolesRemoved"]),
+  "tenant.member.removed": entry("people", "Account archived", [
+    "targetUserId", "previousRole", "projectRolesRemoved", "cancelledReviews", "platformAssignmentEnded"
+  ]),
+  "tenant.member.disabled": entry("people", "Account suspended", ["targetUserId"]),
+  "tenant.member.enabled": entry("people", "Account reactivated", ["targetUserId"]),
   "admin.user.beta_tester_updated": entry("people", "Test access changed", ["targetUserId", "isBetaTester"]),
   "tenant.renamed": entry("settings", "Organization renamed", ["previousName", "tenantName"]),
   "tenant.provider_key.updated": entry("models", "Provider credentials changed", ["provider"]),
@@ -62,7 +73,10 @@ export function safeIdentifier(value: unknown): string | null {
   return redactSecrets(value) === value ? value : null;
 }
 const LABELS: Record<string, string> = {
+  teamId: "Team", duty: "Assignment", preset: "Permission preset", change: "Change",
   version: "Recorded version", ruleId: "Rule", effect: "Effect", enabled: "Enabled", ruleIds: "Rules reordered",
+  invitationId: "Invitation", issuerId: "Invited by", delivery: "Delivery", revision: "Revision", reinstated: "Returning member",
+  projectRolesRemoved: "Project roles removed", cancelledReviews: "Reviews cancelled", platformAssignmentEnded: "Platform access ended",
   targetUserId: "Member", previousRole: "Previous role", role: "New role", userId: "Member", isBetaTester: "Test access",
   provider: "Provider", modelId: "Model", contextWindow: "Context window", serverId: "Connection", credentialScope: "Credentials belong to",
   audience: "Audience", integrationId: "Integration", readsEnabled: "Read access", writesEnabled: "Write access", configChanged: "Configuration changed",
@@ -72,12 +86,13 @@ const LABELS: Record<string, string> = {
 // MCP events store "personal" and "test_users". Skill events store "test-users".
 // Accept every stored spelling so old rows still render.
 const ENUMS: Record<string, readonly string[]> = {
+  delivery: ["manual", "email", "operator"],
   previousRole: ["owner", "admin", "member"], role: ["owner", "admin", "member"],
   effect: POLICY_EFFECTS, credentialScope: ["organization", "personal", "member"],
   audience: ["off", "test_users", "test-users", "members"],
   provider: MODEL_PROVIDERS
 };
-const BOOLEANS = new Set(["enabled", "isBetaTester", "readsEnabled", "writesEnabled", "configChanged"]);
+const BOOLEANS = new Set(["reinstated", "platformAssignmentEnded", "enabled", "isBetaTester", "readsEnabled", "writesEnabled", "configChanged"]);
 const USD = new Set(["monthlyLimitUsd", "turnReservationUsd", "actualUsd"]);
 function detailValue(key: string, value: unknown): string | null {
   if (ENUMS[key]) return typeof value === "string" && ENUMS[key].includes(value) ? value.replace(/[_-]/g, " ") : null;
@@ -88,7 +103,9 @@ function detailValue(key: string, value: unknown): string | null {
     return typeof value === "number" && Number.isFinite(value) && value >= 0
       ? new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 6 }).format(value) : null;
   }
-  if (key === "version" || key === "contextWindow") return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? String(value) : null;
+  if (["version", "revision", "contextWindow", "projectRolesRemoved", "cancelledReviews"].includes(key)) {
+    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? String(value) : null;
+  }
   return safeIdentifier(value);
 }
 export function settingsVersion(payload: unknown): number | null {

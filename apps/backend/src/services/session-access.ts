@@ -60,11 +60,5 @@ export function artifactReadAccessSql(artifact: string, user: string): string {
         OR (access_session.status <> 'deleted' AND ${projectSessionReadAccessSql("access_session", user)})))`;
 }
 
-// Admin reads (`/admin/sessions/*`, `/admin/artifacts*` and a download token
-// that an admin issued) do not use the conditions of this file. An owner or
-// admin of the tenant reads the transcript and the files of each session of
-// the tenant, personal or project, with or without a project role, and each
-// read writes an audit event that names the project
-// (docs/architecture/auth.md, "Admin access to session content"). The tenant
-// predicate and RLS are the scope of those queries. The conditions above stay
-// the rule for every other route: there the admin role gives no access.
+// Admin transcript and file routes additionally require a live session
+// review (session-review.ts). They never supply a regular project role.

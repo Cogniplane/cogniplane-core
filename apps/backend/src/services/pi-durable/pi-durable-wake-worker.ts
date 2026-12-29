@@ -35,7 +35,7 @@ export type PiDurableWakeWorkerDeps = {
   /**
    * Privileged pool used ONLY for cross-tenant discovery of due wake rows
    * (`pi_durable_sessions` joined with `sessions`, `session_executions`, and
-   * `local_identities`). All actual session reads/writes execute through
+   * `accounts`). All actual session reads/writes execute through
    * `app_user` + RLS inside `SessionExecutionStore` and `PiDurableRuntimeAdapter`.
    */
   privilegedDb: Pick<Pool, "query">;
@@ -241,7 +241,7 @@ export class PiDurableWakeWorker {
            )
            AND NOT EXISTS (
              SELECT 1
-             FROM local_identities li
+             FROM accounts li
              WHERE li.tenant_id = ps.tenant_id
                AND li.user_id = s.user_id
                AND (

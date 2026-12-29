@@ -17,15 +17,17 @@ import {
   changeSession,
   getAccessToken,
   getSessionEpoch,
+  requestEmpty,
   installedSessionEpoch,
   refreshAccessToken,
   replaceSession,
   setTokenRefresher,
   subscribeAccessToken
 } from "./api-client";
-import type { SessionUser } from "@cogniplane/shared-types";
+import type { AccountProfile, SessionUser } from "@cogniplane/shared-types";
 import { toast } from "sonner";
 import { DEV_TENANT_ID, DEV_USER_ID } from "./dev-mode";
+import { saveProfile } from "./local-auth-api";
 import { QueryProvider } from "./query-provider";
 import { AgentBehaviorDraftProvider } from "../components/agent-behavior-draft-provider";
 import { clearComposerDrafts } from "../components/composer-drafts.logic";
@@ -38,6 +40,7 @@ export type AuthUser = {
   tenantId: string;
   tenantName?: string;
   tenantSlug?: string;
+  setupMode?: "personal" | "organization";
   role: "owner" | "admin" | "member";
 };
 
@@ -45,7 +48,11 @@ type AuthContextValue = {
   user: AuthUser | null;
   accessToken: string | null;
   isLoading: boolean;
+  sessionUnavailable: boolean;
+  retrySession: () => Promise<void>;
+  updateDisplayName: (name: string) => Promise<AccountProfile>;
   logout: () => Promise<void>;
+  dismissSetup: () => Promise<void>;
   refreshToken: () => Promise<string | null>;
   completeLogin: (token: string) => Promise<boolean>;
   adoptSession: (token: string, sessionUser: SessionUser) => boolean;
@@ -203,8 +210,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // for an older session cannot replace a newer one.
   const accessToken = useSyncExternalStore(subscribeAccessToken, getAccessToken, () => null);
   const [isLoading, setIsLoading] = useState(true);
+  // A bootstrap timeout can finish without a response. Only a confirmed
+  // refusal or successful identity lookup resolves the initial uncertainty.
+  const [sessionUnavailable, setSessionUnavailable] = useState(!DEV_USER_ID);
 
   const clearSession = useCallback(() => {
+    setSessionUnavailable(false);
     replaceSession(null);
     // There can be a token before the first person lookup completes.
     if (!userRef.current) {
@@ -242,6 +253,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     if (answer.kind === "revoked") {
+      setSessionUnavailable(false);
       // A refusal for an older session must not end a newer one, which a
       // sign-in or an account change started while this refresh ran.
       if (getSessionEpoch() === epoch) {
@@ -283,19 +295,35 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (response.status === 401) {
           const refreshed = await refreshAccessToken();
           if (refreshed) response = await requestMe(refreshed);
+          else if (getSessionEpoch() === epoch) {
+            // A definitive refusal clears the installed token and changes
+            // the epoch. An outage leaves the original token in place.
+            setSessionUnavailable(true);
+            setUser(null);
+            return false;
+          }
         }
 
         if (!response.ok) {
-          if (getSessionEpoch() === epoch) setUser(null);
+          if (getSessionEpoch() === epoch) {
+            const refused = response.status === 401 || response.status === 403;
+            setSessionUnavailable(!refused);
+            if (refused) clearSessionHintCookie();
+            setUser(null);
+          }
           return false;
         }
 
         const data = (await response.json()) as AuthUser;
         if (getSessionEpoch() !== epoch) return false;
+        setSessionUnavailable(false);
         setUser(data);
         return true;
       } catch {
-        if (getSessionEpoch() === epoch) setUser(null);
+        if (getSessionEpoch() === epoch) {
+          setSessionUnavailable(true);
+          setUser(null);
+        }
         return false;
       }
     },
@@ -306,13 +334,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     async (token: string): Promise<boolean> => {
       const epoch = replaceSession(token);
       const ok = await fetchMe(token, epoch);
-      if (getSessionEpoch() === epoch) {
-        if (ok) {
-          setSessionHintCookie();
-        } else {
-          clearSessionHintCookie();
-        }
-      }
+      if (ok && getSessionEpoch() === epoch) setSessionHintCookie();
       return ok;
     },
     [fetchMe]
@@ -343,6 +365,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return true;
   }, [setUser]);
 
+  const retrySession = useCallback(async () => {
+    // Bootstrap and retry share a single refresh. Keep invitation fragments
+    // in component memory across a temporary identity lookup failure.
+    const token = await refreshAccessToken();
+    const epoch = getSessionEpoch();
+    if (token && token === getAccessToken()) {
+      const ok = await fetchMe(token, epoch);
+      if (ok && getSessionEpoch() === epoch) setSessionHintCookie();
+    }
+  }, [fetchMe]);
+
   useEffect(() => {
     // Dev-headers mode: synthesize a local user without any network calls.
     if (DEV_USER_ID) {
@@ -360,30 +393,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
 
     setTokenRefresher(sendRefresh);
-    (async () => {
-      // Use api-client's single-flight wrapper so a concurrent 401-retry from
-      // a child component shares the same in-flight refresh. Calling
-      // sendRefresh() directly here would race against api-client's retry,
-      // and both would send the same cogniplane_refresh cookie before rotation —
-      // the backend then treats the second one as reuse and revokes the family.
-      const token = await refreshAccessToken();
-      // A sign-in can install a session while this provider waits at the
-      // gate, including after a provider remount. Bootstrap the returned
-      // current token in its installed epoch, not the epoch before the wait.
-      const epoch = getSessionEpoch();
-      if (token && token === getAccessToken()) {
-        const ok = await fetchMe(token, epoch);
-        if (getSessionEpoch() === epoch) {
-          if (ok) {
-            setSessionHintCookie();
-          } else {
-            clearSessionHintCookie();
-          }
-        }
-      }
-      setIsLoading(false);
-    })();
-  }, [sendRefresh, fetchMe, setUser]);
+    void retrySession().finally(() => setIsLoading(false));
+  }, [sendRefresh, retrySession, setUser]);
+
+  const updateDisplayName = useCallback(async (name: string) => {
+    const current = userRef.current;
+    const epoch = getSessionEpoch();
+    if (!current) throw new Error("Session changed");
+    const profile = await saveProfile(name);
+    const latest = userRef.current;
+    if (!latest || getSessionEpoch() !== epoch || latest.userId !== current.userId || latest.tenantId !== current.tenantId) {
+      throw new Error("Session changed");
+    }
+    setUser({ ...latest, displayName: profile.displayName ?? latest.email });
+    return profile;
+  }, [setUser]);
+
+  const dismissSetup = useCallback(async () => {
+    const current = userRef.current;
+    if (!current?.setupMode) return;
+    await requestEmpty("/me/setup-checklist/dismiss", { method: "POST", body: "{}" });
+    if (userRef.current === current) setUser({ ...current, setupMode: undefined });
+  }, [setUser]);
 
   const logout = useCallback(async () => {
     // The answer deletes the refresh cookie. Hold the gate, so that no refresh
@@ -428,8 +459,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // The shared refresh, which waits for the session-change gate.
   const refreshToken = refreshAccessToken;
   const value = useMemo(
-    () => ({ user, accessToken, isLoading, logout, refreshToken, completeLogin, adoptSession }),
-    [user, accessToken, isLoading, logout, refreshToken, completeLogin, adoptSession]
+    () => ({ user, accessToken, isLoading, sessionUnavailable, retrySession, updateDisplayName, logout, dismissSetup, refreshToken, completeLogin, adoptSession }),
+    [user, accessToken, isLoading, sessionUnavailable, retrySession, updateDisplayName, logout, dismissSetup, refreshToken, completeLogin, adoptSession]
   );
 
   return (

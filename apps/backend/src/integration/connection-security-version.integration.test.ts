@@ -66,7 +66,7 @@ async function activeLocalOwner(): Promise<Owner> {
 async function signOutEverywhere(owner: Owner): Promise<number> {
   await accounts().revokeSessions(owner.tenantId, owner.userId, owner.userId, META);
   const { rows } = await superuserPool().query<{ security_version: number }>(
-    "SELECT security_version FROM local_identities WHERE tenant_id = $1 AND user_id = $2", [owner.tenantId, owner.userId]);
+    "SELECT security_version FROM accounts WHERE tenant_id = $1 AND user_id = $2", [owner.tenantId, owner.userId]);
   expect(rows[0]!.security_version).toBe(owner.securityVersion + 1);
   return rows[0]!.security_version;
 }
@@ -450,10 +450,16 @@ describe.skipIf(!adminDatabaseUrl())("migration 083: connection owner security v
         inMargin: await versionOf("member_mcp_credentials", mcpOwner, "AND server_id = 'in-margin'")
       }).toEqual({ savedBefore: null, savedAfter: 3, removedAfter: null, inMargin: null });
 
-      // The production read: connections with no version are
-      // suspended; the kept ones are not.
+      // Exercise the production store against the current account schema.
+      // A privileged account with a confirmed factor keeps its version on
+      // upgrade. Migration 124 ends password-only management sessions.
+      await db.query(`INSERT INTO user_totp_factors(tenant_id,user_id,secret_encrypted,confirmed_at)
+        VALUES ($1,$2,'fixture',now())`, [ghReconnected.tenantId,ghReconnected.userId]);
+      await migrate((file) => Number.parseInt(file, 10) > 83);
       const githubStore = new GithubConnectionStore(db);
       expect(await githubStore.get(ghUsedAfter.tenantId, ghUsedAfter.userId)).toBeNull();
+      expect(await githubStore.get(ghCreatedAfter.tenantId, ghCreatedAfter.userId)).toBeNull();
+      expect((await db.query("SELECT security_version FROM accounts WHERE user_id=$1", [ghCreatedAfter.userId])).rows[0].security_version).toBe(4);
       expect(await githubStore.get(ghReconnected.tenantId, ghReconnected.userId)).not.toBeNull();
     });
   });

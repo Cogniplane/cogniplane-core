@@ -93,7 +93,7 @@ export const envSchema = z.object({
   // <base>/api/chat (host root, no /v1) and honors UTILITY_LLM_DISABLE_THINKING;
   // "openai" hits <base>/chat/completions (base ends in /v1).
   UTILITY_LLM_ENABLED: booleanFromEnvSchema.default(false),
-  UTILITY_LLM_BASE_URL: z.string().url().optional(),
+  UTILITY_LLM_BASE_URL: z.string().url({ protocol: /^https?$/ }).optional(),
   UTILITY_LLM_API_KEY: z.string().trim().min(1).optional(),
   UTILITY_LLM_MODEL: z.string().trim().min(1).optional(),
   UTILITY_LLM_WIRE_FORMAT: z.enum(["openai", "ollama"]).default("ollama"),
@@ -399,10 +399,8 @@ export const envSchema = z.object({
   JWT_VERIFICATION_KEYS: jwtVerificationKeysSchema,
   REDIS_URL: z.string().url().optional(),
   E2B_API_KEY: z.string().trim().min(1).optional(),
-  // Agent code-execution template (docker/template.ts), built by
-  // `make e2b-build`. The default is a placeholder so boot can produce a
-  // clear error instead of an opaque Sandbox.create() failure.
-  E2B_TEMPLATE_ID: z.string().trim().min(1).default("replace-with-your-template-id"),
+  // Empty only when E2B is off. A configured sandbox needs a real template.
+  E2B_TEMPLATE_ID: z.string().trim().default(""),
   E2B_SANDBOX_TIMEOUT_MS: z.coerce.number().int().positive().default(30 * 60 * 1000),
   // Per-command wall-clock budget for sandbox commands (the E2B workspace of the
   // Pi Durable runtime). The name keeps its legacy prefix so that existing
@@ -816,26 +814,17 @@ export function loadConfig(
     }
   }
 
-  // The placeholder E2B_TEMPLATE_ID would fail opaquely in `Sandbox.create()`, so
-  // this check gives a clearer error at boot. The agent runtime runs shell and
-  // file tools only inside E2B sandboxes, and it has no local execution mode.
-  // E2B is therefore required at boot unless skipRuntimeChecks is set.
-  const e2bTemplateIdLooksUnset =
-    !parsed.E2B_TEMPLATE_ID || parsed.E2B_TEMPLATE_ID === "replace-with-your-template-id";
-
-  // Runtime-only checks. skipRuntimeChecks turns them off for the migration runner.
+  // A model can use the state workspace with no shell. The application
+  // executor is independent of models and never falls back to local DuckDB.
   if (!opts.skipRuntimeChecks) {
-    if (!parsed.E2B_API_KEY) {
-      throw new Error(
-        "E2B_API_KEY is required: the agent runtime executes shell/file tools inside E2B sandboxes."
-      );
+    if (parsed.E2B_TEMPLATE_ID && !parsed.E2B_API_KEY) {
+      throw new Error("E2B_API_KEY is required with E2B_TEMPLATE_ID. Unset both to disable E2B.");
     }
-    if (e2bTemplateIdLooksUnset) {
-      throw new Error(
-        "E2B_TEMPLATE_ID is not configured. " +
-          "Run `make e2b-build` to build a template in your own E2B account, " +
-          "then set E2B_TEMPLATE_ID to the printed template id."
-      );
+    if (parsed.E2B_API_KEY && (!parsed.E2B_TEMPLATE_ID || parsed.E2B_TEMPLATE_ID === "replace-with-your-template-id")) {
+      throw new Error("E2B_TEMPLATE_ID is not configured. Run `make e2b-build` and set the printed template id.");
+    }
+    if (parsed.APPLICATION_WORKER_ENABLED && !parsed.E2B_API_KEY && !parsed.APPLICATION_LOCAL_EXECUTOR_ENABLED) {
+      throw new Error("APPLICATION_WORKER_ENABLED requires a configured application executor.");
     }
     const gatewayHostname = new URL(parsed.RUNTIME_GATEWAY_BASE_URL).hostname.toLowerCase();
     const LOOPBACK_GATEWAY_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);

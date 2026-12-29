@@ -19,6 +19,7 @@
 // inside AuthGuard (which has the in-memory access token).
 import { NextResponse, type NextRequest } from "next/server";
 
+import { authHref } from "./lib/auth-destination";
 import { DEV_MODE } from "./lib/dev-mode";
 import {
   applyFrontendSecurityHeaders,
@@ -26,7 +27,7 @@ import {
 } from "./lib/frontend-security-headers";
 import { sandboxSecurityHeaders } from "./lib/mcp-app-sandbox-headers";
 
-const PUBLIC_PATHS = ["/login", "/auth/setup", "/auth/reset-password", "/auth/forgot-password"];
+const PUBLIC_PATHS = ["/login", "/auth/invite", "/auth/setup", "/auth/reset-password", "/auth/forgot-password"];
 const SESSION_HINT_COOKIE = "cogniplane_session_hint";
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001";
 const IS_DEVELOPMENT = process.env.NODE_ENV !== "production";
@@ -65,7 +66,7 @@ export default function middleware(request: NextRequest) {
       csp
     );
 
-  if (PUBLIC_PATHS.some((p) => pathname.startsWith(p))) {
+  if (PUBLIC_PATHS.includes(pathname)) {
     return next();
   }
 
@@ -82,7 +83,7 @@ export default function middleware(request: NextRequest) {
     return next();
   }
 
-  const loginUrl = new URL("/login", request.url);
+  const loginUrl = new URL(authHref("/login", pathname + request.nextUrl.search), request.url);
   return secureResponse(NextResponse.redirect(loginUrl), csp);
 }
 

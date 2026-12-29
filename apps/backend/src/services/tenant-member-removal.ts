@@ -1,3 +1,5 @@
+import { AuditEventStore } from "./audit-event-store.js";
+import type { PoolClient } from "pg";
 import type { FastifyBaseLogger } from "fastify";
 
 import { markLocalIdentityRemoved } from "./auth/local-account-service.js";
@@ -15,9 +17,8 @@ import type { IntegrationRegistry } from "./integrations/integration-registry.js
  * - Disables the member's scheduled jobs, first: the update locks the job
  *   rows, so a claim of a due job (`UserSettingsStore.claimJob`) waits and
  *   then finds the job disabled, and writes no run for it.
- * - Ends the account for good. An account has no other tenant. The identity
- *   row stays, marked removed, for audit references, and no later sign-in
- *   can bring the member back.
+ * - Archives the account and retires credentials. Its ID remains for
+ *   attribution and a separately verified return to the same organization.
  * - Deletes the member's explicit project roles. A project that loses its
  *   last owner is listed in Admin > Project owners.
  * - Deletes the membership.
@@ -38,6 +39,7 @@ export async function removeTenantMember(
     [tenantId, userId]
   );
   await markLocalIdentityRemoved(change, userId);
+  await retireStoredConnections(client, tenantId, userId);
   const projectRoles = await client.query(
     `DELETE FROM project_memberships WHERE tenant_id = $1 AND user_id = $2`,
     [tenantId, userId]
@@ -49,24 +51,37 @@ export async function removeTenantMember(
   return { projectRolesRemoved: projectRoles.rowCount ?? 0 };
 }
 
-/**
- * Revokes the stored connections of a removed member, for each integration
- * that has a connection probe. Call it after the removal commits: each
- * connection service opens its own `withTenantScope` and writes an audit
- * event, so it cannot join the removal transaction. A crash in the gap leaves
- * connection rows for a user who is no longer a member. They are unreachable:
- * the membership is gone and the account has ended.
- *
- * The integration registry drives the list, so the integrations of a private
- * overlay are covered too. One failing integration does not stop the others;
- * the failure is logged.
- */
+// These stores disconnect locally. The security change already stops the
+// member's runtimes. Retire credentials even if an overlay is no longer installed.
+export async function retireStoredConnections(client: PoolClient, tenantId: string, userId: string) {
+  const removed = await client.query<{
+    event: "user.github.disconnected" | "user.microsoft.disconnected" | "user.notion.disconnected";
+    payload: Record<string, unknown>;
+  }>(`WITH github AS (
+        DELETE FROM user_github_connections WHERE tenant_id=$1 AND user_id=$2 RETURNING github_login,github_user_id
+      ), microsoft AS (
+        DELETE FROM user_microsoft_connections WHERE tenant_id=$1 AND user_id=$2 RETURNING microsoft_user_id,microsoft_email
+      ), notion AS (
+        DELETE FROM user_notion_connections WHERE tenant_id=$1 AND user_id=$2 RETURNING notion_user_id,notion_workspace_id
+      )
+      SELECT 'user.github.disconnected' AS event,jsonb_build_object('githubLogin',github_login,'githubUserId',github_user_id) AS payload FROM github
+      UNION ALL SELECT 'user.microsoft.disconnected',jsonb_build_object('microsoftUserId',microsoft_user_id,'microsoftEmail',microsoft_email) FROM microsoft
+      UNION ALL SELECT 'user.notion.disconnected',jsonb_build_object('notionUserId',notion_user_id,'notionWorkspaceId',notion_workspace_id) FROM notion`,
+    [tenantId,userId]);
+  for (const row of removed.rows) {
+    await AuditEventStore.createInTransaction(client, { tenantId, userId, sessionId: null, type: row.event, payload: row.payload });
+  }
+}
+
+// Other overlays can provide post-commit cleanup. A failure in one must
+// not stop cleanup for the others.
 export async function revokeMemberConnections(
   integrations: Pick<IntegrationRegistry, "list">,
   input: { tenantId: string; userId: string },
   log: Pick<FastifyBaseLogger, "error">
 ): Promise<void> {
   for (const descriptor of integrations.list()) {
+    if (["github", "microsoft", "notion"].includes(descriptor.id)) continue;
     const revoke = descriptor.connectionProbe?.deleteConnection;
     if (!revoke) continue;
     try {

@@ -22,6 +22,7 @@ import {
   ownerRoleRefusal
 } from "../member-authority.js";
 import type { LocalAccountStatus, TenantMembershipRole } from "../tenant-member-store.js";
+import { createAccount, HAS_SECOND_FACTOR_SQL, hasSignInMethod, NEW_ACCOUNT_STATUS, reserveEmail } from "./account-store.js";
 import { type AfterSecurityChange, type SecurityChange, withSecurityChange } from "./security-change.js";
 
 export { managerMayAct };
@@ -35,7 +36,7 @@ export { managerMayAct };
 // pool, inside withTenantScope, so RLS applies.
 //
 // Serialisation rule. Every change of an account's credentials or
-// status runs in one transaction that first locks the local_identities row,
+// status runs in one transaction that first locks the accounts row,
 // then the link row, then the password row; rechecks status and version under
 // that lock; and increments security_version with a conditional update. So two
 // links for one account cannot both succeed, and a reset cannot write after a
@@ -45,9 +46,6 @@ export { managerMayAct };
 
 export const ACCOUNT_SETUP_TTL_MS = 72 * 60 * 60_000;
 export const MANAGER_RESET_TTL_MS = 24 * 60 * 60_000;
-// The status of an account that a manager creates. The owner rule reads it,
-// so the rule and the insert cannot disagree.
-const NEW_ACCOUNT_STATUS: LocalAccountStatus = "pending_setup";
 /** A reset link that the person asked for on the sign-in page. */
 export const SELF_RESET_TTL_MS = 30 * 60_000;
 /** At most one self-service reset email per account in this time. */
@@ -72,6 +70,7 @@ export type LocalAccountErrorCode =
   | "invalid_credentials"
   | "link_invalid"
   | "email_invalid"
+  | "invitation_exists"
   | "email_in_use"
   | "member_not_found"
   | "account_state_conflict"
@@ -84,6 +83,9 @@ export type LocalAccountErrorCode =
   | "session_changed"
   | "enrollment_not_started"
   | "mfa_required"
+  | "last_sign_in_method"
+  | "setup_invalid"
+  | "setup_closed"
   | "no_second_factor"
   | "only_owner_can_weaken_policy"
   | "policy_changed"
@@ -93,6 +95,8 @@ export type LocalAccountErrorCode =
   | "passkey_not_found"
   | "email_off"
   | "link_sent_recently"
+  | "privileged_reset_requires_factor"
+  | "email_unverified"
   | "no_email_address"
   | PasswordPolicyError;
 
@@ -102,6 +106,7 @@ const STATUS_BY_CODE: Record<LocalAccountErrorCode, number> = {
   invalid_credentials: 401,
   link_invalid: 400,
   email_invalid: 400,
+  invitation_exists: 409,
   email_in_use: 409,
   member_not_found: 404,
   account_state_conflict: 409,
@@ -111,6 +116,9 @@ const STATUS_BY_CODE: Record<LocalAccountErrorCode, number> = {
   session_changed: 401,
   enrollment_not_started: 409,
   mfa_required: 409,
+  last_sign_in_method: 409,
+  setup_invalid: 403,
+  setup_closed: 409,
   no_second_factor: 409,
   only_owner_can_weaken_policy: 403,
   policy_changed: 409,
@@ -120,6 +128,8 @@ const STATUS_BY_CODE: Record<LocalAccountErrorCode, number> = {
   passkey_not_found: 404,
   email_off: 409,
   link_sent_recently: 429,
+  privileged_reset_requires_factor: 409,
+  email_unverified: 409,
   no_email_address: 409,
   only_owner_can_assign_admin: 403,
   only_owner_can_assign_owner: 403,
@@ -178,6 +188,10 @@ export type CreateMemberInput = {
 export type LockedIdentity = {
   status: LocalAccountStatus;
   security_version: number;
+  email_key: string | null;
+  first_owner: boolean;
+  mailbox_verified: boolean;
+  email_reset_allowed: boolean;
   role: TenantMembershipRole | null;
   email: string | null;
   display_name: string | null;
@@ -208,15 +222,18 @@ export function auditInput(
  */
 export async function lockIdentity(client: PoolClient, tenantId: string, userId: string): Promise<LockedIdentity | null> {
   const locked = await client.query(
-    `SELECT 1 FROM local_identities WHERE tenant_id = $1 AND user_id = $2 FOR UPDATE`,
+    `SELECT 1 FROM accounts WHERE tenant_id = $1 AND user_id = $2 FOR UPDATE`,
     [tenantId, userId]
   );
   if (!locked.rowCount) return null;
   const result = await client.query<LockedIdentity>(
     `
-      SELECT li.status, li.security_version, tm.role, u.email, u.display_name
-      FROM local_identities li
+      SELECT li.status, li.security_version, tm.role, u.email, u.display_name,
+             li.setup_mode IS NOT NULL AS first_owner, c.email_key, c.proof IS NOT DISTINCT FROM 'mailbox_verified' AS mailbox_verified,
+             (tm.role = 'member' OR ${HAS_SECOND_FACTOR_SQL}) AS email_reset_allowed
+      FROM accounts li
       JOIN users u ON u.user_id = li.user_id
+      LEFT JOIN account_email_claims c ON c.tenant_id = li.tenant_id AND c.user_id = li.user_id
       LEFT JOIN tenant_memberships tm ON tm.tenant_id = li.tenant_id AND tm.user_id = li.user_id
       WHERE li.tenant_id = $1 AND li.user_id = $2
     `,
@@ -261,7 +278,7 @@ export async function lockLocalIdentityForMembershipChange(
   userId: string
 ): Promise<LocalAccountStatus | null> {
   const result = await client.query<{ status: LocalAccountStatus }>(
-    `SELECT status FROM local_identities WHERE tenant_id = $1 AND user_id = $2 FOR UPDATE`,
+    `SELECT status FROM accounts WHERE tenant_id = $1 AND user_id = $2 FOR UPDATE`,
     [tenantId, userId]
   );
   return result.rows[0]?.status ?? null;
@@ -279,7 +296,7 @@ export async function bumpSecurityVersion(
 ): Promise<number> {
   const result = await change.client.query<{ security_version: number }>(
     `
-      UPDATE local_identities
+      UPDATE accounts
       SET security_version = security_version + 1,
           status = COALESCE($4, status),
           updated_at = now()
@@ -318,7 +335,7 @@ export async function markLocalIdentityRemoved(change: SecurityChange, userId: s
   const { client, tenantId } = change;
   const removed = await client.query(
     `
-      UPDATE local_identities
+      UPDATE accounts
       SET status = 'removed', security_version = security_version + 1, updated_at = now()
       WHERE tenant_id = $1 AND user_id = $2
     `,
@@ -331,7 +348,7 @@ export async function markLocalIdentityRemoved(change: SecurityChange, userId: s
 }
 
 /**
- * Removes the authenticator app, the passkeys, and every recovery code of an
+ * Removes the authenticator app, the passkeys, email codes and every recovery code of an
  * account. Returns how many factors (an app, passkeys) it removed; a pending
  * app enrolment does not count.
  */
@@ -342,11 +359,13 @@ export async function deleteSecondFactors(client: PoolClient, tenantId: string, 
   );
   const passkeys = await client.query(`DELETE FROM user_passkeys WHERE tenant_id = $1 AND user_id = $2`, [tenantId, userId]);
   await client.query(`DELETE FROM user_recovery_codes WHERE tenant_id = $1 AND user_id = $2`, [tenantId, userId]);
+  const email = await client.query(
+    "UPDATE accounts SET email_login_code=false WHERE tenant_id=$1 AND user_id=$2 AND email_login_code",
+    [tenantId, userId]
+  );
   const confirmedApps = (totp.rows as { confirmed: boolean }[]).filter((row) => row.confirmed).length;
-  return confirmedApps + (passkeys.rowCount ?? 0);
+  return confirmedApps + (passkeys.rowCount ?? 0) + (email.rowCount ?? 0);
 }
-
-class NoAddressError extends Error {}
 
 export class LocalAccountService {
   constructor(
@@ -368,6 +387,37 @@ export class LocalAccountService {
   /** A transaction that can increment security versions (security-change.ts). */
   private securityChange<T>(tenantId: string, fn: (client: PoolClient, change: SecurityChange) => Promise<T>): Promise<T> {
     return withSecurityChange(this.deps.db, tenantId, this.deps.afterSecurityChange, fn);
+  }
+
+  async profile(tenantId: string, userId: string, version: number) {
+    return withTenantScope(this.deps.db, tenantId, async client => {
+      const result = await client.query<{
+        displayName: string | null; email: string | null; mailboxVerified: boolean;
+      }>(`SELECT u.display_name AS "displayName", u.email,
+                 c.proof IS NOT DISTINCT FROM 'mailbox_verified' AS "mailboxVerified"
+            FROM accounts a JOIN users u USING (user_id)
+            JOIN tenant_memberships m USING (tenant_id, user_id)
+            LEFT JOIN account_email_claims c USING (tenant_id, user_id)
+           WHERE a.tenant_id = $1 AND a.user_id = $2 AND a.security_version = $3 AND a.status = 'active'`,
+        [tenantId, userId, version]);
+      if (!result.rows[0]) throw new LocalAccountError("session_changed");
+      return result.rows[0];
+    });
+  }
+
+  async updateDisplayName(tenantId: string, userId: string, version: number, name: string, meta: RequestMeta) {
+    return withTenantScope(this.deps.db, tenantId, async client => {
+      const account = await lockIdentity(client, tenantId, userId);
+      if (!account?.role || account.status !== "active" || account.security_version !== version) {
+        throw new LocalAccountError("session_changed");
+      }
+      if (name !== account.display_name) {
+        const result = await client.query("SELECT public.set_account_display_name($1,$2,$3) AS updated", [userId, version, name]);
+        if (!result.rows[0].updated) throw new LocalAccountError("session_changed");
+        await AuditEventStore.createInTransaction(client, auditInput(tenantId, userId, "auth.profile_updated", {}, meta));
+      }
+      return { displayName: name, email: account.email, mailboxVerified: account.mailbox_verified };
+    });
   }
 
   private linkUrl(purpose: ActionPurpose, rawToken: string): string {
@@ -423,6 +473,17 @@ export class LocalAccountService {
       tokenHash
     });
     if (!to) throw new LocalAccountError("no_email_address");
+    // Manual links never receive this binding. Only the server sends this
+    // token, and the claim must still belong to the same recipient.
+    const bound = await client.query(
+      `UPDATE auth_action_tokens t SET delivered_email_key = c.email_key
+       FROM account_email_claims c
+       WHERE t.tenant_id = $1 AND t.user_id = $2 AND t.token_hash = $3
+         AND c.tenant_id = t.tenant_id AND c.user_id = t.user_id AND c.email_key = lower(btrim($4))
+         AND (t.purpose = 'account_setup' OR c.proof = 'mailbox_verified')`,
+      [tenantId, userId, tokenHash, to]
+    );
+    if (!bound.rowCount) throw new LocalAccountError("email_unverified");
     return { link: null, email: { to, expiresAt: link.expiresAt, purpose: link.purpose } };
   }
 
@@ -450,13 +511,15 @@ export class LocalAccountService {
       }>(
         `
           SELECT li.status, li.security_version, lp.password_hash, u.email, u.display_name, tm.role
-          FROM local_identities li
+          FROM accounts li
           JOIN users u ON u.user_id = li.user_id
+          JOIN account_email_claims c ON c.tenant_id = li.tenant_id AND c.user_id = li.user_id
+            AND c.email_key = lower(btrim($3))
           LEFT JOIN local_passwords lp ON lp.tenant_id = li.tenant_id AND lp.user_id = li.user_id
           LEFT JOIN tenant_memberships tm ON tm.tenant_id = li.tenant_id AND tm.user_id = li.user_id
           WHERE li.tenant_id = $1 AND li.user_id = $2
         `,
-        [account.tenantId, account.userId]
+        [account.tenantId, account.userId, email]
       );
       return result.rows[0];
     });
@@ -478,8 +541,15 @@ export class LocalAccountService {
 
     const newHash = verification.needsRehash ? await this.deps.hasher.hash(password) : null;
     await withTenantScope(this.deps.db, account.tenantId, async (client) => {
+      // Hashing runs outside the lock. A change to the address, credentials,
+      // role or status during verification must not admit the old identity.
+      const current = await lockIdentity(client, account.tenantId, account.userId);
+      if (!current || current.status !== "active" || current.role !== row.role ||
+          current.security_version !== row.security_version || parseEmail(current.email) !== email) {
+        throw new LocalAccountError("invalid_credentials");
+      }
       await client.query(
-        `UPDATE local_identities SET last_login_at = now() WHERE tenant_id = $1 AND user_id = $2`,
+        `UPDATE accounts SET last_login_at = now() WHERE tenant_id = $1 AND user_id = $2`,
         [account.tenantId, account.userId]
       );
       if (newHash) {
@@ -505,10 +575,8 @@ export class LocalAccountService {
   private async findAccountByEmail(email: string): Promise<{ tenantId: string; userId: string } | null> {
     const result = await this.deps.lookupDb.query<{ tenant_id: string; user_id: string }>(
       `
-        SELECT li.tenant_id, li.user_id
-        FROM users u
-        JOIN local_identities li ON li.user_id = u.user_id
-        WHERE u.email_key = lower(btrim($1))
+        SELECT tenant_id, user_id FROM account_email_claims
+        WHERE email_key = lower(btrim($1))
         LIMIT 1
       `,
       [email]
@@ -546,14 +614,16 @@ export class LocalAccountService {
 
     return this.securityChange(link.tenant_id, async (client, change) => {
       const identity = await lockIdentity(client, link.tenant_id, link.user_id);
-      const token = await client.query<{ purpose: string; security_version: number; used_at: Date | null; expires_at: Date }>(
-        `SELECT purpose, security_version, used_at, expires_at FROM auth_action_tokens WHERE token_hash = $1 FOR UPDATE`,
+      const token = await client.query<{ delivered_email_key: string | null; purpose: string; security_version: number; used_at: Date | null; expires_at: Date }>(
+        `SELECT delivered_email_key, purpose, security_version, used_at, expires_at FROM auth_action_tokens WHERE token_hash = $1 FOR UPDATE`,
         [tokenHash]
       );
       const tokenRow = token.rows[0];
       const expectedStatus: LocalAccountStatus = purpose === "account_setup" ? "pending_setup" : "active";
       if (
         !identity || !tokenRow || tokenRow.purpose !== purpose || tokenRow.used_at !== null ||
+        (tokenRow.delivered_email_key !== null && (tokenRow.delivered_email_key !== identity.email_key ||
+          (purpose === "password_reset" && (!identity.mailbox_verified || !identity.email_reset_allowed)))) ||
         tokenRow.expires_at.getTime() <= Date.now() || tokenRow.security_version !== identity.security_version ||
         identity.status !== expectedStatus || identity.role === null
       ) {
@@ -567,6 +637,13 @@ export class LocalAccountService {
         `,
         [link.tenant_id, link.user_id, passwordHash]
       );
+      if (purpose === "account_setup" && tokenRow.delivered_email_key !== null) {
+        await client.query(
+          `UPDATE account_email_claims SET proof = 'mailbox_verified', proved_at = now()
+           WHERE tenant_id = $1 AND user_id = $2 AND email_key = $3`,
+          [link.tenant_id, link.user_id, tokenRow.delivered_email_key]
+        );
+      }
       const securityVersion = await bumpSecurityVersion(change, link.user_id, identity.security_version, "active");
       await client.query(`UPDATE auth_action_tokens SET used_at = now() WHERE token_hash = $1`, [tokenHash]);
       await cancelOpenLinks(client, link.tenant_id, link.user_id);
@@ -602,22 +679,21 @@ export class LocalAccountService {
     return withTenantScope(this.deps.db, account.tenantId, async (client) => {
       const identity = await lockIdentity(client, account.tenantId, account.userId);
       if (!identity || identity.status !== "active" || identity.role === null) return "not_active";
+      if (!identity.mailbox_verified || !identity.email_reset_allowed || parseEmail(identity.email) !== email) return "no_address";
       if (await mail.linkQueuedWithin(client, account.tenantId, account.userId, ["password_reset_link"], SELF_RESET_COOLDOWN_MS)) {
         return "cooldown";
       }
-      const { link, tokenHash } = await this.issueLink(client, {
+      const issued = await this.issueLink(client, {
         tenantId: account.tenantId, userId: account.userId, purpose: "password_reset",
         securityVersion: identity.security_version, createdBy: null, ttlMs: SELF_RESET_TTL_MS
       });
-      const queued = await mail.queueLink(client, account.tenantId, account.userId, {
-        kind: "password_reset_link", variant: "self_reset", url: link.url, expiresAt: new Date(link.expiresAt), tokenHash
-      });
-      // No address: roll back, so the older link stays.
-      if (!queued) throw new NoAddressError();
+      await this.deliverLink(client, account.tenantId, account.userId, issued, "self_reset");
       await AuditEventStore.createInTransaction(client, auditInput(account.tenantId, account.userId, "auth.password_reset_requested", {}, meta));
       return "sent";
     }).catch((error: unknown) => {
-      if (error instanceof NoAddressError) return "no_address" as const;
+      if (error instanceof LocalAccountError && (error.code === "no_email_address" || error.code === "email_unverified")) {
+        return "no_address" as const;
+      }
       throw error;
     });
   }
@@ -740,19 +816,14 @@ export class LocalAccountService {
     }
 
     // Two creations cannot race for one email.
-    await client.query(`SELECT pg_advisory_xact_lock(hashtext('users:email_key:' || lower(btrim($1))))`, [email]);
-    const taken = await client.query(`SELECT 1 FROM users WHERE email_key = lower(btrim($1)) LIMIT 1`, [email]);
-    if (taken.rowCount) throw new LocalAccountError("email_in_use");
+    if (!await reserveEmail(client, email)) throw new LocalAccountError("email_in_use");
 
     const userId = uuidv7();
     await client.query(
       `INSERT INTO users (user_id, email, display_name) VALUES ($1, $2, $3)`,
       [userId, email, input.displayName]
     );
-    await client.query(
-      `INSERT INTO local_identities (tenant_id, user_id, status) VALUES ($1, $2, $3)`,
-      [input.tenantId, userId, NEW_ACCOUNT_STATUS]
-    );
+    await createAccount(client, input.tenantId, userId, input.actorUserId === null ? "operator" : "manager");
     await client.query(
       `INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, $3)`,
       [input.tenantId, userId, input.role]
@@ -783,10 +854,8 @@ export class LocalAccountService {
     return this.securityChange(tenantId, async (client, change) => {
       const found = await client.query<{ user_id: string }>(
         `
-          SELECT li.user_id
-          FROM local_identities li
-          JOIN users u ON u.user_id = li.user_id
-          WHERE li.tenant_id = $1 AND u.email_key = lower(btrim($2))
+          SELECT user_id FROM account_email_claims
+          WHERE tenant_id = $1 AND email_key = lower(btrim($2))
         `,
         [tenantId, email]
       );
@@ -795,11 +864,13 @@ export class LocalAccountService {
       // An operator change of an owner account: same lock order as managers.
       await lockTenantMembership(client, tenantId);
       const identity = await lockIdentity(client, tenantId, userId);
-      if (!identity || identity.role !== "owner") throw new LocalAccountError("member_not_found");
+      if (!identity || identity.role !== "owner" || parseEmail(identity.email) !== email) throw new LocalAccountError("member_not_found");
       if (identity.status === "removed") throw new LocalAccountError("account_state_conflict");
       await client.query(`DELETE FROM local_passwords WHERE tenant_id = $1 AND user_id = $2`, [tenantId, userId]);
       await deleteSecondFactors(client, tenantId, userId);
+      await client.query("UPDATE accounts SET mfa_enrollment_required = true WHERE tenant_id = $1 AND user_id = $2", [tenantId, userId]);
       const securityVersion = await bumpSecurityVersion(change, userId, identity.security_version, "pending_setup");
+      if (identity.mailbox_verified) await this.deps.notices?.queue(client, tenantId, userId, { kind: "owner_recovered" });
       await cancelOpenLinks(client, tenantId, userId);
       const { link } = await this.issueLink(client, {
         tenantId, userId, purpose: "account_setup", securityVersion, createdBy: null, ttlMs: ACCOUNT_SETUP_TTL_MS
@@ -818,7 +889,7 @@ export class LocalAccountService {
         `
           SELECT tm.role, li.status
           FROM tenant_memberships tm
-          JOIN local_identities li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
+          JOIN accounts li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
           WHERE tm.tenant_id = $1 AND tm.user_id = $2
         `,
         [tenantId, userId]
@@ -850,6 +921,7 @@ export class LocalAccountService {
       ) {
         throw new LocalAccountError("link_sent_recently");
       }
+      if (mail && identity.status === "active" && !identity.email_reset_allowed) throw new LocalAccountError("privileged_reset_requires_factor");
       const securityVersion = await bumpSecurityVersion(change, targetUserId, identity.security_version);
       await cancelOpenLinks(client, tenantId, targetUserId);
       const purpose: ActionPurpose = identity.status === "active" ? "password_reset" : "account_setup";
@@ -886,6 +958,7 @@ export class LocalAccountService {
       if (await mail.linkQueuedWithin(client, tenantId, targetUserId, ["account_setup_link", "password_reset_link"], MANAGER_LINK_COOLDOWN_MS)) {
         throw new LocalAccountError("link_sent_recently");
       }
+      if (identity.status === "active" && !identity.email_reset_allowed) throw new LocalAccountError("privileged_reset_requires_factor");
       const purpose: ActionPurpose = identity.status === "active" ? "password_reset" : "account_setup";
       const issued = await this.issueLink(client, {
         tenantId, userId: targetUserId, purpose, securityVersion: identity.security_version, createdBy: actorUserId,
@@ -927,8 +1000,8 @@ export class LocalAccountService {
   }
 
   /**
-   * Enables a disabled member. An account with a password becomes active; one
-   * that never set a password goes back to pending_setup and needs a new
+   * Enables a disabled member. An account with a password or passkey
+   * becomes active. One with neither method goes back to pending_setup and needs a new
    * setup link (the old ones ended at disable). Suspended jobs stay off; the
    * member reviews each one and turns it on again.
    */
@@ -937,11 +1010,7 @@ export class LocalAccountService {
     return this.securityChange(tenantId, async (client, change) => {
       const identity = await lockTargetForManager(client, tenantId, targetUserId, actor);
       if (identity.status !== "disabled") return identity.status;
-      const hasPassword = await client.query(
-        `SELECT 1 FROM local_passwords WHERE tenant_id = $1 AND user_id = $2`,
-        [tenantId, targetUserId]
-      );
-      const status: LocalAccountStatus = hasPassword.rowCount ? "active" : "pending_setup";
+      const status = await hasSignInMethod(client, tenantId, targetUserId) ? "active" : "pending_setup";
       await bumpSecurityVersion(change, targetUserId, identity.security_version, status);
       await AuditEventStore.createInTransaction(client, auditInput(tenantId, actorUserId, "tenant.member.enabled", {
         targetUserId, status

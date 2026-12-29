@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { describe, expect, test } from "vitest";
+import { describe, expect, onTestFinished, test } from "vitest";
 
 import { DatasetSnapshotRetention } from "../services/applications/dataset-snapshot-retention.js";
 import { DatasetStore } from "../services/applications/dataset-store.js";
@@ -159,6 +159,13 @@ describe.skipIf(!adminDatabaseUrl())("dataset snapshot retention", () => {
 
   test("keeps snapshots of unfinished runs, current reports and reports of the last 30 days", async () => {
     const fixture = await seedTenantGraph();
+    // Workers in other suites scan unfinished runs across all tenants.
+    onTestFinished(async () => {
+      await superuserPool().query(
+        "UPDATE application_runs SET status = 'cancelled' WHERE tenant_id = $1 AND status IN ('queued', 'running')",
+        [fixture.tenantId]
+      );
+    });
     const datasetId = await seedDataset(fixture);
     const seed = async (version: number, shape: Parameters<typeof seedRun>[2]) => {
       const snapshotId = await seedSnapshot(fixture, datasetId, version, 100 - version);

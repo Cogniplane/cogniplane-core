@@ -44,11 +44,12 @@ class ProjectWorld {
     const none = { rows: [], rowCount: 0 };
     const one = (row: Record<string, unknown>) => ({ rows: [row], rowCount: 1 });
     this.pool
+      .onQuery("pg_advisory_xact_lock", () => one({}))
       .onQuery("role IN ('owner','admin') FOR SHARE", (_sql, [, userId]) => {
         const role = this.organization.get(String(userId));
         return role === "owner" || role === "admin" ? one({ user_id: userId, role }) : none;
       })
-      .onQuery("SELECT user_id FROM tenant_memberships WHERE tenant_id=$1 AND user_id=$2 FOR SHARE", (_sql, [, userId]) =>
+      .onQuery("SELECT user_id FROM tenant_memberships JOIN accounts", (_sql, [, userId]) =>
         this.organization.has(String(userId)) ? one({ user_id: userId }) : none)
       .onQuery("SELECT project_id FROM projects WHERE tenant_id=$1 AND project_id=$2 FOR UPDATE", () =>
         this.project.exists ? one({ project_id: actor.projectId }) : none)
@@ -88,6 +89,9 @@ class ProjectWorld {
         this.project.explicit.set(String(userId), (sql.includes("'owner')") ? "owner" : role) as Role);
         return one({});
       })
+      // The retained-role query counts only additional shares. This fixture
+      // has explicit and organization roles, both handled separately.
+      .onQuery("SELECT (SELECT CASE WHEN bool_or(g.role='editor')", () => one({ role: null }))
       .onQuery("AS role FROM projects p", (_sql, [, , userId]) => one({ role: this.effectiveRole(String(userId)) }))
       .onQuery("INSERT INTO audit_events", (_sql, values) => {
         this.audits.push({ userId: values[2], type: values[4], payload: JSON.parse(String(values[5])) });
@@ -156,7 +160,7 @@ describe("ProjectMemberStore lock order", () => {
 
     const texts = world.pool.queries.map(query => query.text);
     const membershipLock = world.pool.queries.findIndex(query =>
-      query.text.includes("FROM tenant_memberships WHERE tenant_id=$1 AND user_id=$2 FOR SHARE"));
+      query.text.includes("FROM tenant_memberships JOIN accounts"));
     expect(world.pool.queries[membershipLock]?.values).toEqual(["tenant-a", "owner-1"]);
     expect(membershipLock).toBeGreaterThan(texts.findIndex(text => text.includes("set_config")));
     expect(membershipLock).toBeLessThan(texts.findIndex(text => text.includes("FROM projects WHERE tenant_id=$1 AND project_id=$2 FOR UPDATE")));

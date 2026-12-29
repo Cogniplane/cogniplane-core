@@ -64,8 +64,13 @@ function persistSelectedSessionId(scope: string | null, sessionId: string | null
 function syncSessionLink(sessionId: string | null, mode: "push" | "replace" = "replace"): void {
   const url = new URL(window.location.href);
   if (url.pathname !== "/") return;
-  if (sessionId === null) url.searchParams.delete("session");
-  else url.searchParams.set("session", sessionId);
+  if (sessionId === null) {
+    url.searchParams.delete("session");
+    url.searchParams.set("chat", "1");
+  } else {
+    url.searchParams.delete("chat");
+    url.searchParams.set("session", sessionId);
+  }
   if (url.href === window.location.href) return;
   if (mode === "push") window.history.pushState(window.history.state, "", url);
   else window.history.replaceState(window.history.state, "", url);
@@ -77,6 +82,8 @@ function takeNewSessionLink(): boolean {
   const url = new URL(window.location.href);
   if (url.pathname !== "/" || !url.searchParams.has(NEW_SESSION_PARAM)) return false;
   url.searchParams.delete(NEW_SESSION_PARAM);
+  url.searchParams.delete("session");
+  url.searchParams.set("chat", "1");
   window.history.replaceState(window.history.state, "", url);
   return true;
 }
@@ -178,6 +185,7 @@ export function useSessionList(input?: { enabled?: boolean; syncUrl?: boolean })
   // First-successful-load effect: restore the persisted selection or fall back
   // to the first session. Guarded by a local ref-ish state so we only restore
   // once per mount, not on every poll tick.
+  const [missingLink, setMissingLink] = useState(false);
   const [hasRestored, setHasRestored] = useState(false);
   useEffect(() => {
     if (!enabled) {
@@ -194,6 +202,16 @@ export function useSessionList(input?: { enabled?: boolean; syncUrl?: boolean })
     // A New session link needs no lookup: it selects no session.
     if (newSessionRequested) setNewSessionRequested(false);
     else if (lookupIds.length > 0 && !lookupQuery.isSuccess) return;
+    const linkedId = syncUrl && window.location.pathname === "/"
+      ? new URLSearchParams(window.location.search).get("session") : null;
+    if (!newSessionRequested && linkedId && !listedSessions.some(session => session.sessionId === linkedId)) {
+      // An explicit link must never silently open another conversation.
+      setMissingLink(true);
+      setSelectedSessionId(null);
+      setHasRestored(true);
+      return;
+    }
+    setMissingLink(false);
     if (newSessionRequested || listedSessions.length === 0) {
       setSelectedSessionId(null);
       persistSelectedSessionId(scope, null);
@@ -201,10 +219,7 @@ export function useSessionList(input?: { enabled?: boolean; syncUrl?: boolean })
       setHasRestored(true);
       return;
     }
-    const linkedId = syncUrl && window.location.pathname === "/"
-      ? new URLSearchParams(window.location.search).get("session") : null;
-    const persisted = listedSessions.some((session) => session.sessionId === linkedId)
-      ? linkedId : readPersistedSessionId(scope);
+    const persisted = linkedId ?? readPersistedSessionId(scope);
     const restoredId = listedSessions.find((s) => s.sessionId === persisted)?.sessionId ?? listedSessions[0].sessionId;
     setSelectedSessionId(restoredId);
     persistSelectedSessionId(scope, restoredId);
@@ -253,6 +268,7 @@ export function useSessionList(input?: { enabled?: boolean; syncUrl?: boolean })
         ...prev, pages: prev.pages.map((page, index) => index === 0 ? { ...page, sessions: [session, ...page.sessions] } : page)
       } : { pages: [{ sessions: [session], trashRetentionDays: SESSION_TRASH_RETENTION_DAYS }], pageParams: [undefined] });
       void queryClient.invalidateQueries({ queryKey: queryKeys.sessions.all });
+      setMissingLink(false);
       setSelectedSessionId(session.sessionId);
       persistSelectedSessionId(scope, session.sessionId);
       if (syncUrl) syncSessionLink(session.sessionId, "push");
@@ -323,6 +339,7 @@ export function useSessionList(input?: { enabled?: boolean; syncUrl?: boolean })
   );
 
   const selectSession = useCallback((sessionId: string) => {
+    setMissingLink(false);
     setSelectedSessionId(sessionId);
     persistSelectedSessionId(scope, sessionId);
     if (syncUrl) syncSessionLink(sessionId, "push");
@@ -425,6 +442,7 @@ export function useSessionList(input?: { enabled?: boolean; syncUrl?: boolean })
     selectedSession,
     /** The page opened from a New session link. True for the renders until the restore. */
     newSessionRequested,
+    missingLink,
     isLoadingSessions: sessionsQuery.isPending && enabled,
     error,
     listError,

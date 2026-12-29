@@ -6,6 +6,7 @@ const auth = vi.hoisted(() => ({
   user: { displayName: "Ada Lovelace", email: "ada@example.com", role: "member", tenantSlug: "acme" } as Record<string, unknown>,
   logout: vi.fn()
 }));
+vi.mock("../lib/dev-mode", () => ({ DEV_MODE: false }));
 vi.mock("../lib/auth-context", () => ({ useAuth: () => auth }));
 vi.mock("./keyboard-shortcuts-dialog", () => ({ openKeyboardShortcuts: vi.fn() }));
 vi.mock("sonner", () => ({ toast: { warning: vi.fn() } }));
@@ -25,9 +26,9 @@ async function openMenu() {
 }
 
 it("hides the Admin destination from members; AuthGuard still guards the route", () => {
-  expect(accountMenuLinks(["chat", "admin"], "member").map((link) => link.label)).toEqual(["Chat"]);
-  expect(accountMenuLinks(["chat", "admin"], "admin").map((link) => link.label)).toEqual(["Chat", "Admin"]);
-  expect(accountMenuLinks(["chat", "admin"], "owner").map((link) => link.label)).toEqual(["Chat", "Admin"]);
+  expect(accountMenuLinks(["home", "admin"], "member").map((link) => link.label)).toEqual(["Home"]);
+  expect(accountMenuLinks(["home", "admin"], "admin").map((link) => link.label)).toEqual(["Home", "Admin"]);
+  expect(accountMenuLinks(["home", "admin"], "owner").map((link) => link.label)).toEqual(["Home", "Admin"]);
   expect(accountMenuLinks(["admin"], undefined)).toEqual([]);
 });
 
@@ -37,6 +38,7 @@ it("shows the person, their destinations, shortcuts, and log out", async () => {
   await openMenu();
   expect(screen.getByText("Ada Lovelace")).toBeTruthy();
   expect(screen.getByText("ada@example.com")).toBeTruthy();
+  expect(screen.getByRole("menuitem", { name: "Profile and security" }).getAttribute("href")).toBe("/settings/security");
   expect(screen.getByRole("menuitem", { name: /^Admin/ }).getAttribute("href")).toBe("/admin");
 
   fireEvent.click(screen.getByRole("menuitem", { name: /Keyboard shortcuts/ }));
@@ -48,13 +50,13 @@ it("shows the person, their destinations, shortcuts, and log out", async () => {
 });
 
 it("offers a theme item only when the header has no theme toggle", async () => {
-  const view = render(<AccountMenu destinations={["chat"]} />);
+  const view = render(<AccountMenu destinations={["home"]} />);
   await openMenu();
   expect(screen.queryByRole("menuitem", { name: /theme/ })).toBeNull();
   fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
   view.unmount();
 
-  render(<AccountMenu destinations={["chat"]} includeTheme />);
+  render(<AccountMenu destinations={["home"]} includeTheme />);
   await openMenu();
   fireEvent.click(screen.getByRole("menuitem", { name: "Switch to dark theme" }));
   expect(document.documentElement.getAttribute("data-theme")).toBe("dark");

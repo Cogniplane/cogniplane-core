@@ -21,6 +21,8 @@ const auth = vi.hoisted(() => ({
 vi.mock("../../../lib/auth-context", () => ({ useAuth: () => ({ user: auth.user }) }));
 vi.mock("../../../lib/local-auth-api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../lib/local-auth-api")>()),
+  listArchives: async () => [],
+  listInvitations: async () => [],
   fetchTenantMfaPolicy: vi.fn()
 }));
 const mode = vi.hoisted(() => ({ dev: false }));
@@ -59,6 +61,16 @@ afterEach(() => {
 });
 
 describe("people directory", () => {
+  it("refreshes new and returning members with the invitations", async () => {
+    renderPage();
+    await screen.findByText("Dana Scully");
+    vi.mocked(listAdminUsers).mockResolvedValue([person("new", { displayName: "New member" }),
+      person("return", { displayName: "Returning member" })]);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText("New member")).toBeTruthy();
+    expect(screen.getByText("Returning member")).toBeTruthy();
+  });
+
   it("links each person to their page and filters by name, email, or ID", async () => {
     renderPage();
     const list = await screen.findByRole("list", { name: "People" });
@@ -73,7 +85,7 @@ describe("people directory", () => {
     fireEvent.change(search, { target: { value: "walter@" } });
     expect(within(screen.getByRole("list", { name: "People" })).getByRole("link").getAttribute("href")).toBe("/admin/users/walter");
     fireEvent.change(search, { target: { value: "nobody" } });
-    expect(screen.getByText('No one matches "nobody".')).toBeTruthy();
+    expect(screen.getByText('No current member matches "nobody".')).toBeTruthy();
   });
 
   it("offers a retry when the list fails to load", async () => {
@@ -96,12 +108,12 @@ describe("people directory", () => {
     ["an admin", "admin", false, true],
     ["a member", "member", false, false],
     ["an owner of a dev-headers build, which has no accounts", "owner", true, false]
-  ])("for %s: role %s, dev mode %s, offers Add person: %s", async (_name, role, dev, offered) => {
+  ])("for %s: role %s, dev mode %s, offers Invite person: %s", async (_name, role, dev, offered) => {
     auth.user = { userId: "walter", tenantId: "tenant-a", role };
     mode.dev = dev;
     renderPage();
     await screen.findByRole("list", { name: "People" });
-    expect(Boolean(screen.queryByRole("button", { name: "Add person" }))).toBe(offered);
+    expect(Boolean(screen.queryByRole("button", { name: "Invite person" }))).toBe(offered);
   });
 
   it("marks local accounts that are not set up or disabled", async () => {
@@ -114,7 +126,7 @@ describe("people directory", () => {
     const list = await screen.findByRole("list", { name: "People" });
     const row = (id: string) => within(list).getByText(`${id}@example.test`).closest("a")!;
     expect(within(row("ann")).getByText("Not set up")).toBeTruthy();
-    expect(within(row("bob")).getByText("Disabled")).toBeTruthy();
+    expect(within(row("bob")).getByText("Suspended")).toBeTruthy();
     expect(within(row("cat")).queryByText("Active")).toBeNull();
   });
 });

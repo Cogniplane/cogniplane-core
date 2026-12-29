@@ -182,12 +182,12 @@ function makeActor(overrides: Partial<ReleaseApprovalActor> = {}): ReleaseApprov
 describe("ApplicationStore", () => {
   test("lists applications, records run events, and sanitizes application detail for members", async () => {
     const pool = new FakePool();
-    pool.onQuery("FROM applications WHERE tenant_id = $1 ORDER BY created_at DESC", () => ({
+    pool.onQuery("ORDER BY a.created_at DESC", () => ({
       rows: [makeAppRow()],
       rowCount: 1
     }));
     pool.onQuery("INSERT INTO application_run_events", () => ({ rows: [], rowCount: 1 }));
-    pool.onQuery("FROM applications WHERE tenant_id = $1 AND application_id = $2", () => ({
+    pool.onQuery("AND a.application_id=$3", () => ({
       rows: [makeAppRow()],
       rowCount: 1
     }));
@@ -198,7 +198,7 @@ describe("ApplicationStore", () => {
       ],
       rowCount: 2
     }));
-    pool.onQuery("FROM application_run_outputs WHERE tenant_id = $1 AND application_id = $2 AND is_current = true", () => ({
+    pool.onQuery("FROM application_run_outputs o JOIN application_runs r", () => ({
       rows: [makeOutputRow()],
       rowCount: 1
     }));
@@ -262,7 +262,7 @@ describe("ApplicationStore", () => {
     expect(memberDetail?.releases[0]?.sqlQuery).toBe("");
     expect(memberDetail?.releases[0]?.approvalNote).toBeNull();
     expect(memberDetail?.activeRelease?.sqlQuery).toBe("");
-    expect(memberDetail?.recentRuns[0]?.errorMessage).toBe("Run failed; see status code for details.");
+    expect(memberDetail?.recentRuns[0]?.errorMessage).toBe("The run did not finish. Ask an administrator to check the run history.");
     expect(memberDetail?.errorReports.map((r) => r.reportId)).toEqual(["rep-1"]);
 
     const ownerDetail = await store.getApplicationDetail(TENANT_ID, APP_ID, { userId: "u-owner", role: "owner" });
@@ -273,7 +273,7 @@ describe("ApplicationStore", () => {
 
   test("getApplicationDetail returns null when missing and createApplication validates schedule and slug conflict", async () => {
     const pool = new FakePool();
-    pool.onQuery("FROM applications WHERE tenant_id = $1 AND application_id = $2", () => ({ rows: [], rowCount: 0 }));
+    pool.onQuery("AND a.application_id=$3", () => ({ rows: [], rowCount: 0 }));
 
     const store = new ApplicationStore(pool.asPool());
     expect(await store.getApplicationDetail(TENANT_ID, "missing")).toBeNull();
@@ -286,6 +286,7 @@ describe("ApplicationStore", () => {
       store.createApplication(TENANT_ID, { slug: "a", name: "A", scheduleCron: "bad cron" }, "u-1")
     ).rejects.toMatchObject({ code: "invalid_schedule" });
 
+    pool.onQuery("role AS actor_role", () => ({ rows: [{ actor_role: "owner" }], rowCount: 1 }));
     pool.onQuery("FROM applications WHERE tenant_id = $1 AND slug = $2", () => ({
       rows: [{ application_id: APP_ID }],
       rowCount: 1
@@ -295,6 +296,7 @@ describe("ApplicationStore", () => {
     ).rejects.toMatchObject({ code: "application_slug_conflict" });
 
     const okPool = new FakePool();
+    okPool.onQuery("role AS actor_role", () => ({ rows: [{ actor_role: "owner" }], rowCount: 1 }));
     okPool.onQuery("FROM applications WHERE tenant_id = $1 AND slug = $2", () => ({ rows: [], rowCount: 0 }));
     okPool.onQuery("INSERT INTO applications", () => ({ rows: [makeAppRow()], rowCount: 1 }));
     okPool.onQuery("INSERT INTO audit_events", () => ({ rows: [], rowCount: 1 }));
@@ -307,11 +309,42 @@ describe("ApplicationStore", () => {
     expect(created.applicationId).toBe(APP_ID);
   });
 
+  test("a stale session cannot create a draft after an account change", async () => {
+    const pool = new FakePool();
+    pool.onQuery("SELECT security_version FROM accounts", () => ({ rows: [{ security_version: 2 }], rowCount: 1 }));
+    await expect(new ApplicationStore(pool.asPool()).createDraftRelease(TENANT_ID, APP_ID,
+      { sqlQuery: PILOT_STALE_TICKETS_SQL, manifest: buildPilotManifest(DS_ID) }, "u-1",
+      { userId: "u-1", role: "admin", securityVersion: 1 })).rejects.toMatchObject({ code: "forbidden" });
+  });
+
+  test.each(["create", "convert", "erase", "run"])("checks the session before locking the application for %s", async action => {
+    const pool = new FakePool();
+    pool.onQuery("SELECT security_version FROM accounts", () => ({ rows: [{ security_version: 2 }], rowCount: 1 }));
+    const store = new ApplicationStore(pool.asPool());
+    const viewer = { userId: "u-1", role: "admin", securityVersion: 1 };
+    const input = { name: "Manual TC", referenceTime: NOW, fixtureInputs: [], expectedColumns: [], expectedRows: [] };
+    const change = () => {
+      switch (action) {
+        case "create": return store.createTestCase(TENANT_ID, APP_ID, input, viewer.userId, viewer);
+        case "convert": return store.convertErrorReportToTestCase(TENANT_ID, APP_ID, "rep-1", input, viewer.userId, viewer);
+        case "erase": return store.eraseTestFixture(TENANT_ID, APP_ID, "tc-1", viewer.userId, viewer);
+        default: return store.enqueueRun(TENANT_ID, APP_ID, {
+          triggerKind: "manual", humanPresence: true, initiatedByUserId: viewer.userId, viewer
+        });
+      }
+    };
+    await expect(change()).rejects.toMatchObject({ code: "forbidden" });
+    const sql = pool.queries.map(({ text }) => text).join("\n");
+    expect(sql).toMatch(/pg_advisory_xact_lock[\s\S]+SELECT security_version/);
+    expect(sql).not.toMatch(/FROM applications|INSERT INTO application_test/);
+  });
+
   test("createDraftRelease and submitReleaseForApproval handle happy paths and error cases", async () => {
     const manifest = buildPilotManifest(DS_ID);
     const pool = new FakePool();
     const store = new ApplicationStore(pool.asPool());
 
+    pool.onQuery("role AS actor_role", () => ({ rows: [{ actor_role: "owner" }], rowCount: 1 }));
     pool.onQuery("FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR UPDATE", () => ({
       rows: [],
       rowCount: 0
@@ -321,6 +354,7 @@ describe("ApplicationStore", () => {
     ).rejects.toMatchObject({ code: "application_not_found" });
 
     const dsMissPool = new FakePool();
+    dsMissPool.onQuery("role AS actor_role", () => ({ rows: [{ actor_role: "owner" }], rowCount: 1 }));
     dsMissPool.onQuery("FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR UPDATE", () => ({
       rows: [makeAppRow()],
       rowCount: 1
@@ -336,6 +370,7 @@ describe("ApplicationStore", () => {
     ).rejects.toMatchObject({ code: "dataset_not_found" });
 
     const okPool = new FakePool();
+    okPool.onQuery("role AS actor_role", () => ({ rows: [{ actor_role: "owner" }], rowCount: 1 }));
     okPool.onQuery("FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR UPDATE", () => ({
       rows: [makeAppRow()],
       rowCount: 1
@@ -365,6 +400,7 @@ describe("ApplicationStore", () => {
     });
 
     const badStatePool = new FakePool();
+    badStatePool.onQuery("role AS actor_role", () => ({ rows: [{ actor_role: "owner" }], rowCount: 1 }));
     badStatePool.onQuery("FROM application_releases", () => ({
       rows: [makeReleaseRow({ status: "approved" })],
       rowCount: 1
@@ -374,6 +410,7 @@ describe("ApplicationStore", () => {
     ).rejects.toMatchObject({ code: "invalid_release_state" });
 
     const submitOkPool = new FakePool();
+    submitOkPool.onQuery("role AS actor_role", () => ({ rows: [{ actor_role: "owner" }], rowCount: 1 }));
     submitOkPool.onQuery("FROM application_releases", () => ({
       rows: [makeReleaseRow({ status: "draft" })],
       rowCount: 1
@@ -407,7 +444,7 @@ describe("ApplicationStore", () => {
       const account = opts.localIdentity === undefined ? { security_version: 3, status: "active" } : opts.localIdentity;
       const p = new FakePool();
       p.onQuery("SELECT pg_advisory_xact_lock", () => ({ rows: [], rowCount: 0 }));
-      p.onQuery("FROM local_identities", () => ({
+      p.onQuery("FROM accounts", () => ({
         rows: account ? [account] : [],
         rowCount: account ? 1 : 0
       }));
@@ -629,7 +666,7 @@ describe("ApplicationStore", () => {
     ).rejects.toMatchObject({ code: "forbidden" });
 
     const widerPool = new FakePool();
-    widerPool.onQuery("FROM local_identities", () => ({ rows: [{ security_version: 3, status: "active" }], rowCount: 1 }));
+    widerPool.onQuery("FROM accounts", () => ({ rows: [{ security_version: 3, status: "active" }], rowCount: 1 }));
     widerPool.onQuery("FROM tenant_memberships", () => ({ rows: [{ role: "owner" }], rowCount: 1 }));
     widerPool.onQuery("FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR UPDATE", () => ({
       rows: [makeAppRow({ active_release_id: "rel-cur" })],
@@ -654,7 +691,7 @@ describe("ApplicationStore", () => {
     ).rejects.toMatchObject({ code: "rollback_requires_approval" });
 
     const rbOkPool = new FakePool();
-    rbOkPool.onQuery("FROM local_identities", () => ({ rows: [{ security_version: 3, status: "active" }], rowCount: 1 }));
+    rbOkPool.onQuery("FROM accounts", () => ({ rows: [{ security_version: 3, status: "active" }], rowCount: 1 }));
     rbOkPool.onQuery("FROM tenant_memberships", () => ({ rows: [{ role: "owner" }], rowCount: 1 }));
     rbOkPool.onQuery("FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR UPDATE", () => ({
       rows: [makeAppRow({ active_release_id: "rel-cur" })],
@@ -668,6 +705,8 @@ describe("ApplicationStore", () => {
       rows: [makeReleaseRow({ release_id: "rel-cur", status: "approved" })],
       rowCount: 1
     }));
+    rbOkPool.onQuery("UPDATE application_runs SET status='cancelled'", () => ({rows:[{run_id:RUN_ID}],rowCount:1}));
+    rbOkPool.onQuery("INSERT INTO application_run_events", () => ({rows:[],rowCount:1}));
     rbOkPool.onQuery("FROM application_run_actions", () => ({ rows: [], rowCount: 0 }));
     rbOkPool.onQuery("UPDATE applications SET active_release_id", () => ({ rows: [], rowCount: 1 }));
     rbOkPool.onQuery("INSERT INTO audit_events", () => ({ rows: [], rowCount: 1 }));
@@ -675,6 +714,11 @@ describe("ApplicationStore", () => {
     expect(rolledBack.releaseId).toBe("rel-old");
 
     const revPool = new FakePool();
+    revPool.onQuery("FROM accounts", () => ({ rows: [{security_version: 3, status:"active"}],rowCount:1 }));
+    revPool.onQuery("FROM tenant_memberships", () => ({ rows: [{actor_role:"owner"}],rowCount:1 }));
+    await expect(new ApplicationStore(revPool.asPool()).revokeMandate(TENANT_ID,APP_ID,{
+      userId:"u-1",role:"owner",securityVersion:2
+    })).rejects.toMatchObject({statusCode:403});
     revPool.onQuery("UPDATE application_events", () => ({ rows: [], rowCount: 0 }));
     revPool.onQuery("UPDATE email_outbox", () => ({ rows: [], rowCount: 0 }));
     revPool.onQuery("FROM application_run_actions", () => ({ rows: [], rowCount: 0 }));
@@ -717,11 +761,13 @@ describe("ApplicationStore", () => {
     ).rejects.toMatchObject({ code: "invalid_reference_time" });
 
     const qPool = new FakePool();
+    qPool.onQuery("role AS actor_role", () => ({ rows: [{ actor_role: "member" }], rowCount: 1 }));
     qPool.onQuery("FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR UPDATE", () => ({
-      rows: [makeAppRow()],
+      rows: [makeAppRow({ maintainer_user_id: "u-1" })],
       rowCount: 1
     }));
     qPool.onQuery("FROM application_releases", () => ({ rows: [makeReleaseRow({ status: "approved" })], rowCount: 1 }));
+    qPool.onQuery("SELECT dataset_id, sensitivity", () => ({ rows: [{dataset_id:DS_ID,sensitivity:"standard"}], rowCount:1 }));
     qPool.onQuery("SELECT COUNT(*)::text AS active_count", () => ({ rows: [{ active_count: "20" }], rowCount: 1 }));
     await expect(
       new ApplicationStore(qPool.asPool()).enqueueRun(TENANT_ID, APP_ID, {
@@ -731,10 +777,17 @@ describe("ApplicationStore", () => {
       })
     ).rejects.toMatchObject({ code: "application_run_queue_full" });
 
+    await expect(new ApplicationStore(qPool.asPool()).enqueueRun(TENANT_ID, APP_ID, {
+      triggerKind: "manual", humanPresence: true, initiatedByUserId: "u-1", timezone: "UTC",
+      viewer: { userId: "u-1", role: "admin" }
+    })).rejects.toMatchObject({ code: "forbidden" });
+
     let storageReleasedAt: Date | null = null;
     const okPool = new FakePool();
+    const resumedAt = new Date(Date.now() + 5_000);
+    okPool.onQuery("role AS actor_role", () => ({ rows: [{ actor_role: "owner" }], rowCount: 1 }));
     okPool.onQuery("FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR UPDATE", () => ({
-      rows: [makeAppRow()],
+      rows: [makeAppRow({ report_resumed_at: resumedAt })],
       rowCount: 1
     }));
     okPool.onQuery("FROM application_releases", () => ({ rows: [makeReleaseRow({ status: "approved" })], rowCount: 1 }));
@@ -754,7 +807,10 @@ describe("ApplicationStore", () => {
       ],
       rowCount: 1
     }));
-    okPool.onQuery("INSERT INTO application_runs", () => ({ rows: [makeRunRow({ status: "queued" })], rowCount: 1 }));
+    okPool.onQuery("INSERT INTO application_runs", (_sql, values) => {
+      expect(values).toContainEqual(resumedAt);
+      return { rows: [makeRunRow({ status: "queued" })], rowCount: 1 };
+    });
     okPool.onQuery("INSERT INTO application_run_events", () => ({ rows: [], rowCount: 1 }));
     okPool.onQuery("INSERT INTO audit_events", () => ({ rows: [], rowCount: 1 }));
     const queuedRun = await new ApplicationStore(okPool.asPool()).enqueueRun(TENANT_ID, APP_ID, {
@@ -777,9 +833,14 @@ describe("ApplicationStore", () => {
     ).rejects.toMatchObject({ statusCode: 409, code: "expired_dataset_snapshot" });
 
     const schedPool = new FakePool();
-    schedPool.onQuery("FROM applications", () => ({ rows: [makeAppRow()], rowCount: 1 }));
+    // PostgreSQL reports the slot as due while the worker clock is behind.
+    const slot = new Date(Date.now() + 120_000);
+    schedPool.onQuery("FROM applications", () => ({ rows: [makeAppRow({ next_run_at: slot })], rowCount: 1 }));
     schedPool.onQuery("FROM application_releases", () => ({ rows: [makeReleaseRow({ status: "approved" })], rowCount: 1 }));
-    schedPool.onQuery("UPDATE applications SET next_run_at", () => ({ rows: [], rowCount: 1 }));
+    schedPool.onQuery("UPDATE applications SET next_run_at", (_sql, values) => {
+      expect(Date.parse(String(values?.[2]))).toBeGreaterThan(slot.getTime());
+      return { rows: [], rowCount: 1 };
+    });
     schedPool.onQuery("FROM dataset_snapshots", () => ({ rows: [], rowCount: 0 }));
     schedPool.onQuery("INSERT INTO application_runs", () => ({ rows: [makeRunRow({ status: "queued", trigger_kind: "schedule" })], rowCount: 1 }));
     const eventPayloads: string[] = [];
@@ -792,7 +853,8 @@ describe("ApplicationStore", () => {
     const schedRun = await new ApplicationStore(schedPool.asPool()).enqueueDueScheduledRun(TENANT_ID, APP_ID);
     expect(schedRun?.triggerKind).toBe("schedule");
     const queuedAttrs = JSON.parse(eventPayloads[0]!) as { referenceTime: string; scheduleSlotAt: string };
-    expect(Date.parse(queuedAttrs.referenceTime)).toBeGreaterThan(Date.parse(queuedAttrs.scheduleSlotAt));
+    expect(queuedAttrs.referenceTime).toBe(slot.toISOString());
+    expect(queuedAttrs.scheduleSlotAt).toBe(slot.toISOString());
   });
 
   test("claimRunAttempt, savePinnedInputs, renewRunLease, reclaimExpiredAttempt, attachAttemptSandbox, and failAttempt", async () => {
@@ -831,6 +893,7 @@ describe("ApplicationStore", () => {
 
     const opsPool = new FakePool();
     opsPool.onQuery("SELECT application_id FROM application_runs", () => ({ rows: [{ application_id: APP_ID }], rowCount: 1 }));
+    opsPool.onQuery("SELECT active_release_id FROM applications", () => ({rows:[{active_release_id: REL_ID}], rowCount:1}));
     opsPool.onQuery("SELECT application_id FROM applications", () => ({ rows: [{ application_id: APP_ID }], rowCount: 1 }));
     opsPool.onQuery("SELECT * FROM application_runs", () => ({ rows: [makeRunRow({ attempt_count: 1, max_attempts: 3 })], rowCount: 1 }));
     opsPool.onQuery("UPDATE application_runs r", () => ({ rows: [], rowCount: 1 }));
@@ -1006,6 +1069,9 @@ describe("ApplicationStore", () => {
   test("listRunEvents, getRunOutput, and reportOutputError handle missing and valid rows", async () => {
     const pool = new FakePool();
     pool.onQuery("SELECT run_id FROM application_runs", () => ({ rows: [{ run_id: RUN_ID }], rowCount: 1 }));
+    pool.onQuery("FROM application_run_outputs o JOIN application_runs r", () => ({
+      rows: [{ ...makeOutputRow(), report_held: true, approval_checked: false }], rowCount: 1
+    }));
     pool.onQuery("FROM application_run_events", () => ({
       rows: [
         {
@@ -1053,7 +1119,7 @@ describe("ApplicationStore", () => {
     const events = await store.listRunEvents(TENANT_ID, APP_ID, RUN_ID);
     expect(events).toHaveLength(1);
     const out = await store.getRunOutput(TENANT_ID, APP_ID, RUN_ID);
-    expect(out?.outputId).toBe("out-1");
+    expect(out).toMatchObject({outputId: "out-1", internalOnly: true, approvalChecked: false});
     const rep = await store.reportOutputError(
       TENANT_ID,
       APP_ID,
@@ -1098,7 +1164,7 @@ describe("ApplicationStore", () => {
       ],
       rowCount: 1
     }));
-    pool.onQuery("SELECT application_id FROM applications", () => ({ rows: [{ application_id: APP_ID }], rowCount: 1 }));
+    pool.onQuery("SELECT builder_dataset_id FROM applications", () => ({ rows: [{ application_id: APP_ID }], rowCount: 1 }));
     pool.onQuery("INSERT INTO application_test_fixtures", () => ({ rows: [], rowCount: 1 }));
     pool.onQuery("INSERT INTO application_test_cases", () => ({
       rows: [
@@ -1173,6 +1239,7 @@ describe("ApplicationStore", () => {
       ],
       rowCount: 1
     }));
+    pool.onQuery("UPDATE applications SET publication_epoch=publication_epoch+1", () => ({ rows: [], rowCount: 1 }));
     pool.onQuery("UPDATE application_test_fixtures", () => ({ rows: [], rowCount: 1 }));
     pool.onQuery("INSERT INTO application_test_results", () => ({
       rows: [
@@ -1207,6 +1274,7 @@ describe("ApplicationStore", () => {
     expect(fetchedRel?.astAnalysis?.readOnly).toBe(true);
     expect(await store.listTestCases(TENANT_ID, APP_ID)).toHaveLength(1);
 
+    pool.onQuery("role AS actor_role", () => ({ rows: [{ actor_role: "owner" }], rowCount: 1 }));
     const created = await store.createTestCase(
       TENANT_ID,
       APP_ID,
@@ -1255,5 +1323,7 @@ describe("ApplicationStore", () => {
     expect(erased.status).toBe("unavailable");
     expect(erased.fixtureStatus).toBe("erased");
     expect(erased.fixtureInputs).toEqual([]);
+    expect(pool.queries.filter((q) => q.text.includes("SET publication_epoch")).map((q) => q.values))
+      .toEqual([[TENANT_ID, APP_ID]]);
   });
 });

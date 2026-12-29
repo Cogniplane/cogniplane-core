@@ -5,6 +5,7 @@ import { useRef } from "react";
 import { MoonIcon, SunIcon } from "lucide-react";
 
 import { useAuth, type AuthUser } from "../lib/auth-context";
+import { DEV_MODE } from "../lib/dev-mode";
 import { useTheme } from "../lib/theme";
 import { cn } from "@/lib/cn";
 import { openKeyboardShortcuts } from "./keyboard-shortcuts-dialog";
@@ -25,10 +26,10 @@ export type AccountMenuLink = {
 };
 
 /** Destinations that the account menu offers, in display order. */
-export type AccountMenuDestination = "chat" | "artifacts" | "settings" | "admin";
+export type AccountMenuDestination = "home" | "artifacts" | "settings" | "admin";
 
 const DESTINATIONS: Record<AccountMenuDestination, AccountMenuLink> = {
-  chat: { href: "/", label: "Chat", description: "Return to the active workspace" },
+  home: { href: "/", label: "Home", description: "Open shared work and check services" },
   artifacts: { href: "/artifacts", label: "Artifacts", description: "Browse files across all sessions" },
   settings: { href: "/settings", label: "Settings", description: "Your accounts, skills, and scheduled jobs" },
   admin: { href: "/admin", label: "Admin", description: "Organization models, people, and policies" }
@@ -112,6 +113,11 @@ export function AccountMenu(props: {
             <DropdownMenuSeparator />
           </>
         ) : null}
+        {!DEV_MODE && (
+          <DropdownMenuItem asChild>
+            <Link href="/settings/security">Profile and security</Link>
+          </DropdownMenuItem>
+        )}
         {links.map((link) => (
           // Layout classes go on the item, where cn() merges them; on the Link,
           // Slot would append them next to the item's own gap.

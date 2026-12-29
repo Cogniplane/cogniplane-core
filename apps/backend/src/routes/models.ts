@@ -1,9 +1,9 @@
 import type { FastifyInstance } from "fastify";
 
-import { ModelsListResponseSchema } from "@cogniplane/shared-types";
-import type { ModelProvider } from "@cogniplane/shared-types";
+import { ModelsListResponseSchema, type ApplicationExecutorKind, type ModelProvider } from "@cogniplane/shared-types";
 
 import type { AppDependencies } from "../app-dependencies.js";
+import { isMailEnabled } from "../config.js";
 import { AVAILABLE_MODELS } from "../domain/models.js";
 import { listEnabledModels, withEffectiveDefaultEffort } from "../domain/model-availability.js";
 import {
@@ -23,11 +23,13 @@ export function buildModelRouteStores(
   return {
     dynamicConfig: deps.dynamicConfig,
     customModels: deps.customModels,
+    availableExecutors: deps.capacity.available,
     configuredProviders: extras.configuredProviders
   };
 }
 
 export type ModelRouteStores = {
+  availableExecutors?: () => Promise<ApplicationExecutorKind[]>;
   dynamicConfig: Pick<DynamicConfigService, "getOrCreateTenantSettings">;
   customModels?: Pick<CustomModelStore, "list">;
   configuredProviders: (tenantId: string) => Promise<Set<ModelProvider>>;
@@ -42,10 +44,11 @@ export async function registerModelRoutes(app: FastifyInstance, stores: ModelRou
     // (server- or tenant-level). An empty list is the "configure a model
     // provider key" empty state. The catalog is built-ins merged with the
     // tenant's admin-added custom models.
-    const [configured, settings, customs] = await Promise.all([
+    const [configured, settings, customs, applicationExecutors] = await Promise.all([
       stores.configuredProviders(tenantId),
       stores.dynamicConfig.getOrCreateTenantSettings(tenantId),
-      stores.customModels ? stores.customModels.list(tenantId) : Promise.resolve([])
+      stores.customModels ? stores.customModels.list(tenantId) : Promise.resolve([]),
+      stores.availableExecutors?.()
     ]);
     const catalog = [...AVAILABLE_MODELS, ...customs.map(toAvailableModel)];
     const usableModels = listEnabledModels(settings, catalog)
@@ -60,6 +63,11 @@ export async function registerModelRoutes(app: FastifyInstance, stores: ModelRou
 
     return serialize(ModelsListResponseSchema, {
       models,
+      workspace: applicationExecutors && {
+        mail: isMailEnabled(app.config),
+        sandbox: Boolean(app.config.E2B_API_KEY && settings.allowCommandExecution),
+        applicationExecutors
+      },
       showEffortSelector: models.length > 0 ? settings.showEffortSelector : false,
       enabledToolIds: settings.enabledToolIds
     });

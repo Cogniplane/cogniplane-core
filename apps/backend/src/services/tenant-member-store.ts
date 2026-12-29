@@ -27,7 +27,7 @@ function isLocalStatus(value: unknown): value is LocalAccountStatus {
 const AUTH_STATE_SQL = `
   SELECT tm.role, li.status AS account_status, li.security_version
   FROM tenant_memberships tm
-  JOIN local_identities li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
+  JOIN accounts li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
   WHERE tm.tenant_id = $1
     AND tm.user_id = $2
   LIMIT 1
@@ -141,6 +141,11 @@ export class TenantMemberStore {
             u.email,
             u.display_name,
             li.status AS account_status,
+            (SELECT proposer.user_id FROM tenant_memberships proposer JOIN accounts source USING (tenant_id,user_id)
+              WHERE proposer.tenant_id=tm.tenant_id AND proposer.user_id=tm.ownership_request_by
+                AND proposer.role='owner' AND source.status='active' AND source.security_version=tm.ownership_request_version
+                AND li.status='active' AND li.security_version=tm.ownership_target_version
+                AND tm.ownership_request_at>now()-interval '24 hours') AS ownership_requested_by,
             EXISTS (
               SELECT 1 FROM user_totp_factors f
               WHERE f.tenant_id = tm.tenant_id AND f.user_id = tm.user_id AND f.confirmed_at IS NOT NULL
@@ -154,7 +159,7 @@ export class TenantMemberStore {
             le.last_error AS link_email_error
           FROM tenant_memberships tm
           JOIN users u ON u.user_id = tm.user_id
-          JOIN local_identities li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
+          JOIN accounts li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
           -- The latest email that carried a link to this account (email on only).
           LEFT JOIN LATERAL (
             SELECT o.kind, o.status, o.updated_at, o.last_error

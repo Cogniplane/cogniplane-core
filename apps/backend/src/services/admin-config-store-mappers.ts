@@ -248,10 +248,11 @@ export function mapTenantMember(row: Record<string, unknown>): TenantMemberRecor
     isBetaTester: Boolean(row.is_beta_tester),
     createdAt: isoTimestamp(row.created_at),
     updatedAt: isoTimestamp(row.updated_at),
+    ...(typeof row.ownership_requested_by === "string" ? { ownershipRequestedBy: row.ownership_requested_by } : {}),
     ...(typeof row.mfa_enabled === "boolean" ? { mfaEnabled: row.mfa_enabled } : {}),
     ...(typeof row.passkey_count === "number" ? { passkeyCount: row.passkey_count } : {}),
     ...("link_email_kind" in row ? { linkEmail: mapLinkEmail(row) } : {}),
-    // Present only when the query joined local_identities.
+    // Present only when the query joined accounts.
     ...(row.account_status === undefined
       ? {}
       : {

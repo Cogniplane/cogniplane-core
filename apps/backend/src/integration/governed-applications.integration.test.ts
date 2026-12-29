@@ -7,7 +7,8 @@ import { afterAll, describe, expect, test, vi } from "vitest";
 
 import { withTenantScope } from "../lib/db.js";
 import { LocalArtifactStorage } from "../services/artifacts/artifact-storage.js";
-import type { ApplicationExecutor } from "../services/applications/application-executor.js";
+import { E2bApplicationExecutor, type ApplicationExecutor } from "../services/applications/application-executor.js";
+import { applicationCapacity } from "../services/applications/execution-capacity.js";
 import { ApplicationPolicyGuard } from "../services/applications/application-policy.js";
 import { ApplicationRunWorker } from "../services/applications/application-run-worker.js";
 import { ApplicationDomainError, ApplicationStore } from "../services/applications/application-store.js";
@@ -86,6 +87,23 @@ async function seedTenantWithTwoOwners() {
 }
 
 describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQL lifecycle", () => {
+  test("a suspended data owner retains the grant but cannot block recovery or replace the last active owner", async () => {
+    const { tenantId, owner1, owner2 } = await seedTenantWithTwoOwners();
+    const dir = await mkdtemp(path.join(os.tmpdir(), "cogniplane-app-int-"));
+    tempDirs.push(dir);
+    const datasets = new DatasetStore(appPool(), new LocalArtifactStorage(dir));
+    const { datasetId } = await datasets.createDataset(tenantId, { name: "Restricted", sensitivity: "restricted" }, owner2);
+    await superuserPool().query("UPDATE accounts SET status='disabled' WHERE user_id=$1", [owner2]);
+    const grant = (userId: string, role: "data_owner" | "reader") =>
+      datasets.upsertDatasetGrant(tenantId, datasetId, { userId, role }, owner1);
+    await expect(grant(owner2, "data_owner")).rejects.toThrow(/active member/);
+    await expect(grant(owner1, "data_owner")).resolves.toMatchObject({role:"data_owner"});
+    expect(await datasets.listDatasetGrants(tenantId, datasetId)).toHaveLength(2);
+    await expect(grant(owner1, "reader")).rejects.toThrow(/last data_owner/);
+    await expect(datasets.deleteDatasetGrant(tenantId, datasetId, owner1, owner1)).rejects.toThrow(/last data_owner/);
+    await expect(datasets.deleteDatasetGrant(tenantId, datasetId, owner1, owner2)).rejects.toThrow(/active member/);
+  });
+
   test("D-3 two-person approval, worker execution, fencing, and mandate revocation", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "cogniplane-app-int-"));
     tempDirs.push(dir);
@@ -201,7 +219,10 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
       })
     };
 
+    let healthy = false;
     const worker = new ApplicationRunWorker({
+      executors: ["e2b_duckdb"],
+      healthyExecutors: async () => healthy ? ["e2b_duckdb"] : [],
       db: appPool(),
       maintenanceDb: maintenancePool(),
       applications,
@@ -224,9 +245,64 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
       referenceTime: new Date("2026-12-20T07:00:00Z")
     });
 
+    const otherTemplate = new ApplicationRunWorker({
+      db: appPool(), maintenanceDb: maintenancePool(), applications, datasets, executors: ["e2b_duckdb"],
+      executor: { ...fakeExecutor, templateVersion: "other" }, policyGuard, logger: createSilentLogger()
+    });
+    expect((await otherTemplate.tick()).processed).toBe(0);
+    const incompatible = new ApplicationStore(appPool(), {
+      templateVersion: "other", capacity: { configured: ["e2b_duckdb"], available: async () => ["e2b_duckdb"] }
+    });
+    await expect(incompatible.enqueueRun(tenantId, app.applicationId, {
+      triggerKind: "manual", humanPresence: true, initiatedByUserId: owner1
+    })).rejects.toMatchObject({ code: "executor_not_configured" });
+
+    // A local-only worker cannot take a queued E2B release or spend its budget.
+    const localWorker = new ApplicationRunWorker({
+      db: appPool(), maintenanceDb: maintenancePool(), applications, datasets,
+      executor: fakeExecutor, executors: ["local_duckdb"], policyGuard, logger: createSilentLogger()
+    });
+    expect((await localWorker.tick()).processed).toBe(0);
+    expect(fakeExecutor.executeDuckDb).not.toHaveBeenCalled();
+
+    // A provider outage must not claim queued work or consume a retry.
+    expect((await worker.tick()).processed).toBe(0);
+    expect(await applications.getRun(tenantId, app.applicationId, newerRun.runId))
+      .toMatchObject({ status: "queued", attemptCount: 0 });
+    healthy = true;
+
+    // The template is readable but the provider refuses the first sandbox.
+    const capacity = applicationCapacity({
+      E2B_API_KEY: "fixture-key", E2B_TEMPLATE_ID: "tpl-v1",
+      APPLICATION_LOCAL_EXECUTOR_ENABLED: false, APPLICATION_WORKER_ENABLED: true
+    }, null, { probe: async () => true });
+    const create = vi.fn().mockRejectedValue(new Error("private provider failure"));
+    const outageWorker = new ApplicationRunWorker({
+      db: appPool(), maintenanceDb: maintenancePool(), applications, datasets, policyGuard,
+      executors: capacity.configured, healthyExecutors: capacity.healthy, logger: createSilentLogger(),
+      executor: new E2bApplicationExecutor({
+        apiKey: "fixture-key", templateId: "tpl-v1", onUnavailable: capacity.markE2bUnavailable,
+        sandboxTimeoutMs: 60_000, networkConfirmTimeoutMs: 5000, networkRequestTimeoutMs: 5000, maxReadBytes: 1024,
+        sandboxClass: { create, connect: vi.fn(), getInfo: vi.fn(), kill: vi.fn() }
+      })
+    });
+    expect((await outageWorker.tick()).processed).toBe(1);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(await capacity.available()).toEqual([]);
+    for (const run of [olderRun, newerRun]) {
+      expect(await applications.getRun(tenantId, app.applicationId, run.runId))
+        .toMatchObject({ status: "queued", currentAttemptId: null, attemptCount: 0 });
+    }
+    const failed = await superuserPool().query(
+      "SELECT error_code, reserved_ms, executor_duration_ms FROM application_run_attempts WHERE tenant_id=$1",
+      [tenantId]
+    );
+    expect(failed.rows).toEqual([{ error_code: "executor_unavailable", reserved_ms: 0, executor_duration_ms: 0 }]);
+
     // Claim olderRun first, then let newerRun run & publish via worker before olderRun tries to publish.
     const olderClaim = await applications.claimRunAttempt(tenantId, olderRun.runId, "worker-stale", 60_000);
     expect(olderClaim).not.toBeNull();
+    expect(olderClaim!.attempt.fencingToken).toBe(2);
 
     const tickRes = await worker.tick();
     expect(tickRes.processed).toBe(1);
@@ -255,6 +331,21 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
     expect(detail?.currentOutput?.runId).toBe(newerRun.runId);
     expect(detail?.currentOutput?.previewRows).toEqual(PILOT_ROWS);
     expect(detail?.currentOutput?.outputStorageKey).toBeTruthy();
+
+    // Losing capacity cannot publish or queue another run. Readers keep the last output.
+    for (const configured of [[], ["e2b_duckdb"] as const]) {
+      const unavailable = new ApplicationStore(appPool(), {
+        templateVersion, capacity: { configured: [...configured], available: async () => [] }
+      });
+      await expect(unavailable.enqueueRun(tenantId, app.applicationId, {
+        triggerKind: "manual", humanPresence: true, initiatedByUserId: owner1
+      })).rejects.toMatchObject({
+        statusCode: 503, code: configured.length ? "application_worker_unavailable" : "executor_not_configured"
+      });
+      const saved = await unavailable.getApplicationDetail(tenantId, app.applicationId);
+      expect(saved?.currentOutput).toEqual(detail?.currentOutput);
+      expect(saved?.recentRuns).toEqual(detail?.recentRuns);
+    }
 
     const events = await applications.listRunEvents(tenantId, app.applicationId, newerRun.runId);
     expect(events?.map((e) => e.eventType)).toEqual([
@@ -318,7 +409,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
     await expect(approve(owner1, true)).rejects.toMatchObject({ code: "self_approval_forbidden" });
 
     await superuserPool().query(
-      "UPDATE local_identities SET status = 'disabled' WHERE tenant_id = $1 AND user_id = $2", [tenantId, owner2]);
+      "UPDATE accounts SET status = 'disabled' WHERE tenant_id = $1 AND user_id = $2", [tenantId, owner2]);
     await expect(approve(owner2, true)).rejects.toMatchObject({ code: "forbidden" });
     // The author is now the only manager who can approve, with step-up.
     await expect(approve(owner1, false)).rejects.toMatchObject({ code: "step_up_required" });
@@ -631,6 +722,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
       })
     };
     const worker2 = new ApplicationRunWorker({
+      executors: ["e2b_duckdb"],
       db: appPool(),
       maintenanceDb: maintenancePool(),
       applications,
@@ -782,6 +874,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
       })
     };
     const worker = new ApplicationRunWorker({
+      executors: ["e2b_duckdb"],
       db: appPool(),
       maintenanceDb: maintenancePool(),
       applications,
@@ -996,6 +1089,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
       })
     };
     const worker = new ApplicationRunWorker({
+      executors: ["e2b_duckdb"],
       db: appPool(),
       maintenanceDb: maintenancePool(),
       applications,
@@ -1319,6 +1413,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
     );
     const warn = vi.fn();
     const worker = new ApplicationRunWorker({
+      executors: ["e2b_duckdb"],
       db: appPool(), maintenanceDb: maintenancePool(), applications, datasets,
       executor: {
         engineVersion: APPLICATION_ENGINE_VERSION, templateVersion,
@@ -1584,6 +1679,7 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
     };
 
     const worker = new ApplicationRunWorker({
+      executors: ["e2b_duckdb"],
       db: appPool(),
       maintenanceDb: maintenancePool(),
       applications,
@@ -1849,8 +1945,13 @@ describe.skipIf(!adminDatabaseUrl())("governed applications end-to-end PostgreSQ
       `UPDATE tenant_memberships SET role = 'owner' WHERE tenant_id = $1 AND user_id = $2`,
       [tenantId, owner2]
     );
-    await withSecurityChange(appPool(), tenantId, IGNORE_SECURITY_CHANGE, (_client, change) =>
-      removeTenantMember(change, owner1));
+    // Keep applications assigned while exercising the separate orphaned
+    // dataset recovery path directly at the store boundary.
+    await withSecurityChange(appPool(), tenantId, IGNORE_SECURITY_CHANGE, async (client, change) => {
+      await client.query("UPDATE applications SET maintainer_user_id=$3 WHERE tenant_id=$1 AND maintainer_user_id=$2",
+        [tenantId,owner1,owner2]);
+      return removeTenantMember(change, owner1);
+    });
     const recoveredGrant = await datasets.upsertDatasetGrant(
       tenantId,
       restrictedDs.datasetId,

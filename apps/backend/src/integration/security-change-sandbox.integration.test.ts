@@ -100,7 +100,7 @@ const byId = (a: ReleasedSandbox, b: ReleasedSandbox) => a.sandboxId.localeCompa
 const killed = (spy: ReturnType<typeof serverHandler>["destroySandbox"]) => spy.mock.calls.map(([input]) => input).sort(byId);
 
 async function versionOf(userId: string): Promise<number> {
-  return (await superuserPool().query(`SELECT security_version FROM local_identities WHERE user_id = $1`, [userId])).rows[0].security_version;
+  return (await superuserPool().query(`SELECT security_version FROM accounts WHERE user_id = $1`, [userId])).rows[0].security_version;
 }
 
 /** Waits until a backend waits for a lock that the backend `pid` holds, and returns its pid. */
@@ -149,7 +149,7 @@ async function tenantRoutes(t: Fixture, afterSecurityChange: AfterSecurityChange
 
 /** The two membership routes that change a security version. The role change promotes a member with no second factor under an MFA rule for admins. */
 const MEMBERSHIP_ROUTES = {
-  "DELETE /tenant/members/:userId": async (t: Fixture) => ({ method: "DELETE" as const, url: `/tenant/members/${t.memberId}` }),
+  "DELETE /tenant/members/:userId": async (t: Fixture) => ({ method: "DELETE" as const, url: `/tenant/members/${t.memberId}`, payload: { emergency: true } }),
   "PUT /tenant/members/:userId/role": async (t: Fixture) => {
     await superuserPool().query(`UPDATE tenants SET mfa_policy = 'required_for_admins' WHERE tenant_id = $1`, [t.tenantId]);
     return { method: "PUT" as const, url: `/tenant/members/${t.memberId}/role`, payload: { role: "admin" } };

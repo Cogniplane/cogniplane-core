@@ -1,6 +1,17 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 
 import {
+  DeviceChangeSchema,DeviceSettingsSchema,AccountProfileSchema, TestEmailStatusSchema,
+  UpdateProfileSchema,
+  InstallationChallengeSchema,
+  InstallationRecoverySchema,
+  InvitationProofSchema, InvitationStartSchema, type InvitationStart,
+  InstallationProofSchema,
+  InstallationStartSchema,
+  InstallationEnrollSchema,
+  InstallationClaimSchema,
+  type InstallationStart,
+  type InstallationEnroll,
   ForgotPasswordRequestSchema,
   LinkRedeemRequestSchema,
   LocalLoginRequestSchema,
@@ -16,6 +27,9 @@ import {
 } from "@cogniplane/shared-types";
 
 import { type AppConfig, isMailEnabled } from "../config.js";
+import { requireRole } from "../lib/rbac.js";
+import { serialize } from "../lib/serialize-response.js";
+import { apiError } from "../lib/http-errors.js";
 import { BoundedTasks } from "../lib/bounded-tasks.js";
 import { requireBrowserAuthOrigin } from "../lib/browser-auth-origin.js";
 import { withTenantScope, type Pool } from "../lib/db.js";
@@ -132,7 +146,7 @@ export async function registerLocalAuthRoutes(
     localAuth: LocalAuth;
   }
 ): Promise<LocalAuthRoutes> {
-  const { accounts, mfa, passkeys, challenges, flows, throttle, stepUp, refreshTokens } = localAuth;
+  const { accounts, setup, mfa, passkeys, challenges, flows, throttle, stepUp, refreshTokens } = localAuth;
 
   /**
    * The per-IP sign-in limit (`auth_sign_in`), shared by every sign-in step
@@ -198,6 +212,7 @@ export async function registerLocalAuthRoutes(
     beforeSend?: () => void
   ) {
     const prepared = await prepareSession(config, refreshTokens, { ...identity, amr });
+    await localAuth.devices?.remember(identity,prepared.familyId,reply.request.headers["user-agent"]??"");
     beforeSend?.();
     setRefreshCookie(reply, prepared.refreshToken);
     return reply.send({ ...sessionBody(prepared.accessToken, identity), ...extra });
@@ -209,11 +224,13 @@ export async function registerLocalAuthRoutes(
    * commits without the session whose answer shows them: if the session
    * cannot start, the enrolment rolls back.
    */
-  function sessionInTransaction(amr: AuthMethod[]) {
+  function sessionInTransaction(request:FastifyRequest,amr: AuthMethod[]) {
     let prepared: { identity: LocalSessionIdentity; accessToken: string; refreshToken: string } | undefined;
     return {
-      beforeCommit: async (identity: LocalSessionIdentity) => {
-        prepared = { identity, ...(await prepareSession(config, refreshTokens, { ...identity, amr })) };
+      beforeCommit: async (identity: LocalSessionIdentity,client:import("pg").PoolClient) => {
+        const tokens=await prepareSession(config,refreshTokens,{...identity,amr});
+        await localAuth.devices?.remember(identity,tokens.familyId,request.headers["user-agent"]??"",client);
+        prepared = { identity, ...tokens };
       },
       /** Answers with the prepared session; false when none was prepared. */
       send(reply: FastifyReply, extra: object = {}): boolean {
@@ -232,7 +249,7 @@ export async function registerLocalAuthRoutes(
     purpose: LoginFlowPurpose,
     createdAtMs?: number,
     methods: Array<"totp" | "passkey" | "recovery_code"> = ["totp", "recovery_code"],
-    extra: { recoveryCodeHash?: string } = {}
+    extra: { recoveryCodeHash?: string;emailNonce?:string;emailDigest?:string } = {}
   ) {
     const flowId = await flows.create({
       ...extra,
@@ -245,6 +262,7 @@ export async function registerLocalAuthRoutes(
     }, createdAtMs);
     if (!flowId) return reply.code(401).send({ error: "sign_in_expired" });
     reply.setCookie(FLOW_COOKIE, flowId, { ...FLOW_COOKIE_ATTRIBUTES, maxAge: LOGIN_FLOW_TTL_SECONDS });
+    if(purpose==="email")return reply.send({next:"email"});
     return purpose === "mfa"
       ? reply.send({ next: "mfa", methods })
       : reply.send({ next: "enroll" });
@@ -255,20 +273,22 @@ export async function registerLocalAuthRoutes(
    * account has one; an enrolment is due when the policy or a manager reset
    * asks for one; otherwise the session starts.
    */
-  async function afterPassword(reply: FastifyReply, identity: LocalSessionIdentity) {
+  async function afterPassword(reply: FastifyReply, identity: LocalSessionIdentity, createdAtMs?: number) {
     const factors = await mfa.factorState(identity.tenantId, identity.userId);
     // Every enrolled factor keeps the account in the second step, also when
     // passkeys are off (no WEBAUTHN_RP_ID): then only the other methods are
     // offered, and a passkey-only account has its recovery codes left.
     if (factors.totpEnabled || factors.passkeyCount > 0) {
-      return startFlow(reply, identity, ["pwd"], "mfa", undefined, [
+      return startFlow(reply, identity, ["pwd"], "mfa", createdAtMs, [
         ...(factors.totpEnabled ? ["totp" as const] : []),
         ...(passkeys && factors.passkeyCount > 0 ? ["passkey" as const] : []),
         "recovery_code"
       ]);
     }
-    if (factors.mfaRequired) return startFlow(reply, identity, ["pwd"], "enroll");
-    return startSession(reply, identity, ["pwd"]);
+    if (factors.mfaRequired) return startFlow(reply, identity, ["pwd"], "enroll", createdAtMs);
+    return startSession(reply, identity, ["pwd"], {}, () => {
+      if (createdAtMs !== undefined) flowDone(reply);
+    });
   }
 
   /** The flow of this browser, if it is in one of the given steps (read only). */
@@ -338,6 +358,84 @@ export async function registerLocalAuthRoutes(
     return body.value as T;
   }
 
+  // No setup secrets, WebAuthn responses or error objects in logs.
+  async function setupStep(request: FastifyRequest, reply: FastifyReply, work: () => Promise<unknown>) {
+    reply.header("Cache-Control", "no-store");
+    try {
+      return await work();
+    } catch (error) {
+      if (error instanceof LocalAccountError) return reply.code(error.status).send(apiError(error.code));
+      if (sendKnownError(request, reply, error)) return reply;
+      request.log.error("Installation setup unavailable");
+      return reply.code(503).send(apiError("setup_unavailable"));
+    }
+  }
+
+  app.post("/auth/invitations/preview", (request, reply) => setupStep(request, reply, async () => {
+    const body = await guardPublic<{ setupSecret: string; email: string }>(request, reply, InvitationProofSchema);
+    if (!body) return reply;
+    const { offer } = await localAuth.invitations.inspect(body.setupSecret, body.email);
+    return { returning: !!offer.return_user_id, tenantName: offer.tenant_name, role: offer.role, destination: offer.destination, displayName: offer.display_name };
+  }));
+
+  app.post("/auth/invitations/start", (request, reply) => setupStep(request, reply, async () => {
+    const body = await guardPublic<InvitationStart>(request, reply, InvitationStartSchema);
+    return body ? serialize(InstallationChallengeSchema, await setup.startInvitation(body)) : reply;
+  }));
+
+  app.post("/auth/installation/verify", (request, reply) => setupStep(request, reply, async () => {
+    const body = await guardPublic<{ setupSecret: string }>(request, reply, InstallationProofSchema);
+    if (!body) return reply;
+    await setup.verify(body.setupSecret);
+    return { verified: true };
+  }));
+
+  app.post("/auth/installation/start", (request, reply) => setupStep(request, reply, async () => {
+    const body = await guardPublic<InstallationStart>(request, reply, InstallationStartSchema);
+    return body ? serialize(InstallationChallengeSchema, await setup.start(body)) : reply;
+  }));
+
+  app.post("/auth/installation/enroll", (request, reply) => setupStep(request, reply, async () => {
+    const body = await guardPublic<InstallationEnroll>(request, reply, InstallationEnrollSchema);
+    return body ? serialize(InstallationRecoverySchema, await setup.enroll(body)) : reply;
+  }));
+
+  app.post("/auth/installation/claim", (request, reply) => setupStep(request, reply, async () => {
+    const body = await guardPublic<{ claimToken: string }>(request, reply, InstallationClaimSchema);
+    if (!body) return reply;
+    const { identity, method } = await setup.claim(body.claimToken, "browser", requestMeta(request));
+    // A lost response still leaves a complete account that can sign in.
+    return startSession(reply, identity, method === "totp" ? ["pwd", "otp"] : ["pkey"]);
+  }));
+
+  async function testEmail(request: FastifyRequest, reply: FastifyReply) {
+    if (!requireRole(request, reply, "owner", "admin")) return;
+    reply.header("Cache-Control", "no-store");
+    const send = request.method === "POST";
+    if (send && !requireBrowserAuthOrigin(request, reply, config.API_ORIGIN, { requireJson: true })) return reply;
+    const version = localSessionVersion(request, reply);
+    if (version === null) return reply;
+    const mail = localAuth.mail;
+    if (!mail) return reply.code(409).send(apiError("mail_off"));
+    const { tenantId, userId } = request.auth;
+    const result = await withTenantScope(db, tenantId, client => mail.testDelivery(client, tenantId, userId, version, send));
+    if (!result) return reply.code(404).send(apiError("test_email_unavailable"));
+    return serialize(TestEmailStatusSchema, result);
+  }
+  app.get("/me/test-email", testEmail);
+  app.post("/me/test-email", testEmail);
+
+  app.post("/me/setup-checklist/dismiss", async (request, reply) => {
+    if (!requireBrowserAuthOrigin(request, reply, config.API_ORIGIN, { requireJson: true })) return reply;
+    const { tenantId, userId } = request.auth;
+    await withTenantScope(db, tenantId, client => client.query(
+      `UPDATE accounts SET checklist_dismissed_at = now()
+       WHERE tenant_id = $1 AND user_id = $2 AND setup_mode IS NOT NULL AND checklist_dismissed_at IS NULL`,
+      [tenantId, userId]
+    ));
+    return reply.code(204).send();
+  });
+
   app.post("/auth/local/login", async (request, reply) => {
     const body = await guardPublic<{ email: string; password: string }>(request, reply, LocalLoginRequestSchema);
     if (!body) return reply;
@@ -346,6 +444,8 @@ export async function registerLocalAuthRoutes(
         accounts.signInWithPassword(body.email, body.password, requestMeta(request))
       );
       if (!result.ok) return reply;
+      const challenge=await localAuth.devices?.challenge(result.value);
+      if(challenge)return await startFlow(reply,result.value,["pwd"],"email",undefined,[],challenge);
       return afterPassword(reply, result.value);
     } catch (error) {
       if (sendKnownError(request, reply, error)) return reply;
@@ -398,6 +498,22 @@ export async function registerLocalAuthRoutes(
       return reply.code(202).send({ ok: true });
     });
   }
+
+  if(isMailEnabled(config))app.post("/auth/local/mfa/email",async(request,reply)=>{
+    const body=await guardPublic<{code:string}>(request,reply,SecondFactorCodeRequestSchema);
+    if(!body)return reply;
+    const current=await takeFlow(request,reply,["email"]);
+    if(!current)return reply;
+    try{
+      const result=await throttled(reply,"second_factor",current.flow.email,()=>localAuth.devices.verify(current.flow,body.code));
+      if(!result.ok){await putBack(current);return reply;}
+      return await afterPassword(reply, result.value, current.flow.createdAtMs);
+    }catch(error){
+      if(error instanceof LocalAccountError&&error.code==="invalid_code")await putBack(current,error);
+      if(sendKnownError(request,reply,error))return reply;
+      throw error;
+    }
+  });
 
   // Second factor: a code from the authenticator app.
   app.post("/auth/local/mfa/totp", async (request, reply) => {
@@ -472,7 +588,7 @@ export async function registerLocalAuthRoutes(
     if (!current) return reply;
     const { flow } = current;
     try {
-      const session = sessionInTransaction([...flow.amr, "otp"]);
+      const session = sessionInTransaction(request,[...flow.amr, "otp"]);
       const result = await throttled(reply, "second_factor", flow.email, () =>
         mfa.confirmTotpEnrollment(flow.tenantId, flow.userId, body.code, flow.securityVersion, requestMeta(request), {
           recoveryCodeHash: flow.recoveryCodeHash,
@@ -532,6 +648,54 @@ export async function registerLocalAuthRoutes(
       throw error;
     }
   });
+
+  app.get("/me/profile", async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const version = localSessionVersion(request, reply);
+    if (version === null) return reply;
+    const { tenantId, userId } = request.auth;
+    try {
+      return serialize(AccountProfileSchema, await accounts.profile(tenantId, userId, version));
+    } catch (error) {
+      if (error instanceof LocalAccountError) return reply.code(error.status).send(apiError(error.code));
+      throw error;
+    }
+  });
+
+  app.patch("/me/profile", async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    if (!requireBrowserAuthOrigin(request, reply, config.API_ORIGIN, { requireJson: true })) return reply;
+    const version = localSessionVersion(request, reply);
+    if (version === null) return reply;
+    const body = parseRequestInput(reply, UpdateProfileSchema, request.body);
+    if (!body.ok) return body.response;
+    const { tenantId, userId } = request.auth;
+    try {
+      const profile = await accounts.updateDisplayName(tenantId, userId, version, body.value.displayName, requestMeta(request));
+      return serialize(AccountProfileSchema, profile);
+    } catch (error) {
+      if (error instanceof LocalAccountError) return reply.code(error.status).send(apiError(error.code));
+      throw error;
+    }
+  });
+
+  async function devices(request:FastifyRequest,reply:FastifyReply){
+    reply.header("Cache-Control","no-store");
+    const {session,userId,tenantId}=request.auth;
+    if(!session?.familyId)return reply.code(403).send({error:"session_required"});
+    const actor={tenantId,userId,familyId:session.familyId,securityVersion:session.securityVersion};
+    try{
+      if(request.method==="POST"){
+        const body=parseRequestInput(reply,DeviceChangeSchema,request.body);
+        if(!body.ok)return body.response;
+        if(!await requireStepUp(request,reply,localAuth,"POST /me/security/devices"))return reply;
+        await localAuth.devices.change(actor,body.value);
+      }
+      return serialize(DeviceSettingsSchema,await localAuth.devices.list(actor));
+    }catch(error){if(sendKnownError(request,reply,error))return reply;throw error}
+  }
+  app.get("/me/security/devices",devices);
+  app.post("/me/security/devices",devices);
 
   app.get("/me/security", async (request, reply) => {
     const { tenantId, userId } = request.auth;
@@ -657,7 +821,7 @@ export async function registerLocalAuthRoutes(
     if (!body.ok) return body.response;
     const { tenantId, userId } = request.auth;
     try {
-      const session = sessionInTransaction(chainedAmr(request, ["otp"]));
+      const session = sessionInTransaction(request,chainedAmr(request, ["otp"]));
       const result = await throttled(reply, "second_factor", request.auth.email ?? userId, () =>
         mfa.confirmTotpEnrollment(tenantId, userId, body.value.code, version, requestMeta(request), {
           beforeCommit: session.beforeCommit,
@@ -870,7 +1034,7 @@ export async function registerLocalAuthRoutes(
         await putBack(current);
         return reply;
       }
-      const session = sessionInTransaction([...flow.amr, "pkey"]);
+      const session = sessionInTransaction(request,[...flow.amr, "pkey"]);
       const result = await passkeyService.register({
         tenantId: flow.tenantId,
         userId: flow.userId,
@@ -1013,7 +1177,7 @@ export async function registerLocalAuthRoutes(
     }
     const { tenantId, userId } = request.auth;
     try {
-      const session = sessionInTransaction(chainedAmr(request, ["pkey"]));
+      const session = sessionInTransaction(request,chainedAmr(request, ["pkey"]));
       const result = await passkeyService.register({
         tenantId,
         userId,

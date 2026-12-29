@@ -7,7 +7,7 @@ import { AuthStepHeading } from "./auth-frame";
 import { authFlowActions, type AuthFlowActions } from "./auth-flow-actions";
 import { AuthAlternatives, AuthMessage, AuthTextButton, PendingButton, usePendingAction } from "./auth-ui";
 import { Button } from "@/components/ui/button";
-import { localAuthMessage } from "../../lib/local-auth-api";
+import {submitEmailCode,isNextStep,localAuthMessage} from "../../lib/local-auth-api";
 import { passkeysSupported } from "../../lib/passkey-browser";
 import { RecoveryCodesPanel } from "./recovery-codes-panel";
 import { SecondFactorStep } from "./second-factor-step";
@@ -28,7 +28,8 @@ export function SignInSteps({ first, onSession, onRestart, passkeys = false, act
 }) {
   const passkeyErrorId = useId();
   const restartHintId = useId();
-  const [step, setStep] = useState<"mfa" | "enroll" | "codes">(first.next);
+  const [step, setStep] = useState<"email"|"mfa" | "enroll" | "codes">(first.next);
+  const [methods,setMethods]=useState(first.methods);
   const [enrolled, setEnrolled] = useState<EnrollmentCompleteResponse | null>(null);
   const canUsePasskey = passkeys && passkeysSupported();
   const [enrolWith, setEnrolWith] = useState<"choose" | "totp">(canUsePasskey ? "choose" : "totp");
@@ -68,11 +69,21 @@ export function SignInSteps({ first, onSession, onRestart, passkeys = false, act
 
   return (
     <div className="flex flex-col gap-4">
-      {step === "mfa" ? (
+      {step==="email"?<form className="space-y-3" onSubmit={e=>{
+        e.preventDefault(); const code=String(new FormData(e.currentTarget).get("code"));
+        void run("passkey",async()=>{setError(null);try{
+          const result=await submitEmailCode(code);
+          if(isNextStep(result)){setMethods(result.methods);setStep(result.next)}else await onSession(result.accessToken);
+        }catch(error){setError(localAuthMessage(error,"Could not verify that code. Try again or restart sign-in."))}})
+      }}>
+        <AuthStepHeading>Check your email</AuthStepHeading><label>Six-digit code<input className="block w-full border rounded-md bg-surface p-2" required maxLength={6} name="code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}"/></label>
+        <p>Use the code within five minutes. Restart sign-in for a new code. Your usual verification steps still apply.</p>
+        {error&&<p role="alert">{error}</p>}<Button disabled={busy}>Verify code</Button>
+      </form>:step === "mfa" ? (
         <SecondFactorStep
           actions={actions}
           onPendingChange={setChildPending}
-          methods={first.methods ?? ["totp", "recovery_code"]}
+          methods={methods ?? ["totp", "recovery_code"]}
           onSignedIn={(session) => onSession(session.accessToken)}
           onRecovered={() => setStep("enroll")}
         />

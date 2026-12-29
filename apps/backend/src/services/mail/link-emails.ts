@@ -12,7 +12,7 @@ import { escapeHtml, FOOTER, formatWhen, headerSafe } from "./security-notices.j
  * admin_resend: a manager sent a new reset link; nothing else changed.
  * setup: a new account, or a new setup link for one not set up yet.
  */
-export type LinkEmailVariant = "self_reset" | "admin_reset" | "admin_resend" | "setup";
+export type LinkEmailVariant = "self_reset" | "admin_reset" | "admin_resend" | "setup" | "invitation";
 
 export type LinkEmailContext = {
   to: string;
@@ -54,6 +54,14 @@ function text(variant: LinkEmailVariant, organization: string, context: LinkEmai
         action: "Choose a new password",
         rules: `The link works once, until ${until}. Until you use it, your current password continues to work. Your two-step verification does not change.`,
         notYou: "If you did not expect this, ignore this message and speak to your administrator."
+      };
+    case "invitation":
+      return {
+        subject: "Invitation to join " + organization,
+        intro: `You were invited to join ${organization} with ${context.to}.`,
+        action: "Review invitation",
+        rules: `Enter the invited email to review your role. This private link works once, until ${until}.`,
+        notYou: "If you did not expect this invitation, ignore it."
       };
     case "setup":
       return {

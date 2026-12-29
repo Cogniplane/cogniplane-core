@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useSearchParams } from "next/navigation";
+import { authDestination, authHref } from "../../lib/auth-destination";
 import { useQuery } from "@tanstack/react-query";
 
 import { AuthFrame } from "./auth-frame";
@@ -18,10 +20,11 @@ import { queryKeys } from "../../lib/query-keys";
 
 export function ForgotPasswordForm() {
   const configQuery = useQuery({ queryKey: queryKeys.auth.config(), queryFn: fetchAuthConfig, retry: 1 });
-  return <ForgotPasswordContent configQuery={configQuery} />;
+  return <ForgotPasswordContent login={authHref("/login", authDestination(useSearchParams()))} configQuery={configQuery} />;
 }
 
-export function ForgotPasswordContent({ configQuery, actions = authFlowActions }: {
+export function ForgotPasswordContent({ configQuery, login = "/login", actions = authFlowActions }: {
+  login?: string;
   configQuery: { data?: { passwordRecovery: boolean }; isPending: boolean; isError: boolean; refetch: () => unknown };
   actions?: AuthFlowActions;
 }) {
@@ -116,7 +119,7 @@ export function ForgotPasswordContent({ configQuery, actions = authFlowActions }
           </form>
         ) : null}
 
-        <AuthLink href="/login" className="mt-6">Back to sign-in</AuthLink>
+        <AuthLink href={login} className="mt-6">Back to sign-in</AuthLink>
     </AuthFrame>
   );
 }

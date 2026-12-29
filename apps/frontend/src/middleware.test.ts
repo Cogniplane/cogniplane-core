@@ -173,3 +173,10 @@ describe("a forged session hint cookie", () => {
     }
   });
 });
+
+test("retains a protected page selection without copying tokens to sign-in", () => {
+  const response = middleware(makeRequest("/projects?project=work&token=private&_rsc=secret"));
+  const url = new URL(response.headers.get("location")!);
+  expect(url.pathname).toBe("/login");
+  expect(url.searchParams.get("returnTo")).toBe("/projects?project=work");
+});

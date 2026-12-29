@@ -845,6 +845,14 @@ export class SchedulerWorker {
       // re-implementing those guarantees.
       // Shutdown can start between the claim and this point.
       stopIfTimedOut();
+      // A missing provider is temporary. Record this interval without
+      // creating a chat or spending the job's consecutive failure budget.
+      const resolution = await this.deps.resolveRuntime(job.tenantId);
+      if (resolution.kind === "error") {
+        countsTowardDisable = false;
+        throw Object.assign(new Error(`Runtime provider resolution failed: ${resolution.message}`), { statusCode: 400 });
+      }
+      stopIfTimedOut();
       // A project job runs in a chat of its project. The insert checks the
       // creator's editor access to the active project under the project lock.
       const runSessionId = job.projectId
@@ -866,18 +874,6 @@ export class SchedulerWorker {
       // Session creation can outlive the job timeout.
       stopIfTimedOut();
 
-      // Before the message rows, so a failure leaves no dangling pending assistant.
-      const resolution = await this.deps.resolveRuntime(job.tenantId);
-      if (resolution.kind === "error") {
-        // 400 (statusCode) so classifyTurnFailure passes this through to
-        // the job owner. The resolver's message is written for a user
-        // ("configure a model provider key"), unlike the SDK and driver errors
-        // that reach the same catch and are deliberately collapsed there.
-        throw Object.assign(
-          new Error(`Runtime provider resolution failed: ${resolution.message}`),
-          { statusCode: 400 }
-        );
-      }
       const runtime = resolution.adapter;
       // Expose the adapter so the timeout watchdog aborts via the owning runtime.
       turn.adapter = runtime;

@@ -4,15 +4,15 @@ import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
-import type { AdminUser } from "@cogniplane/shared-types";
+import { DepartureReview } from "./departure-review";
+import type { AdminUser, ArchiveRequest } from "@cogniplane/shared-types";
 
 import { Button } from "@/components/ui/button";
 import { changeMemberRole, removeMember, setUserBetaTester } from "../../../lib/admin-api";
+import { DEV_MODE } from "../../../lib/dev-mode";
 import { isStepUpRefusal } from "../../../lib/local-auth-api";
 import { queryKeys } from "../../../lib/query-keys";
 import {
-  REMOVAL_EFFECTS,
-  REMOVAL_LIMITS,
   displayName,
   isMemberGone,
   memberActionError,
@@ -36,6 +36,8 @@ export function PersonAccess({ person, actor }: { person: AdminUser; actor: Acto
   const router = useRouter();
   const name = displayName(person);
   const [status, setStatus] = useState("");
+  const [retiring, setRetiring] = useState(false);
+  const own = person.userId === actor.userId;
   const [roleOpen, setRoleOpen] = useState(false);
   // A new key per opening starts the role dialog at its first step.
   const [roleDialogKey, setRoleDialogKey] = useState(0);
@@ -76,12 +78,15 @@ export function PersonAccess({ person, actor }: { person: AdminUser; actor: Acto
     onSuccess: async (_result, { next }) => {
       await refreshPeople();
       setRoleOpen(false);
-      setStatus(`Role changed to ${ROLE_INFO[next].label.toLowerCase()}.`);
+      setStatus(_result?.pending ? "A different owner must confirm this role change in People within 24 hours." :
+        `Role changed to ${ROLE_INFO[next].label.toLowerCase()}.`);
     },
     onError: (error) => { if (isMemberGone(error)) void refreshPeople(); }
   });
 
   // A role change and a removal need the manager's proof again.
+  const [review, setReview] = useState(false);
+  const [plan, setPlan] = useState<ArchiveRequest>();
   const [removeOpen, setRemoveOpen] = useState(false);
   // The role that waits for the manager's proof, after the role dialog.
   const [nextRole, setNextRole] = useState<MemberRole | null>(null);
@@ -109,6 +114,8 @@ export function PersonAccess({ person, actor }: { person: AdminUser; actor: Acto
     queryClient.removeQueries({ queryKey: queryKeys.admin.memberMonthUsage(person.userId) });
     queryClient.removeQueries({ queryKey: queryKeys.admin.personAccessAll() });
     void refreshPeople();
+    void queryClient.invalidateQueries({ queryKey: queryKeys.admin.archives() });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.admin.invitations() });
     setRemoveOpen(false);
     toast.success(message);
     router.push("/admin/users");
@@ -134,6 +141,14 @@ export function PersonAccess({ person, actor }: { person: AdminUser; actor: Acto
             </Button>
           ) : (
             <p className="text-xs text-on-surface-faint">{roleLock}</p>
+          )}
+          {person.ownershipRequestedBy && <p className="text-sm text-on-surface-variant">
+            {person.role === "owner" ? "Step-down requested." : "Owner promotion requested."} A different owner must confirm within 24 hours.
+          </p>}
+          {!DEV_MODE && actor.role === "owner" && person.role === "owner" && (own || person.ownershipRequestedBy === person.userId) && (
+            <Button variant="outline" size="sm" className="self-start" onClick={() => setRetiring(true)}>
+              {own ? "Request to step down" : "Approve step-down"}
+            </Button>
           )}
         </section>
 
@@ -171,15 +186,26 @@ export function PersonAccess({ person, actor }: { person: AdminUser; actor: Acto
               variant="ghost"
               size="sm"
               className="-ml-3 text-danger hover:bg-danger-surface hover:text-danger"
-              onClick={() => setRemoveOpen(true)}
+              onClick={() => setReview(!review)} aria-expanded={review}
             >
-              Remove from organization…
+              Archive account…
             </Button>
-            <p className="mt-1 text-xs text-on-surface-faint">Ends their access. You cannot undo this.</p>
+            {review && <DepartureReview userId={person.userId} owner={actor.role === "owner"}
+              cancel={() => setReview(false)} confirm={value => { setPlan(value); setReview(false); setRemoveOpen(true); }} />}
           </>
         )}
       </div>
 
+      <StepUpDialog open={retiring} onOpenChange={setRetiring} action="member.role_change"
+        title={own ? "Step down as owner?" : `Approve ${name}'s step-down?`}
+        description={own ? "A different owner with recovery codes must approve your request within 24 hours. You will become a member." :
+          "This changes the owner to a member only if they requested it within the last 24 hours. Review their responsibilities before archiving."}
+        confirmLabel={own ? "Request step-down" : "Approve step-down"}
+        run={async token => {
+          const result = await changeMemberRole(person.userId, "member", token, true);
+          await refreshPeople();
+          setStatus(result.pending ? "Another owner must approve the request within 24 hours." : "Role changed to member.");
+        }} />
       <RoleChangeDialog
         key={roleDialogKey}
         open={roleOpen}
@@ -198,7 +224,7 @@ export function PersonAccess({ person, actor }: { person: AdminUser; actor: Acto
         onCloseAutoFocus={handleRoleDialogCloseFocus}
         action="member.role_change"
         title={nextRole === "owner" ? `Make ${name} an owner?` : `Change ${name} to ${ROLE_INFO[nextRole ?? "member"].label.toLowerCase()}?`}
-        description={`${ROLE_INFO[person.role].label} to ${ROLE_INFO[nextRole ?? "member"].label.toLowerCase()}.${nextRole === "owner" ? " You cannot undo this." : ""}`}
+        description={`${ROLE_INFO[person.role].label} to ${ROLE_INFO[nextRole ?? "member"].label.toLowerCase()}.${nextRole === "owner" ? " Another active owner must confirm when available." : ""}`}
         confirmLabel={nextRole === "owner" ? "Make owner" : `Change to ${ROLE_INFO[nextRole ?? "member"].label.toLowerCase()}`}
         run={changeRole}
       />
@@ -207,19 +233,20 @@ export function PersonAccess({ person, actor }: { person: AdminUser; actor: Acto
         onOpenChange={setRemoveOpen}
         onCloseAutoFocus={handleRemoveDialogCloseFocus}
         action="member.remove"
-        title={`Remove ${name} from the organization?`}
-        description={`${REMOVAL_EFFECTS.join(" ")} Their account ends for good. ${REMOVAL_LIMITS}`}
-        confirmLabel="Remove from organization"
+        title={`Archive ${name}'s account?`}
+        description="Transfer the selected responsibilities, end all sessions and retire sign-in methods. Personal credentials never transfer. Check revocation at each external service."
+        confirmLabel="Archive account"
         destructive
         run={async (token) => {
           try {
-            await removeMember(person.userId, token);
+            if (!plan) return;
+            await removeMember(person.userId, token, plan);
           } catch (caught) {
             if (!isMemberGone(caught)) throw caught;
             finishRemoval(`${name} is no longer a member of the organization.`);
             return;
           }
-          finishRemoval(`${name} was removed from the organization.`);
+          finishRemoval(`${name} was archived.`);
         }}
       />
     </aside>

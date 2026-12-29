@@ -52,6 +52,7 @@ function setup(scenario: Scenario = {}) {
     application_id: "app-1",
     kind: "webhook",
     dedup_key: "msg-1",
+    delivery_enabled: true,
     status: "pending",
     run_id: null,
     error_code: null,
@@ -67,6 +68,7 @@ function setup(scenario: Scenario = {}) {
   const eventRows = () => (scenario.event === null ? rows() : rows(event));
   const pool = new FakePool()
     .onQuery("role AS actor_role", () => rows({ actor_role: scenario.liveRole ?? "admin" }))
+    .onQuery("SELECT builder_dataset_id FROM applications", () => rows({builder_dataset_id:null}))
     .onQuery("SELECT 1 FROM applications", () => rows({}))
     .onQuery("SELECT manifest_json FROM application_releases", () => rows({ manifest_json: buildPilotManifest("ds-1") }))
     .onQuery("SELECT dataset_id, sensitivity", () =>
@@ -234,6 +236,7 @@ describe("an event that becomes a run", () => {
 
   test.each<[string, Scenario, string, unknown[][]]>([
     ["is gone", { event: null }, "skipped", []],
+    ["is on hold", { event: { delivery_enabled: false } }, "discarded", [["discarded", null, "report_paused"]]],
     ["has a trigger that is off", { trigger: { enabled: false } }, "discarded", [["discarded", null, "trigger_disabled"]]],
     [
       "is older than another refresh",

@@ -6,6 +6,8 @@ import { useQuery } from "@tanstack/react-query";
 import type { ScheduledJob, ScheduledJobRun } from "@cogniplane/shared-types";
 import type { JobDraft, ScheduledJobDefaults } from "../lib/settings-console-types";
 import { cronForSchedule, scheduleLabel, scheduleTime, scheduleWeekday, WEEKDAYS, type ScheduleMode } from "../lib/scheduled-job-schedule";
+import { fetchModels } from "../lib/api-client";
+import { queryKeys } from "../lib/query-keys";
 import { previewScheduledJob } from "../lib/settings-api";
 import { useConfirmLeave } from "../hooks/use-confirm-leave";
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
@@ -144,6 +146,8 @@ export function ScheduledJobsSection(input: {
   handleToggleJob: (job: ScheduledJob) => void;
   handleToggleRuns: (jobId: string) => void;
 }) {
+  const models = useQuery({ queryKey: queryKeys.models.list(), queryFn: fetchModels });
+  const modelUnavailable = !models.isSuccess || models.data.models.length === 0;
   const [formOpen, setFormOpen] = useState(false);
   const [savingEnabled, setSavingEnabled] = useState(false);
   const [deletingJob, setDeletingJob] = useState<ScheduledJob | null>(null);
@@ -180,6 +184,9 @@ export function ScheduledJobsSection(input: {
   const projectOptions = input.projectOptions ?? [];
   // A job keeps its project, so the form shows it and does not change it.
   const editingJob = input.editingJobId ? input.scheduledJobs.find((job) => job.jobId === input.editingJobId) : undefined;
+  // A model may disappear while the form is open. Keep existing jobs
+  // editable and allow them to be paused, but do not start a paused job.
+  const cannotEnable = modelUnavailable && !editingJob?.enabled;
   const time = scheduleTime(draft.cronExpression);
   const weekday = scheduleWeekday(draft.cronExpression);
 
@@ -240,10 +247,18 @@ export function ScheduledJobsSection(input: {
               <h2 ref={listHeadingRef} tabIndex={-1} className="scroll-m-2 text-lg font-semibold text-on-surface">Saved jobs</h2>
               <p className="mt-1 text-sm text-on-surface-variant">Review upcoming runs and manage recurring work.</p>
             </div>
-            <Button type="button" disabled={isMutating || formOpen || !input.defaultsLoaded} aria-describedby={defaultsNotice ? "job-defaults-notice" : undefined} onClick={(event) => openForm(event.currentTarget)}>New job</Button>
+            <Button type="button" disabled={isMutating || formOpen || modelUnavailable || !input.defaultsLoaded} aria-describedby={defaultsNotice ? "job-defaults-notice" : undefined} onClick={(event) => openForm(event.currentTarget)}>New job</Button>
           </div>
         </CardHeader>
         <CardContent>
+          {models.isPending && <p role="status">Checking model availability...</p>}
+          {models.isError && (
+            <p role="alert">
+              Could not check model availability.{" "}
+              <button type="button" className="underline" disabled={models.isFetching} onClick={() => void models.refetch()}>Try again</button>
+            </p>
+          )}
+          {models.isSuccess && modelUnavailable && <p role="status">No model is available. Scheduled jobs can run again when a model is configured.</p>}
           {defaultsNotice ? <div className="mb-4 flex flex-wrap items-center gap-2"><p id="job-defaults-notice" role="status" className="text-sm text-on-surface-variant">{defaultsNotice}</p>{input.defaultsLoadFailed ? <Button type="button" variant="outline" size="sm" disabled={input.defaultsLoading} onClick={(event) => void retryRead(event.currentTarget, input.retryDefaults, "defaults", () => listHeadingRef.current)}>Retry job defaults</Button> : null}</div> : null}
           {input.jobsRefreshing ? <p role="status" className="mb-3 text-sm text-on-surface-variant">Refreshing saved jobs...</p> : null}
           {input.jobsLoadFailed ? <div className="mb-3 flex flex-wrap items-center gap-3"><p role="alert" className="text-sm text-danger">{input.jobsLoaded ? "Saved jobs could not be refreshed. Showing the last loaded jobs." : "Saved jobs could not be loaded."}</p><Button type="button" variant="outline" size="sm" disabled={input.jobsRefreshing} onClick={(event) => void retryRead(event.currentTarget, input.retryJobs, "jobs", () => listHeadingRef.current)}>Retry saved jobs</Button></div> : null}
@@ -298,8 +313,8 @@ export function ScheduledJobsSection(input: {
                     <Button type="button" variant="outline" size="sm" ref={(node) => { if (node) runsButtons.current.set(job.jobId, node); else runsButtons.current.delete(job.jobId); }} aria-expanded={input.expandedRunsJobId === job.jobId} aria-controls={`job-runs-${job.jobId}`} disabled={input.busyKey === `runs-${job.jobId}`} onClick={() => input.handleToggleRuns(job.jobId)}>{input.busyKey === `runs-${job.jobId}` ? "Loading..." : "Runs"}</Button>
                     {/* A job paused after a security change can hold a prompt that someone else wrote. Show the prompt before it runs again. */}
                     {job.pausedReason === "security_change"
-                      ? <Button type="button" variant="outline" size="sm" disabled={isMutating || formOpen} onClick={(event) => openForm(event.currentTarget, job, true)}>Review</Button>
-                      : <Button type="button" variant="outline" size="sm" disabled={isMutating} onClick={() => input.handleToggleJob(job)}>{input.busyKey === `toggle-${job.jobId}` ? "Updating..." : job.enabled ? "Disable" : "Enable"}</Button>}
+                      ? <Button type="button" variant="outline" size="sm" disabled={isMutating || formOpen} onClick={(event) => openForm(event.currentTarget, job, !modelUnavailable)}>Review</Button>
+                      : <Button type="button" variant="outline" size="sm" disabled={isMutating || (!job.enabled && modelUnavailable)} onClick={() => input.handleToggleJob(job)}>{input.busyKey === `toggle-${job.jobId}` ? "Updating..." : job.enabled ? "Disable" : "Enable"}</Button>}
                     <Button type="button" variant="ghost" size="sm" disabled={isMutating || formOpen} onClick={(event) => { deleteOpener.current = event.currentTarget; deleted.current = false; setDeletingJob(job); }}>Delete</Button>
                   </div>
                 </div>
@@ -326,7 +341,8 @@ export function ScheduledJobsSection(input: {
         <CardContent>
           <form className="flex flex-col gap-4" onSubmit={(event) => {
             const submitter = (event.nativeEvent as SubmitEvent).submitter;
-            const enabled = submitter instanceof HTMLButtonElement && submitter.name === "enabled" && submitter.value === "true";
+            const enableNew = submitter instanceof HTMLButtonElement && submitter.name === "enabled" && submitter.value === "true";
+            const enabled = !cannotEnable && (input.editingJobId ? draft.enabled : enableNew);
             setSavingEnabled(enabled);
             void input.handleJobSubmit(event, enabled).then((saved) => { if (saved) { restoreFormFocus.current = true; setFormOpen(false); } });
           }}>
@@ -375,13 +391,13 @@ export function ScheduledJobsSection(input: {
               {input.jobError ? <p ref={saveErrorRef} tabIndex={-1} role="alert" className="scroll-m-2 text-sm text-danger">{input.jobError}</p> : null}
               <div className="flex flex-col gap-1.5"><Label htmlFor="job-prompt">Prompt</Label><Textarea id="job-prompt" required rows={5} value={draft.prompt} onChange={(event) => input.setJobDraft((current) => ({ ...current, prompt: event.target.value }))} /></div>
               <details className="rounded-md border border-outline-variant px-3 py-2"><summary className="cursor-pointer text-sm font-medium">More options</summary><div className="mt-3 flex flex-col gap-3"><div className="flex flex-col gap-1.5"><Label htmlFor="job-description">Description</Label><Input id="job-description" value={draft.description} onChange={(event) => input.setJobDraft((current) => ({ ...current, description: event.target.value }))} /></div></div></details>
-              {input.editingJobId ? <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={draft.enabled} onChange={(event) => input.setJobDraft((current) => ({ ...current, enabled: event.target.checked }))} /> Enable this job when saved</label> : null}
+              {input.editingJobId ? <label className="flex items-center gap-2 text-sm"><input type="checkbox" disabled={cannotEnable} checked={!cannotEnable && draft.enabled} onChange={(event) => input.setJobDraft((current) => ({ ...current, enabled: event.target.checked }))} /> Enable this job when saved</label> : null}
               <div className="flex flex-wrap gap-2">
                 <Button type="submit" disabled={isMutating}>
                   {input.busyKey === "scheduled-job" && (!savingEnabled || input.editingJobId) ? "Saving..." : input.editingJobId ? "Update job" : "Save paused"}
                 </Button>
                 {!input.editingJobId ? (
-                  <Button type="submit" name="enabled" value="true" variant="outline" disabled={isMutating}>
+                  <Button type="submit" name="enabled" value="true" variant="outline" disabled={isMutating || modelUnavailable}>
                     {input.busyKey === "scheduled-job" && savingEnabled ? "Saving..." : "Save and enable"}
                   </Button>
                 ) : null}

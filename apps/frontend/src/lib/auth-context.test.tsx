@@ -448,6 +448,18 @@ describe("AuthProvider — a late answer for an older session", () => {
     return { promise, resolve };
   }
 
+  it("ignores an earlier profile save after another person signs in", async () => {
+    const { getAuth, fetchMock } = await renderSignedIn();
+    const save = pending();
+    const next = { ...SIGNED_IN_USER, userId: "u-2", displayName: "Robin" };
+    fetchMock.mockReturnValueOnce(save.promise).mockResolvedValueOnce(jsonResponse(200, next));
+    const saved = getAuth().updateDisplayName("Alex");
+    await act(async () => { await getAuth().completeLogin("new-token"); });
+    save.resolve(jsonResponse(200, { displayName: "Alex", email: SIGNED_IN_USER.email, mailboxVerified: true }));
+    await expect(saved).rejects.toThrow("Session changed");
+    expect(getAuth().user).toEqual(next);
+  });
+
   // A sign-in, or an account change that the Security page adopts.
   const NEWER_SESSIONS = [
     ["a sign-in", (auth: AuthApi) => auth.completeLogin("tok-new")],

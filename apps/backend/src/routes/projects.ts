@@ -234,7 +234,8 @@ async function registerScopedProjectRoutes(app: FastifyInstance, stores: Project
     const project = await stores.projects.create(
       request.auth.tenantId,
       request.auth.userId,
-      body.value.name
+      body.value.name,
+      request.auth.session?.securityVersion
     );
     reply.code(201);
     return serialize(ProjectSchema, project);

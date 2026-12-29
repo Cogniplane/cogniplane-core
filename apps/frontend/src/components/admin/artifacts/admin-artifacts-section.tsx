@@ -46,7 +46,7 @@ import {
 } from "@/components/ui/select";
 
 const SECTION_DESCRIPTION =
-  "Find files that members uploaded or generated in their personal chats and in project chats. Files of every project are listed, also when you have no role in the project. Deleted files are not listed. Each download writes an audit event.";
+  "Find files that members uploaded or generated in their personal chats and in project chats. Only files from sessions with current approval appear here, also when you have no role in the project. Deleted files are not listed. Each download writes an audit event.";
 
 function AdminArtifactRowView(props: {
   artifact: AdminArtifactRow;

@@ -41,6 +41,8 @@ import type pg from "pg";
 import { afterAll, beforeEach, describe, expect, test } from "vitest";
 
 import { withTenantScope } from "../lib/db.js";
+import {reportTargets, linkReport} from "../services/applications/report-actions.js";
+import { TeamStore } from "../services/team-store.js";
 import { ActivationTracker } from "../services/activation-tracker.js";
 import type { StoredArtifact } from "../services/artifacts/artifact-storage.js";
 import { ArtifactStore } from "../services/artifacts/artifact-store.js";
@@ -78,6 +80,10 @@ import {
   type SubmissionId,
   type TaskId
 } from "@earendil-works/pi-durable";
+import { Devices } from "../services/auth/devices.js";
+import { SessionReview } from "../services/session-review.js";
+import { SharingStore } from "../services/sharing-store.js";
+import { WorkStore } from "../services/work-store.js";
 import { SessionStore } from "../services/session-store.js";
 import { OrganizationSkillSubmissionStore } from "../services/skills/organization-skill-submission-store.js";
 import { PersonalSkillStore } from "../services/skills/personal-skill-store.js";
@@ -89,6 +95,7 @@ import { TenantSettingsStore } from "../services/tenant-settings-store.js";
 import { ToolEventStore } from "../services/tool-event-store.js";
 import { UserSettingsStore } from "../services/user-settings-store.js";
 import { ApplicationActionStore } from "../services/applications/application-action-store.js";
+import { approvedReport } from "./support/publication.js";
 import { ApplicationStore } from "../services/applications/application-store.js";
 import { ApplicationTriggerStore } from "../services/applications/application-trigger-store.js";
 import { buildPilotManifest, PILOT_METRIC_DEFINITION, PILOT_STALE_TICKETS_SQL } from "../services/applications/application-sql.js";
@@ -163,6 +170,7 @@ type Member = { tenantId: string; userId: string; securityVersion: number };
 
 const ORIGIN = "https://app.test";
 const PASSWORD = "purple elephants dance quietly";
+import { Invitations } from "../services/auth/invitations.js";
 const META = { ipAddress: null, userAgent: null };
 const tokenOf = (url: string) => url.split("#token=")[1]!;
 
@@ -211,6 +219,18 @@ const people = once(async () => {
   const member = await createActiveMember(owner);
   const peer = await createOrganization("Write paths peer");
   return { owner, member, peer };
+});
+
+const roster = once(async () => {
+  const { owner, member } = await people();
+  const service = new TeamStore(appPool());
+  const { tenantId } = owner;
+  const create = { kind: "create", name: "Operations", preset: "consumer" } as const;
+  await service.commit(tenantId, owner, create, (await service.preview(tenantId, owner, create)).version);
+  const { teamId } = (await service.directory(tenantId, owner)).teams[0]!;
+  const add = { kind: "roster", teamId, duty: "member", action: "add", userId: member.userId } as const;
+  await service.commit(tenantId, owner, add, (await service.preview(tenantId, owner, add)).version);
+  return { team_id: teamId, user_id: member.userId, duty: "member" };
 });
 
 const localMfa = (now: () => number = Date.now) =>
@@ -568,7 +588,7 @@ const projectFileCleanup = once(async () => {
 const WRITE_PATHS: Record<string, WritePath> = {
   // Tenants, memberships and accounts.
   tenants: {
-    path: "bootstrapLocalTenant (auth:bootstrap)",
+    path: "bootstrapLocalTenant (auth:create-organization)",
     writer: "maintenance",
     reason:
       "The operator command creates the tenant on the migration pool. The runtime pools cannot " +
@@ -576,12 +596,38 @@ const WRITE_PATHS: Record<string, WritePath> = {
     noDeletePrivilege: true,
     write: async () => ({})
   },
+  teams: {
+    path: "TeamStore.commit (team)",
+    writer: "app",
+    write: async () => ({ team_id: (await roster()).team_id })
+  },
+  team_assignments: {
+    path: "TeamStore.commit (assignment)",
+    writer: "app",
+    write: roster
+  },
   tenant_memberships: {
     path: "LocalAccountService.createMember",
     writer: "app",
     write: async () => ({ user_id: (await people()).member.userId })
   },
-  local_identities: {
+  invitations: {
+    path: "Invitations.issue",
+    writer: "app",
+    write: async () => {
+      const owner = (await people()).owner;
+      const service = new Invitations({ db: appPool(), lookupDb: maintenancePool(), origin: "https://app.test", mail: null });
+      const result = await service.issue({ tenantId: owner.tenantId, actorUserId: owner.userId, meta: META,
+        email: owner.userId + "-invite@example.test", role: "member" });
+      return { invitation_id: result.invitationId };
+    }
+  },
+  account_email_claims: {
+    path: "LocalAccountService.createMember",
+    writer: "app",
+    write: async () => ({ user_id: (await createMember((await people()).owner)).userId })
+  },
+  accounts: {
     path: "LocalAccountService.createMember",
     writer: "app",
     write: async () => ({ user_id: (await createMember((await people()).owner)).userId })
@@ -881,6 +927,25 @@ const WRITE_PATHS: Record<string, WritePath> = {
     path: "ProjectStore.create",
     writer: "app",
     write: async () => ({ project_id: (await project()).projectId })
+  },
+  session_reviews:{
+    path:"SessionReview.change",writer:"app",write:async()=>{
+      const {owner}=await people();
+      return {review_id:(await new SessionReview(appPool()).change(owner.tenantId,owner,{sessionId:await session(),purpose:"recovery"})).id};
+    }
+  },
+  device_sessions:{
+    path:"Devices.remember",writer:"app",
+    write:async()=>({device_id:await new Devices(appPool(),{isActive:async()=>true,revoke:async()=>{}},null,"unused").remember((await people()).owner,randomUUID(),"Firefox/135")})
+  },
+  project_shares: {
+    path:"SharingStore.change",writer:"app",write:async()=>{
+      const actor=await projectActor();
+      const store=new SharingStore(appPool());
+      const view=await store.audience(actor);
+      const grant=await store.change(actor,view.version,{kind:"grant",target:"person",id:(await people()).member.userId,history:true,role:"viewer",until:null});
+      return {share_id:grant.id};
+    }
   },
   project_memberships: {
     path: "ProjectMemberStore.setMember",
@@ -1454,6 +1519,46 @@ const WRITE_PATHS: Record<string, WritePath> = {
     writer: "app",
     write: async () => ({ application_id: (await applicationFixtures()).applicationId })
   },
+  project_report_links: {
+    path:"linkReport",
+    writer:"app",
+    write:async()=>({project_id:(await project()).projectId,publication_id:(await publicationFixture()).publicationId})
+  },
+  application_publications: {
+    path: "ApplicationStore.publishAttemptOutput",
+    writer: "app",
+    write: async () => ({ publication_id: (await publicationFixture()).publicationId })
+  },
+  application_publication_withdrawals: {
+    path: "ApplicationStore.withdrawPublication",
+    writer: "app",
+    write: async () => ({ withdrawal_id: (await publicationFixture()).withdrawalId })
+  },
+  application_report_events: {
+    path: "ApplicationStore.changeReportLifecycle",
+    writer: "app",
+    write: async () => ({ application_id: (await publicationFixture()).applicationId, version: 1 })
+  },
+  application_audience_closures: {
+    path: "ApplicationStore.closePublicationAudience",
+    writer: "app",
+    write: async () => ({ contract_id: (await publicationFixture()).contractId })
+  },
+  application_closed_audience_seats: {
+    path: "ApplicationStore.closePublicationAudience",
+    writer: "app",
+    write: async () => (await publicationFixture()).seat
+  },
+  application_publication_contracts: {
+    path: "ApplicationStore.submitPublication",
+    writer: "app",
+    write: async () => ({ contract_id: (await publicationFixture()).contractId })
+  },
+  application_publication_decisions: {
+    path: "ApplicationStore.decidePublication",
+    writer: "app",
+    write: async () => ({ contract_id: (await publicationFixture()).contractId, kind: "calculation" })
+  },
   application_releases: {
     path: "ApplicationStore.createDraftRelease",
     writer: "app",
@@ -1532,6 +1637,67 @@ const WRITE_PATHS: Record<string, WritePath> = {
     write: async () => ({ sandbox_id: (await applicationFixtures()).sandboxCleanupId })
   }
 };
+
+const publicationFixture = once(async () => {
+  const { owner, member } = await people();
+  const { applications, datasets, datasetId, applicationId, preview, proposal, addEvidence, author } =
+    await approvedReport(owner.tenantId, owner.userId, owner.userId, await storage());
+  await addEvidence();
+  await datasets.upsertDatasetGrant(owner.tenantId, datasetId, {
+    userId: member.userId, role: "reader", canReview: true
+  }, owner.userId);
+  const { team_id: teamId } = await roster();
+  const store = new TeamStore(appPool(), 0);
+  const add = { kind: "roster", teamId, duty: "member", action: "add", userId: owner.userId } as const;
+  await store.commit(owner.tenantId, owner, add, (await store.preview(owner.tenantId, owner, add)).version);
+  const team = (await preview()).teams.find((t) => t.teamId === teamId && t.mode === "continuing")!;
+  await applications.submitPublication(owner.tenantId, applicationId, author, {
+    ...await proposal(owner.userId), permissions: ["project"], readerIds: team.readerIds,
+    team: { teamId, mode: "continuing", rosterHash: team.rosterHash }
+  });
+  const { contractId } = (await preview()).current!;
+  await applications.decidePublication(owner.tenantId, applicationId, { ...member, role: "member", coolingOffMs: 0 },
+    { contractId, revision: 1, kind: "calculation", outcome: "approve", reason: "Checked the booked total" }, "step_up");
+  const { tenantId } = owner;
+  const reviewer = { ...await createActiveMember(owner), role: "member", coolingOffMs: 0 };
+  await datasets.upsertDatasetGrant(tenantId, datasetId, { userId: reviewer.userId, role: "data_owner" }, owner.userId);
+  await applications.decidePublication(tenantId, applicationId, reviewer,
+    { contractId, revision: 1, kind: "audience", outcome: "approve", confirmDistribution:true, reason: "Checked the audience" }, "step_up");
+  const snap = await datasets.uploadCsvSnapshot(tenantId, datasetId, Buffer.from("amount,state\n120000,Booked\n"),
+    { uploadedByUserId: owner.userId });
+  const run = await applications.enqueueRun(tenantId, applicationId,
+    { triggerKind: "manual", humanPresence: true, initiatedByUserId: owner.userId });
+  const claim = (await applications.claimRunAttempt(tenantId, run.runId, "publication-worker", 60000))!;
+  await applications.publishAttemptOutput({
+    tenantId, runId: run.runId, attemptId: claim.attempt.attemptId, fencingToken: claim.attempt.fencingToken,
+    inputSnapshotIds: { sales: snap.snapshotId }, sourceSnapshotAt: new Date(snap.sourceSnapshotAt),
+    columns: claim.release.manifest.outputColumns, previewRows: [{ booked: 120000 }], totalRowCount: 1,
+    executorStartMs: 1, executorDurationMs: 10, inputBytes: 20, outputBytes: 20, estimatedCostMicrousd: 0
+  });
+  const { publicationId } = (await applications.readResults(tenantId, author, { applicationId }))[0]!;
+  const {projectId}=await project();
+  await withTenantScope(appPool(),tenantId,async client=>{
+    const [target]=await reportTargets(client,tenantId,author,publicationId,projectId);
+    await linkReport(client,tenantId,author,publicationId,target!);
+  });
+  const { audienceClosure } = await applications.getPublication(tenantId, applicationId, reviewer);
+  await applications.closePublicationAudience(tenantId, applicationId, reviewer, {
+    contractId, version: audienceClosure!.version!, reason: "Close admissions"
+  });
+  const seat = await withTenantScope(appPool(), tenantId, async (client) => (await client.query(
+    "SELECT contract_id,assignment_id FROM application_closed_audience_seats WHERE tenant_id=$1 AND contract_id=$2 LIMIT 1",
+    [tenantId, contractId]
+  )).rows[0]);
+  const { lifecycle } = await applications.getPublication(tenantId, applicationId, reviewer);
+  await applications.changeReportLifecycle(tenantId, applicationId, reviewer, {
+    action: "pause", version: lifecycle!.version!, reason: "Pause delivery"
+  });
+  const scope = { kind: "publication", publicationId } as const;
+  const { impactHash } = await applications.withdrawalImpact(tenantId, reviewer, datasetId, scope);
+  const withdrawalId = await applications.withdrawPublication(tenantId, reviewer, datasetId,
+    { scope, impactHash, reason: "Withdraw the example" });
+  return { applicationId, contractId, publicationId, withdrawalId, seat };
+});
 
 const applicationFixtures = once(async () => {
   const { owner } = await people();
@@ -2026,7 +2192,7 @@ describe.skipIf(!adminDatabaseUrl())("RLS through production write paths", () =>
       const afterPeer = (statement: string, values: unknown[] = []) =>
         rolledBack(table, peer.tenantId, async (client) => {
           // A membership needs its account, so the peer's own memberships go first.
-          if (table === "local_identities" && statement.startsWith("DELETE")) await client.query("DELETE FROM tenant_memberships");
+          if (table === "accounts" && statement.startsWith("DELETE")) await client.query("DELETE FROM tenant_memberships");
           await client.query(statement, values);
           await client.query("SELECT set_config('app.current_tenant_id', $1, true)", [owner.tenantId]);
           return countRows(client, table, key);
@@ -2088,6 +2254,24 @@ describe.skipIf(!adminDatabaseUrl())("RLS through production write paths", () =>
       );
       await expect(copy).rejects.toMatchObject(rlsRejection);
     });
+  });
+
+  test("work discovery includes the caller's resources without sharing personal labels or content", async () => {
+    const {owner, member} = await people();
+    const store = new WorkStore(appPool());
+    const mine = await store.list(owner.tenantId, owner);
+    const others = await store.list(member.tenantId, member);
+    for (const [table,column,kind] of [
+      ["scheduled_jobs","job_id","job"], ["personal_skills","skill_id","skill"],
+      ["project_files","file_id","file"], ["project_skills","skill_id","skill"]
+    ] as const) {
+      const id = (await rowOf(table))[column];
+      expect(mine.some(item => item.access.resource.id === id && item.access.resource.kind === kind),table).toBe(true);
+      expect(others.some(item => item.access.resource.id === id && !item.access.resource.projectId)).toBe(false);
+    }
+    expect(mine.some(item => item.access.resource.id === "github")).toBe(true);
+    expect(mine.some(item => item.access.resource.kind === "conversation")).toBe(true);
+    expect(JSON.stringify(mine)).not.toMatch(/encrypted-access-token|Group changes by area/);
   });
 
   test("the peer probe sees the row once a permissive SELECT policy is added (rolled back)", async () => {

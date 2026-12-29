@@ -6,7 +6,7 @@ import { toast } from "sonner";
 import type { AdminUser } from "@cogniplane/shared-types";
 
 const push = vi.hoisted(() => vi.fn());
-const admin = vi.hoisted(() => ({ removeMember: vi.fn(), changeMemberRole: vi.fn(), setUserBetaTester: vi.fn() }));
+const admin = vi.hoisted(() => ({ previewDeparture: vi.fn(), removeMember: vi.fn(), changeMemberRole: vi.fn(), setUserBetaTester: vi.fn() }));
 const localApi = vi.hoisted(() => ({ stepUp: vi.fn(), fetchMySecurity: vi.fn() }));
 const mode = vi.hoisted(() => ({ dev: false }));
 const SECURITY = { passwordChangedAt: null, totpEnabled: false, recoveryCodesRemaining: 0, mfaRequired: false };
@@ -43,20 +43,49 @@ afterEach(() => {
 });
 
 describe("PersonAccess removal", () => {
+  it("requires eligible successors for every last responsibility before proof", async () => {
+    admin.previewDeparture.mockResolvedValue({
+      revision: "pending", role: "member", jobs: 2, connections: ["GitHub"], reviews: 1, invitations: 0,
+      candidates: [{ userId: "sam", name: "Sam", role: "member" }, { userId: "alex", name: "Alex", role: "admin" }],
+      resources: [
+        { kind: "project", id: "p", name: "Sales", role: "owner", needsSuccessor: true },
+        { kind: "application", id: "a", name: "Metrics", role: "maintainer", needsSuccessor: true, maintainers: [{userId:"alex",requiredTransfers:[]}] },
+        { kind: "dataset", id: "d", name: "Budget", role: "reader", needsSuccessor: false }
+      ]
+    });
+    localApi.fetchMySecurity.mockResolvedValue(SECURITY);
+    renderAccess(person({ accountStatus: "active" }));
+    fireEvent.click(screen.getByRole("button", { name: /archive account/i }));
+    const next = await screen.findByRole("button", { name: "Continue to archive" }) as HTMLButtonElement;
+    expect(next.disabled).toBe(true);
+    expect(screen.queryByLabelText("Successor for Budget")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Successor for Sales"), { target: { value: "sam" } });
+    expect(next.disabled).toBe(true);
+    const application = screen.getByLabelText("Successor for Metrics");
+    expect(within(application).queryByRole("option", { name: /Sam/ })).toBeNull();
+    fireEvent.change(application, { target: { value: "alex" } });
+    expect(next.disabled).toBe(false);
+    fireEvent.click(next);
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+    expect(admin.removeMember).not.toHaveBeenCalled();
+  });
+
   it("removes a local account only with the manager's step-up proof", async () => {
     localApi.stepUp.mockResolvedValue("step-up-token");
     localApi.fetchMySecurity.mockResolvedValue(SECURITY);
+    admin.previewDeparture.mockResolvedValue({ revision: "r", resources: [], connections: [] });
     admin.removeMember.mockResolvedValue(undefined);
     renderAccess(person({ accountStatus: "active" }));
 
-    fireEvent.click(screen.getByRole("button", { name: /remove from organization/i }));
+    fireEvent.click(screen.getByRole("button", { name: /archive account/i }));
+    fireEvent.click(await screen.findByText("Continue to archive"));
     const dialog = await screen.findByRole("dialog");
     fireEvent.change(await within(dialog).findByLabelText("Your password"), { target: { value: "manager password" } });
-    const confirm = within(dialog).getByRole("button", { name: "Remove from organization" }) as HTMLButtonElement;
+    const confirm = within(dialog).getByRole("button", { name: "Archive account" }) as HTMLButtonElement;
     await waitFor(() => expect(confirm.disabled).toBe(false));
     fireEvent.click(confirm);
 
-    await waitFor(() => expect(admin.removeMember).toHaveBeenCalledWith("dana", "step-up-token"));
+    await waitFor(() => expect(admin.removeMember).toHaveBeenCalledWith("dana", "step-up-token", { revision: "r", successors: [] }));
     expect(localApi.stepUp).toHaveBeenCalledWith("member.remove", { password: "manager password" });
     await waitFor(() => expect(push).toHaveBeenCalledWith("/admin/users"));
   });
@@ -64,15 +93,17 @@ describe("PersonAccess removal", () => {
   it("reports a member who is already gone as such, and leaves the page", async () => {
     localApi.stepUp.mockResolvedValue("step-up-token");
     localApi.fetchMySecurity.mockResolvedValue(SECURITY);
+    admin.previewDeparture.mockResolvedValue({ revision: "r", resources: [], connections: [] });
     admin.removeMember.mockRejectedValue(new ApiError({
       status: 404, code: "member_not_found", method: "DELETE", path: "/tenant/members/dana", message: "member_not_found"
     }));
     renderAccess(person({ accountStatus: "active" }));
 
-    fireEvent.click(screen.getByRole("button", { name: /remove from organization/i }));
+    fireEvent.click(screen.getByRole("button", { name: /archive account/i }));
+    fireEvent.click(await screen.findByText("Continue to archive"));
     const dialog = await screen.findByRole("dialog");
     fireEvent.change(await within(dialog).findByLabelText("Your password"), { target: { value: "manager password" } });
-    const confirm = within(dialog).getByRole("button", { name: "Remove from organization" }) as HTMLButtonElement;
+    const confirm = within(dialog).getByRole("button", { name: "Archive account" }) as HTMLButtonElement;
     await waitFor(() => expect(confirm.disabled).toBe(false));
     fireEvent.click(confirm);
 
@@ -84,12 +115,21 @@ describe("PersonAccess removal", () => {
     mode.dev = true;
     renderAccess(person({ accountStatus: "active" }));
     expect(screen.queryByRole("button", { name: "Change role" })).toBeNull();
-    expect(screen.queryByRole("button", { name: /remove from organization/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /archive account/i })).toBeNull();
     expect(screen.getAllByText(/not available in development mode/i).length).toBeGreaterThan(0);
   });
 });
 
 describe("PersonAccess role change", () => {
+  it("shows approval only after another owner has requested their own step-down", async () => {
+    renderAccess(person({ role: "owner", accountStatus: "active" }));
+    expect(screen.queryByRole("button", { name: "Approve step-down" })).toBeNull();
+    cleanup();
+    renderAccess(person({ role: "owner", accountStatus: "active", ownershipRequestedBy: "dana" }));
+    expect(screen.getByRole("button", { name: "Approve step-down" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /Archive account/ })).toBeNull();
+  });
+
   async function pickRole(label: string, confirmName: string) {
     fireEvent.click(screen.getByRole("button", { name: "Change role" }));
     const roleDialog = await screen.findByRole("alertdialog");

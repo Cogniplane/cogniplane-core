@@ -9,6 +9,10 @@ RUN apt-get update \
 # they MUST be set as ENV before the build step. Compose passes them as
 # build args; nothing about them is secret.
 ARG NEXT_PUBLIC_API_URL=http://localhost:3001
+ARG NEXT_PUBLIC_LOGIN_NAME=""
+ARG NEXT_PUBLIC_LOGIN_LOGO=""
+ENV NEXT_PUBLIC_LOGIN_NAME=$NEXT_PUBLIC_LOGIN_NAME
+ENV NEXT_PUBLIC_LOGIN_LOGO=$NEXT_PUBLIC_LOGIN_LOGO
 ARG NEXT_PUBLIC_DEV_USER_ID=""
 ARG NEXT_PUBLIC_DEV_TENANT_ID=""
 ARG NEXT_PUBLIC_DEV_AUTH_KEY=""

@@ -297,7 +297,7 @@ describe.skipIf(!adminDatabaseUrl())("tenant offboarding", () => {
     });
 
     expect(receipt.status).toBe("completed");
-    for (const table of ["local_identities", "local_passwords", "auth_action_tokens", "tenant_memberships"]) {
+    for (const table of ["accounts", "local_passwords", "auth_action_tokens", "tenant_memberships"]) {
       expect((await superuserPool().query(`SELECT 1 FROM ${table} WHERE tenant_id = $1`, [boot.tenantId])).rowCount, table).toBe(0);
     }
     expect((await superuserPool().query(`SELECT 1 FROM users WHERE user_id = ANY($1)`, [[boot.userId, removed.userId]])).rowCount).toBe(0);

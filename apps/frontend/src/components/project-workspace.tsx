@@ -17,6 +17,7 @@ import {
 } from "@/lib/project-api";
 import { archiveSession, deleteSession, interruptSession, restoreSession } from "@/lib/session-api";
 import { useProjectSessionPages, useSessionPages } from "@/hooks/use-session-pages";
+import { fetchModels } from "@/lib/api-client";
 import { queryKeys } from "@/lib/query-keys";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -24,6 +25,7 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle
 } from "@/components/ui/alert-dialog";
+import {ProjectReports} from "./reports/report-actions";
 import { ProjectFiles } from "./project-files";
 import { ProjectInstructionsEditor } from "./project-instructions-editor";
 import { ProjectSharing } from "./project-sharing";
@@ -77,6 +79,9 @@ export function ProjectWorkspace({
   const canEditProject = detail.data?.canEdit === true || canManageProject;
   const currentProject = detail.data?.project ?? project;
   const canAddSessions = canEditProject && !currentProject.archivedAt;
+  const models = useQuery({ queryKey: queryKeys.models.list(), queryFn: fetchModels,
+    enabled: view === "overview" && canAddSessions });
+  const canStartSession = canAddSessions && models.isSuccess && models.data.models.length > 0;
   const sessionWriteHelp = currentProject.archivedAt
     ? canManageProject
       ? "Restore this project in Settings to start or add sessions."
@@ -330,6 +335,7 @@ export function ProjectWorkspace({
           </div>
         ) : (
           <>
+          {detail.isSuccess && !currentProject.archivedAt && <ProjectReports projectId={project.projectId} canEdit={canEditProject}/>}
           <section aria-labelledby="project-sessions-title">
             <div className="flex items-center justify-between gap-3">
               <h3 id="project-sessions-title" ref={sessionHeading} tabIndex={-1} className="font-semibold focus-visible:outline-2 focus-visible:outline-ring">
@@ -337,7 +343,7 @@ export function ProjectWorkspace({
               </h3>
               <Button
                 size="sm"
-                disabled={mutate.isPending || removal.isPending || !canEditProject || Boolean(currentProject.archivedAt)}
+                disabled={mutate.isPending || removal.isPending || !canStartSession}
                 onClick={() =>
                   mutate.mutate(async () => {
                     const session = await createProjectSession(project.projectId);
@@ -348,6 +354,15 @@ export function ProjectWorkspace({
                 New session
               </Button>
             </div>
+            {canAddSessions && models.isError && (
+              <p role="alert" className="mt-3 text-sm">
+                Could not check model availability.{" "}
+                <button type="button" className="underline" disabled={models.isFetching} onClick={() => void models.refetch()}>Try again</button>
+              </p>
+            )}
+            {canAddSessions && !models.isError && models.data?.models.length === 0 && (
+              <p className="mt-3 text-sm text-on-surface-variant">New sessions need an available model.</p>
+            )}
             {!canAddSessions ? <p className="mt-3 text-sm text-on-surface-variant">{sessionWriteHelp}</p> : null}
             <div className="mt-3 flex gap-1" role="group" aria-label="Project session status">
               <Button
@@ -442,7 +457,7 @@ export function ProjectWorkspace({
             ) : !visiblePage.isPending && !visiblePage.isError ? (
               <p className="mt-4 text-sm text-on-surface-variant">
                 {sessionView === "active"
-                  ? canAddSessions ? "Start a session here or add an existing conversation." : "No active sessions in this project."
+                  ? canStartSession ? "Start a session here or add an existing conversation." : "No active sessions in this project."
                   : "No archived sessions in this project."}
               </p>
             ) : null}

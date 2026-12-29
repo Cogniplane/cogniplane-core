@@ -112,7 +112,7 @@ export function RoleChangeDialog(props: {
                       </span>
                       <span className="mt-0.5 block text-sm text-on-surface-variant">{ROLE_INFO[role].summary}</span>
                       {role === "owner" && !isCurrent ? (
-                        <span className="mt-1 block text-xs font-medium text-warning">Permanent. An owner cannot be demoted or removed later.</span>
+                        <span className="mt-1 block text-xs font-medium text-warning">An owner can step down only with approval from another owner.</span>
                       ) : null}
                     </span>
                   </label>

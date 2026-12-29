@@ -20,6 +20,7 @@ import { RedisPolicyInvalidationBus } from "./services/policy/policy-cache-inval
 import { PolicyService } from "./services/policy/policy-service.js";
 import { buildRuntimeAdapter } from "./services/runtime/build-runtime-adapters.js";
 import { TurnCoordinationBus } from "./services/turn-coordination-bus.js";
+import { applicationCapacity, checkLocalExecutor } from "./services/applications/execution-capacity.js";
 import { ApplicationActionStore } from "./services/applications/application-action-store.js";
 import { ApplicationTriggerStore } from "./services/applications/application-trigger-store.js";
 import { MailOutbox } from "./services/mail/mail-outbox.js";
@@ -104,7 +105,16 @@ export function buildAppDependencies(input: {
   const projectFiles = new ProjectFileStore(db, logger, privilegedDb);
   const datasets = new DatasetStore(db, bootstrap.artifactStorage);
   const applicationMail = isMailEnabled(config) ? new MailOutbox({ secret: config.DATA_ENCRYPTION_SECRET }) : null;
+  if (config.APPLICATION_LOCAL_EXECUTOR_ENABLED) checkLocalExecutor(config.APPLICATION_LOCAL_EXECUTOR_PYTHON);
+  const capacity = applicationCapacity(config, redis, {
+    onChange(ready) {
+      if (ready) logger.info("E2B report executor check passed");
+      else logger.warn("E2B report executor unavailable. Check the API key, template build and provider connectivity.");
+    }
+  });
   const applications = new ApplicationStore(db, {
+    coolingOffMs: config.APPLICATION_APPROVER_COOLING_OFF_MS,
+    capacity,
     mail: applicationMail,
     engineVersion: APPLICATION_ENGINE_VERSION,
     templateVersion: resolveExecutorTemplateVersion(config.E2B_TEMPLATE_ID),
@@ -119,6 +129,8 @@ export function buildAppDependencies(input: {
   });
   const applicationExecutor = new CompositeApplicationExecutor({
     e2b: new E2bApplicationExecutor({
+      onUnavailable: capacity.markE2bUnavailable,
+      onStarted: capacity.markE2bStarted,
       apiKey: config.E2B_API_KEY,
       templateId: config.E2B_TEMPLATE_ID,
       sandboxTimeoutMs: config.E2B_SANDBOX_TIMEOUT_MS,
@@ -145,6 +157,7 @@ export function buildAppDependencies(input: {
     logger
   });
   const applicationTestRunner = new ApplicationTestRunner({
+    capacity,
     applications,
     executor: applicationExecutor,
     policyGuard: applicationPolicyGuard,
@@ -290,9 +303,10 @@ export function buildAppDependencies(input: {
     applicationTriggers,
     applicationActions,
     applicationPolicyGuard,
+    capacity,
     applicationExecutor,
     applicationTestRunner,
-    applicationAuthoring,
+    applicationAuthoring, applicationUtilityClient,
     builtinConnectors,
     overlays
   };

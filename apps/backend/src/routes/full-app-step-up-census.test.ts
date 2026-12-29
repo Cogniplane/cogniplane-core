@@ -132,11 +132,11 @@ describe("conditional full-app registration", () => {
     expect(routes.has("POST /me/security/passkeys/options")).toBe(accounts && passkeys);
     const expected = new Set(enabled);
     for (const route of enabled) {
-      const accountRoute = / \/(auth\/(refresh|logout|local|passkey|step-up)|me\/security)/.test(route)
+      const accountRoute = / \/(auth\/(refresh|logout|installation|invitations|local|passkey|step-up)|me\/(security|profile|test-email|setup-checklist))/.test(route)
         || /^POST \/tenant\/members(?:$|\/)/.test(route)
         || route === "PUT /tenant/settings/security";
       const passkeyRoute = /passkey/.test(route);
-      const mailRoute = route === "POST /auth/local/password/forgot";
+      const mailRoute = route === "POST /auth/local/password/forgot" || route === "POST /auth/local/mfa/email";
       if ((!accounts && accountRoute) || (!passkeys && passkeyRoute) || (!mail && mailRoute)) {
         expected.delete(route);
       }

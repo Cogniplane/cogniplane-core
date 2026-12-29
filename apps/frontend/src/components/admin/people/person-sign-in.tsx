@@ -123,11 +123,11 @@ export function PersonSignIn({ person, actor, onStatus }: { person: AdminUser; a
           ) : null}
           {status === "disabled" ? (
             <Button variant="outline" size="sm" disabled={pending} onClick={() => setEnableOpen(true)}>
-              Enable account…
+              Reactivate account…
             </Button>
           ) : (
             <Button variant="ghost" size="sm" className="text-danger hover:bg-danger-surface hover:text-danger" disabled={pending} onClick={() => setDisableOpen(true)}>
-              Disable account…
+              Suspend account…
             </Button>
           )}
         </div>
@@ -158,23 +158,23 @@ export function PersonSignIn({ person, actor, onStatus }: { person: AdminUser; a
         open={disableOpen}
         onOpenChange={setDisableOpen}
         action="member.disable"
-        title={`Disable ${name}'s account?`}
-        description="They cannot sign in, all of their sessions end, running agent work stops, and their scheduled jobs are turned off. You can enable the account again later."
-        confirmLabel="Disable account"
+        title={`Suspend ${name}'s account?`}
+        description="They cannot sign in, all of their sessions end, running agent work stops, and their scheduled jobs are turned off. Assignments stay in place. You can reactivate the account later."
+        confirmLabel="Suspend account"
         destructive
         run={async (token) => {
           await disableMember(person.userId, token);
           await refreshPeople();
-          onStatus(`${name}'s account is disabled.`);
+          onStatus(`${name}'s account is suspended.`);
         }}
       />
       <StepUpDialog
         open={enableOpen}
         onOpenChange={setEnableOpen}
         action="member.enable"
-        title={`Enable ${name}'s account?`}
-        description="Their password works again. An account that was not set up needs a new setup link. Their scheduled jobs stay off until they turn them on."
-        confirmLabel="Enable account"
+        title={`Reactivate ${name}'s account?`}
+        description="They must sign in again and review their connections. An account that was not set up needs a new setup link. Their scheduled jobs stay off until they turn them on."
+        confirmLabel="Reactivate account"
         run={async (token) => {
           const next = await enableMember(person.userId, token);
           await refreshPeople();

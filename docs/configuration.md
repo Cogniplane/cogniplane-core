@@ -50,8 +50,12 @@ link here instead of repeating these rules.
 - `MAINTENANCE_DATABASE_URL` is required in every mode: `loadConfig` checks it
   for `jwt`, and `buildApp` (`app.ts`) for every mode. Startup refuses a runtime
   role with administrative rights ([database roles](database-roles.md)).
-- `E2B_API_KEY` and a real `E2B_TEMPLATE_ID` are required, except for migration
-  commands. `RUNTIME_GATEWAY_BASE_URL` must name a loopback host.
+- For E2B, set both `E2B_API_KEY` and a real `E2B_TEMPLATE_ID`. Omit both
+  for the core and for chat without shell commands. `RUNTIME_GATEWAY_BASE_URL`
+  must still name a loopback host.
+- `APPLICATION_WORKER_ENABLED` and the standalone worker require E2B or
+  explicit `APPLICATION_LOCAL_EXECUTOR_ENABLED`. See [application
+  workers](architecture/applications.md#architecture).
 - GitHub and Notion OAuth each need all three of their variables;
   `PIPEDREAM_CLIENT_ID`, `PIPEDREAM_CLIENT_SECRET` and `PIPEDREAM_PROJECT_ID` go
   together.
@@ -93,13 +97,13 @@ from build arguments). Frontend variables are in `apps/frontend/.env.example`
 | `API_HOST` | string | `unset` | [startup rules](#startup-rules), [operations](operations.md) |
 | `API_PORT` | number, integer, > 0 | `3001` | [operations](operations.md) |
 | `API_ORIGIN` | string, URL | `"http://localhost:3000"` | [startup rules](#startup-rules), [auth](architecture/auth.md) |
-| `DATABASE_URL` | string, minimum 1 | `"postgres://app_user:app_user_password@localhost:5432/cogniplane"` | [database-roles](database-roles.md), [self-hosting](self-hosting.md) |
+| `DATABASE_URL` | string, minimum 1 | `"postgres://app_user:app_user_password@localhost:5432/cogniplane"` | [local-accounts](architecture/local-accounts.md), [database-roles](database-roles.md) |
 | `MODEL_SPENDING_MONTHLY_LIMIT_USD` | number, minimum 0, maximum 1_000_000 | `unset` | [model-spending](architecture/model-spending.md), [self-hosting](self-hosting.md) |
 | `MODEL_SPENDING_TURN_RESERVATION_USD` | number, minimum 0.000001, maximum 1_000_000 | `1` | [model-spending](architecture/model-spending.md), [self-hosting](self-hosting.md) |
 | `LOCAL_DEV_USER_ID` | string, minimum 1 | `"local-dev-user"` | [startup rules](#startup-rules), [auth](architecture/auth.md) |
 | `ADMIN_USER_IDS` | string | `unset` | [startup rules](#startup-rules), [getting-started](getting-started.md) |
-| `ANTHROPIC_API_KEY` | string, minimum 1 | `unset` | [models](architecture/models.md), [docker-deploy](docker-deploy.md) |
-| `OPENAI_API_KEY` | string, minimum 1 | `unset` | [models](architecture/models.md), [getting-started](getting-started.md) |
+| `ANTHROPIC_API_KEY` | string, minimum 1 | `unset` | [models](architecture/models.md) |
+| `OPENAI_API_KEY` | string, minimum 1 | `unset` | [models](architecture/models.md) |
 | `GOOGLE_API_KEY` | string, minimum 1 | `unset` | [models](architecture/models.md) |
 | `OPENROUTER_API_KEY` | string, minimum 1 | `unset` | [models](architecture/models.md) |
 | `ZAI_API_KEY` | string, minimum 1 | `unset` | [models](architecture/models.md) |
@@ -194,10 +198,10 @@ from build arguments). Frontend variables are in `apps/frontend/.env.example`
 | `SCHEDULER_MAX_CONCURRENT_JOBS` | number, integer, > 0 | `2` | [runtime](architecture/runtime.md), [self-hosting](self-hosting.md) |
 | `SCHEDULER_JOB_TIMEOUT_MS` | number, integer, > 0 | `300000` | [runtime](architecture/runtime.md), [tools](architecture/tools.md) |
 | `SCHEDULER_MAX_CONSECUTIVE_FAILURES` | number, integer, > 0 | `5` | [runtime](architecture/runtime.md), [self-hosting](self-hosting.md) |
-| `APPLICATION_WORKER_ENABLED` | boolean | `false` | [applications](architecture/applications.md), [decisions](decisions.md) |
+| `APPLICATION_WORKER_ENABLED` | boolean | `false` | [startup rules](#startup-rules), [applications](architecture/applications.md) |
 | `APPLICATION_WORKER_POLL_INTERVAL_MS` | number, integer, > 0 | `5000` | [applications](architecture/applications.md) |
 | `APPLICATION_APPROVER_COOLING_OFF_MS` | number, integer, minimum 0 | `86400000` | [applications](architecture/applications.md) |
-| `APPLICATION_LOCAL_EXECUTOR_ENABLED` | boolean | `false` | [applications](architecture/applications.md), [decisions](decisions.md) |
+| `APPLICATION_LOCAL_EXECUTOR_ENABLED` | boolean | `false` | [startup rules](#startup-rules), [applications](architecture/applications.md) |
 | `APPLICATION_LOCAL_EXECUTOR_PYTHON` | string, minimum 1 | `"python3"` | [applications](architecture/applications.md) |
 | `AUTH_MODE` | one of ["jwt", "dev-headers"] | `"dev-headers"` | [startup rules](#startup-rules), [auth](architecture/auth.md) |
 | `LOCAL_AUTH_HASH_CONCURRENCY` | number, integer, minimum 1, maximum 64 | `2` | [local-accounts](architecture/local-accounts.md) |
@@ -232,7 +236,7 @@ from build arguments). Frontend variables are in `apps/frontend/.env.example`
 | `JWT_VERIFICATION_KEYS` | JSON object of key IDs to secrets of at least 32 characters | `{}` | [startup rules](#startup-rules), [auth](architecture/auth.md) |
 | `REDIS_URL` | string, URL | `unset` | [startup rules](#startup-rules), [data](architecture/data.md) |
 | `E2B_API_KEY` | string, minimum 1 | `unset` | [startup rules](#startup-rules), [applications](architecture/applications.md) |
-| `E2B_TEMPLATE_ID` | string, minimum 1 | `"replace-with-your-template-id"` | [startup rules](#startup-rules), [sandbox](architecture/sandbox.md) |
+| `E2B_TEMPLATE_ID` | string | `""` | [startup rules](#startup-rules), [sandbox](architecture/sandbox.md) |
 | `E2B_SANDBOX_TIMEOUT_MS` | number, integer, > 0 | `1800000` | [startup rules](#startup-rules), [sandbox](architecture/sandbox.md) |
 | `DEEP_AGENTS_EXECUTE_TIMEOUT_MS` | number, integer, > 0 | `120000` | [sandbox](architecture/sandbox.md) |
 | `E2B_NETWORK_CONFIRM_TIMEOUT_MS` | number, integer, > 0 | `20000` | [sandbox](architecture/sandbox.md) |

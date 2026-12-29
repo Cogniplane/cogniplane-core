@@ -11,7 +11,10 @@ db_env=(
 )
 
 docker run --rm --network none -w /app/apps/backend "$backend_image" \
-  node --input-type=module -e "await import('e2b'); await import('file-type')"
+  node --input-type=module -e "await import('e2b'); await import('file-type')
+    const { access } = await import('node:fs/promises')
+    for (const name of ['setup-code','bootstrap','create-organization','recover-owner','return','email'])
+      await access('dist/scripts/auth-' + name + '.js')"
 
 docker run --rm --network "$network" "${db_env[@]}" \
   -e MIGRATION_DATABASE_URL=postgres://postgres:postgres@postgres:5432/cogniplane \
@@ -31,7 +34,7 @@ backend=$(docker run -d --network "$network" "${db_env[@]}" \
   -e AUTH_MODE=jwt -e REDIS_URL=redis://redis:6379 \
   -e JWT_SECRET=smoke-only-local-jwt-signing-secret \
   -e DATA_ENCRYPTION_SECRET=smoke-only-local-data-encryption-secret \
-  -e API_HOST=127.0.0.1 -e E2B_API_KEY=smoke-test -e E2B_TEMPLATE_ID=smoke-template \
+  -e API_HOST=127.0.0.1 \
   -e ARTIFACT_STORAGE_ROOT=/var/lib/cogniplane/artifacts -e SKILL_BUNDLE_STORAGE_ROOT=/var/lib/cogniplane/skills \
   "$backend_image")
 containers+=("$backend")

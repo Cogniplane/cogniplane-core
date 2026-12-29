@@ -34,6 +34,7 @@ vi.mock("../../../../lib/admin-api", () => ({
   getAdminPersonAccess: vi.fn(),
   setUserBetaTester: vi.fn(),
   changeMemberRole: vi.fn(),
+  previewDeparture: vi.fn(async () => ({ revision: "v1", jobs: 0, invitations: 0, reviews: 0, resources: [], connections: [] })),
   removeMember: vi.fn()
 }));
 vi.mock("../../../../lib/local-auth-api", async (importOriginal) => ({
@@ -247,8 +248,8 @@ describe("role change", () => {
     expect((within(reopened).getByRole("button", { name: "Continue" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("offers only permitted roles and confirms owner elevation as permanent", async () => {
-    vi.mocked(changeMemberRole).mockResolvedValue(undefined);
+  it("offers only permitted roles and explains independent review for ownership", async () => {
+    vi.mocked(changeMemberRole).mockResolvedValue({});
     renderPage();
     await screen.findByRole("heading", { level: 2, name: "Dana Scully" });
     fireEvent.click(within(access()).getByRole("button", { name: "Change role" }));
@@ -262,7 +263,7 @@ describe("role change", () => {
     fireEvent.click(radios[2]!);
     fireEvent.click(next);
     expect(within(dialog).getByRole("heading", { name: "Make Dana Scully an owner?" })).toBeTruthy();
-    expect(dialog.textContent).toMatch(/You cannot undo this\. No one, including other owners, can demote or remove an owner\./);
+    expect(dialog.textContent).toMatch(/Another active owner must confirm when available/);
     expect(changeMemberRole).not.toHaveBeenCalled();
 
     vi.mocked(listAdminUsers).mockResolvedValue(people().map((user) => user.userId === "dana" ? { ...user, role: "owner" as const } : user));
@@ -298,7 +299,7 @@ describe("role change", () => {
     expect(within(access()).queryByRole("button", { name: "Change role" })).toBeNull();
     expect(within(access()).getByText("Only owners can change roles.")).toBeTruthy();
     // Admins can still remove members, as the backend permits.
-    expect(within(access()).getByRole("button", { name: /Remove from organization/ })).toBeTruthy();
+    expect(within(access()).getByRole("button", { name: /Archive account/ })).toBeTruthy();
   });
 
   it("hides role change and removal for an owner and for yourself", async () => {
@@ -306,7 +307,7 @@ describe("role change", () => {
     renderPage();
     await screen.findByRole("heading", { level: 2, name: "Olivia Owner" });
     expect(within(access()).queryByRole("button", { name: "Change role" })).toBeNull();
-    expect(within(access()).queryByRole("button", { name: /Remove from organization/ })).toBeNull();
+    expect(within(access()).queryByRole("button", { name: /Archive account/ })).toBeNull();
     expect(within(access()).getByText("You cannot change your own role.")).toBeTruthy();
     expect(within(access()).getByText("You cannot remove yourself.")).toBeTruthy();
   });
@@ -338,22 +339,22 @@ describe("removal", () => {
   async function openRemoval() {
     renderPage();
     await screen.findByRole("heading", { level: 2, name: "Dana Scully" });
-    fireEvent.click(within(access()).getByRole("button", { name: /Remove from organization/ }));
-    return proofDialog("Remove Dana Scully from the organization?", "Remove from organization");
+    fireEvent.click(within(access()).getByRole("button", { name: /Archive account/ }));
+    fireEvent.click(await within(access()).findByText("Continue to archive"));
+    return proofDialog("Archive Dana Scully's account?", "Archive account");
   }
 
   it("states the effects, blocks closing while pending, and keeps a failure retryable", async () => {
     let fail!: (error: Error) => void;
     vi.mocked(removeMember).mockImplementationOnce(() => new Promise((_resolve, reject) => { fail = reject; }));
     const { dialog, confirm } = await openRemoval();
-    expect(dialog.textContent).toMatch(/lose access to this organization on their next request/);
-    expect(dialog.textContent).toMatch(/scheduled jobs are turned off/);
-    expect(dialog.textContent).toMatch(/cannot guarantee revocation at the external service/);
-    expect(dialog.textContent).toMatch(/past sessions are not deleted\. You cannot undo this\./);
+    expect(dialog.textContent).toMatch(/end all sessions/);
+    expect(dialog.textContent).toMatch(/Personal credentials never transfer/);
+    expect(dialog.textContent).toMatch(/external service/);
     expect(removeMember).not.toHaveBeenCalled();
 
     fireEvent.click(confirm);
-    await waitFor(() => expect(removeMember).toHaveBeenCalledWith("dana", "step-up-token"));
+    await waitFor(() => expect(removeMember).toHaveBeenCalledWith("dana", "step-up-token", { revision: "v1", successors: [] }));
     expect((within(dialog).getByRole("button", { name: "Cancel" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.keyDown(dialog, { key: "Escape" });
     expect(screen.getByRole("dialog")).toBeTruthy();
@@ -364,7 +365,7 @@ describe("removal", () => {
     vi.mocked(removeMember).mockResolvedValueOnce(undefined);
     fireEvent.click(confirm);
     await waitFor(() => expect(nav.push).toHaveBeenCalledWith("/admin/users"));
-    expect(toast.success).toHaveBeenCalledWith("Dana Scully was removed from the organization.");
+    expect(toast.success).toHaveBeenCalledWith("Dana Scully was archived.");
     expect(removeMember).toHaveBeenCalledTimes(2);
   });
 
@@ -372,7 +373,7 @@ describe("removal", () => {
     const { dialog } = await openRemoval();
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    await waitFor(() => expect(document.activeElement).toBe(within(access()).getByRole("button", { name: /Remove from organization/ })));
+    await waitFor(() => expect(document.activeElement).toBe(within(access()).getByRole("button", { name: /Archive account/ })));
     expect(removeMember).not.toHaveBeenCalled();
   });
 

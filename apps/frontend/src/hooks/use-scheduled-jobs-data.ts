@@ -209,7 +209,7 @@ export function useScheduledJobsData() {
       try {
         await submitJobMutation.mutateAsync({
           editingId: editingJobId,
-          draft: { ...jobDraft, enabled: editingJobId ? jobDraft.enabled : enabled === true }
+          draft: { ...jobDraft, enabled: enabled ?? (editingJobId ? jobDraft.enabled : false) }
         });
         setEditingJobId(null);
         setOriginalJobDraft(null);

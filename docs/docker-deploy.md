@@ -22,17 +22,17 @@ on the host.
 
 ## Run
 
-Prerequisites: Docker with Compose, an E2B account and a key for at least one
-[model provider](architecture/models.md#model-providers). Clone, install and
-build the E2B template as in [getting started](getting-started.md#steps) (the
-build runs on the host).
+Install Docker with Compose. The core starts without external services.
+For chat, add a provider key. For shell commands, configure both E2B values
+as in [getting started](getting-started.md#steps). With that pair, you can set
+`APPLICATION_WORKER_ENABLED=true` to run applications in the API process.
 
 Create `.env` in the repository root (Compose reads it):
 
 ```
-E2B_API_KEY=e2b_...
-E2B_TEMPLATE_ID=<id from the build>
-ANTHROPIC_API_KEY=...            # or another provider key (see model providers)
+# E2B_API_KEY=e2b_...
+# E2B_TEMPLATE_ID=<id from the build>
+# ANTHROPIC_API_KEY=...            # or another provider key (see model providers)
 POSTGRES_PASSWORD=<openssl rand -hex 32>
 APP_USER_PASSWORD=<another value>
 MAINTENANCE_USER_PASSWORD=<another value>

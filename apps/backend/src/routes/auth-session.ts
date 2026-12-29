@@ -217,7 +217,7 @@ export async function prepareSession(
   config: AppConfig,
   refreshTokens: RefreshTokenRotationService,
   identity: SessionIdentity
-): Promise<{ accessToken: string; refreshToken: string }> {
+): Promise<{ accessToken: string; refreshToken: string;familyId:string }> {
   const sessionClaims = {
     amr: identity.amr,
     auth_time: Math.floor(Date.now() / 1000),
@@ -248,7 +248,7 @@ export async function prepareSession(
     jti: refreshTokenId,
     familyId: refreshFamilyId
   });
-  return { accessToken, refreshToken };
+  return { accessToken, refreshToken,familyId:refreshFamilyId };
 }
 
 export async function registerSessionRoutes(
@@ -498,10 +498,12 @@ export async function registerSessionRoutes(
     }
 
     const user = await db.query(
-      `SELECT u.user_id, u.email, u.display_name, tm.role, t.tenant_id, t.tenant_name, t.slug
+      `SELECT u.user_id, u.email, u.display_name, tm.role, t.tenant_id, t.tenant_name, t.slug,
+              CASE WHEN a.checklist_dismissed_at IS NULL AND tm.role = 'owner' THEN a.setup_mode END AS setup_mode
        FROM users u
        JOIN tenant_memberships tm ON tm.user_id = u.user_id
        JOIN tenants t ON t.tenant_id = tm.tenant_id
+       JOIN accounts a ON a.tenant_id = tm.tenant_id AND a.user_id = tm.user_id
        WHERE u.user_id = $1 AND tm.tenant_id = $2
        LIMIT 1`,
       [request.auth.userId, request.auth.tenantId]
@@ -519,6 +521,7 @@ export async function registerSessionRoutes(
       tenantId: row.tenant_id,
       tenantName: row.tenant_name,
       tenantSlug: row.slug,
+      ...(row.setup_mode ? { setupMode: row.setup_mode } : {}),
       role: row.role
     });
   });

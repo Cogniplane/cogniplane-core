@@ -1,3 +1,4 @@
+import {seedSessionReview} from "./support/fixtures.js";
 // Admin reads of member sessions on PostgreSQL (issue #45, "Audit admin
 // transcript reads" and "Handle sessions in Trash"). The unit tests of these
 // routes use a fake client, so they cannot show that `app_user` can write the
@@ -45,6 +46,7 @@ async function seedMemberSession(
      VALUES ($1, $2, $3, $4, 'assistant', 'completed', 'private-transcript-sentinel', '2026-10-04T10:00:00Z')`,
     [`message_${randomUUID()}`, tenant.tenantId, sessionId, tenant.memberId]
   );
+  await seedSessionReview(tenant.tenantId,tenant.adminId,sessionId);
   return sessionId;
 }
 

@@ -1,5 +1,6 @@
 "use client";
 
+import {DeviceSettings} from "./device-settings";
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useQuery, type UseQueryResult } from "@tanstack/react-query";
 import { type MySecurityResponse, PASSWORD_MIN_LENGTH, type PasskeySummary } from "@cogniplane/shared-types";
@@ -685,6 +686,7 @@ export function SecuritySection() {
     <div className="flex flex-col gap-6">
       <PasswordChange security={security} />
       <TwoStepVerification security={security} />
+      <DeviceSettings/>
       <SignOutEverywhere />
     </div>
   );

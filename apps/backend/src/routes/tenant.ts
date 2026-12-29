@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 
 import {
+  ArchiveRequestSchema,
   TenantDetailsSchema,
   TenantProviderKeyUpdateRequestSchema
 } from "@cogniplane/shared-types";
@@ -19,17 +20,21 @@ import {
   cancelOpenLinks,
   lockLocalIdentityForMembershipChange
 } from "../services/auth/local-account-service.js";
-import { type LocalAuth, requireStepUp } from "../services/auth/local-auth.js";
+import { reviewOwnership } from "../services/ownership.js";
+import { type LocalAuth, isStrongProof, requireStepUp } from "../services/auth/local-auth.js";
 import { type AfterSecurityChange, withSecurityChange } from "../services/auth/security-change.js";
 import type { StepUpRoute } from "../services/auth/step-up-routes.js";
 import { LocalMfaService } from "../services/auth/local-mfa-service.js";
 import type { DataRouteControl } from "../services/data-route-control.js";
 import { currentRole, isManager, lockTenantMembership, mayAssignRole, ownerRoleRefusal } from "../services/member-authority.js";
+import { cancelPendingReviews, departure, handOver } from "../services/departure.js";
 import { removeTenantMember, revokeMemberConnections } from "../services/tenant-member-removal.js";
 import type { GithubConnectionService } from "../services/integrations/github/github-connection-service.js";
 import type { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 import type { TenantOrgSettingsStore } from "../services/tenant-org-settings-store.js";
-import { registerLocalMemberRoutes } from "./tenant-local-members.js";
+import type { TeamStore } from "../services/team-store.js";
+import { registerTeamRoutes } from "./teams.js";
+import { directoryPageSchema, registerLocalMemberRoutes } from "./tenant-local-members.js";
 
 const tenantUpdateSchema = z.object({
   tenantName: z.string().trim().min(1).max(200).optional()
@@ -46,7 +51,7 @@ const marketplaceSchema = z.object({
 });
 
 const memberRoleSchema = z.object({
-  role: z.string()
+  role: z.string(), stepDown: z.literal(true).optional()
 });
 const memberParamsSchema = z.object({
   userId: z.string().trim().min(1).max(80).regex(/^[a-z0-9][a-z0-9-_]*$/)
@@ -73,6 +78,7 @@ export async function registerTenantRoutes(
   app: FastifyInstance,
   {
     db,
+    teams,
     tenantOrgSettings,
     githubConnections,
     afterSecurityChange,
@@ -81,6 +87,7 @@ export async function registerTenantRoutes(
     dataRoutes
   }: {
     db: Pool;
+    teams?: TeamStore;
     tenantOrgSettings: TenantOrgSettingsStore;
     githubConnections?: GithubConnectionService;
     /**
@@ -101,10 +108,7 @@ export async function registerTenantRoutes(
 ): Promise<void> {
   if (!integrationDescriptors) throw new Error("Tenant routes require the app integration registry.");
   if (localAuth) {
-    await registerLocalMemberRoutes(app, {
-      localAuth,
-      ownerNotice: (request, change) => dataRoutes.ownerNotice(request, change)
-    });
+    await registerLocalMemberRoutes(app, { localAuth });
   }
 
   /**
@@ -119,6 +123,8 @@ export async function registerTenantRoutes(
     }
     return (await requireStepUp(request, reply, localAuth, route)) !== null;
   }
+
+  if (teams) registerTeamRoutes(app, teams, (request, reply) => requireManagerStepUp(request, reply, "POST /teams/changes"));
 
   app.get("/tenant", async (request, reply) => {
     const { tenantId } = request.auth;
@@ -274,7 +280,7 @@ export async function registerTenantRoutes(
                 li.status AS account_status, li.last_login_at
          FROM tenant_memberships tm
          JOIN users u ON u.user_id = tm.user_id
-         JOIN local_identities li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
+         JOIN accounts li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
          WHERE tm.tenant_id = $1
          ORDER BY tm.created_at ASC`,
         [tenantId]
@@ -294,7 +300,7 @@ export async function registerTenantRoutes(
     );
   });
 
-  // Update member role (owner/admin only, cannot demote owner)
+  // An owner can step down only by request and independent confirmation.
   app.put("/tenant/members/:userId/role", async (request, reply) => {
     if (!requireRole(request, reply, "owner", "admin")) return;
 
@@ -318,15 +324,20 @@ export async function registerTenantRoutes(
         .send({ error: role === "owner" ? "only_owner_can_assign_owner" : "only_owner_can_assign_admin" });
     }
 
-    // Cannot change your own role
-    if (targetUserId === request.auth.userId) {
+    const stepDown = parsed.value.stepDown && role === "member" && request.auth.role === "owner";
+    if (targetUserId === request.auth.userId && !stepDown) {
       return reply.code(400).send({ error: "cannot_change_own_role" });
     }
 
     // A role decides what the account can do: an access token alone must not
     // make an account an admin or an owner, for example one that the token's
     // holder created. Same rule as removal.
-    if (!(await requireManagerStepUp(request, reply, "PUT /tenant/members/:userId/role"))) return reply;
+    if (!localAuth) return reply.code(403).send({ error: "step_up_required" });
+    const proof = await requireStepUp(request, reply, localAuth, "PUT /tenant/members/:userId/role");
+    if (!proof) return reply;
+    if ((role === "owner" || stepDown) && !isStrongProof(proof)) {
+      return reply.code(403).send({ error: "ownership_mfa_required" });
+    }
 
     const outcome = await withSecurityChange(db, tenantId, afterSecurityChange, async (client, change) => {
       // The tenant's membership lock first, as every manager change takes it
@@ -354,7 +365,8 @@ export async function registerTenantRoutes(
         return { kind: "refused" as const, error: assignRefusal === "not_a_manager" ? "forbidden" : assignRefusal };
       }
 
-      if (target.rows[0].role === "owner" && role !== "owner") {
+      if (stepDown && (actorRole !== "owner" || target.rows[0].role !== "owner")) return { kind: "cannot_demote_owner" as const };
+      if (target.rows[0].role === "owner" && role !== "owner" && !stepDown) {
         return { kind: "cannot_demote_owner" as const };
       }
 
@@ -371,17 +383,48 @@ export async function registerTenantRoutes(
         return { kind: "account_not_active" as const };
       }
 
+      if (stepDown || (role === "owner" && target.rows[0].role !== "owner")) {
+        const review = await reviewOwnership(client, tenantId, request.auth.userId, targetUserId, !!stepDown);
+        if (review === "requested") {
+          await AuditEventStore.createInTransaction(client, {
+            ...tenantAudit(request, "tenant.ownership_requested", { targetUserId, role }),
+            alsoInTransaction: dataRoutes.ownerNotice(request, {
+              setting: "ownership_request", targetUserId, role
+            })
+          });
+        }
+        if (review === "requested" || review === "pending") return { kind: "pending" as const };
+        if (review !== "approved") return { kind: "ownership_refused" as const, error: review };
+      }
       const result = await client.query(
-        `UPDATE tenant_memberships SET role = $1, role_granted_at = CASE WHEN role IS DISTINCT FROM $1 THEN NOW() ELSE role_granted_at END, updated_at = NOW()
+        `UPDATE tenant_memberships SET role = $1, ownership_request_by=NULL, ownership_request_at=NULL,
+          ownership_request_version=NULL, ownership_target_version=NULL, role_granted_at = CASE WHEN role IS DISTINCT FROM $1 THEN NOW() ELSE role_granted_at END, updated_at = NOW()
           WHERE tenant_id = $2 AND user_id = $3
           RETURNING tenant_id, user_id, role`,
         [role, tenantId, targetUserId]
       );
+      if (stepDown) {
+        // A later re-promotion must not revive this owner's old nominations.
+        await client.query(`UPDATE tenant_memberships SET ownership_request_by=NULL, ownership_request_at=NULL,
+          ownership_request_version=NULL, ownership_target_version=NULL
+          WHERE tenant_id=$1 AND ownership_request_by=$2`, [tenantId, targetUserId]);
+      }
       // A link issued while the member had the old role must not outlive it:
       // an admin who got a member's reset link must not keep it after the
       // member becomes an owner or admin.
       if (target.rows[0].role !== role) {
         await cancelOpenLinks(client, tenantId, targetUserId);
+        if (role === "member") {
+          // Restoring a manager role requires a new session review.
+          await client.query(
+            `UPDATE session_reviews SET state='closed'
+             WHERE tenant_id=$1 AND user_id=$2 AND state IN ('pending','approved')`,
+            [tenantId, targetUserId]
+          );
+        }
+        // Promotion later must not reactivate offers issued under the old role.
+        await client.query("UPDATE applications SET offered_by=NULL WHERE tenant_id=$1 AND offered_by=$2",
+          [tenantId, targetUserId]);
         // A promotion into the group the MFA policy covers ends the member's
         // sessions when the member has no second factor yet.
         await LocalMfaService.applyPolicyToRoleChange(change, targetUserId, target.rows[0].role, role as "owner" | "admin" | "member");
@@ -394,7 +437,7 @@ export async function registerTenantRoutes(
           previousRole: target.rows[0].role,
           role
         }),
-        alsoInTransaction: isPromotionToPrivileged
+        alsoInTransaction: isPromotionToPrivileged || stepDown
           ? dataRoutes.ownerNotice(request, {
               setting: "member_role",
               targetUserId,
@@ -411,6 +454,8 @@ export async function registerTenantRoutes(
       return reply.code(404).send({ error: "member_not_found" });
     }
 
+    if (outcome.kind === "pending") return reply.code(202).send({ pending: true });
+    if (outcome.kind === "ownership_refused") return reply.code(409).send({ error: "ownership_" + outcome.error });
     if (outcome.kind === "cannot_demote_owner") {
       return reply.code(403).send({ error: "cannot_demote_owner" });
     }
@@ -430,7 +475,39 @@ export async function registerTenantRoutes(
     return reply.send(outcome.row);
   });
 
-  // Remove member (owner/admin only)
+  app.get("/tenant/archives", async (request, reply) => {
+    if (!requireRole(request, reply, "owner")) return;
+    reply.header("Cache-Control", "no-store");
+    const { tenantId } = request.auth;
+    const page = parseRequestInput(reply, directoryPageSchema, request.query);
+    if (!page.ok) return page.response;
+    return withTenantScope(db, tenantId, async client => (await client.query(
+      `SELECT a.user_id AS "userId", u.email, u.display_name AS "displayName",
+          i.invitation_id AS "invitationId",i.revision,i.attested_at IS NULL AS "needsOperator"
+       FROM accounts a JOIN users u USING (user_id) LEFT JOIN invitations i
+         ON i.tenant_id=a.tenant_id AND i.return_user_id=a.user_id AND i.token_hash IS NOT NULL
+           AND i.expires_at>clock_timestamp()
+       WHERE a.tenant_id=$1 AND a.status='removed'
+         AND (strpos(lower(u.email), lower($2)) > 0 OR strpos(lower(u.display_name), lower($2)) > 0
+             OR strpos(lower(a.user_id), lower($2)) > 0)
+       ORDER BY a.updated_at DESC,a.user_id LIMIT 26 OFFSET $3`, [tenantId, page.value.search, page.value.offset])).rows);
+  });
+
+  app.get("/tenant/members/:userId/departure", async (request, reply) => {
+    if (!requireRole(request, reply, "owner", "admin")) return;
+    const params = parseRequestInput(reply, memberParamsSchema, request.params);
+    if (!params.ok) return params.response;
+    const { tenantId, userId, role } = request.auth;
+    const target = params.value.userId;
+    const inventory = await withTenantScope(db, tenantId, client => departure(client, tenantId, target));
+    if (!inventory) return reply.code(404).send({ error: "member_not_found" });
+    if (userId === target || inventory.role === "owner" || (inventory.role === "admin" && role !== "owner")) {
+      return reply.code(403).send({ error: "forbidden" });
+    }
+    return reply.header("Cache-Control", "no-store").send(inventory);
+  });
+
+  // Archive after review, or explicitly record orphaned projects for recovery.
   app.delete("/tenant/members/:userId", async (request, reply) => {
     if (!requireRole(request, reply, "owner", "admin")) return;
 
@@ -444,7 +521,7 @@ export async function registerTenantRoutes(
       return reply.code(400).send({ error: "cannot_remove_self" });
     }
 
-    // Removing a local account ends it for good, so it needs the manager's
+    // Archiving an account ends its current access and needs the manager's
     // fresh proof, like reset and disable.
     if (!(await requireManagerStepUp(request, reply, "DELETE /tenant/members/:userId"))) return reply;
 
@@ -485,14 +562,26 @@ export async function registerTenantRoutes(
         return { kind: "only_owner_can_remove_admin" as const };
       }
 
-      // The removal lasts (services/tenant-member-removal.ts): it disables the
-      // member's scheduled jobs, deletes the member's project roles and the
-      // membership, and ends the account.
+      const plan = z.union([ArchiveRequestSchema, z.object({ emergency: z.literal(true) }).strict()]).safeParse(request.body);
+      if (!plan.success) return { kind: "review_required" as const };
+      const inventory = await departure(client, tenantId, targetUserId, true);
+      if (!inventory) return { kind: "missing" as const };
+      const required = inventory.resources.filter(r => r.needsSuccessor);
+      if ("emergency" in plan.data) {
+        // Only projects have an explicit orphan recovery queue. Suspend
+        // immediately when a dataset or application still needs a successor.
+        if (required.some(r => r.kind !== "project")) return { kind: "review_required" as const };
+      } else if (!await handOver(client, tenantId, request.auth.userId, actorRole, inventory, plan.data)) {
+        return { kind: "review_required" as const };
+      }
+      await cancelPendingReviews(client, tenantId, targetUserId);
       const { projectRolesRemoved } = await removeTenantMember(change, targetUserId);
       await AuditEventStore.createInTransaction(client, tenantAudit(request, "tenant.member.removed", {
         targetUserId,
         previousRole: target.rows[0].role,
-        projectRolesRemoved
+        projectRolesRemoved, revision: inventory.revision,
+        handover: "emergency" in plan.data ? { orphanedProjects: required.map(r => r.id) } : plan.data.successors,
+        cancelledReviews: inventory.reviews, platformAssignmentEnded: inventory.platform
       }));
 
       return { kind: "deleted" as const };
@@ -513,6 +602,8 @@ export async function registerTenantRoutes(
     if (outcome.kind === "not_a_manager") {
       return reply.code(403).send({ error: "forbidden", message: "Insufficient permissions" });
     }
+
+    if (outcome.kind === "review_required") return reply.code(409).send({ error: "departure_review_required" });
 
     // Revoke the removed member's stored OAuth connections, after the
     // membership transaction (revokeMemberConnections).

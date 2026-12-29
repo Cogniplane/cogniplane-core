@@ -187,13 +187,13 @@ export function Projects() {
         className="mx-auto max-w-7xl px-4 pt-4 md:px-8 md:pt-6"
         title="Projects"
         subtitle="Keep related conversations, reference files, and outputs together."
-        destinations={["chat", "artifacts", "settings", "admin"]}
+        destinations={["home", "artifacts", "settings", "admin"]}
       />
       <div className="mx-auto max-w-7xl px-4 py-6 md:px-8">
         <Button asChild variant="ghost" className="mb-5">
           <Link href="/">
             <ArrowLeftIcon />
-            Back to chat
+            Back to Home
           </Link>
         </Button>
         <div className="grid gap-8 md:grid-cols-[15rem_minmax(0,1fr)]">
@@ -218,6 +218,7 @@ export function Projects() {
                 <h2 className="text-xl font-semibold">Could not open this project</h2>
                 <p className="text-sm text-on-surface-variant">It may be unavailable or your access may have changed. Choose a project from the list, or try again.</p>
                 <Button variant="outline" onClick={() => void selection.refetch()}>Try selected project again</Button>
+                <Link className="ml-3 text-sm underline" href="/">Go to Home</Link>
               </section>
             ) : projects.isSuccess ? (
               <section className="py-14 md:px-8">

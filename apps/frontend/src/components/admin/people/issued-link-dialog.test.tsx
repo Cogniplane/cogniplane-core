@@ -75,7 +75,7 @@ describe("IssuedLinkDialog", () => {
     await waitFor(() => expect(screen.getByRole("status").textContent).toMatch(/could not copy/i));
     rerender(<IssuedLinkDialog delivery={{ link: null, email: { to: "fictional@specimen.invalid", purpose: "account_setup", expiresAt: "2026-11-08T12:00:00Z" } }} name="Fictional person" onClose={() => {}} />);
     expect(screen.getByRole("heading").textContent).toMatch(/setup link sent/i);
-    expect(screen.getByText(/we emailed a one-time link.*works once and ends/i)).toBeTruthy();
+    expect(screen.getByText(/we emailed a one-time link.*the link expires/i)).toBeTruthy();
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(screen.queryByRole("button", { name: "Copy link" })).toBeNull();
     expect(screen.queryByText(/could not copy/i)).toBeNull();

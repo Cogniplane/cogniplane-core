@@ -13,6 +13,7 @@ import type { PoolClient } from "pg";
 import { type Pool, withTenantScope } from "../../lib/db.js";
 import { AuditEventStore } from "../audit-event-store.js";
 import type { SecurityNoticeQueue } from "../mail/mail-outbox.js";
+import { hasSignInMethod } from "./account-store.js";
 import {
   auditInput,
   bumpSecurityVersion,
@@ -83,6 +84,56 @@ export function userHandleOf(userId: string): Uint8Array<ArrayBuffer> {
 }
 
 const NOT_ACCEPTED = () => new LocalAccountError("passkey_not_accepted");
+
+export async function verifyNewPasskey(
+  site: { origin: string; rpId: string },
+  input: { credential: RegistrationResponseJSON; expectedChallenge: string }
+) {
+  let verified;
+  try {
+    verified = await verifyRegistrationResponse({
+      response: input.credential,
+      expectedChallenge: input.expectedChallenge,
+      expectedOrigin: site.origin,
+      expectedRPID: site.rpId,
+      requireUserVerification: true
+    });
+  } catch {
+    throw NOT_ACCEPTED();
+  }
+  if (!verified.verified || !verified.registrationInfo.userVerified) throw NOT_ACCEPTED();
+  const info = verified.registrationInfo;
+  return {
+    id: info.credential.id, publicKey: Buffer.from(info.credential.publicKey).toString("base64"),
+    counter: info.credential.counter, transports: info.credential.transports ?? [],
+    aaguid: info.aaguid, deviceType: info.credentialDeviceType, backedUp: info.credentialBackedUp
+  };
+}
+
+export type NewPasskey = Awaited<ReturnType<typeof verifyNewPasskey>>;
+
+export async function insertPasskey(
+  client: PoolClient, tenantId: string, userId: string, info: NewPasskey, name: string
+): Promise<PasskeySummary> {
+  try {
+    const inserted = await client.query<PasskeyRow>(
+      `
+        INSERT INTO user_passkeys
+          (tenant_id, user_id, credential_id, public_key, counter, transports, name, aaguid, device_type, backed_up)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        RETURNING credential_id, name, created_at, last_used_at, backed_up
+      `,
+      [
+        tenantId, userId, info.id, Buffer.from(info.publicKey, "base64"), info.counter,
+        info.transports, name, info.aaguid, info.deviceType, info.backedUp
+      ]
+    );
+    return summary(inserted.rows[0]!);
+  } catch (error) {
+    if ((error as { code?: string }).code === "23505") throw new LocalAccountError("passkey_exists");
+    throw error;
+  }
+}
 
 export class LocalPasskeyService {
   constructor(
@@ -158,20 +209,7 @@ export class LocalPasskeyService {
     beforeCommit?: BeforeCommit;
     meta: RequestMeta;
   }): Promise<{ identity: LocalSessionIdentity; passkey: PasskeySummary; recoveryCodes: string[] | null }> {
-    let verified;
-    try {
-      verified = await verifyRegistrationResponse({
-        response: input.credential,
-        expectedChallenge: input.expectedChallenge,
-        expectedOrigin: this.deps.origin,
-        expectedRPID: this.deps.rpId,
-        requireUserVerification: true
-      });
-    } catch {
-      throw NOT_ACCEPTED();
-    }
-    if (!verified.verified || !verified.registrationInfo.userVerified) throw NOT_ACCEPTED();
-    const info = verified.registrationInfo;
+    const info = await verifyNewPasskey(this.deps, input);
 
     return this.securityChange(input.tenantId, async (client, change) => {
       const identity = await lockIdentityForFactorChange(client, input.tenantId, input.userId);
@@ -181,24 +219,7 @@ export class LocalPasskeyService {
       const firstFactor = !hasAnyFactor(before);
 
       const name = input.name?.trim() || `Passkey ${before.passkeyCount + 1}`;
-      let inserted;
-      try {
-        inserted = await client.query<PasskeyRow>(
-          `
-            INSERT INTO user_passkeys
-              (tenant_id, user_id, credential_id, public_key, counter, transports, name, aaguid, device_type, backed_up)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-            RETURNING credential_id, name, created_at, last_used_at, backed_up
-          `,
-          [
-            input.tenantId, input.userId, info.credential.id, Buffer.from(info.credential.publicKey), info.credential.counter,
-            info.credential.transports ?? [], name, info.aaguid, info.credentialDeviceType, info.credentialBackedUp
-          ]
-        );
-      } catch (error) {
-        if ((error as { code?: string }).code === "23505") throw new LocalAccountError("passkey_exists");
-        throw error;
-      }
+      const passkey = await insertPasskey(client, input.tenantId, input.userId, info, name);
 
       if (input.recoveryCodeHash) await spendRecoveryCode(client, input.tenantId, input.userId, input.recoveryCodeHash, input.meta);
       let recoveryCodes: string[] | null = null;
@@ -206,21 +227,21 @@ export class LocalPasskeyService {
       if (firstFactor || input.recoveryCodeHash) {
         recoveryCodes = await replaceRecoveryCodes(client, input.tenantId, input.userId, this.deps.secret);
         await client.query(
-          `UPDATE local_identities SET mfa_enrollment_required = false WHERE tenant_id = $1 AND user_id = $2`,
+          `UPDATE accounts SET mfa_enrollment_required = false WHERE tenant_id = $1 AND user_id = $2`,
           [input.tenantId, input.userId]
         );
         securityVersion = await bumpSecurityVersion(change, input.userId, identity.security_version);
       }
       await AuditEventStore.createInTransaction(client, auditInput(input.tenantId, input.userId, "auth.passkey_added", {
-        firstFactor, backedUp: info.credentialBackedUp
+        firstFactor, backedUp: info.backedUp
       }, input.meta));
       await this.deps.notices?.queue(client, input.tenantId, input.userId, { kind: "factor_added", method: "passkey" });
       const result = {
         identity: sessionIdentity(input.tenantId, input.userId, identity, securityVersion),
-        passkey: summary(inserted.rows[0]!),
+        passkey,
         recoveryCodes
       };
-      if (recoveryCodes) await input.beforeCommit?.(result.identity);
+      if (recoveryCodes) await input.beforeCommit?.(result.identity,client);
       return result;
     });
   }
@@ -379,6 +400,7 @@ export class LocalPasskeyService {
         [tenantId, userId, credentialId]
       );
       if (removed.rowCount !== 1) throw new LocalAccountError("passkey_not_found");
+      if (!await hasSignInMethod(client, tenantId, userId)) throw new LocalAccountError("last_sign_in_method");
       const factorsLeft = await settleFactorRemoval(client, tenantId, userId, identity);
       const securityVersion = await bumpSecurityVersion(change, userId, identity.security_version);
       await AuditEventStore.createInTransaction(client, auditInput(tenantId, userId, "auth.passkey_removed", {}, meta));

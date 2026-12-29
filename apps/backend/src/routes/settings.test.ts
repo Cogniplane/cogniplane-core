@@ -1587,7 +1587,7 @@ test("notion connection routes expose status, authorization URL, and disconnect 
   const { app, notionConnections } = await createApp({
     db: new FakePool()
       .onQuery(/INSERT INTO users/, () => ({ rows: [], rowCount: 1 }))
-      .onQuery(/FROM local_identities/, () => ({ rows: [], rowCount: 0 }))
+      .onQuery(/FROM accounts/, () => ({ rows: [], rowCount: 0 }))
       .asPool()
   });
 

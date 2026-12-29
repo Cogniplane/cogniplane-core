@@ -312,6 +312,7 @@ export function ProjectFiles({
   const disabled = !canEdit || Boolean(project.archivedAt) || mutation.isPending;
   const visible = files.items;
   const canResolveConflict = (file: (typeof visible)[number]) => {
+    if (!capabilitiesQuery.data?.models?.length) return false;
     const enabledToolIds = capabilitiesQuery.data?.enabledToolIds ?? [];
     if (!enabledToolIds.includes("project_get_conflict_context") || !enabledToolIds.includes("project_reconcile_conflict")) return false;
     if (project.agentFileMode !== "read-write" || !hasTargetConflict(file)) return false;

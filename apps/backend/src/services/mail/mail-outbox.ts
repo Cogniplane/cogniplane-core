@@ -37,7 +37,7 @@ export const OWNER_NOTICE_WINDOW_MS = OWNER_NOTICE_WINDOW_MINUTES * 60_000;
 type StoredMail = OutgoingMail & { notice?: NoticeDigest };
 
 export type OutboxKind = SecurityNotice["kind"] | "tenant_setting_changed" | "password_reset_link" | "account_setup_link"
-  | "application_action" | "application_approval_requested";
+  | "login_code" | "test_email" | "invitation" | "application_action" | "application_approval_requested";
 
 /** At most one approval request email for each manager in this time. */
 export const APPROVAL_REQUEST_WINDOW_MS = 15 * 60_000;
@@ -156,6 +156,7 @@ export class MailOutbox implements AccountMailQueue, OwnerNoticeQueue, Applicati
         SELECT tm.user_id, u.email, t.tenant_name
         FROM tenant_memberships tm
         JOIN users u ON u.user_id = tm.user_id
+        JOIN accounts a ON a.tenant_id = tm.tenant_id AND a.user_id = tm.user_id AND a.status = 'active'
         JOIN tenants t ON t.tenant_id = tm.tenant_id
         WHERE tm.tenant_id = $1 AND tm.role = 'owner'
         ORDER BY tm.user_id
@@ -367,7 +368,7 @@ export class MailOutbox implements AccountMailQueue, OwnerNoticeQueue, Applicati
     const found = await client.query<{ email: string | null; display_name: string | null; tenant_name: string }>(
       `
         SELECT u.email, u.display_name, t.tenant_name
-        FROM local_identities li
+        FROM accounts li
         JOIN users u ON u.user_id = li.user_id
         JOIN tenants t ON t.tenant_id = li.tenant_id
         WHERE li.tenant_id = $1 AND li.user_id = $2
@@ -376,6 +377,42 @@ export class MailOutbox implements AccountMailQueue, OwnerNoticeQueue, Applicati
     );
     const row = found.rows[0];
     return row?.email ? { ...row, email: row.email } : null;
+  }
+
+  // Only the requesting manager's own address can receive a fixed test
+  // message. Serialize concurrent clicks and reuse the latest receipt.
+  async testDelivery(client: PoolClient, tenantId: string, userId: string, version: number, send: boolean) {
+    const manager = await client.query<{ email: string }>(
+      `SELECT u.email FROM accounts a JOIN tenant_memberships m USING (tenant_id,user_id) JOIN users u USING (user_id)
+       WHERE a.tenant_id=$1 AND a.user_id=$2 AND a.security_version=$3 AND a.status='active'
+         AND m.role IN ('owner','admin') AND u.email IS NOT NULL FOR UPDATE OF a`, [tenantId,userId,version]);
+    if (!manager.rows[0]) return null;
+    const last = (await client.query(
+      `SELECT CASE WHEN status='queued' AND expires_at<=clock_timestamp() THEN 'expired' ELSE status END AS status,
+              created_at > clock_timestamp()-interval '1 minute' AS recent
+       FROM email_outbox WHERE tenant_id=$1 AND user_id=$2 AND kind='test_email'
+       ORDER BY created_at DESC LIMIT 1`, [tenantId,userId])).rows[0];
+    if (!send || last?.recent || last?.status === "queued" || last?.status === "sending") {
+      return last ? { status: last.status } : null;
+    }
+    const text = "Cogniplane sent this message to test email delivery. No action is required.";
+    await this.insert(client, { tenantId, userId, kind: "test_email", expiresAt: new Date(this.now() + 15 * 60_000),
+      mail: { to: manager.rows[0].email, subject: "Cogniplane email test", text, html: `<p>${text}</p>` } });
+    return { status: "queued" };
+  }
+
+  // The issuer owns the outbox row until delivery. The recipient has no
+  // membership yet. The worker checks this email ID against the current offer.
+  async queueLoginCode(client:PoolClient,tenantId:string,userId:string,to:string,code:string){
+    const text="Your Cogniplane sign-in code is "+code+". It expires in five minutes. Do not share it.";
+    await this.insert(client,{tenantId,userId,kind:"login_code",expiresAt:new Date(this.now()+300000),mail:{to,subject:"Your Cogniplane sign-in code",text,html:"<p>"+text+"</p>"}});
+  }
+  async queueInvitation(client: PoolClient, tenantId: string, issuer: string,
+    input: { to: string; organization: string; url: string; expiresAt: Date }) {
+    const mail = renderLinkEmail("invitation", { ...input, displayName: null, at: new Date(this.now()) });
+    const id = await this.insert(client, { tenantId, userId: issuer, kind: "invitation", mail, expiresAt: input.expiresAt });
+    if (!id) throw new Error("Invitation message was not queued.");
+    return id;
   }
 
   private async insert(

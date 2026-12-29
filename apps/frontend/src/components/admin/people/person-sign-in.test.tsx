@@ -81,10 +81,10 @@ describe("PersonSignIn", () => {
     api.stepUp.mockRejectedValue(new LocalAuthError("invalid_credentials", 403));
     api.fetchMySecurity.mockResolvedValue(SECURITY);
     renderSection(person());
-    fireEvent.click(screen.getByRole("button", { name: "Disable account…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Suspend account…" }));
     const dialog = await screen.findByRole("dialog");
     fireEvent.change(await within(dialog).findByLabelText("Your password"), { target: { value: "wrong" } });
-    fireEvent.click(await confirmButton(dialog, "Disable account"));
+    fireEvent.click(await confirmButton(dialog, "Suspend account"));
     expect((await within(dialog).findByRole("alert")).textContent).toMatch(/not correct/i);
     expect(api.disableMember).not.toHaveBeenCalled();
   });
@@ -96,11 +96,11 @@ describe("PersonSignIn", () => {
     api.enableMember.mockResolvedValue("active");
     const { onStatus } = renderSection(person({ accountStatus: "disabled" }));
     expect(screen.queryByRole("button", { name: /reset password/i })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Enable account…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reactivate account…" }));
     const dialog = await screen.findByRole("dialog");
     expect(api.enableMember).not.toHaveBeenCalled();
     fireEvent.change(await within(dialog).findByLabelText("Your password"), { target: { value: "manager password" } });
-    fireEvent.click(await confirmButton(dialog, "Enable account"));
+    fireEvent.click(await confirmButton(dialog, "Reactivate account"));
 
     await waitFor(() => expect(onStatus).toHaveBeenCalledWith("Dana can sign in again."));
     expect(api.enableMember).toHaveBeenCalledWith("dana", "step-up-token");

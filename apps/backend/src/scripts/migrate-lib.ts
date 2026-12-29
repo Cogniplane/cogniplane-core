@@ -270,6 +270,8 @@ export async function ensureAppUserRole(
     for (const [privileges, tables] of Object.entries(APP_USER_GRANTS)) {
       await client.query(`GRANT ${privileges} ON ${tables.map(table => `public.${table}`).join(", ")} TO ${role}`);
     }
+    await client.query(`GRANT EXECUTE ON FUNCTION public.installation_open(text), public.claim_installation(text,text,text,text,text) TO ${role}`);
+    await client.query(`GRANT EXECUTE ON FUNCTION public.set_account_display_name(text,integer,text), public.has_platform_assignment(text) TO ${role}`);
     for (const grant of APP_USER_LOCK_GRANTS) await client.query(`${grant} TO ${role}`);
     await client.query(`GRANT USAGE ON SEQUENCE ${APP_USER_SEQUENCES.map(sequence => `public.${sequence}`).join(", ")} TO ${role}`);
     await client.query("COMMIT");

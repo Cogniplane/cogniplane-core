@@ -388,7 +388,8 @@ export class ApplicationAuthoringService {
   async authorFromSession(
     tenantId: string,
     userId: string,
-    input: AuthorApplicationFromSessionRequest
+    input: AuthorApplicationFromSessionRequest,
+    securityVersion?: number
   ): Promise<AuthorApplicationPreview | AuthorApplicationCreated> {
     const session = await this.deps.sessions.getReadable(tenantId, input.sessionId, userId);
     if (!session || !canBrowseSessionContent(session)) {
@@ -605,6 +606,8 @@ export class ApplicationAuthoringService {
       };
     }
 
+    // A preview needs no executor. Check it before writing a dataset or snapshot.
+    this.deps.applications.assertExecutorConfigured(finalManifest.executor);
     // Check schedule validity and slug conflict BEFORE creating any dataset or snapshot (M5, M8).
     validateScheduleInputs(finalScheduleCron, input.scheduleTimezone);
     if (this.deps.applications.slugExists && (await this.deps.applications.slugExists(tenantId, finalSlug))) {
@@ -626,12 +629,14 @@ export class ApplicationAuthoringService {
           description: `Dataset created while authoring "${finalName}" from chat session.`,
           maxFreshnessSeconds: 7 * 24 * 3600
         },
-        userId
+        userId,
+        { securityVersion }
       );
       if (csvSample) {
         const snap = await this.deps.datasets.uploadCsvSnapshot(tenantId, resolvedDataset.datasetId, csvSample.buffer, {
           sourceSnapshotAt: csvSample.sourceSnapshotAt,
-          uploadedByUserId: userId
+          uploadedByUserId: userId,
+          viewer: { userId, role: "member", securityVersion }
         });
         resolvedDataset = {
           ...resolvedDataset,
@@ -689,7 +694,7 @@ export class ApplicationAuthoringService {
           submitForApproval: input.submitForApproval
         },
         userId,
-        { userId, role: "member" }
+        { userId, role: "member", securityVersion }
       );
       return {
         previewOnly: false,
@@ -712,7 +717,8 @@ export class ApplicationAuthoringService {
         scheduleCron: finalScheduleCron,
         scheduleTimezone: input.scheduleTimezone
       },
-      userId
+      userId,
+      securityVersion
     );
 
     let release: ApplicationReleaseRecord = await this.deps.applications.createDraftRelease(
@@ -723,7 +729,8 @@ export class ApplicationAuthoringService {
         manifest: boundManifest,
         metricDefinition: finalMetric
       },
-      userId
+      userId,
+      { userId, role: "member", securityVersion }
     );
 
     const createdTestCases: ApplicationTestCaseRecord[] = [];
@@ -732,7 +739,8 @@ export class ApplicationAuthoringService {
         tenantId,
         application.applicationId,
         tc,
-        userId
+        userId,
+        { userId, role: "member", securityVersion }
       );
       createdTestCases.push(created);
     }
@@ -742,7 +750,8 @@ export class ApplicationAuthoringService {
         tenantId,
         application.applicationId,
         release.releaseId,
-        userId
+        userId,
+        { userId, role: "member", securityVersion }
       );
     }
 

@@ -1,3 +1,4 @@
+import { lockTenantMembership } from "./member-authority.js";
 import { createHash } from "node:crypto";
 import { escapeLikePattern, type Pool, withTenantScope } from "../lib/db.js";
 import { AuditEventStore } from "./audit-event-store.js";
@@ -254,8 +255,14 @@ export class ProjectStore {
       return rows.rows[0] ? map(rows.rows[0]) : null;
     });
   }
-  async create(tenantId: string, userId: string, name: string) {
+  async create(tenantId: string, userId: string, name: string, version?: number) {
     return withTenantScope(this.db, tenantId, async (db) => {
+      await lockTenantMembership(db, tenantId);
+      const creator = await db.query(
+        `SELECT a.user_id FROM accounts a JOIN tenant_memberships m USING (tenant_id,user_id)
+         WHERE a.tenant_id=$1 AND a.user_id=$2 AND a.status='active'
+           AND ($3::int IS NULL OR a.security_version=$3) FOR SHARE OF a,m`, [tenantId,userId,version]);
+      if (!creator.rowCount) throw new ProjectAccessError("session_changed", "Sign in again to create a project.", 401);
       const projectId = uuidv7();
       const referenceSessionId = uuidv7();
       const result = await db.query(

@@ -1,4 +1,5 @@
-import { loadConfig } from "../config.js";
+import { MailOutbox } from "../services/mail/mail-outbox.js";
+import { isMailEnabled, loadConfig } from "../config.js";
 import { createPrivilegedDatabase } from "../lib/db.js";
 import { operatorAccountService, operatorSandboxes, parseRecoverOwnerArguments } from "./local-auth-commands-lib.js";
 
@@ -10,13 +11,15 @@ import { operatorAccountService, operatorSandboxes, parseRecoverOwnerArguments }
 
 async function run(): Promise<void> {
   const args = parseRecoverOwnerArguments(process.argv.slice(2));
+  if (!process.stdout.isTTY) throw new Error("Use a private terminal to receive the recovery link.");
   const databaseUrl = process.env.MIGRATION_DATABASE_URL;
   if (!databaseUrl) throw new Error("MIGRATION_DATABASE_URL is required; auth:recover-owner cannot run as app_user.");
   const config = loadConfig(process.env, undefined, { skipRuntimeChecks: true });
 
   const db = createPrivilegedDatabase(databaseUrl);
   try {
-    const result = await operatorAccountService(db, config.API_ORIGIN, operatorSandboxes(config))
+    const notices = isMailEnabled(config) ? new MailOutbox({ secret: config.DATA_ENCRYPTION_SECRET }) : undefined;
+    const result = await operatorAccountService(db, config.API_ORIGIN, operatorSandboxes(config), notices)
       .recoverOwner(args.tenantId, args.email);
     console.log(JSON.stringify({ ownerUserId: result.userId, setupLink: result.link.url, expiresAt: result.link.expiresAt }, null, 2));
   } finally {

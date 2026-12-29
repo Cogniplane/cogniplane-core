@@ -16,6 +16,16 @@ describe("admin history read boundary", () => {
     expect(projectHistoryEvent({ ...row({}), user_id: null, display_name: null }).actor.name).toBe("Actor no longer available");
     expect(() => projectHistoryEvent({ ...row({}), event_type: "admin.unreviewed" })).toThrow();
   });
+  test("shows invitation revision and return status without recipient, proof or destination", () => {
+    const event = projectHistoryEvent({
+      ...row({ invitationId: "offer-1", revision: 3, role: "member", reinstated: true,
+        token: "private", email: "private@example.test", destination: "/projects?project=private" }),
+      event_type: "auth.invitation_accepted"
+    });
+    expect(event.details).toContainEqual({ label: "Revision", value: "3" });
+    expect(event.details).toContainEqual({ label: "Returning member", value: "Yes" });
+    expect(JSON.stringify(event)).not.toContain("private");
+  });
   test("shows the credential scope and audience that MCP and skill events store", () => {
     const mcp = projectHistoryEvent({ ...row({ serverId: "crm", version: 2, credentialScope: "personal", enabled: true, audience: "test_users" }),
       event_type: "admin.mcp_server.updated" });

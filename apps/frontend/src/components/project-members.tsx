@@ -64,10 +64,10 @@ export function ProjectMembers({ projectId, access, canManage, currentUserId, or
       const name = memberName(value.change.member);
       toast.success(value.change.role === null
         ? result.effectiveRole
-          ? `${name}'s explicit role was removed. Organization sharing still gives ${result.effectiveRole === "editor" ? "edit" : "view"} access.`
+          ? `${name}'s explicit role was removed. Other grants still give ${result.effectiveRole === "editor" ? "edit" : "view"} access.`
           : `${name} was removed from the project.`
         : result.effectiveRole !== value.change.role && result.effectiveRole
-          ? `${name}'s explicit role is now ${value.change.role}. Organization sharing still gives ${result.effectiveRole === "editor" ? "edit" : "view"} access.`
+          ? `${name}'s explicit role is now ${value.change.role}. Other grants still give ${result.effectiveRole === "editor" ? "edit" : "view"} access.`
           : `${name} is now ${value.change.role}.`);
       // The role of this person can decide what the page shows, so load it all again.
       await client.invalidateQueries({ queryKey: ["projects"] });

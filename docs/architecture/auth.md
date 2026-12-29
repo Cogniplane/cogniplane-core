@@ -10,7 +10,7 @@ in [self-hosting](../self-hosting.md#authentication).
 | `AUTH_MODE` | Behavior |
 |---|---|
 | `dev-headers` | Development only; see the notes below. |
-| `jwt` | Verifies backend-issued JWTs. On every request, reads the role and the account state from `tenant_memberships` and `local_identities`. Needs Redis ([startup rules](../configuration.md#startup-rules)). |
+| `jwt` | Verifies backend-issued JWTs. On every request, reads the role and the account state from `tenant_memberships` and `accounts`. Needs Redis ([startup rules](../configuration.md#startup-rules)). |
 
 `dev-headers`:
 
@@ -24,7 +24,9 @@ in [self-hosting](../self-hosting.md#authentication).
   `COGNIPLANE_ALLOW_DEV_HEADERS_ON_NON_LOOPBACK=1`.
 - Startup rules: [configuration](../configuration.md#startup-rules).
 
-In `jwt` mode, each person signs in with a [local account](local-accounts.md).
+In `jwt` mode, `/auth/config` reports `setupAvailable` while the installation
+is open. The login page then offers [first setup](local-accounts.md#first-setup).
+After setup each person signs in with a [local account](local-accounts.md).
 `routes/auth-local.ts` has the sign-in routes, and `routes/auth-session.ts` has
 the session routes (`/auth/me`, `/auth/refresh`, `/auth/logout`).
 
@@ -56,6 +58,12 @@ the session routes (`/auth/me`, `/auth/refresh`, `/auth/logout`).
   `lib/api-client.ts`.
 - `cogniplane_session_hint` (`SameSite=Lax`) is a UI hint for redirects, not a
   credential.
+
+A protected page waits for refresh and `/auth/me`. A session refusal
+sends the browser to [sign-in with the requested page](frontend.md#returning-to-a-link).
+A network failure or temporary service error leaves the page hidden and
+offers a retry at the same address. A signed-in member without the required
+role gets an explanation and a link to Home.
 
 ## Request authentication
 
@@ -93,51 +101,89 @@ the session routes (`/auth/me`, `/auth/refresh`, `/auth/logout`).
 
 - Route guards: [development](../development.md#conventions) (`withAdmin` for
   `/admin/*`, `requireRole` elsewhere).
-- Role change and removal (`PUT /tenant/members/:userId/role`, `DELETE
-  /tenant/members/:userId`, `routes/tenant.ts`):
-  - Only an owner assigns `owner` or `admin` or removes an admin. Nobody changes
-    or removes their own membership, and an owner cannot be demoted or removed
-    here.
-  - Both need the manager's step-up.
-  - Both run in `withSecurityChange`. After the commit, the member's interactive
-    and scheduled turns stop.
-  - Removal pauses the member's scheduled jobs; an owner reviews them before
-    they run again. Then it ends the account and deletes the member's explicit
-    project roles and the membership (`services/tenant-member-removal.ts`). The
-    audit event counts the project roles that it deleted. A project with no
-    owner left appears in Admin > Project owners
-    ([projects](projects-and-files.md)).
-  - The member's tool contexts stop in the commit, on every replica: each
-    context lookup requires a current membership of its owner
-    ([tools](tools.md#mcp-gateway)).
-  - A removal lasts. The account ends for good, and its identity row stays for
-    audit. The new security version refuses every session that started before
-    the removal. The email address stays in use, so a manager cannot add it
-    again (409 `email_in_use`).
-- Owners and admins read the sessions and the session files of every member of
-  the tenant, project sessions included: [admin access to session
+- [Ownership changes](local-accounts.md#change-ownership) require strong
+  proof. Only owners can grant elevated roles or archive an administrator.
+  An owner must step down before archive.
+- [Handover and archive](local-accounts.md#handover-and-archive) use the
+  tenant membership lock and the security change transaction. The member's
+  [tool contexts](tools.md#mcp-gateway) stop at commit. After commit,
+  interactive and scheduled turns stop and sandbox disposal begins.
+  The account keeps its ID and address claim. Only a
+  [reviewed return](local-accounts.md#invite-a-person-back) can reuse the ID.
+- Owners and admins need a time-limited review to read session content.
+  See [admin access to session
   content](#admin-access-to-session-content). `GET
   /admin/users/:userId/skills-connections` shows a member's skills and
   connections.
 
+### Teams and permission presets
+
+Open **Teams** from Home or People. Members see their own personal and team
+presets, including pending requests. Organization owners and admins can create
+teams, select a preset, assign several managers, add or remove members, and
+delete empty teams. A team has one fixed preset. One person can join several
+teams. Use **Personal assignments** for additional presets.
+
+A manager can see their assigned teams and select active people from the
+organization directory. Management alone gives no membership or data access.
+A manager can add a Consumer, remove a member or cancel a pending request.
+Adding a Contributor or Builder requires an owner or admin to review the
+request in Teams. Until approval, the request contributes no permissions.
+Admins and owners can make the same change directly after reviewing the impact.
+
+| Preset | Effect on existing work |
+|---|---|
+| Consumer | Report access requires [publication approval](applications.md#team-report-audiences). |
+| Contributor | Upload snapshots on CSV sources that allow this person's presets. |
+| Builder | Create applications and draft changes to the person's own applications on eligible CSV sources. |
+
+The [data owner controls which CSV grants use presets](applications.md#builder-and-maintainer-access).
+A narrower assignment leaves other grants in place. Teams can have one parent.
+A project grant or [continuing report rule](applications.md#team-report-audiences)
+can explicitly include subteams. A move previews affected members, effective
+project roles and changes to continuing report access, including history.
+Cycles are refused. Delegated additions that grant project or continuing
+report access need approval. Presets, managers, fixed audiences and personal
+credentials stay independent of the hierarchy.
+
+An owner can let managers of one team rotate a specific organization MCP
+credential. Rotation requires strong proof and the current server version.
+It leaves the destination and audience unchanged. Removing a manager leaves
+the shared credential in place. Changing the destination or authentication
+scope clears the delegation. A manager cannot read back the stored secret.
+
+The [team store](../../apps/backend/src/services/team-store.ts) loads the
+current membership on each request. The preview shows the selected person,
+team or personal preset, and the permissions the person gains, keeps and
+loses. A viewer without access sees the effect without the restricted source
+or application name. The API checks the preview version again under the
+membership lock. A change requires [fresh proof](sensitive-changes.md#step-up)
+for `team.change`. Development headers cannot authorize a change.
+The transaction records `tenant.team_changed` with IDs and the decision.
+Archiving ends management, membership, requests for that member and personal
+presets. Organization administrators can manage a team with no assigned
+manager. A returning person needs fresh assignments.
+
 ### Admin access to session content
 
-An owner or admin of a tenant reads the content of each session of that
-tenant through the Admin routes. This applies to a personal chat and to a
-project chat. For a project chat, the project role of the caller and the
-visibility of the project do not change the answer: it is the same for a
-private project that the caller has no role in. Each read of content writes
-an audit event that names the project. Reason:
-[decisions](../decisions.md#d17-admins-read-project-sessions-with-an-audit-record).
+An owner or administrator can inspect operational metadata in the session
+list. To read a transcript or the files of one session, use **Admin → Sessions
+→ Exceptional access**. Prefer restoring the responsible person first.
 
-The answer for each action, for a caller with `withAdmin` (owner or admin):
+1. Enter the session ID, select the purpose and confirm with a passkey or
+   authenticator. The request expires 15 minutes after creation.
+2. Another active owner or administrator must approve if one is available.
+   A sole operator receives immediate access. Each decision requires fresh
+   proof and writes an `admin.session_review` event.
+3. The session creator sees a notice on Home. The requester and other
+   administrators can close access early. An account security change also
+   invalidates the review.
+4. The detail, transcript pages, admin file index, token issue and download
+   check the live review for the same tenant, person and session. Moving a
+   conversation preserves its session ID. Approval gives no project role.
 
-| Action | Routes | Private project, no project role | Organization project | Audit event |
-|---|---|---|---|---|
-| See the session header: owner, times, counts and alerts in the list; also the name and the project in the detail | `GET /admin/sessions`, `overview` of `GET /admin/sessions/:sessionId` | Permitted | Permitted | None for the list; the detail writes `admin.session.viewed` |
-| Read the transcript (message text, reasoning, plan, tool payloads, approvals) | `GET /admin/sessions/:sessionId` and its page routes (`/messages`, `/tool-results`, `/tool-events`) | Permitted | Permitted | `admin.session.viewed` for each request |
-| List the files of the session | `artifacts` of `GET /admin/sessions/:sessionId`, `GET /admin/artifacts` | Permitted | Permitted | `admin.session.viewed` for the detail; none for the index |
-| Download a file | `POST /admin/artifacts/:artifactId/download-token`, then `GET /downloads/:token` | Permitted | Permitted | `admin.artifact.download_token_minted`, then `artifact_downloaded` |
+These controls replace the general content access in
+[D17](../decisions.md#d17-admins-read-project-sessions-with-an-audit-record).
 
 - Code: `routes/admin/admin-session-routes.ts`, `admin-session-detail.ts`,
   `admin-session-timeline.ts`, `admin-artifact-routes.ts`
@@ -159,8 +205,9 @@ The answer for each action, for a caller with `withAdmin` (owner or admin):
   part of its condition has an explicit tenant predicate that ties the token,
   the file, the session and the issuer to one tenant
   (`DOWNLOAD_TOKEN_GATING`).
-- The admin role gives access through these routes only, and read access
-  only:
+- An active session review permits read access through the admin routes only.
+  Demotion to member closes pending and approved reviews. A later promotion
+  requires a new review.
   - On every other route the project role decides, for an owner or admin as
     for a member (`requireProjectAccess`, `sessionReadAccessSql`,
     `artifactReadAccessSql`). Without a project role, `GET
@@ -197,7 +244,7 @@ The answer for each action, for a caller with `withAdmin` (owner or admin):
   session and the project in the payload. The token event names the project
   of the session at the time of the token; the download event names it at
   the time of the download. The token works while its issuer is an owner or
-  admin of the tenant and the download rule accepts the file
+  admin of the tenant with a live review and the download rule accepts the file
   (`DOWNLOAD_TOKEN_GATING`, `services/artifacts/artifact-store.ts`). It does
   not need a project role of the issuer or of the file owner.
 - The recent activity of a project (`GET /projects/:projectId`,
@@ -205,19 +252,14 @@ The answer for each action, for a caller with `withAdmin` (owner or admin):
   owner or admin on the admin route, as it does not show
   `admin.session.viewed`. These reads are in `audit_events` only. A download
   by a project member on the member route still shows.
-- A session in Trash stays readable by its id while it is in Trash: until its
-  owner restores it or the retention job deletes it
-  ([retention](data.md#retention-and-deletion); with retention off, it stays).
-  So the Admin pages that link to a session (budget recovery, files) still open
-  it. The detail response says that it is in Trash (`overview.trashed`,
+- During an approved review, the admin can follow a link to a session in
+  Trash until the [retention job](data.md#retention-and-deletion) deletes it. The detail response says that it is in Trash (`overview.trashed`,
   `overview.trashedAt`), the session page shows "In Trash" in place of "active",
   and the event has `trashed: true`. The session list does not show sessions in
-  Trash. The files of a session in Trash stay in the admin file index and stay
-  downloadable, for a personal and for a project chat.
+  Trash. The admin file index and downloads also require a live review for sessions in Trash.
 - The detail response names the project (`overview.projectId`,
   `overview.projectName`), and so does each row of the admin file index. The
-  session page and Admin > Files show the project and say that the caller
-  needs no project role.
+  session page and Admin > Files explain the temporary approval.
 - Tests on PostgreSQL:
   `integration/admin-project-content-access.integration.test.ts` (private and
   organization projects, project members and non-members, owner and admin,

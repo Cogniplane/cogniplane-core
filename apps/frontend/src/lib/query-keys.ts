@@ -1,4 +1,7 @@
 export const queryKeys = {
+  teams: (tenantId?: string, userId?: string) => ["teams", tenantId, userId] as const,
+  reports: (tenantId: string | undefined, userId: string | undefined, path: string, visit: number) =>
+    ["reports", tenantId, userId, path, visit] as const,
   auth: {
     /** What the sign-in pages offer (GET /auth/config). */
     config: () => ["auth", "config"] as const
@@ -42,6 +45,9 @@ export const queryKeys = {
     tenantSettings: () => [...queryKeys.admin.all, "tenant-settings"] as const,
     mfaPolicy: () => [...queryKeys.admin.all, "mfa-policy"] as const,
     openRouterModels: () => [...queryKeys.admin.all, "openrouter-models"] as const,
+    archives: () => [...queryKeys.admin.all, "archives"] as const,
+    departure: (id: string) => [...queryKeys.admin.all, "departure", id] as const,
+    invitations: () => [...queryKeys.admin.all, "invitations"] as const,
     users: () => [...queryKeys.admin.all, "users"] as const,
     // Keyed by tenant and target so one person's result never shows for another.
     personAccessAll: () => [...queryKeys.admin.all, "person-access"] as const,
@@ -80,6 +86,7 @@ export const queryKeys = {
   settings: {
     all: ["settings"] as const,
     overview: () => [...queryKeys.settings.all, "overview"] as const,
+    profile: () => [...queryKeys.settings.all, "profile"] as const,
     security: () => [...queryKeys.settings.all, "security"] as const,
     passkeys: () => [...queryKeys.settings.all, "passkeys"] as const,
     sections: () => [...queryKeys.settings.all, "sections"] as const,

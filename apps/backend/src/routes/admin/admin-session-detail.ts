@@ -1,3 +1,4 @@
+import {reviewExpirySql} from "../../services/session-review.js";
 import type { FastifyInstance } from "fastify";
 
 import { AdminSessionDetailResponseSchema } from "@cogniplane/shared-types";
@@ -95,6 +96,7 @@ export type AdminSessionDetailResourceUsage = {
 };
 
 export type AdminSessionDetailResponse = {
+  reviewUntil?: string;
   overview: AdminSessionDetailOverview;
   messages: AdminSessionDetailMessage[];
   approvals: AdminSessionDetailApproval[];
@@ -140,6 +142,7 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
           `
             SELECT
               ${ADMIN_SESSION_READ_SUBJECT_COLUMNS},
+              access_review.expires_at AS review_until,
               u.email AS user_email,
               p.name AS project_name,
               s.tenant_id,
@@ -178,18 +181,16 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
               WHERE tenant_id = $1
                 AND session_id = s.session_id
             ) m ON TRUE
+            CROSS JOIN LATERAL (${reviewExpirySql("s","$3")}) AS access_review(expires_at)
             -- No filter on s.status: an admin can open a session in Trash
             -- until the retention job deletes it. The response says that it
             -- is in Trash (overview.trashed).
-            -- No filter on the project and no project role: an owner or
-            -- admin reads the sessions of each project of the tenant
-            -- (docs/architecture/auth.md, "Admin access to session content").
-            -- The response and the audit event name the project.
+            -- The approved session is independent of the project role.
             WHERE s.tenant_id = $1
-              AND s.session_id = $2
+              AND s.session_id = $2 AND access_review.expires_at IS NOT NULL
             LIMIT 1
           `,
-          [tenantId, sessionId]
+          [tenantId, sessionId,request.auth.userId]
         );
 
         if (headerResult.rows.length === 0) {
@@ -357,6 +358,7 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
         const mcpServers = mapResourceUsage(mcpUsageResult.rows);
 
         const response: AdminSessionDetailResponse = {
+          reviewUntil: headerRow.review_until ? toIso(headerRow.review_until) : undefined,
           overview,
           messages: messagesPage.items,
           approvals,
@@ -380,6 +382,7 @@ export async function registerAdminSessionDetailRoute(app: FastifyInstance): Pro
         return notFoundError("session_not_found");
       }
 
+      reply.header("Cache-Control", "private, no-store");
       return serialize(AdminSessionDetailResponseSchema, detail);
     })
   );

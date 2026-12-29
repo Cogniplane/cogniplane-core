@@ -1,3 +1,4 @@
+import {seedSessionReview} from "./support/fixtures.js";
 // Admin session list and detail on PostgreSQL (issue #45, "Bound admin
 // session queries and responses"). Unit tests of these routes route on SQL
 // text, so they cannot show that the page-first list query returns the same
@@ -38,6 +39,7 @@ async function seedSession(tenant: Tenant, options: { status?: string; createdAt
      VALUES ($1, $2, $3, 'paging session', $4, $5::timestamptz)`,
     [sessionId, tenant.tenantId, tenant.userId, options.status ?? "active", options.createdAt ?? "2026-10-01T00:00:00Z"]
   );
+  await seedSessionReview(tenant.tenantId,tenant.userId,sessionId);
   return sessionId;
 }
 

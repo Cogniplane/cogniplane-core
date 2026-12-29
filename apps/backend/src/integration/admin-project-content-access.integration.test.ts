@@ -1,3 +1,5 @@
+import {seedSessionReview} from "./support/fixtures.js";
+import {SessionReview} from "../services/session-review.js";
 // Admin access to the content of project sessions on PostgreSQL (issue #15).
 // The rule is in docs/architecture/auth.md, "Admin access to session
 // content": an owner or admin of the tenant reads the header, the transcript
@@ -35,6 +37,7 @@ import { SessionStore } from "../services/session-store.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
 import { adminDatabaseUrl, appPool, superuserPool } from "./support/database.js";
 import { seedMembership, seedTenant, seedUser } from "./support/fixtures.js";
+import { ownerRoutes } from "./support/owner-routes.js";
 
 type Role = "owner" | "admin" | "member";
 type Visibility = "private" | "organization";
@@ -94,6 +97,7 @@ async function seedWorld() {
       storageBackend: "local", storageKey: `project/${sessionId}`, fileSizeBytes: 4, checksumSha256: "test",
       status: "ready", createdByType: "user", detail: {}
     });
+    for(const admin of [ownerId,adminId])await seedSessionReview(tenantId,admin,sessionId);
     return { visibility, projectId: project.projectId, projectName, sessionId, artifactId: artifact.artifactId, artifactName, sentinel };
   };
   const privateContent = await content("private");
@@ -218,7 +222,48 @@ async function projectRoles(tenantId: string, userId: string, projectId: string)
 }
 
 describe.skipIf(!adminDatabaseUrl())("admin access to project session content", () => {
-  test("an owner and an admin with no project role read the header, the transcript and the files of a private and of an organization project", async () => {
+  test("restoring an admin role cannot revive an approved or pending review", async () => {
+    const world = await seedWorld();
+    const { tenantId, adminId, ownerId } = world;
+    const h = await harness(world);
+    h.as(tenantId, adminId, "admin");
+    const owner = await ownerRoutes({ tenantId, ownerId });
+    await superuserPool().query(
+      "UPDATE session_reviews SET state='pending' WHERE tenant_id=$1 AND user_id=$2 AND session_id=$3",
+      [tenantId, adminId, world.shared.sessionId]
+    );
+    for (const read of h.adminReads(world.private)) expect((await read()).statusCode).toBe(200);
+    expect((await owner.setRole(adminId, "member")).statusCode).toBe(200);
+    expect((await owner.setRole(adminId, "admin")).statusCode).toBe(200);
+    const reviews = await superuserPool().query(
+      "SELECT state FROM session_reviews WHERE tenant_id=$1 AND user_id=$2", [tenantId, adminId]
+    );
+    expect(reviews.rows).toEqual([{ state: "closed" }, { state: "closed" }]);
+    for (const read of h.adminReads(world.private)) expect((await read()).statusCode).toBe(404);
+    h.as(tenantId, ownerId, "owner");
+    for (const read of h.adminReads(world.private)) expect((await read()).statusCode).toBe(200);
+  });
+
+  test("requires independent approval and closes access on every content route",async()=>{
+    const world=await seedWorld(), h=await harness(world);
+    const {tenantId,ownerId,adminId}=world;
+    const content=world.private;
+    await superuserPool().query("UPDATE session_reviews SET state='closed' WHERE tenant_id=$1",[tenantId]);
+    h.as(tenantId,adminId,"admin");
+    const reviews=new SessionReview(appPool());
+    const actor=async(userId:string)=>({userId,securityVersion:(await superuserPool().query("SELECT security_version FROM accounts WHERE tenant_id=$1 AND user_id=$2",[tenantId,userId])).rows[0].security_version});
+    const admin=await actor(adminId),owner=await actor(ownerId);
+    const {id}=await reviews.change(tenantId,admin,{purpose:"incident",sessionId:content.sessionId});
+    for(const read of h.adminReads(content))expect((await read()).statusCode).toBe(404);
+    await expect(reviews.change(tenantId,admin,{id,decision:"approve"})).rejects.toMatchObject({status:403});
+    await reviews.change(tenantId,owner,{id,decision:"approve"});
+    for(const read of h.adminReads(content))expect((await read()).statusCode).toBe(200);
+    for(const read of h.adminReads(world.shared))expect((await read()).statusCode).toBe(404);
+    await reviews.change(tenantId,owner,{id,decision:"close"});
+    for(const read of h.adminReads(content))expect((await read()).statusCode).toBe(404);
+  });
+
+  test("an owner and an admin with session approval and no project role read the header, the transcript and the files of a private and of an organization project", async () => {
     const world = await seedWorld();
     const h = await harness(world);
     const callers = [[world.ownerId, "owner"], [world.adminId, "admin"]] as const;
@@ -483,6 +528,7 @@ describe.skipIf(!adminDatabaseUrl())("admin access to project session content", 
     // The same for an admin who leaves the tenant.
     const secondAdminId = await seedUser();
     await seedMembership(world.tenantId, secondAdminId, "admin");
+    await seedSessionReview(world.tenantId,secondAdminId,sessionId);
     const removed = await tokenOf(secondAdminId, "admin");
     await superuserPool().query(
       "DELETE FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2", [world.tenantId, secondAdminId]);
@@ -533,6 +579,7 @@ describe.skipIf(!adminDatabaseUrl())("admin access to project session content", 
     const h = await harness(world);
     const sessions = new SessionStore(appPool());
     const personal = await sessions.create(world.tenantId, world.creatorId, "Personal chat");
+    await seedSessionReview(world.tenantId,world.adminId,personal.sessionId);
     const artifact = await world.artifacts.create({
       tenantId: world.tenantId, userId: world.creatorId, sessionId: personal.sessionId, artifactType: "upload",
       artifactName: "moving.txt", mimeType: "text/plain", storageBackend: "local",
@@ -554,7 +601,7 @@ describe.skipIf(!adminDatabaseUrl())("admin access to project session content", 
     await vi.waitFor(async () => {
       const waiting = await superuserPool().query(
         `SELECT 1 FROM pg_stat_activity
-         WHERE wait_event_type = 'Lock' AND query LIKE '%FROM artifacts a%FOR SHARE OF s%' AND pid <> pg_backend_pid()`);
+         WHERE wait_event_type = 'Lock' AND query LIKE '%FROM artifacts a%session_reviews%' AND pid <> pg_backend_pid()`);
       expect(waiting.rows.length).toBeGreaterThan(0);
     }, { timeout: 5_000, interval: 50 });
     expect(settled).toBe(false);
@@ -574,6 +621,7 @@ describe.skipIf(!adminDatabaseUrl())("admin access to project session content", 
     const h = await harness(world);
     const sessions = new SessionStore(appPool());
     const personal = await sessions.create(world.tenantId, world.creatorId, "Personal chat");
+    await seedSessionReview(world.tenantId,world.adminId,personal.sessionId);
     const artifactName = `personal-${randomUUID()}.txt`;
     const artifact = await world.artifacts.create({
       tenantId: world.tenantId, userId: world.creatorId, sessionId: personal.sessionId, artifactType: "upload",

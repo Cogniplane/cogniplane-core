@@ -420,7 +420,7 @@ test("an idle connection error with no code logs no code field", async () => {
   }
 });
 
-// Operator scripts such as migrate, delete-tenant and auth-bootstrap pass no
+// Operator scripts such as migrate, delete-tenant and auth-create-organization pass no
 // logger.
 test("without a logger, a pool writes the idle connection error as one JSON line", async () => {
   const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);

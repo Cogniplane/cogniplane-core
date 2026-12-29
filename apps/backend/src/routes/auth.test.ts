@@ -36,6 +36,7 @@ type HarnessOptions = {
 async function buildHarness(config: AppConfig = JWT_CONFIG, opts: HarnessOptions = {}) {
   const redis = new FakeRefreshTokenRedis();
   const pool = new FakePool()
+    .onQuery(/SELECT public.installation_open/, () => ({ rows: [{ open: false }], rowCount: 1 }))
     .onQuery(/SELECT tm\.role, li\.status AS account_status/, () => ({
       rows: [{ role: "member", account_status: "active", security_version: SECURITY_VERSION }], rowCount: 1
     }))
@@ -88,6 +89,20 @@ describe("registerAuthRoutes", () => {
   const SESSION_AND_SIGN_IN = [
     ["POST", "/auth/refresh"], ["POST", "/auth/logout"], ["GET", "/auth/me"], ["POST", "/auth/local/login"], ["POST", "/auth/step-up"]
   ] as const;
+
+  test.each(["verify", "start", "enroll", "claim"])("first setup %s requires JWT mode, a trusted origin and JSON", async step => {
+    const url = "/auth/installation/" + step;
+    const { app } = await buildHarness();
+    expect((await buildHarness(createTestConfig())).app.hasRoute({ method: "POST", url })).toBe(false);
+    const refused = await app.inject({ method: "POST", url, payload: {}, headers: { origin: "https://other.test" } });
+    expect(refused.statusCode).toBe(403);
+    expect(refused.headers["cache-control"]).toBe("no-store");
+    expect((await app.inject({ method: "POST", url, payload: "secret", headers: { origin: JWT_CONFIG.API_ORIGIN } })).statusCode).toBe(415);
+    const invalid = await app.inject({ method: "POST", url, payload: { setupSecret: "not-the-secret" }, headers: { origin: JWT_CONFIG.API_ORIGIN } });
+    expect(invalid.statusCode).toBe(400);
+    expect(invalid.body).not.toContain("not-the-secret");
+    expect(invalid.headers["set-cookie"]).toBeUndefined();
+  });
 
   test("jwt mode registers the session and sign-in routes", async () => {
     const { app } = await buildHarness();
@@ -164,6 +179,8 @@ describe("sign-in and session limits, with the real limiter", () => {
     const h = await buildHarness(JWT_CONFIG, { limits: RequestLimits.fromAppConfig(JWT_CONFIG) });
     const refused = await untilRefused(() => login(h));
     const checks = h.signInWithPassword.mock.calls.length;
+    const claim = await post(h, "/auth/installation/claim", { payload: { claimToken: "invalid", codesSaved: true } });
+    expect(claim.statusCode).toBe(429);
     const setupRefused = await post(h, "/auth/local/setup", { payload: { token: "t".repeat(43), password: "a long passphrase here" } });
 
     const alice = await post(h, "/auth/refresh", await session(h, "user-alice", "fid-alice"));

@@ -1,4 +1,9 @@
+import { permits, type MaintenanceChange, type SubmitPublication, type DecidePublication } from "@cogniplane/shared-types";
 import type {
+  ReportLifecycleChange,
+  ClosePublicationAudience,
+  WithdrawalScope,
+  WithdrawPublication,
   ApplicationDetailResponse,
   ApplicationErrorReportRecord,
   ApplicationManifest,
@@ -27,10 +32,18 @@ import type { ArtifactStorage } from "../artifacts/artifact-storage.js";
 import { AuditEventStore } from "../audit-event-store.js";
 import type { ApplicationMailQueue } from "../mail/mail-outbox.js";
 import type { DataSettingChange } from "../mail/setting-change-notices.js";
-import { lockTenantMembership } from "../member-authority.js";
+import { currentRole, isManager, lockTenantMembership } from "../member-authority.js";
+import { refreshProblems, reportTasks, runFailureAdvice } from "./report-continuity.js";
+import { sharedReports, readerReport } from "./report-reader.js";
+import { reportDeliveries, notWithdrawnSql, deliverResult, projectResult, readResults, withdrawalImpact, withdrawPublication } from "./publication-delivery.js";
+import { deliveryContract, latestApprovalSql, closePublicationAudience, publicationReview, submitPublication, decidePublication, type ReviewActor, type DecisionProof } from "./publication-review.js";
+import { changeReportLifecycle, lifecyclePreview } from "./report-lifecycle.js";
+import { changeMaintenance } from "./maintenance.js";
+import { applicationAccess, applicationProjection, checkBuilder, checkBuilderManifest, checkSource, liveActor, manager, requireDecision, scopedVisible } from "./work-access.js";
 import { lockPolicyRules } from "../policy/policy-rule-store.js";
 import { cancelApplicationActionsInTx, stageRunActionInTx } from "./application-action-store.js";
-import { ApplicationDomainError, selfApprovalError } from "./application-errors.js";
+import { type applicationCapacity, requireExecutor } from "./execution-capacity.js";
+import { ApplicationDomainError, assertLiveManagerInTx, selfApprovalError } from "./application-errors.js";
 import { discardPendingEventsInTx } from "./application-events.js";
 import { checkRunKillSwitchInTx } from "./application-policy.js";
 import {
@@ -64,14 +77,24 @@ export type ReleaseApprovalActor = {
   ownerNotice?: OwnerNoticeBuilder;
 };
 
-async function assertApplicationReleasesReadableInTx(
+async function authorizeTestCaseChangeInTx(
   client: PoolClient,
   tenantId: string,
   applicationId: string,
+  actorUserId: string,
   viewer: DatasetViewer | undefined,
-  auditContext: { action: string }
+  action: "test_case_create" | "error_report_convert" | "test_fixture_erase"
 ): Promise<void> {
-  if (!viewer) return;
+  await assertLiveManagerInTx(client, tenantId, { userId: actorUserId, securityVersion: viewer?.securityVersion });
+  const appRes = await client.query<{ builder_dataset_id: string | null }>(
+    `SELECT builder_dataset_id FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR SHARE`,
+    [tenantId, applicationId]
+  );
+  if (appRes.rowCount === 0) {
+    throw new ApplicationDomainError(404, "application_not_found", "Application not found.");
+  }
+  const builderSource = appRes.rows[0]!.builder_dataset_id;
+  if (!viewer && !builderSource) return;
   const relRes = await client.query<{ manifest_json: ApplicationManifest | null }>(
     `SELECT manifest_json FROM application_releases
      WHERE tenant_id = $1 AND application_id = $2`,
@@ -80,9 +103,24 @@ async function assertApplicationReleasesReadableInTx(
   const datasetIds = relRes.rows.flatMap((row) =>
     Array.isArray(row.manifest_json?.inputs) ? row.manifest_json.inputs.map((i) => i.datasetId) : []
   );
-  await assertReadableDatasetsInTx(client, tenantId, datasetIds, viewer, {
-    ...auditContext,
+  if (builderSource) datasetIds.push(builderSource);
+  await assertReadableDatasetsInTx(client, tenantId, datasetIds, {userId: actorUserId}, {
+    action,
     applicationId
+  });
+}
+
+// Called with the application locked. Old runtimes may have no workers
+// left to claim their queue after a release switch.
+async function retireQueuedRuns(client: PoolClient, tenantId: string, applicationId: string, activeReleaseId: string) {
+  const obsolete = await client.query<{run_id: string}>(
+    `UPDATE application_runs SET status='cancelled', finished_at=clock_timestamp(), error_code='mandate_or_release_changed',
+       error_message='The active release changed.'
+     WHERE tenant_id=$1 AND application_id=$2 AND release_id<>$3 AND status='queued' RETURNING run_id`,
+    [tenantId,applicationId,activeReleaseId]
+  );
+  for (const row of obsolete.rows) await ApplicationStore.recordRunEventInTx(client, {
+    tenantId, runId: row.run_id, eventType: "run.cancelled", severity: "warn", errorClass: "mandate_or_release_changed"
   });
 }
 
@@ -90,7 +128,8 @@ async function resolveLatestPinnedInputsInTx(
   client: PoolClient,
   tenantId: string,
   inputs: ApplicationManifest["inputs"],
-  maxSnapshotAt?: Date
+  maxSnapshotAt?: Date,
+  reviewedSource = false
 ): Promise<Record<string, PinnedInputSnapshot> | null> {
   const pinned: Record<string, PinnedInputSnapshot> = {};
   for (const dsSpec of inputs) {
@@ -101,9 +140,11 @@ async function resolveLatestPinnedInputsInTx(
            LEFT JOIN datasets d
              ON d.tenant_id = s.tenant_id AND d.dataset_id = s.dataset_id AND d.verified_snapshot_id = s.snapshot_id
            WHERE s.tenant_id = $1 AND s.dataset_id = $2 AND s.source_snapshot_at <= $3
+             AND (NOT $4::boolean OR NOT EXISTS (SELECT FROM application_publication_withdrawals w
+               WHERE w.tenant_id=s.tenant_id AND w.dataset_id=s.dataset_id AND w.through_version>=s.version))
            ORDER BY s.source_snapshot_at DESC, s.version DESC
            LIMIT 1`,
-          [tenantId, dsSpec.datasetId, maxSnapshotAt]
+          [tenantId, dsSpec.datasetId, maxSnapshotAt, reviewedSource]
         )
       : await client.query<Record<string, unknown>>(
           `SELECT s.*, d.source_verified_at
@@ -141,8 +182,16 @@ async function resolveLatestPinnedInputsInTx(
   return pinned;
 }
 
-function mapApplication(row: Record<string, unknown>): ApplicationRecord {
+function mapApplication(row: Record<string, unknown>, viewer?: DatasetViewer): ApplicationRecord {
   return {
+    access: viewer ? applicationAccess(row,viewer) : undefined,
+    builderDatasetId: row.builder_dataset_id ? String(row.builder_dataset_id) : null,
+    maintainerUserId: row.maintainer_user_id ? String(row.maintainer_user_id) : null,
+    maintainerName: row.maintainer_name ? String(row.maintainer_name) : null,
+    responsibilityVersion: Number(row.responsibility_version ?? 1),
+    offeredTo: viewer && row.offered_to && (manager(viewer.role) || (row.valid_offer && row.offered_to === viewer.userId))
+      ? String(row.offered_to) : null,
+    ...(viewer && manager(viewer.role) && Boolean(row.offered_to) && row.valid_offer === false && { offerBlocked: true as const }),
     applicationId: String(row.application_id),
     tenantId: String(row.tenant_id),
     slug: String(row.slug),
@@ -151,6 +200,7 @@ function mapApplication(row: Record<string, unknown>): ApplicationRecord {
     status: String(row.status) as ApplicationRecord["status"],
     mandateVersion: Number(row.mandate_version),
     activeReleaseId: row.active_release_id ? String(row.active_release_id) : null,
+    ...(row.report_state === "paused" || row.report_state === "retired" ? { reportState: row.report_state } : {}),
     scheduleCron: row.schedule_cron ? String(row.schedule_cron) : null,
     scheduleTimezone: String(row.schedule_timezone ?? "UTC"),
     nextRunAt: row.next_run_at ? isoTimestamp(row.next_run_at) : null,
@@ -267,13 +317,21 @@ export function validateScheduleInputs(scheduleCron: string | null | undefined, 
   }
 }
 
-function mapRun(row: Record<string, unknown>): ApplicationRunRecord {
+// CSV reports need a bound approval to reach readers. A claim-time
+// block keeps that binding for retry status but prevents delivery.
+function internalCalculation(row: Record<string, unknown>, builderDatasetId: unknown = row.builder_dataset_id) {
+  return row.report_held === true || row.publication_blocked === true ||
+    (Boolean(builderDatasetId) && !row.publication_contract_id);
+}
+
+function mapRun(row: Record<string, unknown>, builderDatasetId?: string | null): ApplicationRunRecord {
   return {
     runId: String(row.run_id),
     tenantId: String(row.tenant_id),
     applicationId: String(row.application_id),
     releaseId: String(row.release_id),
     mandateVersion: Number(row.mandate_version),
+    ...(internalCalculation(row, builderDatasetId) && { internalOnly: true as const }),
     triggerKind: String(row.trigger_kind) as ApplicationTriggerKind,
     humanPresence: Boolean(row.human_presence),
     initiatedByUserId: row.initiated_by_user_id ? String(row.initiated_by_user_id) : null,
@@ -317,8 +375,18 @@ function mapAttempt(row: Record<string, unknown>): ApplicationRunAttemptRecord {
   };
 }
 
+const outputSql = `SELECT o.*, r.report_held, r.publication_blocked, r.publication_contract_id, a.builder_dataset_id,
+   (SELECT (e.attributes_json->>'approvalChecked')::boolean FROM application_run_events e
+    WHERE e.tenant_id=o.tenant_id AND e.run_id=o.run_id AND e.event_type='run.published' LIMIT 1) AS approval_checked
+  FROM application_run_outputs o JOIN application_runs r USING (tenant_id, application_id, run_id)
+  JOIN applications a USING (tenant_id, application_id)`;
+
 function mapOutput(row: Record<string, unknown>): ApplicationOutputRecord {
   return {
+    ...(internalCalculation(row) && {
+      internalOnly: true as const,
+      ...(typeof row.approval_checked === "boolean" && { approvalChecked: row.approval_checked })
+    }),
     outputId: String(row.output_id),
     tenantId: String(row.tenant_id),
     applicationId: String(row.application_id),
@@ -374,6 +442,8 @@ function mapErrorReport(row: Record<string, unknown>): ApplicationErrorReportRec
 }
 
 export type ApplicationStoreOptions = {
+  coolingOffMs?: number;
+  capacity?: Pick<ReturnType<typeof applicationCapacity>, "configured" | "available">;
   engineVersion?: string;
   templateVersion?: string;
   localTemplateVersion?: string;
@@ -387,6 +457,8 @@ export class ApplicationStore {
   readonly templateVersion: string;
   readonly localTemplateVersion: string;
   private readonly storage: Pick<ArtifactStorage, "put" | "delete"> | null;
+  private readonly coolingOffMs: number;
+  private readonly capacity: ApplicationStoreOptions["capacity"];
   private readonly mail: ApplicationMailQueue | null;
 
   constructor(
@@ -397,13 +469,27 @@ export class ApplicationStore {
     this.templateVersion = options.templateVersion ?? APPLICATION_TEMPLATE_VERSION;
     this.localTemplateVersion = options.localTemplateVersion ?? resolveExecutorTemplateVersion("local-duckdb");
     this.storage = options.storage ?? null;
+    this.coolingOffMs = options.coolingOffMs ?? 86_400_000;
+    this.capacity = options.capacity;
     this.mail = options.mail ?? null;
+  }
+
+  assertExecutorConfigured(kind: ApplicationManifest["executor"]): void {
+    if (this.capacity) requireExecutor(this.capacity.configured, kind);
+  }
+
+  supportsRelease(release: ApplicationReleaseRecord, available: readonly ApplicationManifest["executor"][]): boolean {
+    const kind = release.manifest.executor ?? "e2b_duckdb";
+    if (!available.includes(kind) || (this.capacity && !this.capacity.configured.includes(kind))) return false;
+    const runtime = this.getRuntimeDescriptor(kind);
+    return release.engineVersion === runtime.engineVersion && release.templateVersion === runtime.templateVersion;
   }
 
   getRuntimeDescriptor(executorKind?: ApplicationManifest["executor"]): {
     engineVersion: string;
     templateVersion: string;
   } {
+    this.assertExecutorConfigured(executorKind ?? "e2b_duckdb");
     if (executorKind === "local_duckdb") {
       return {
         engineVersion: this.engineVersion,
@@ -423,7 +509,7 @@ export class ApplicationStore {
   ): Promise<void> {
     const idRow = await client.query<{ security_version: number; status: string }>(
       `SELECT security_version, status
-       FROM local_identities
+       FROM accounts
        WHERE tenant_id = $1 AND user_id = $2
        FOR SHARE`,
       [tenantId, actor.userId]
@@ -474,35 +560,162 @@ export class ApplicationStore {
     });
   }
 
-  async listApplications(tenantId: string): Promise<ApplicationRecord[]> {
+  async reportTasks(tenantId: string, viewer: DatasetViewer) {
+    return withTenantScope(this.db, tenantId, (client) => reportTasks(client, tenantId, viewer, this.coolingOffMs));
+  }
+
+  async sharedReports(tenantId: string, viewer: DatasetViewer) {
+    return withTenantScope(this.db, tenantId, (client) => sharedReports(client, tenantId, viewer, this.coolingOffMs));
+  }
+
+  async readerReport(tenantId: string, viewer: DatasetViewer, applicationId: string, publicationId?: string) {
+    return withTenantScope(this.db, tenantId, (client) =>
+      readerReport(client, tenantId, viewer, applicationId, publicationId, this.coolingOffMs)
+    );
+  }
+
+  async readResults(tenantId: string, viewer: DatasetViewer, target: { publicationId: string } | { applicationId: string }) {
+    return withTenantScope(this.db, tenantId, (client) => readResults(client, tenantId, viewer, target));
+  }
+
+  async withdrawalImpact(tenantId: string, viewer: DatasetViewer, datasetId: string, scope: WithdrawalScope) {
+    return withTenantScope(this.db, tenantId, (client) => withdrawalImpact(client, tenantId, viewer, datasetId, scope, "preview"));
+  }
+
+  async withdrawPublication(tenantId: string, viewer: DatasetViewer, datasetId: string, input: WithdrawPublication) {
+    return withTenantScope(this.db, tenantId, (client) => withdrawPublication(client, tenantId, viewer, datasetId, input));
+  }
+
+  async publicationTasks(tenantId: string, viewer: ReviewActor) {
     return withTenantScope(this.db, tenantId, async (client) => {
-      const res = await client.query<Record<string, unknown>>(
-        `SELECT * FROM applications WHERE tenant_id = $1 ORDER BY created_at DESC`,
-        [tenantId]
+      const actor = await liveActor(client, tenantId, viewer.userId, viewer.securityVersion, true);
+      const possible = await client.query<{ application_id: string }>(
+        `SELECT a.application_id FROM applications a
+         JOIN datasets ds ON ds.tenant_id=a.tenant_id AND ds.dataset_id=a.builder_dataset_id
+         LEFT JOIN dataset_access_grants g ON g.tenant_id=a.tenant_id AND g.dataset_id=a.builder_dataset_id AND g.user_id=$2
+         JOIN LATERAL (SELECT contract_id,release_id FROM application_publication_contracts c
+           WHERE c.tenant_id=a.tenant_id AND c.application_id=a.application_id ORDER BY revision DESC LIMIT 1) c ON true
+         WHERE a.tenant_id=$1 AND a.status='active' AND a.report_state<>'retired' AND (ds.sensitivity<>'restricted' OR g.user_id IS NOT NULL)
+           AND ($3 OR (a.builder_user_id=$2 AND g.can_submit AND g.can_build)
+             OR (c.release_id=a.active_release_id AND (g.can_review OR g.role='data_owner')
+               AND NOT EXISTS (SELECT FROM application_publication_decisions d
+                 WHERE d.tenant_id=a.tenant_id AND d.contract_id=c.contract_id AND
+                   (d.kind<>'calculation' OR d.outcome='request_changes' OR d.actor_user_id=$2))))
+         ORDER BY a.application_id`,
+        [tenantId, actor.userId, manager(actor.role)]
       );
-      return res.rows.map(mapApplication);
+      const tasks = [];
+      for (const { application_id } of possible.rows) {
+        const { review } = await publicationReview(client, tenantId, application_id, viewer, "task");
+        const rejected = review.status === "changes_requested";
+        const resubmit = review.canSubmit && (review.status === "stale" || (rejected && (
+          review.current?.submittedBy.userId === actor.userId || !review.approvedRevision || !review.previous ||
+          !await deliveryContract(client, tenantId, application_id,
+            review.previous.contractId, this.coolingOffMs, false)
+        )));
+        const kind = resubmit ? "resubmit" : review.canDecide;
+        if (kind) tasks.push({ applicationId: application_id, name: review.name, kind });
+      }
+      return tasks;
+    });
+  }
+
+  async getPublication(tenantId: string, applicationId: string, viewer: ReviewActor) {
+    return withTenantScope(
+      this.db,
+      tenantId,
+      async (client) => {
+        const context = await publicationReview(client, tenantId, applicationId, viewer, "preview");
+        const { review } = context;
+        review.lifecycle = await lifecyclePreview(client, tenantId, context, viewer.coolingOffMs);
+        if (review.approvedRevision) review.deliveries = await reportDeliveries(client, tenantId, applicationId);
+        return review;
+      }
+    );
+  }
+
+  async changeReportLifecycle(tenantId: string, applicationId: string, viewer: ReviewActor, input: ReportLifecycleChange,
+    notice?: (client: PoolClient) => Promise<void>) {
+    return withTenantScope(this.db,tenantId,client => changeReportLifecycle(client,tenantId,applicationId,viewer,input,notice));
+  }
+
+  async closePublicationAudience(tenantId: string, applicationId: string, viewer: ReviewActor, input: ClosePublicationAudience) {
+    return withTenantScope(this.db, tenantId, (client) =>
+      closePublicationAudience(client, tenantId, applicationId, viewer, input)
+    );
+  }
+
+  async submitPublication(tenantId: string, applicationId: string, viewer: ReviewActor, input: SubmitPublication) {
+    const refusal = await withTenantScope(this.db, tenantId, (client) =>
+      submitPublication(client, tenantId, applicationId, viewer, input)
+    );
+    if (refusal) throw refusal;
+  }
+
+  async decidePublication(
+    tenantId: string,
+    applicationId: string,
+    viewer: ReviewActor,
+    input: DecidePublication,
+    proof: DecisionProof,
+    notice?: (client: PoolClient) => Promise<void>
+  ) {
+    const refusal = await withTenantScope(this.db, tenantId, (client) =>
+      decidePublication(client, tenantId, applicationId, viewer, input, proof, notice)
+    );
+    if (refusal) throw refusal;
+  }
+
+  async updateMaintenance(tenantId: string, applicationId: string, viewer: DatasetViewer, change: MaintenanceChange) {
+    return withTenantScope(this.db, tenantId, (client) =>
+      changeMaintenance(client, tenantId, applicationId, viewer, change)
+    );
+  }
+
+  async listApplications(tenantId: string, viewer?: DatasetViewer): Promise<ApplicationRecord[]> {
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const res = await client.query(applicationProjection + " ORDER BY a.created_at DESC", [
+        tenantId,
+        viewer?.userId ?? null
+      ]);
+      return res.rows.flatMap((row) => {
+        if (!viewer || scopedVisible(row, viewer)) return [mapApplication(row, viewer)];
+        // Offers and management require only the identity and schedule.
+        if (!manager(viewer.role) && (row.offered_to !== viewer.userId || row.valid_offer === false)) return [];
+        const app = mapApplication(row, viewer);
+        // Managers and offer recipients need the delivery setting to
+        // describe the handover. Keep the underlying source private.
+        app.description = "";
+        app.builderDatasetId = null;
+        app.activeReleaseId = null;
+        return [app];
+      });
     });
   }
 
   async getApplicationDetail(
     tenantId: string,
     applicationId: string,
-    viewer?: { userId: string; role: string }
+    viewer?: DatasetViewer
   ): Promise<ApplicationDetailResponse | null> {
     return withTenantScope(this.db, tenantId, async (client) => {
-      const appRes = await client.query<Record<string, unknown>>(
-        `SELECT * FROM applications WHERE tenant_id = $1 AND application_id = $2`,
-        [tenantId, applicationId]
-      );
-      if (appRes.rowCount === 0) return null;
-      const application = mapApplication(appRes.rows[0]!);
+      const appRes = await client.query(applicationProjection + " AND a.application_id=$3", [
+        tenantId,
+        viewer?.userId ?? null,
+        applicationId
+      ]);
+      const row = appRes.rows[0];
+      if (!row || (viewer && !scopedVisible(row, viewer))) return null;
+      const application = mapApplication(row, viewer);
+      const canDraft = permits(application.access, "draft");
 
       const releasesRes = await client.query<Record<string, unknown>>(
         `SELECT * FROM application_releases WHERE tenant_id = $1 AND application_id = $2 ORDER BY version DESC`,
         [tenantId, applicationId]
       );
       const outputRes = await client.query<Record<string, unknown>>(
-        `SELECT * FROM application_run_outputs WHERE tenant_id = $1 AND application_id = $2 AND is_current = true LIMIT 1`,
+        `${outputSql}
+         WHERE o.tenant_id = $1 AND o.application_id = $2 AND o.is_current = true LIMIT 1`,
         [tenantId, applicationId]
       );
       const runsRes = await client.query<Record<string, unknown>>(
@@ -543,30 +756,32 @@ export class ApplicationStore {
       );
 
       const isManagerViewer = !viewer || viewer.role === "owner" || viewer.role === "admin";
-      const allReleases = releasesRes.rows.map((r) => mapRelease(r, isManagerViewer));
+      const allReleases = releasesRes.rows.map((r) => mapRelease(r, isManagerViewer || canDraft));
       const currentOutput = outputRes.rowCount ? mapOutput(outputRes.rows[0]!) : null;
       const activeReleaseRaw = application.activeReleaseId
-        ? allReleases.find((r) => r.releaseId === application.activeReleaseId) ?? null
+        ? (allReleases.find((r) => r.releaseId === application.activeReleaseId) ?? null)
         : null;
 
-      // Members only see approved active/output releases (no unapproved draft SQL or approval notes)
-      // and only their own submitted error reports (M4).
+      // Builders may inspect their own SQL. Approval notes stay private to managers.
       const sanitizeRelease = (rel: ApplicationReleaseRecord): ApplicationReleaseRecord =>
         isManagerViewer
           ? rel
-          : {
-              ...rel,
-              // The condition is SQL, and an action names people and holds their message.
-              manifest: { ...rel.manifest, actions: undefined, eventCondition: undefined },
-              sqlQuery: "",
-              approvalNote: null,
-              astAnalysis: undefined
-            };
+          : canDraft && rel.createdByUserId === viewer?.userId
+            ? { ...rel, approvalNote: null }
+            : {
+                ...rel,
+                // The condition is SQL, and an action names people and holds their message.
+                manifest: { ...rel.manifest, actions: undefined, eventCondition: undefined },
+                sqlQuery: "",
+                approvalNote: null,
+                astAnalysis: undefined
+              };
       const releases = isManagerViewer
         ? allReleases
         : allReleases
             .filter(
               (r) =>
+                (canDraft && r.createdByUserId === viewer?.userId) ||
                 r.releaseId === application.activeReleaseId ||
                 (currentOutput ? r.releaseId === currentOutput.releaseId : false)
             )
@@ -587,6 +802,7 @@ export class ApplicationStore {
           outputDatasetIds = snapDsRes.rows.map((r) => r.dataset_id);
         }
         const referencedDatasetIds = [
+          ...(application.builderDatasetId ? [application.builderDatasetId] : []),
           ...visibleReleasesForAuth.flatMap((rel) => rel.manifest.inputs.map((inp) => inp.datasetId)),
           ...outputDatasetIds
         ];
@@ -598,12 +814,12 @@ export class ApplicationStore {
       const errorReports = reportsRes.rows
         .map(mapErrorReport)
         .filter((rep) => isManagerViewer || rep.reportedByUserId === viewer.userId);
-      const recentRuns = [...runsRes.rows, ...extraReportRunsRows].map(mapRun).map((r) =>
+      const recentRuns = [...runsRes.rows, ...extraReportRunsRows].map(r => mapRun(r, application.builderDatasetId)).map((r) =>
         isManagerViewer
           ? r
           : {
               ...r,
-              errorMessage: r.errorCode ? "Run failed; see status code for details." : null
+              errorMessage: r.errorCode ? runFailureAdvice(r.errorCode) : null
             }
       );
       const testCases = isManagerViewer
@@ -663,11 +879,25 @@ export class ApplicationStore {
         );
       }
 
+      const refreshProblem = viewer && application.builderDatasetId && application.maintainerUserId === viewer.userId
+        ? (await refreshProblems(client, tenantId, viewer, this.coolingOffMs, applicationId))[0]
+        : undefined;
+      // An author can share the exact reader URL without joining its audience.
+      const currentPublicationId = currentOutput && (canDraft || application.maintainerUserId === viewer?.userId) && application.builderDatasetId
+        ? (await client.query<{ publication_id: string }>(
+            `SELECT p.publication_id FROM application_publications p
+             WHERE p.tenant_id=$1 AND p.application_id=$2 AND p.output_id=$3 AND ${notWithdrawnSql}`,
+            [tenantId, applicationId, currentOutput.outputId]
+          )).rows[0]?.publication_id
+        : undefined;
+
       return {
         application,
         activeRelease,
         releases,
         currentOutput,
+        ...(refreshProblem ? { refreshProblem } : {}),
+        ...(currentPublicationId ? { currentPublicationId } : {}),
         recentRuns,
         errorReports,
         testCases,
@@ -697,6 +927,7 @@ export class ApplicationStore {
       scheduleCron?: string | null;
       scheduleTimezone?: string;
       maxExecutorMsPerDay?: number | null;
+      builderDatasetId?: string;
     },
     actorUserId: string
   ): Promise<ApplicationRecord> {
@@ -713,9 +944,10 @@ export class ApplicationStore {
     const res = await client.query<Record<string, unknown>>(
       `INSERT INTO applications (
          tenant_id, application_id, slug, name, description,
-         schedule_cron, schedule_timezone, next_run_at, max_executor_ms_per_day, created_by_user_id
+         schedule_cron, schedule_timezone, next_run_at, max_executor_ms_per_day, created_by_user_id, maintainer_user_id,
+         builder_dataset_id, builder_user_id
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11, CASE WHEN $11::text IS NULL THEN NULL ELSE $10 END)
        RETURNING *`,
       [
         tenantId,
@@ -727,7 +959,8 @@ export class ApplicationStore {
         tz,
         nextRunAt,
         input.maxExecutorMsPerDay ?? null,
-        actorUserId
+        actorUserId,
+        input.builderDatasetId ?? null
       ]
     );
     await AuditEventStore.createInTransaction(client, {
@@ -735,7 +968,7 @@ export class ApplicationStore {
       sessionId: null,
       userId: actorUserId,
       type: "application.created",
-      payload: { applicationId, slug: input.slug, name: input.name }
+      payload: { applicationId, slug: input.slug, name: input.name, builderDatasetId: input.builderDatasetId }
     });
     return mapApplication(res.rows[0]!);
   }
@@ -974,6 +1207,7 @@ export class ApplicationStore {
   }> {
     validateSqlForApplication(input.release.sqlQuery, input.release.manifest);
     return withTenantScope(this.db, tenantId, async (client) => {
+      await assertLiveManagerInTx(client, tenantId, { userId: actorUserId, securityVersion: viewer?.securityVersion });
       if (viewer) {
         const datasetIds = input.release.manifest.inputs.map((i) => i.datasetId);
         await assertReadableDatasetsInTx(client, tenantId, datasetIds, viewer, {
@@ -1002,13 +1236,24 @@ export class ApplicationStore {
       scheduleCron?: string | null;
       scheduleTimezone?: string;
       maxExecutorMsPerDay?: number | null;
+      builderDatasetId?: string;
     },
-    actorUserId: string
+    actorUserId: string,
+    securityVersion?: number
   ): Promise<ApplicationRecord> {
     validateScheduleInputs(input.scheduleCron, input.scheduleTimezone ?? "UTC");
-    return withTenantScope(this.db, tenantId, (client) =>
-      this.insertApplicationInTx(client, tenantId, input, actorUserId)
-    );
+    return withTenantScope(this.db, tenantId, async (client) => {
+      if (input.builderDatasetId) {
+        const actor = await liveActor(client, tenantId, actorUserId, securityVersion);
+        await checkSource(client, tenantId, input.builderDatasetId, actor, "create_application");
+        if (!manager(actor.role) && input.maxExecutorMsPerDay != null) {
+          throw new ApplicationDomainError(403, "forbidden", "Only managers can set an execution budget.");
+        }
+      } else {
+        await assertLiveManagerInTx(client, tenantId, { userId: actorUserId, securityVersion });
+      }
+      return this.insertApplicationInTx(client, tenantId, input, actorUserId);
+    });
   }
 
   async createDraftRelease(
@@ -1020,6 +1265,8 @@ export class ApplicationStore {
   ): Promise<ApplicationReleaseRecord> {
     validateSqlForApplication(input.sqlQuery, input.manifest);
     return withTenantScope(this.db, tenantId, async (client) => {
+      const actor = await liveActor(client, tenantId, actorUserId, viewer?.securityVersion);
+      if (!manager(actor.role)) await checkBuilder(client, tenantId, applicationId, actor, "draft");
       const appRes = await client.query<Record<string, unknown>>(
         `SELECT * FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR UPDATE`,
         [tenantId, applicationId]
@@ -1028,7 +1275,8 @@ export class ApplicationStore {
         throw new ApplicationDomainError(404, "application_not_found", "Application not found.");
       }
       const app = mapApplication(appRes.rows[0]!);
-      return this.insertDraftReleaseInTx(client, tenantId, app, input, actorUserId, viewer);
+      if (app.builderDatasetId) checkBuilderManifest(app.builderDatasetId, input.manifest);
+      return this.insertDraftReleaseInTx(client, tenantId, app, input, actorUserId, viewer ? actor : undefined);
     });
   }
 
@@ -1039,9 +1287,20 @@ export class ApplicationStore {
     actorUserId: string,
     viewer?: DatasetViewer
   ): Promise<ApplicationReleaseRecord> {
-    return withTenantScope(this.db, tenantId, (client) =>
-      this.submitReleaseInTx(client, tenantId, applicationId, releaseId, actorUserId, viewer)
-    );
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const actor = await liveActor(client, tenantId, actorUserId, viewer?.securityVersion);
+      if (!manager(actor.role)) {
+        await checkBuilder(client, tenantId, applicationId, actor, "submit");
+        const draft = await client.query(
+          "SELECT created_by_user_id FROM application_releases WHERE tenant_id=$1 AND application_id=$2 AND release_id=$3",
+          [tenantId, applicationId, releaseId]
+        );
+        if (draft.rows[0]?.created_by_user_id !== actorUserId) {
+          throw new ApplicationDomainError(403, "forbidden", "Builders can submit only their own drafts.");
+        }
+      }
+      return this.submitReleaseInTx(client, tenantId, applicationId, releaseId, actorUserId, viewer ? actor : undefined);
+    });
   }
 
   async approveRelease(
@@ -1086,7 +1345,7 @@ export class ApplicationStore {
           client,
           tenantId,
           rel.manifest.inputs.map((i) => i.datasetId),
-          { userId: actor.userId, role: actor.role },
+          actor,
           { action: "release_approve", applicationId, releaseId }
         );
       }
@@ -1125,7 +1384,7 @@ export class ApplicationStore {
       }>(
         `SELECT tm.user_id, tm.role, tm.role_granted_at, ${readsAllDatasets("tm", "$2")} AS reads_all
          FROM tenant_memberships tm
-         JOIN local_identities li
+         JOIN accounts li
            ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
          WHERE tm.tenant_id = $1
            AND tm.role IN ('owner', 'admin')
@@ -1177,11 +1436,13 @@ export class ApplicationStore {
         : null;
       await client.query(
         `UPDATE applications
-         SET active_release_id = $3, next_run_at = COALESCE(next_run_at, $4), updated_at = now()
+         SET active_release_id = $3, next_run_at = CASE WHEN report_state='active' THEN COALESCE(next_run_at, $4) END, updated_at = now()
          WHERE tenant_id = $1 AND application_id = $2`,
         [tenantId, applicationId, releaseId, nextRunAt]
       );
       await cancelApplicationActionsInTx(client, tenantId, applicationId, "mandate_or_release_changed");
+
+      if (app.activeReleaseId && app.activeReleaseId !== releaseId) await retireQueuedRuns(client, tenantId, applicationId, releaseId);
 
       // Resolve triaged error reports only when at least one active regression case
       // exists AND every active regression case for that report passes on this
@@ -1280,7 +1541,7 @@ export class ApplicationStore {
       await this.assertActorIdentityCurrentInTx(client, tenantId, actor);
       const actorCheck = await client.query<{ role: string }>(
         `SELECT tm.role FROM tenant_memberships tm
-         JOIN local_identities li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
+         JOIN accounts li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
          WHERE tm.tenant_id = $1 AND tm.user_id = $2 AND tm.role IN ('owner', 'admin')
            AND li.status = 'active'`,
         [tenantId, actor.userId]
@@ -1312,7 +1573,7 @@ export class ApplicationStore {
           client,
           tenantId,
           target.manifest.inputs.map((i) => i.datasetId),
-          { userId: actor.userId, role: actor.role },
+          actor,
           { action: "release_rollback", applicationId, releaseId: targetReleaseId }
         );
       }
@@ -1354,6 +1615,7 @@ export class ApplicationStore {
         [tenantId, applicationId, targetReleaseId]
       );
       if (app.activeReleaseId !== targetReleaseId) {
+        await retireQueuedRuns(client, tenantId, applicationId, targetReleaseId);
         await cancelApplicationActionsInTx(client, tenantId, applicationId, "mandate_or_release_changed");
       }
       await AuditEventStore.createInTransaction(client, {
@@ -1376,12 +1638,13 @@ export class ApplicationStore {
   async revokeMandate(
     tenantId: string,
     applicationId: string,
-    actor: { userId: string; role: string; suspend?: boolean; ownerNotice?: OwnerNoticeBuilder }
+    actor: { userId: string; role: string; securityVersion?: number; suspend?: boolean; ownerNotice?: OwnerNoticeBuilder }
   ): Promise<{ application: ApplicationRecord; releasedSandboxes: string[] }> {
     if (actor.role !== "owner" && actor.role !== "admin") {
       throw new ApplicationDomainError(403, "forbidden", "Only organization owners or admins can revoke application mandates.");
     }
     return withTenantScope(this.db, tenantId, async (client) => {
+      await assertLiveManagerInTx(client, tenantId, actor);
       const appRes = await client.query<Record<string, unknown>>(
         `UPDATE applications
          SET mandate_version = mandate_version + 1,
@@ -1400,7 +1663,7 @@ export class ApplicationStore {
       await client.query(
         `UPDATE application_runs
          SET status = 'cancelled',
-             finished_at = COALESCE(finished_at, now()),
+             finished_at = COALESCE(finished_at, clock_timestamp()),
              error_code = 'mandate_revoked',
              error_message = 'Application mandate was revoked.'
          WHERE tenant_id = $1 AND application_id = $2 AND status IN ('queued', 'running')`,
@@ -1413,7 +1676,7 @@ export class ApplicationStore {
       const cancelledAttempts = await client.query<{ sandbox_id: string | null }>(
         `UPDATE application_run_attempts a
          SET status = 'cancelled',
-             finished_at = COALESCE(a.finished_at, now()),
+             finished_at = COALESCE(a.finished_at, clock_timestamp()),
              error_code = 'mandate_revoked',
              error_message = 'Application mandate was revoked.'
          FROM application_runs r
@@ -1507,12 +1770,18 @@ export class ApplicationStore {
       triggerKind: ApplicationTriggerKind;
       humanPresence: boolean;
       initiatedByUserId: string | null;
+      retryRunId?: string;
+      internalOnly?: boolean;
       referenceTime?: Date;
       timezone?: string;
       viewer?: DatasetViewer;
     }
   ): Promise<ApplicationRunRecord> {
-    return withTenantScope(this.db, tenantId, (client) => this.enqueueRunInTx(client, tenantId, applicationId, input));
+    // Do not wait on Redis with tenant locks or a DB connection held.
+    const workers = await this.capacity?.available();
+    return withTenantScope(this.db, tenantId, (client) =>
+      this.enqueueRunInTx(client, tenantId, applicationId, { ...input, workers })
+    );
   }
 
   /**
@@ -1527,19 +1796,42 @@ export class ApplicationStore {
       triggerKind: ApplicationTriggerKind;
       humanPresence: boolean;
       initiatedByUserId: string | null;
+      retryRunId?: string;
+      internalOnly?: boolean;
       referenceTime?: Date;
       timezone?: string;
       viewer?: DatasetViewer;
+      workers?: ApplicationManifest["executor"][];
       triggerEventId?: string;
     }
   ): Promise<ApplicationRunRecord> {
     const runId = uuidv7();
-    const referenceTime = input.referenceTime ?? new Date();
-    if (referenceTime.getTime() > Date.now() + 60_000) {
+    if (input.referenceTime && input.referenceTime.getTime() > Date.now() + 60_000) {
       throw new ApplicationDomainError(400, "invalid_reference_time", "Run reference time cannot be in the future.");
     }
     if (input.timezone) {
       validateScheduleInputs(null, input.timezone);
+    }
+
+    // Archive locks dataset grants before applications. Serialize manual runs
+    // with it before taking either lock. Events already hold the application.
+    let initiator: DatasetViewer | undefined;
+    if (input.triggerKind === "manual") {
+      await lockTenantMembership(client, tenantId);
+      const userId = input.initiatedByUserId;
+      if (!userId || (input.viewer && input.viewer.userId !== userId)) {
+        throw new ApplicationDomainError(403, "forbidden", "A manual run requires the member who requested it.");
+      }
+      const role = await currentRole(client, tenantId, { userId, securityVersion: input.viewer?.securityVersion });
+      const overridesSchedule = input.referenceTime !== undefined || input.timezone !== undefined;
+      if (!role || (overridesSchedule && !isManager(role))) {
+        throw new ApplicationDomainError(
+          403,
+          "forbidden",
+          "Your account cannot start this run. Sign in again if your account changed."
+        );
+      }
+      initiator = { userId, role };
     }
 
     const appRes = await client.query<Record<string, unknown>>(
@@ -1549,6 +1841,17 @@ export class ApplicationStore {
     if (appRes.rowCount === 0) {
       throw new ApplicationDomainError(404, "application_not_found", "Application not found.");
     }
+    // A slow API clock must not date a new run before the last resume.
+    // Explicit historical runs keep the reference time the manager selected.
+    const resumedAt = appRes.rows[0]!.report_resumed_at as Date | null;
+    const referenceTime = input.referenceTime ?? new Date(Math.max(Date.now(), resumedAt?.getTime() ?? 0));
+    if (initiator) requireDecision(applicationAccess(appRes.rows[0]!, initiator), "run");
+    if (input.internalOnly && !appRes.rows[0]!.builder_dataset_id)
+      throw new ApplicationDomainError(400, "invalid_validation_run", "Internal validation requires a CSV report.");
+    // Preserve the user's validation intent even if a concurrent resume wins the lock.
+    const held = input.internalOnly || appRes.rows[0]!.report_state === "paused" || appRes.rows[0]!.report_state === "retired";
+    if (held && input.triggerKind !== "manual")
+      throw new ApplicationDomainError(409, "report_paused", "Automatic report delivery stopped.");
     const app = mapApplication(appRes.rows[0]!);
     if (app.status !== "active") {
       throw new ApplicationDomainError(409, "application_not_active", "Application is suspended or archived.");
@@ -1565,37 +1868,67 @@ export class ApplicationStore {
       throw new ApplicationDomainError(409, "no_active_release", "Active release was not found.");
     }
     const rel = mapRelease(relRes.rows[0]!);
-    if (input.viewer) {
+    if (input.viewer || (initiator && !manager(initiator.role))) {
       await assertReadableDatasetsInTx(
         client,
         tenantId,
         rel.manifest.inputs.map((i) => i.datasetId),
-        input.viewer,
+        input.viewer ?? initiator,
         { action: "run_enqueue", applicationId, releaseId: rel.releaseId }
       );
     }
     if (rel.status !== "approved" || rel.mandateVersion !== app.mandateVersion) {
-      throw new ApplicationDomainError(409, "release_not_valid", "Active release is no longer valid for the current mandate.");
+      throw new ApplicationDomainError(
+        409,
+        "release_not_valid",
+        "Active release is no longer valid for the current mandate."
+      );
+    }
+
+    const kind = rel.manifest.executor ?? "e2b_duckdb";
+    this.assertExecutorConfigured(kind);
+    if (this.capacity && !this.supportsRelease(rel, this.capacity.configured)) {
+      throw new ApplicationDomainError(503, "executor_not_configured", "The runtime pinned to this release is unavailable.");
+    }
+    if (input.workers && !input.workers.includes(kind)) {
+      throw new ApplicationDomainError(
+        503,
+        "application_worker_unavailable",
+        "No worker is available for this release. Try again later."
+      );
     }
 
     const activeQueueRes = await client.query<{ active_count: string }>(
       `SELECT COUNT(*)::text AS active_count
        FROM application_runs
-       WHERE tenant_id = $1 AND application_id = $2 AND status IN ('queued', 'running')`,
-      [tenantId, applicationId]
+       WHERE tenant_id = $1 AND application_id = $2 AND status IN ('queued', 'running')
+         AND release_id=$3 AND mandate_version=$4`,
+      [tenantId, applicationId, rel.releaseId, app.mandateVersion]
     );
     if (Number(activeQueueRes.rows[0]?.active_count ?? 0) >= 20) {
       throw new ApplicationDomainError(429, "application_run_queue_full", "Too many queued or running executions for this application.");
     }
 
-    const prePinned = await resolveLatestPinnedInputsInTx(client, tenantId, rel.manifest.inputs, referenceTime);
+    if (input.retryRunId) {
+      // A retry is a new manual execution. Never replay old pins or let a
+      // stale page queue a duplicate after a handover or recovery.
+      const problem = initiator && (await refreshProblems(client, tenantId, initiator, this.coolingOffMs, applicationId))[0];
+      if (problem?.runId !== input.retryRunId || problem.retrying || held || input.referenceTime || input.timezone) {
+        throw new ApplicationDomainError(409, "refresh_changed", "Refresh the page and check the latest run.");
+      }
+      const contract = (await client.query(latestApprovalSql("$2"), [tenantId, applicationId])).rows[0];
+      if (!contract || !(await deliveryContract(client, tenantId, applicationId, contract.contract_id, this.coolingOffMs))) {
+        throw new ApplicationDomainError(409, "review_required", "The publication needs a new review before retrying.");
+      }
+    }
+    const prePinned = await resolveLatestPinnedInputsInTx(client, tenantId, rel.manifest.inputs, referenceTime, Boolean(app.builderDatasetId));
     const ins = await client.query<Record<string, unknown>>(
       `INSERT INTO application_runs (
          tenant_id, run_id, application_id, release_id, mandate_version,
          trigger_kind, human_presence, initiated_by_user_id, reference_time, timezone,
-         pinned_inputs_json, trigger_event_id, status
+         pinned_inputs_json, trigger_event_id, publication_contract_id, refresh_retry, report_held, publication_blocked, status
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, 'queued')
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, CASE WHEN $10=$13 THEN (${latestApprovalSql()}) END, $14, $15, $15, 'queued')
        RETURNING *`,
       [
         tenantId,
@@ -1609,9 +1942,10 @@ export class ApplicationStore {
         referenceTime,
         input.timezone ?? app.scheduleTimezone,
         prePinned ? JSON.stringify(prePinned) : null,
-        input.triggerEventId ?? null
+        input.triggerEventId ?? null, app.scheduleTimezone, Boolean(input.retryRunId), held
       ]
     );
+    const queued = mapRun(ins.rows[0]!, app.builderDatasetId);
     await ApplicationStore.recordRunEventInTx(client, {
       tenantId,
       runId,
@@ -1621,7 +1955,9 @@ export class ApplicationStore {
         releaseId: rel.releaseId,
         mandateVersion: app.mandateVersion,
         triggerKind: input.triggerKind,
+        ...(queued.internalOnly && { internalOnly: true }),
         ...(input.triggerEventId ? { triggerEventId: input.triggerEventId } : {}),
+        ...(input.retryRunId ? { retryRunId: input.retryRunId } : {}),
         referenceTime: referenceTime.toISOString(),
         snapshotsPinned: Boolean(prePinned)
       }
@@ -1631,9 +1967,9 @@ export class ApplicationStore {
       sessionId: null,
       userId: input.initiatedByUserId,
       type: "application.run_queued",
-      payload: { applicationId, runId, releaseId: rel.releaseId, triggerKind: input.triggerKind }
+      payload: { applicationId, runId, releaseId: rel.releaseId, triggerKind: input.triggerKind, ...(queued.internalOnly && { internalOnly: true }) }
     });
-    return mapRun(ins.rows[0]!);
+    return queued;
   }
 
   /**
@@ -1649,6 +1985,7 @@ export class ApplicationStore {
          WHERE tenant_id = $1 AND application_id = $2
            AND status = 'active'
            AND active_release_id IS NOT NULL
+           AND report_state='active'
            AND schedule_cron IS NOT NULL
            AND next_run_at IS NOT NULL
            AND next_run_at <= NOW()
@@ -1668,10 +2005,11 @@ export class ApplicationStore {
       const rel = mapRelease(relRes.rows[0]!);
       if (rel.status !== "approved" || rel.mandateVersion !== app.mandateVersion) return null;
 
+      if (this.capacity && !this.supportsRelease(rel, this.capacity.configured)) return null;
+
       const slotAt = new Date(app.nextRunAt);
-      const now = new Date();
-      const referenceAt = now.getTime() > slotAt.getTime() ? now : slotAt;
-      const nextAt = computeNextCronRunAt(app.scheduleCron, app.scheduleTimezone, now);
+      const referenceAt = new Date(Math.max(Date.now(), slotAt.getTime()));
+      const nextAt = computeNextCronRunAt(app.scheduleCron, app.scheduleTimezone, referenceAt);
 
       await client.query(
         `UPDATE applications SET next_run_at = $3, updated_at = now()
@@ -1680,14 +2018,14 @@ export class ApplicationStore {
       );
 
       const runId = uuidv7();
-      const prePinned = await resolveLatestPinnedInputsInTx(client, tenantId, rel.manifest.inputs, referenceAt);
+      const prePinned = await resolveLatestPinnedInputsInTx(client, tenantId, rel.manifest.inputs, referenceAt, Boolean(app.builderDatasetId));
       const ins = await client.query<Record<string, unknown>>(
         `INSERT INTO application_runs (
            tenant_id, run_id, application_id, release_id, mandate_version,
            trigger_kind, human_presence, initiated_by_user_id, reference_time, timezone,
-           schedule_slot_at, pinned_inputs_json, status
+           schedule_slot_at, pinned_inputs_json, publication_contract_id, status
          )
-         VALUES ($1, $2, $3, $4, $5, 'schedule', false, NULL, $6, $7, $8, $9::jsonb, 'queued')
+         VALUES ($1, $2, $3, $4, $5, 'schedule', false, NULL, $6, $7, $8, $9::jsonb, (${latestApprovalSql()}), 'queued')
          ON CONFLICT (tenant_id, application_id, schedule_slot_at) WHERE schedule_slot_at IS NOT NULL DO NOTHING
          RETURNING *`,
         [
@@ -1704,6 +2042,7 @@ export class ApplicationStore {
       );
       if (ins.rowCount === 0) return null;
 
+      const queued = mapRun(ins.rows[0]!, app.builderDatasetId);
       await ApplicationStore.recordRunEventInTx(client, {
         tenantId,
         runId,
@@ -1713,6 +2052,7 @@ export class ApplicationStore {
           releaseId: rel.releaseId,
           mandateVersion: app.mandateVersion,
           triggerKind: "schedule",
+          ...(queued.internalOnly && { internalOnly: true }),
           scheduleSlotAt: slotAt.toISOString(),
           referenceTime: referenceAt.toISOString()
         }
@@ -1722,9 +2062,9 @@ export class ApplicationStore {
         sessionId: null,
         userId: null,
         type: "application.run_queued",
-        payload: { applicationId, runId, releaseId: rel.releaseId, triggerKind: "schedule" }
+        payload: { applicationId, runId, releaseId: rel.releaseId, triggerKind: "schedule", ...(queued.internalOnly && { internalOnly: true }) }
       });
-      return mapRun(ins.rows[0]!);
+      return queued;
     });
   }
 
@@ -1741,6 +2081,7 @@ export class ApplicationStore {
     pinnedInputs: Record<string, PinnedInputSnapshot> | null;
   } | null> {
     return withTenantScope(this.db, tenantId, async (client) => {
+      await lockTenantMembership(client, tenantId);
       // Lock application FOR UPDATE (canonical order: applications -> application_runs -> attempts)
       // so concurrent claims serialize daily executor budget reservations (H6).
       const runPeek = await client.query<{ application_id: string }>(
@@ -1772,6 +2113,18 @@ export class ApplicationStore {
       if (relRes.rowCount === 0) return null;
       const release = mapRelease(relRes.rows[0]!);
 
+      // A changed approval can only downgrade this run to internal use.
+      // Preserve the original audience for status reads. The block survives
+      // retries, even if the original contract becomes valid again.
+      const contractId = rawRun.publication_blocked ? null : rawRun.publication_contract_id as string | null;
+      if (contractId && !(await deliveryContract(client, tenantId, run.applicationId, contractId, this.coolingOffMs))) {
+        await client.query(
+          `UPDATE application_runs SET publication_blocked = true WHERE tenant_id = $1 AND run_id = $2`,
+          [tenantId, runId]
+        );
+        rawRun.publication_blocked = true;
+      }
+
       // Reserve worst-case executor timeout against unified daily budget atomically (H9, H2).
       const reserveMs = release.manifest.limits.timeoutMs;
       if (application.maxExecutorMsPerDay != null) {
@@ -1779,7 +2132,7 @@ export class ApplicationStore {
         if (usedAndReservedMs + reserveMs > application.maxExecutorMsPerDay) {
           await client.query(
             `UPDATE application_runs
-             SET status = 'refused', finished_at = now(), error_code = 'daily_budget_exceeded',
+             SET status = 'refused', finished_at = clock_timestamp(), error_code = 'daily_budget_exceeded',
                  error_message = 'Daily executor duration budget exceeded for this application.'
              WHERE tenant_id = $1 AND run_id = $2`,
             [tenantId, runId]
@@ -1790,7 +2143,12 @@ export class ApplicationStore {
             eventType: "run.refused",
             severity: "warn",
             errorClass: "daily_budget_exceeded",
-            attributes: { usedAndReservedMs, requestedReserveMs: reserveMs, limitMs: application.maxExecutorMsPerDay }
+            attributes: {
+              usedAndReservedMs,
+              requestedReserveMs: reserveMs,
+              limitMs: application.maxExecutorMsPerDay,
+              ...(internalCalculation(rawRun, application.builderDatasetId) && { internalOnly: true })
+            }
           });
           return null;
         }
@@ -1829,12 +2187,13 @@ export class ApplicationStore {
         [tenantId, runId, attemptId]
       );
 
+      const claimed = mapRun(updatedRunRes.rows[0]!, application.builderDatasetId);
       await ApplicationStore.recordRunEventInTx(client, {
         tenantId,
         runId,
         attemptId,
         eventType: "attempt.claimed",
-        attributes: { attemptNumber, fencingToken, workerOwnerId }
+        attributes: { attemptNumber, fencingToken, workerOwnerId, ...(claimed.internalOnly && { internalOnly: true }) }
       });
 
       const pinnedInputs =
@@ -1843,7 +2202,7 @@ export class ApplicationStore {
           : null;
 
       return {
-        run: mapRun(updatedRunRes.rows[0]!),
+        run: claimed,
         attempt: mapAttempt(attemptRes.rows[0]!),
         release,
         application,
@@ -1928,6 +2287,51 @@ export class ApplicationStore {
     });
   }
 
+  // The caller holds the application and run locks and has fenced the attempt.
+  // A failed sandbox start leaves the retry budget intact. Attempt numbers and
+  // fencing tokens still increase because they come from the attempt ledger.
+  private async retryInterruptedRun(
+    client: PoolClient, run: ApplicationRunRecord, held: boolean, reason: "lease_expired" | "startup_failed"
+  ) {
+    const { tenantId, runId } = run;
+    const startupFailed = reason === "startup_failed";
+    const current = await client.query(
+      `SELECT active_release_id FROM applications WHERE tenant_id=$1 AND application_id=$2`,
+      [tenantId, run.applicationId]
+    );
+    const retired = current.rows[0]?.active_release_id !== run.releaseId;
+    const stopped = held && run.triggerKind !== "manual";
+    const canRetry = !retired && !stopped && (startupFailed || run.attemptCount < run.maxAttempts);
+    if (retired) {
+      await client.query(
+        `UPDATE application_runs SET status='cancelled', current_attempt_id=NULL, finished_at=clock_timestamp(),
+          error_code='mandate_or_release_changed' WHERE tenant_id=$1 AND run_id=$2`, [tenantId, runId]);
+    } else if (stopped) {
+      await client.query(
+        `UPDATE application_runs SET status='cancelled', current_attempt_id=NULL, finished_at=clock_timestamp(),
+           error_code='report_paused', error_message='Automatic report delivery stopped.'
+         WHERE tenant_id=$1 AND run_id=$2`,
+        [tenantId, runId]
+      );
+    } else if (canRetry) {
+      await client.query(
+        `UPDATE application_runs
+         SET status = 'queued', current_attempt_id = NULL, attempt_count = attempt_count - $3
+         WHERE tenant_id = $1 AND run_id = $2`,
+        [tenantId, runId, startupFailed ? 1 : 0]
+      );
+    } else {
+      await client.query(
+        `UPDATE application_runs
+         SET status = 'failed', current_attempt_id = NULL, finished_at = clock_timestamp(),
+             error_code = 'attempt_lease_expired', error_message = 'Application execution timed out after maximum retry attempts.'
+         WHERE tenant_id = $1 AND run_id = $2`,
+        [tenantId, runId]
+      );
+    }
+    return canRetry;
+  }
+
   async reclaimExpiredAttempt(
     tenantId: string,
     runId: string,
@@ -1943,7 +2347,7 @@ export class ApplicationStore {
       const attRes = await client.query<Record<string, unknown>>(
         `UPDATE application_run_attempts
          SET status = 'expired',
-             finished_at = COALESCE(finished_at, now()),
+             finished_at = COALESCE(finished_at, clock_timestamp()),
              error_code = 'attempt_lease_expired',
              error_message = 'Worker lease expired before completion.',
              executor_duration_ms = COALESCE(
@@ -1971,23 +2375,7 @@ export class ApplicationStore {
         );
       }
 
-      const canRetry = run.attemptCount < run.maxAttempts;
-      if (canRetry) {
-        await client.query(
-          `UPDATE application_runs
-           SET status = 'queued', current_attempt_id = NULL
-           WHERE tenant_id = $1 AND run_id = $2`,
-          [tenantId, runId]
-        );
-      } else {
-        await client.query(
-          `UPDATE application_runs
-           SET status = 'failed', current_attempt_id = NULL, finished_at = now(),
-               error_code = 'attempt_lease_expired', error_message = 'Application execution timed out after maximum retry attempts.'
-           WHERE tenant_id = $1 AND run_id = $2`,
-          [tenantId, runId]
-        );
-      }
+      const canRetry = await this.retryInterruptedRun(client, run, Boolean(rawRun.report_held), "lease_expired");
 
       await ApplicationStore.recordRunEventInTx(client, {
         tenantId,
@@ -2072,7 +2460,8 @@ export class ApplicationStore {
     outputChecksumSha256?: string | null;
   }): Promise<{ published: boolean; output: ApplicationOutputRecord | null; reason?: string }> {
     return withTenantScope(this.db, input.tenantId, async (client) => {
-      // Lock tenant_settings and policy rules first so concurrent mode/rule edits serialize with publish (C2, H7).
+      // Membership and source changes precede policy and application locks.
+      await lockTenantMembership(client, input.tenantId);
       await client.query(`SELECT pg_advisory_xact_lock(hashtextextended('tenant_settings:' || $1, 0))`, [input.tenantId]);
       await lockPolicyRules(client, input.tenantId);
 
@@ -2095,7 +2484,7 @@ export class ApplicationStore {
         [input.tenantId, input.runId]
       );
       if (runRes.rowCount === 0) return { published: false, output: null, reason: "run_not_found" };
-      const run = mapRun(runRes.rows[0]!);
+      const run = mapRun(runRes.rows[0]!, app.builderDatasetId);
 
       const attRes = await client.query<Record<string, unknown> & { lease_valid: boolean }>(
         `SELECT *, (lease_expires_at > clock_timestamp()) AS lease_valid
@@ -2130,14 +2519,42 @@ export class ApplicationStore {
         input.estimatedCostMicrousd
       ];
 
-      if (app.status !== "active" || app.mandateVersion !== run.mandateVersion || app.activeReleaseId !== run.releaseId) {
+      const mandateChanged = app.status !== "active" || app.mandateVersion !== run.mandateVersion ||
+        app.activeReleaseId !== run.releaseId || release.status !== "approved" || release.mandateVersion !== run.mandateVersion;
+      // Preserve the cancellation reason without changing a settled run on replay.
+      if (mandateChanged && run.status === "cancelled") {
+        return { published: false, output: null, reason: "mandate_or_release_changed" };
+      }
+      if (attempt.runId !== run.runId || attempt.fencingToken !== input.fencingToken) {
+        return { published: false, output: null, reason: "fenced_by_newer_attempt" };
+      }
+      const fenceAttempt = async (reason: "attempt_lease_expired" | "fenced_by_newer_attempt") => {
         await client.query(
-          `UPDATE application_run_attempts SET status = 'fenced', finished_at = now(), error_code = 'mandate_or_release_changed', ${settleMetricsSql}
+          `UPDATE application_run_attempts SET status = 'fenced', finished_at = clock_timestamp(), error_code = $8, ${settleMetricsSql}
+           WHERE tenant_id = $1 AND attempt_id = $2 AND status IN ('claimed', 'running')`,
+          [input.tenantId, input.attemptId, ...settleMetricsParams, reason]
+        );
+        await ApplicationStore.recordRunEventInTx(client, {
+          tenantId: input.tenantId,
+          runId: input.runId,
+          attemptId: input.attemptId,
+          eventType: "attempt.fenced",
+          severity: "warn",
+          errorClass: reason
+        });
+        return { published: false as const, output: null, reason };
+      };
+      if (run.status !== "running" || run.currentAttemptId !== input.attemptId || attempt.status !== "running" || !attRow.lease_valid)
+        return fenceAttempt(!attRow.lease_valid ? "attempt_lease_expired" : "fenced_by_newer_attempt");
+
+      if (mandateChanged) {
+        await client.query(
+          `UPDATE application_run_attempts SET status = 'fenced', finished_at = clock_timestamp(), error_code = 'mandate_or_release_changed', ${settleMetricsSql}
            WHERE tenant_id = $1 AND attempt_id = $2`,
           [input.tenantId, input.attemptId, ...settleMetricsParams]
         );
         await client.query(
-          `UPDATE application_runs SET status = 'cancelled', finished_at = COALESCE(finished_at, now()),
+          `UPDATE application_runs SET status = 'cancelled', finished_at = COALESCE(finished_at, clock_timestamp()),
                   error_code = 'mandate_or_release_changed',
                   error_message = 'Application mandate or active release changed before publication.'
            WHERE tenant_id = $1 AND run_id = $2 AND status IN ('queued', 'running')`,
@@ -2152,30 +2569,6 @@ export class ApplicationStore {
           errorClass: "mandate_or_release_changed"
         });
         return { published: false, output: null, reason: "mandate_or_release_changed" };
-      }
-
-      if (
-        run.status !== "running" ||
-        run.currentAttemptId !== input.attemptId ||
-        attempt.fencingToken !== input.fencingToken ||
-        attempt.status !== "running" ||
-        !attRow.lease_valid
-      ) {
-        const reason = !attRow.lease_valid ? "attempt_lease_expired" : "fenced_by_newer_attempt";
-        await client.query(
-          `UPDATE application_run_attempts SET status = 'fenced', finished_at = now(), error_code = $8, ${settleMetricsSql}
-           WHERE tenant_id = $1 AND attempt_id = $2 AND status IN ('claimed', 'running')`,
-          [input.tenantId, input.attemptId, ...settleMetricsParams, reason]
-        );
-        await ApplicationStore.recordRunEventInTx(client, {
-          tenantId: input.tenantId,
-          runId: input.runId,
-          attemptId: input.attemptId,
-          eventType: "attempt.fenced",
-          severity: "warn",
-          errorClass: reason
-        });
-        return { published: false, output: null, reason };
       }
 
       // Verify release digest & runtime version match (H4).
@@ -2194,12 +2587,12 @@ export class ApplicationStore {
         release.templateVersion !== (input.templateVersion ?? runtime.templateVersion)
       ) {
         await client.query(
-          `UPDATE application_run_attempts SET status = 'refused', finished_at = now(), error_code = 'runtime_version_mismatch', ${settleMetricsSql}
+          `UPDATE application_run_attempts SET status = 'refused', finished_at = clock_timestamp(), error_code = 'runtime_version_mismatch', ${settleMetricsSql}
            WHERE tenant_id = $1 AND attempt_id = $2`,
           [input.tenantId, input.attemptId, ...settleMetricsParams]
         );
         await client.query(
-          `UPDATE application_runs SET status = 'refused', finished_at = now(), error_code = 'runtime_version_mismatch', error_message = 'Execution runtime does not match approved release.'
+          `UPDATE application_runs SET status = 'refused', finished_at = clock_timestamp(), error_code = 'runtime_version_mismatch', error_message = 'Execution runtime does not match approved release.'
            WHERE tenant_id = $1 AND run_id = $2`,
           [input.tenantId, input.runId]
         );
@@ -2222,12 +2615,12 @@ export class ApplicationStore {
       });
       if (!policy.allowed) {
         await client.query(
-          `UPDATE application_run_attempts SET status = 'refused', finished_at = now(), error_code = 'policy_kill_switch', ${settleMetricsSql}
+          `UPDATE application_run_attempts SET status = 'refused', finished_at = clock_timestamp(), error_code = 'policy_kill_switch', ${settleMetricsSql}
            WHERE tenant_id = $1 AND attempt_id = $2`,
           [input.tenantId, input.attemptId, ...settleMetricsParams]
         );
         await client.query(
-          `UPDATE application_runs SET status = 'refused', finished_at = now(), error_code = 'policy_kill_switch', error_message = 'Blocked by Policy Center kill-switch rule.'
+          `UPDATE application_runs SET status = 'refused', finished_at = clock_timestamp(), error_code = 'policy_kill_switch', error_message = 'Blocked by Policy Center kill-switch rule.'
            WHERE tenant_id = $1 AND run_id = $2`,
           [input.tenantId, input.runId]
         );
@@ -2243,20 +2636,41 @@ export class ApplicationStore {
         return { published: false, output: null, reason: "policy_kill_switch" };
       }
 
+      const rawRun = runRes.rows[0]!;
+      // A held manual run checks the pinned approval, but can never publish.
+      const validateOnly = rawRun.report_held === true && run.triggerKind === "manual";
+      const contractId = rawRun.publication_blocked && !validateOnly ? null : rawRun.publication_contract_id as string | null;
+      const contract = contractId
+        ? await deliveryContract(client, input.tenantId, run.applicationId, contractId, this.coolingOffMs)
+        : null;
+      // A changed approval, release or timezone leaves only the calculation
+      // to check. Keep that distinction visible on the saved internal output.
+      const checkApproval = validateOnly
+        ? contract?.candidate.releaseId === run.releaseId && contract.candidate.timezone === run.timezone
+        : Boolean(contractId);
+      let projection: Awaited<ReturnType<typeof projectResult>> | undefined;
       // Validate output schema and caps strictly against the approved manifest (C1).
       try {
         validateExecutionOutputAgainstManifest(input.columns, input.previewRows, release.manifest);
+        if (checkApproval) {
+          const result = await projectResult(client, run, release, contract,
+            rawRun.pinned_inputs_json as Record<string, PinnedInputSnapshot> | null, input);
+          if (!rawRun.publication_blocked && !rawRun.report_held) projection = result;
+        }
       } catch (err) {
-        const message = err instanceof ApplicationOutputContractError ? err.message : "Output contract mismatch.";
-        await client.query(
-          `UPDATE application_run_attempts SET status = 'failed', finished_at = now(), error_code = 'output_contract_mismatch', error_message = $8, ${settleMetricsSql}
-           WHERE tenant_id = $1 AND attempt_id = $2`,
-          [input.tenantId, input.attemptId, ...settleMetricsParams, message]
+        if (!(err instanceof ApplicationOutputContractError)) throw err;
+        const message = err.message;
+        const code = checkApproval && !contract ? "publication_review_required" : "output_contract_mismatch";
+        const failed = await client.query(
+          `UPDATE application_run_attempts SET status = 'failed', finished_at = clock_timestamp(), error_code = $9, error_message = $8, ${settleMetricsSql}
+           WHERE tenant_id = $1 AND attempt_id = $2 AND lease_expires_at > clock_timestamp()`,
+          [input.tenantId, input.attemptId, ...settleMetricsParams, message, code]
         );
+        if (!failed.rowCount) return fenceAttempt("attempt_lease_expired");
         await client.query(
-          `UPDATE application_runs SET status = 'failed', finished_at = now(), error_code = 'output_contract_mismatch', error_message = $3
+          `UPDATE application_runs SET status = 'failed', finished_at = clock_timestamp(), error_code = $4, error_message = $3
            WHERE tenant_id = $1 AND run_id = $2`,
-          [input.tenantId, input.runId, message]
+          [input.tenantId, input.runId, message, code]
         );
         await ApplicationStore.recordRunEventInTx(client, {
           tenantId: input.tenantId,
@@ -2264,30 +2678,36 @@ export class ApplicationStore {
           attemptId: input.attemptId,
           eventType: "run.failed",
           severity: "error",
-          errorClass: "output_contract_mismatch"
+          errorClass: code
         });
-        return { published: false, output: null, reason: "output_contract_mismatch" };
+        return { published: false, output: null, reason: code };
       }
 
       // Ensure an older or backdated run never replaces a newer enterprise report output (Principle 5, H12).
-      const newerPublished = await client.query<{ output_id: string }>(
-        `SELECT o.output_id
+      // A held validation can stay current for the maintainer without
+      // superseding delivery. Still fence against newer non-held work,
+      // even if a later validation replaced its current-output marker.
+      const nonHeldReport = Boolean(app.builderDatasetId && !rawRun.report_held);
+      const newerPublished = await client.query<{ report_held: boolean }>(
+        `SELECT r.report_held
          FROM application_run_outputs o
          JOIN application_runs r ON r.tenant_id = o.tenant_id AND r.run_id = o.run_id
          WHERE o.tenant_id = $1
            AND o.application_id = $2
-           AND o.is_current = true
-           AND (r.created_at > $3 OR (r.created_at = $3 AND r.run_id > $4) OR o.reference_time > $5)`,
-        [input.tenantId, run.applicationId, run.createdAt, run.runId, run.referenceTime]
+           AND (o.is_current OR ($6 AND NOT r.report_held))
+           AND (r.created_at > $3 OR (r.created_at = $3 AND r.run_id > $4) OR o.reference_time > $5)
+         ORDER BY r.report_held LIMIT 1`,
+        [input.tenantId, run.applicationId, run.createdAt, run.runId, run.referenceTime, nonHeldReport]
       );
-      if (newerPublished.rowCount && newerPublished.rowCount > 0) {
+      const keepValidation = Boolean(nonHeldReport && newerPublished.rows[0]?.report_held);
+      if (newerPublished.rowCount && !keepValidation) {
         await client.query(
-          `UPDATE application_run_attempts SET status = 'fenced', finished_at = now(), error_code = 'superseded_by_newer_run', ${settleMetricsSql}
+          `UPDATE application_run_attempts SET status = 'fenced', finished_at = clock_timestamp(), error_code = 'superseded_by_newer_run', ${settleMetricsSql}
            WHERE tenant_id = $1 AND attempt_id = $2`,
           [input.tenantId, input.attemptId, ...settleMetricsParams]
         );
         await client.query(
-          `UPDATE application_runs SET status = 'cancelled', finished_at = now(), error_code = 'superseded_by_newer_run' WHERE tenant_id = $1 AND run_id = $2`,
+          `UPDATE application_runs SET status = 'cancelled', finished_at = clock_timestamp(), error_code = 'superseded_by_newer_run' WHERE tenant_id = $1 AND run_id = $2`,
           [input.tenantId, input.runId]
         );
         await ApplicationStore.recordRunEventInTx(client, {
@@ -2301,7 +2721,31 @@ export class ApplicationStore {
         return { published: false, output: null, reason: "superseded_by_newer_run" };
       }
 
-      await client.query(
+      const settled = await client.query(
+        `UPDATE application_run_attempts
+         SET status = 'succeeded',
+             reserved_ms = 0,
+             executor_start_ms = $3,
+             executor_duration_ms = $4,
+             input_bytes = $5,
+             output_bytes = $6,
+             estimated_cost_microusd = $7,
+             finished_at = clock_timestamp()
+         WHERE tenant_id = $1 AND attempt_id = $2 AND lease_expires_at > clock_timestamp()`,
+        [
+          input.tenantId,
+          input.attemptId,
+          input.executorStartMs,
+          input.executorDurationMs,
+          input.inputBytes,
+          input.outputBytes,
+          input.estimatedCostMicrousd
+        ]
+      );
+
+      if (!settled.rowCount) return fenceAttempt("attempt_lease_expired");
+
+      if (!keepValidation) await client.query(
         `UPDATE application_run_outputs SET is_current = false
          WHERE tenant_id = $1 AND application_id = $2 AND is_current = true`,
         [input.tenantId, run.applicationId]
@@ -2314,7 +2758,7 @@ export class ApplicationStore {
            is_current, input_snapshot_ids, source_snapshot_at, reference_time, executed_at,
            row_count, columns_json, preview_rows_json, output_storage_key, output_checksum_sha256
          )
-         VALUES ($1, $2, $3, $4, $5, $6, true, $7::jsonb, $8, $9, $10, $11, $12::jsonb, $13::jsonb, $14, $15)
+         VALUES ($1, $2, $3, $4, $5, $6, $16, $7::jsonb, $8, $9, $10, $11, $12::jsonb, $13::jsonb, $14, $15)
          RETURNING *`,
         [
           input.tenantId,
@@ -2331,34 +2775,24 @@ export class ApplicationStore {
           JSON.stringify(input.columns),
           JSON.stringify(input.previewRows),
           input.outputStorageKey ?? null,
-          input.outputChecksumSha256 ?? null
+          input.outputChecksumSha256 ?? null,
+          !keepValidation
         ]
       );
 
-      await client.query(
-        `UPDATE application_run_attempts
-         SET status = 'succeeded',
-             reserved_ms = 0,
-             executor_start_ms = $3,
-             executor_duration_ms = $4,
-             input_bytes = $5,
-             output_bytes = $6,
-             estimated_cost_microusd = $7,
-             finished_at = now()
-         WHERE tenant_id = $1 AND attempt_id = $2`,
-        [
-          input.tenantId,
-          input.attemptId,
-          input.executorStartMs,
-          input.executorDurationMs,
-          input.inputBytes,
-          input.outputBytes,
-          input.estimatedCostMicrousd
-        ]
-      );
+      const output = mapOutput({
+        ...outRes.rows[0]!,
+        report_held: rawRun.report_held,
+        publication_blocked: rawRun.publication_blocked,
+        publication_contract_id: rawRun.publication_contract_id,
+        builder_dataset_id: app.builderDatasetId,
+        approval_checked: validateOnly ? checkApproval : undefined
+      });
+      if (projection) await deliverResult(client, output, projection);
 
       // The report is current from here. Only the external action can wait.
       const runStatus = await stageRunActionInTx(client, {
+        internalOnly: output.internalOnly,
         tenantId: input.tenantId,
         application: app,
         release,
@@ -2372,7 +2806,7 @@ export class ApplicationStore {
              winning_attempt_id = $3,
              source_snapshot_at = $4,
              published_at = now(),
-             finished_at = CASE WHEN $5 = 'succeeded' THEN now() END
+             finished_at = CASE WHEN $5 = 'succeeded' THEN clock_timestamp() END
          WHERE tenant_id = $1 AND run_id = $2`,
         [input.tenantId, input.runId, input.attemptId, input.sourceSnapshotAt, runStatus]
       );
@@ -2384,6 +2818,8 @@ export class ApplicationStore {
         eventType: "run.published",
         durationMs: input.executorDurationMs,
         attributes: {
+          ...(output.internalOnly && { internalOnly: true }),
+          ...(validateOnly && { approvalChecked: checkApproval }),
           outputId,
           rowCount: input.totalRowCount,
           executorStartMs: input.executorStartMs,
@@ -2400,6 +2836,7 @@ export class ApplicationStore {
         userId: run.initiatedByUserId,
         type: "application.run_published",
         payload: {
+          ...(output.internalOnly && { internalOnly: true }),
           applicationId: run.applicationId,
           releaseId: run.releaseId,
           runId: input.runId,
@@ -2408,7 +2845,7 @@ export class ApplicationStore {
         }
       });
 
-      return { published: true, output: mapOutput(outRes.rows[0]!) };
+      return { published: true, output };
     });
   }
 
@@ -2431,7 +2868,7 @@ export class ApplicationStore {
       if (run.status !== "running" || run.currentAttemptId !== input.attemptId) return false;
       const attempt = await client.query(
         `UPDATE application_run_attempts
-         SET status = 'succeeded', reserved_ms = 0, finished_at = now(),
+         SET status = 'succeeded', reserved_ms = 0, finished_at = clock_timestamp(),
              executor_start_ms = $4, executor_duration_ms = $5, input_bytes = $6, output_bytes = $7,
              estimated_cost_microusd = $8
          WHERE tenant_id = $1 AND attempt_id = $2 AND fencing_token = $3
@@ -2450,7 +2887,7 @@ export class ApplicationStore {
       if (attempt.rowCount === 0) return false;
       await client.query(
         `UPDATE application_runs
-         SET status = 'cancelled', finished_at = now(), winning_attempt_id = $3, error_code = 'event_condition_not_met',
+         SET status = 'cancelled', finished_at = clock_timestamp(), winning_attempt_id = $3, error_code = 'event_condition_not_met',
              error_message = 'The condition of the release was not true for this data. No report was published.'
          WHERE tenant_id = $1 AND run_id = $2`,
         [input.tenantId, input.runId, input.attemptId]
@@ -2492,12 +2929,14 @@ export class ApplicationStore {
         return;
       }
 
+      const startupFailed = input.errorCode === "executor_unavailable";
+      if (startupFailed && (run.status !== "running" || run.currentAttemptId !== input.attemptId)) return;
       const attStatus = input.status === "refused" ? "refused" : "failed";
       const attUpd = await client.query(
         `UPDATE application_run_attempts
          SET status = $5,
              reserved_ms = 0,
-             finished_at = now(),
+             finished_at = clock_timestamp(),
              error_code = $3,
              error_message = $4,
              executor_duration_ms = COALESCE(executor_duration_ms, $6)
@@ -2512,15 +2951,25 @@ export class ApplicationStore {
           input.errorCode,
           safeMessage,
           attStatus,
-          input.executorDurationMs ?? null,
+          startupFailed ? 0 : input.executorDurationMs ?? null,
           input.fencingToken
         ]
       );
       if (attUpd.rowCount === 0) return;
 
+      if (startupFailed) {
+        const requeued = await this.retryInterruptedRun(client, run, Boolean(rawRun.report_held), "startup_failed");
+        await ApplicationStore.recordRunEventInTx(client, {
+          tenantId: input.tenantId, runId: input.runId, attemptId: input.attemptId,
+          eventType: "attempt.executor_unavailable", severity: "warn", errorClass: input.errorCode,
+          attributes: { requeued }
+        });
+        return;
+      }
+
       await client.query(
         `UPDATE application_runs
-         SET status = $3, finished_at = now(), error_code = $4, error_message = $5
+         SET status = $3, finished_at = clock_timestamp(), error_code = $4, error_message = $5
          WHERE tenant_id = $1 AND run_id = $2 AND status IN ('queued', 'running')`,
         [input.tenantId, input.runId, input.status, input.errorCode, safeMessage]
       );
@@ -2552,7 +3001,8 @@ export class ApplicationStore {
   async getRun(tenantId: string, applicationId: string, runId: string): Promise<ApplicationRunRecord | null> {
     return withTenantScope(this.db, tenantId, async (client) => {
       const res = await client.query<Record<string, unknown>>(
-        `SELECT * FROM application_runs WHERE tenant_id = $1 AND application_id = $2 AND run_id = $3`,
+        `SELECT r.*, a.builder_dataset_id FROM application_runs r JOIN applications a USING (tenant_id, application_id)
+         WHERE r.tenant_id = $1 AND r.application_id = $2 AND r.run_id = $3`,
         [tenantId, applicationId, runId]
       );
       return res.rowCount ? mapRun(res.rows[0]!) : null;
@@ -2579,8 +3029,7 @@ export class ApplicationStore {
   async getRunOutput(tenantId: string, applicationId: string, runId: string): Promise<ApplicationOutputRecord | null> {
     return withTenantScope(this.db, tenantId, async (client) => {
       const res = await client.query<Record<string, unknown>>(
-        `SELECT * FROM application_run_outputs
-         WHERE tenant_id = $1 AND application_id = $2 AND run_id = $3`,
+        `${outputSql} WHERE o.tenant_id = $1 AND o.application_id = $2 AND o.run_id = $3`,
         [tenantId, applicationId, runId]
       );
       return res.rowCount ? mapOutput(res.rows[0]!) : null;
@@ -2596,6 +3045,16 @@ export class ApplicationStore {
   ): Promise<ApplicationErrorReportRecord> {
     const reportId = uuidv7();
     return withTenantScope(this.db, tenantId, async (client) => {
+      if (viewer) {
+        const actor = await liveActor(client, tenantId, actorUserId, viewer.securityVersion);
+        const lookup = await client.query(applicationProjection + " AND a.application_id=$3", [
+          tenantId,
+          actorUserId,
+          applicationId
+        ]);
+        if (!lookup.rows[0] || !scopedVisible(lookup.rows[0], actor))
+          throw new ApplicationDomainError(404, "application_not_found", "Application not found.");
+      }
       const runRes = await client.query<Record<string, unknown>>(
         `SELECT * FROM application_runs
          WHERE tenant_id = $1 AND application_id = $2 AND run_id = $3`,
@@ -2912,16 +3371,7 @@ export class ApplicationStore {
     const fixtureId = uuidv7();
     const testCaseId = uuidv7();
     return withTenantScope(this.db, tenantId, async (client) => {
-      const appRes = await client.query<{ application_id: string }>(
-        `SELECT application_id FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR SHARE`,
-        [tenantId, applicationId]
-      );
-      if (appRes.rowCount === 0) {
-        throw new ApplicationDomainError(404, "application_not_found", "Application not found.");
-      }
-      await assertApplicationReleasesReadableInTx(client, tenantId, applicationId, viewer, {
-        action: "test_case_create"
-      });
+      await authorizeTestCaseChangeInTx(client, tenantId, applicationId, actorUserId, viewer, "test_case_create");
 
       await client.query(
         `INSERT INTO application_test_fixtures (tenant_id, fixture_id, application_id, inputs_json, created_by_user_id)
@@ -2983,16 +3433,7 @@ export class ApplicationStore {
     const fixtureId = uuidv7();
     const testCaseId = uuidv7();
     return withTenantScope(this.db, tenantId, async (client) => {
-      const appRes = await client.query<{ application_id: string }>(
-        `SELECT application_id FROM applications WHERE tenant_id = $1 AND application_id = $2 FOR SHARE`,
-        [tenantId, applicationId]
-      );
-      if (appRes.rowCount === 0) {
-        throw new ApplicationDomainError(404, "application_not_found", "Application not found.");
-      }
-      await assertApplicationReleasesReadableInTx(client, tenantId, applicationId, viewer, {
-        action: "error_report_convert"
-      });
+      await authorizeTestCaseChangeInTx(client, tenantId, applicationId, actorUserId, viewer, "error_report_convert");
 
       const repRes = await client.query<Record<string, unknown>>(
         `SELECT * FROM application_error_reports
@@ -3092,9 +3533,7 @@ export class ApplicationStore {
     viewer?: DatasetViewer
   ): Promise<ApplicationTestCaseRecord> {
     return withTenantScope(this.db, tenantId, async (client) => {
-      await assertApplicationReleasesReadableInTx(client, tenantId, applicationId, viewer, {
-        action: "test_fixture_erase"
-      });
+      await authorizeTestCaseChangeInTx(client, tenantId, applicationId, actorUserId, viewer, "test_fixture_erase");
       const tcRes = await client.query<Record<string, unknown>>(
         `SELECT * FROM application_test_cases
          WHERE tenant_id = $1 AND application_id = $2 AND test_case_id = $3
@@ -3118,6 +3557,11 @@ export class ApplicationStore {
       );
 
       if (existingFixtureId) {
+        // Removing a new failing case must not restore an older approval.
+        await client.query(
+          "UPDATE applications SET publication_epoch=publication_epoch+1 WHERE tenant_id=$1 AND application_id=$2",
+          [tenantId, applicationId]
+        );
         await client.query(
           `UPDATE application_test_fixtures
            SET inputs_json = '[]'::jsonb, erased_at = now()
@@ -3266,6 +3710,9 @@ export class ApplicationStore {
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, now())
          ON CONFLICT (tenant_id, release_id, test_case_id)
          DO UPDATE SET
+           evidence_epoch = application_test_results.evidence_epoch + CASE WHEN
+             (application_test_results.passed,application_test_results.actual_row_count,application_test_results.actual_rows_json)
+             IS DISTINCT FROM (EXCLUDED.passed,EXCLUDED.actual_row_count,EXCLUDED.actual_rows_json) THEN 1 ELSE 0 END,
            result_id = EXCLUDED.result_id,
            revision_hash = EXCLUDED.revision_hash,
            passed = EXCLUDED.passed,

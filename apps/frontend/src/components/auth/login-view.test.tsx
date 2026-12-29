@@ -29,6 +29,7 @@ it.each([
     actions={{ ...authFlowActions, signInWithPassword, signInWithPasskey }} />);
   const input = screen.getByLabelText("Email") as HTMLInputElement;
   fireEvent.change(input, { target: { value: "sample@example.test" } });
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
   fireEvent.change(screen.getByLabelText("Password"), { target: { value: "sample-password" } });
   const names = { password: "Sign in", passkey: "Sign in with a passkey" };
   const button = screen.getByRole("button", { name: names[method as keyof typeof names] }) as HTMLButtonElement;
@@ -144,6 +145,7 @@ it.each([
   </>);
   if (method === "password") {
     fireEvent.change(screen.getByLabelText("Email"), { target: { value: "sample@example.test" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "sample-password" } });
   }
   const trigger = screen.getByRole("button", { name: method === "password" ? "Sign in" : "Sign in with a passkey" });

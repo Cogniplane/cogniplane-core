@@ -8,7 +8,7 @@ import type {
   CreateApplicationTriggerRequest
 } from "@cogniplane/shared-types";
 
-import { StepUpCancelledError } from "../../lib/api-client";
+import { isStepUpCancelled } from "../../lib/api-client";
 import {
   createApplicationTrigger,
   getApplicationTriggerEvent,
@@ -131,7 +131,7 @@ export function ApplicationTriggers({
       await refresh();
       return true;
     } catch (err) {
-      if (!(err instanceof StepUpCancelledError)) setError(err instanceof Error ? err.message : "The change was not saved.");
+      if (!isStepUpCancelled(err)) setError(err instanceof Error ? err.message : "The change was not saved.");
       return false;
     } finally {
       setBusy(false);

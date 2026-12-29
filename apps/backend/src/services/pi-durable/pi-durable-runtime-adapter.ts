@@ -2246,7 +2246,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
     return withTenantScope(this.stores.pool, tenantId, async (client) => {
       const result = await client.query<{ status: string; security_version: number }>(
         `SELECT status, security_version
-         FROM local_identities
+         FROM accounts
          WHERE tenant_id = $1 AND user_id = $2`,
         [tenantId, userId]
       );

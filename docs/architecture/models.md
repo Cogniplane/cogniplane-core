@@ -100,7 +100,14 @@ model gets no image input: its row does not record that capability
 ## Utility model
 
 `UTILITY_LLM_*` configures an optional operator-run model
-(`services/utility-llm-client.ts`, OpenAI or Ollama wire format). Session titles
+(`services/utility-llm-client.ts`, OpenAI or Ollama wire format).
+[Private report questions](applications.md#reviewed-uses) use this endpoint
+only. The client accepts HTTP and HTTPS endpoints and rejects redirects.
+Use HTTPS outside a trusted local network. Private questions send the
+question, approved title and labels. Check the endpoint's
+retention policy before enabling this use.
+
+Session titles
 (`services/session-titler.ts`) use it in this order:
 
 1. The utility model.
@@ -111,4 +118,3 @@ model gets no image input: its row does not record that capability
 
 No switch turns off step 2 for a tenant without a spending limit that has an
 Anthropic key.
-

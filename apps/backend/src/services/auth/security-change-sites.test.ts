@@ -7,7 +7,7 @@ import { describe, expect, test } from "vitest";
 
 import { SECURITY_CHANGE_SITES } from "../../test-helpers/security-change.js";
 
-// Every place that changes local_identities.security_version must stop the
+// Every place that changes accounts.security_version must stop the
 // account's active work after the commit (security-change.ts). The functions
 // that write the version (the writers) take a SecurityChange, which only
 // withSecurityChange makes, and withSecurityChange calls the after-commit
@@ -156,19 +156,19 @@ describe("security version changes", () => {
 
   test("the SQL check finds every form of a write of the version, and no comparison", () => {
     for (const sql of [
-      "UPDATE local_identities SET security_version = security_version + 1 WHERE tenant_id = $1",
-      "UPDATE local_identities li SET status = 'x', security_version = li.security_version + 1",
-      "UPDATE local_identities SET security_version = 1 + security_version",
-      "UPDATE local_identities SET security_version = $3 WHERE user_id = $2",
-      "UPDATE local_identities SET security_version = 7",
-      'UPDATE local_identities SET "security_version" = "security_version" + 1',
-      'UPDATE local_identities li SET li."security_version" = 0',
-      "INSERT INTO local_identities (tenant_id) VALUES ($1) ON CONFLICT (tenant_id) DO UPDATE SET security_version = EXCLUDED.security_version"
+      "UPDATE accounts SET security_version = security_version + 1 WHERE tenant_id = $1",
+      "UPDATE accounts li SET status = 'x', security_version = li.security_version + 1",
+      "UPDATE accounts SET security_version = 1 + security_version",
+      "UPDATE accounts SET security_version = $3 WHERE user_id = $2",
+      "UPDATE accounts SET security_version = 7",
+      'UPDATE accounts SET "security_version" = "security_version" + 1',
+      'UPDATE accounts li SET li."security_version" = 0',
+      "INSERT INTO accounts (tenant_id) VALUES ($1) ON CONFLICT (tenant_id) DO UPDATE SET security_version = EXCLUDED.security_version"
     ]) expect(writesSecurityVersion(sql), sql).toBe(true);
     for (const sql of [
-      "UPDATE local_identities SET status = $3 WHERE security_version = $4",
+      "UPDATE accounts SET status = $3 WHERE security_version = $4",
       "UPDATE scheduled_jobs SET owner_security_version = $14 WHERE job_id = $1",
-      "SELECT security_version FROM local_identities WHERE security_version = $1",
+      "SELECT security_version FROM accounts WHERE security_version = $1",
       "SELECT set_config('app.current_tenant_id', $1, true)"
     ]) expect(writesSecurityVersion(sql), sql).toBe(false);
   });

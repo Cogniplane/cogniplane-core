@@ -10,6 +10,8 @@ import { listSessions } from "../../lib/session-api";
 import { QuickJump } from "./quick-jump";
 import { connectionItems, quickJumpPages } from "./quick-jump-model";
 
+const fetchModels = vi.hoisted(() => vi.fn());
+vi.mock("../../lib/api-client", () => ({ fetchModels,requestJson:async()=>[] }));
 const push = vi.fn();
 let pathname = "/admin/overview";
 let role: AdminUser["role"] = "admin";
@@ -49,6 +51,7 @@ const optionNames = (dialog: HTMLElement) => within(dialog).queryAllByRole("opti
 beforeEach(() => {
   pathname = "/admin/overview";
   role = "admin";
+  fetchModels.mockResolvedValue({ models: [{ id: "test" }] });
   vi.mocked(listSessions).mockResolvedValue({ sessions: [mySession], trashRetentionDays: 30 });
   vi.mocked(listProjects).mockResolvedValue({ projects: [launch], nextCursor: null });
   vi.mocked(listAdminUsers).mockResolvedValue([ada]);
@@ -127,7 +130,7 @@ it("keeps working categories when one fails, and does not claim no matches for t
   expect(within(dialog).queryByText(/Internal database detail/)).toBeNull();
 
   fireEvent.change(within(dialog).getByRole("combobox"), { target: { value: "nothing-matches" } });
-  expect(within(dialog).getByText("No matches in pages, your sessions, projects, skills, connections and organization sessions.")).toBeTruthy();
+  expect(await within(dialog).findByText("No matches in pages, your sessions, projects, shared and personal work, skills, connections and organization sessions.")).toBeTruthy();
 
   vi.mocked(listAdminUsers).mockResolvedValue([ada]);
   fireEvent.change(within(dialog).getByRole("combobox"), { target: { value: "lovelace" } });
@@ -191,8 +194,10 @@ it("gives members their pages, sessions, and projects, and never reads admin lis
   pathname = "/";
   mount();
   const dialog = await openAndSearch("");
+  await within(dialog).findByRole("option", { name: /^Chat/ });
   const pages = optionNames(within(dialog).getByRole("group", { name: "Pages" }));
-  expect(pages[0]).toMatch(/^Chat/);
+  expect(pages[0]).toMatch(/^Home/);
+  expect(pages[1]).toMatch(/^Chat/);
   expect(pages.some((name) => name?.startsWith("Connected accounts"))).toBe(true);
   expect(pages.some((name) => name?.startsWith("Models"))).toBe(false);
 
@@ -210,19 +215,30 @@ it("gives members their pages, sessions, and projects, and never reads admin lis
   expect(within(again).queryByRole("button", { name: "Filter all sessions" })).toBeNull();
 });
 
+it("keeps saved sessions searchable with Chat off", async () => {
+  role = "member";
+  fetchModels.mockResolvedValue({ models: [] });
+  mount();
+  const dialog = await openAndSearch("quarterly");
+  expect(await within(dialog).findByRole("option", { name: /^Quarterly review/ })).toBeTruthy();
+  fireEvent.change(within(dialog).getByRole("combobox"), { target: { value: "" } });
+  expect(within(dialog).getByRole("option", { name: /^Home/ })).toBeTruthy();
+  expect(within(dialog).queryByRole("option", { name: /^Chat/ })).toBeNull();
+});
+
 it("never searches project instructions", async () => {
   role = "member";
   mount();
   const dialog = await openAndSearch("hunter2");
-  await waitFor(() => expect(within(dialog).getByText("No matches in pages, your sessions and projects.")).toBeTruthy());
+  await waitFor(() => expect(within(dialog).getByText("No matches in pages, your sessions, projects and shared and personal work.")).toBeTruthy());
 });
 
 describe("quickJumpPages", () => {
-  const areas = (pathname: string) => quickJumpPages({ isAdmin: true, pathname }).map((item) => item.href);
+  const areas = (pathname: string) => quickJumpPages({ isAdmin: true, pathname, chatAvailable: true }).map((item) => item.href);
   it("lists the pages of the current area first", () => {
     expect(areas("/admin/models")[0]).toBe("/admin/overview");
     expect(areas("/settings/token-usage")[0]).toBe("/settings/connections");
-    expect(areas("/projects")[0]).toBe("/");
+    expect(areas("/projects").slice(0, 2)).toEqual(["/", "/?chat=1"]);
   });
 });
 

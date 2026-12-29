@@ -62,6 +62,7 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   for (const name of [HINT, "role", "cogniplane_role", "user_role"]) document.cookie = `${name}=; Path=/; Max-Age=0`;
+  window.history.replaceState(null, "", "/");
   localStorage.clear();
 });
 
@@ -77,6 +78,29 @@ describe("AuthGuard with a forged session hint cookie", () => {
     // No session, so no token: the guard never asked /auth/me, and nothing sent a bearer token.
     expect(calls.map((call) => call.path)).toEqual(["/auth/refresh"]);
     expect(calls.every((call) => call.authorization === null)).toBe(true);
+  });
+
+  it("keeps the requested chat after a stale hint, stripping unrelated fields", async () => {
+    window.history.replaceState(null, "", "/?session=chat-1&code=private");
+    forgeHint();
+    stubAuthApi({ refresh: () => json(401, { error: "invalid_refresh_token" }) });
+    mount();
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/login?returnTo=%2F%3Fsession%3Dchat-1"));
+    expect(protectedContent()).toBeNull();
+  });
+
+  it.each(["refresh", "me"])("keeps the link when %s is unavailable", async endpoint => {
+    window.history.replaceState(null, "", "/projects?project=private");
+    forgeHint();
+    stubAuthApi({
+      refresh: () => endpoint === "refresh" ? json(503, {}) : json(200, { accessToken: "token" }),
+      me: () => json(503, {})
+    });
+    mount();
+    expect(await screen.findByRole("button", { name: "Try again" })).toBeTruthy();
+    expect(document.cookie).toContain(HINT);
+    expect(router.replace).not.toHaveBeenCalled();
+    expect(protectedContent()).toBeNull();
   });
 
   it("shows only the loading state while the session check is pending", async () => {
@@ -111,7 +135,8 @@ describe("AuthGuard with a forged session hint cookie", () => {
     vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("Failed to fetch"); }));
     mount();
 
-    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/login"));
+    expect(await screen.findByRole("button", { name: "Try again" })).toBeTruthy();
+    expect(router.replace).not.toHaveBeenCalled();
     expect(protectedContent()).toBeNull();
   });
 
@@ -135,7 +160,7 @@ describe("AuthGuard with a forged session hint cookie", () => {
     stubAuthApi({ refresh: () => json(200, { accessToken: "member-token" }), me: () => json(200, person("member")) });
     mount(ADMIN_ONLY);
 
-    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/"));
+    expect((await screen.findByRole("link", { name: "Go to Home" })).getAttribute("href")).toBe("/");
     expect(router.replace).not.toHaveBeenCalledWith("/login");
     expect(protectedContent()).toBeNull();
   });

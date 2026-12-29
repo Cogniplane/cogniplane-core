@@ -24,6 +24,7 @@ import {
   type LockedIdentity,
   type RequestMeta
 } from "./local-account-service.js";
+import { HAS_SECOND_FACTOR_SQL, hasSignInMethod } from "./account-store.js";
 import { type AfterSecurityChange, type SecurityChange, withSecurityChange } from "./security-change.js";
 
 // Second factors of local accounts: an authenticator app (TOTP) and one-time
@@ -47,16 +48,15 @@ export function isMfaPolicy(value: unknown): value is MfaPolicy {
 
 /** Whether the tenant policy asks this role for a second factor. */
 export function policyRequiresMfa(policy: string, role: TenantMembershipRole | null): boolean {
-  if (policy === "required_for_all") return true;
-  if (policy === "required_for_admins") return role === "owner" || role === "admin";
-  return false;
+  // Legacy "optional" installations can opt out only for ordinary members.
+  return role === "owner" || role === "admin" || policy === "required_for_all";
 }
 
 export type FactorState = {
   totpEnabled: boolean;
   passkeyCount: number;
   recoveryCodesRemaining: number;
-  /** The tenant policy or a manager reset asks this account for a second factor. */
+  /** The installation, tenant policy or a manager reset requires a second factor. */
   mfaRequired: boolean;
 };
 
@@ -68,18 +68,9 @@ export function hasAnyFactor(state: Pick<FactorState, "totpEnabled" | "passkeyCo
   return state.totpEnabled || state.passkeyCount > 0;
 }
 
-/**
- * SQL condition: the identity `li` has a second factor. Used where many
- * identities are checked at once (policy changes, the members list).
- */
-export const HAS_SECOND_FACTOR_SQL = `(
-  EXISTS (SELECT 1 FROM user_totp_factors f WHERE f.tenant_id = li.tenant_id AND f.user_id = li.user_id AND f.confirmed_at IS NOT NULL)
-  OR EXISTS (SELECT 1 FROM user_passkeys p WHERE p.tenant_id = li.tenant_id AND p.user_id = li.user_id)
-)`;
-
 export async function readFactorState(client: PoolClient, tenantId: string, userId: string): Promise<FactorState> {
   const result = await client.query<{
-    totp_enabled: boolean; passkeys: number; codes_left: number; mfa_enrollment_required: boolean; mfa_policy: string;
+    totp_enabled: boolean; passkeys: number; codes_left: number; first_owner: boolean; mfa_enrollment_required: boolean; mfa_policy: string;
     role: TenantMembershipRole | null;
   }>(
     `
@@ -87,8 +78,8 @@ export async function readFactorState(client: PoolClient, tenantId: string, user
         EXISTS (SELECT 1 FROM user_totp_factors f WHERE f.tenant_id = li.tenant_id AND f.user_id = li.user_id AND f.confirmed_at IS NOT NULL) AS totp_enabled,
         (SELECT count(*) FROM user_passkeys p WHERE p.tenant_id = li.tenant_id AND p.user_id = li.user_id)::int AS passkeys,
         (SELECT count(*) FROM user_recovery_codes c WHERE c.tenant_id = li.tenant_id AND c.user_id = li.user_id AND c.used_at IS NULL)::int AS codes_left,
-        li.mfa_enrollment_required, t.mfa_policy, tm.role
-      FROM local_identities li
+        li.setup_mode IS NOT NULL AS first_owner, li.mfa_enrollment_required, t.mfa_policy, tm.role
+      FROM accounts li
       JOIN tenants t ON t.tenant_id = li.tenant_id
       LEFT JOIN tenant_memberships tm ON tm.tenant_id = li.tenant_id AND tm.user_id = li.user_id
       WHERE li.tenant_id = $1 AND li.user_id = $2
@@ -101,7 +92,7 @@ export async function readFactorState(client: PoolClient, tenantId: string, user
     totpEnabled: row.totp_enabled,
     passkeyCount: row.passkeys,
     recoveryCodesRemaining: row.codes_left,
-    mfaRequired: row.mfa_enrollment_required || policyRequiresMfa(row.mfa_policy, row.role)
+    mfaRequired: row.first_owner || row.mfa_enrollment_required || policyRequiresMfa(row.mfa_policy, row.role)
   };
 }
 
@@ -112,7 +103,7 @@ export async function lockIdentityForMfa(client: PoolClient, tenantId: string, u
   const extra = await client.query<{ mfa_enrollment_required: boolean; mfa_policy: string }>(
     `
       SELECT li.mfa_enrollment_required, t.mfa_policy
-      FROM local_identities li JOIN tenants t ON t.tenant_id = li.tenant_id
+      FROM accounts li JOIN tenants t ON t.tenant_id = li.tenant_id
       WHERE li.tenant_id = $1 AND li.user_id = $2
     `,
     [tenantId, userId]
@@ -173,7 +164,7 @@ export async function replaceRecoveryCodes(client: PoolClient, tenantId: string,
  */
 export async function settleFactorRemoval(client: PoolClient, tenantId: string, userId: string, identity: IdentityRow): Promise<boolean> {
   if (hasAnyFactor(await readFactorState(client, tenantId, userId))) return true;
-  if (policyRequiresMfa(identity.mfa_policy, identity.role)) throw new LocalAccountError("mfa_required");
+  if (identity.first_owner || policyRequiresMfa(identity.mfa_policy, identity.role)) throw new LocalAccountError("mfa_required");
   await client.query(`DELETE FROM user_recovery_codes WHERE tenant_id = $1 AND user_id = $2`, [tenantId, userId]);
   return false;
 }
@@ -199,7 +190,7 @@ export async function spendRecoveryCode(
 }
 
 /** Work that must succeed before an enrolment commits (the new session). */
-export type BeforeCommit = (identity: LocalSessionIdentity) => Promise<void>;
+export type BeforeCommit = (identity: LocalSessionIdentity,client:PoolClient) => Promise<void>;
 
 export class LocalMfaService {
   constructor(
@@ -327,14 +318,14 @@ export class LocalMfaService {
       if (options.recoveryCodeHash) await spendRecoveryCode(client, tenantId, userId, options.recoveryCodeHash, meta);
       const recoveryCodes = await replaceRecoveryCodes(client, tenantId, userId, this.deps.secret);
       await client.query(
-        `UPDATE local_identities SET mfa_enrollment_required = false WHERE tenant_id = $1 AND user_id = $2`,
+        `UPDATE accounts SET mfa_enrollment_required = false WHERE tenant_id = $1 AND user_id = $2`,
         [tenantId, userId]
       );
       const securityVersion = await bumpSecurityVersion(change, userId, identity.security_version);
       await AuditEventStore.createInTransaction(client, auditInput(tenantId, userId, "auth.mfa_enrolled", { method: "totp" }, meta));
       await this.deps.notices?.queue(client, tenantId, userId, { kind: "factor_added", method: "totp" });
       const result = { identity: sessionIdentity(tenantId, userId, identity, securityVersion), recoveryCodes };
-      await options.beforeCommit?.(result.identity);
+      await options.beforeCommit?.(result.identity,client);
       return result;
     });
   }
@@ -445,8 +436,11 @@ export class LocalMfaService {
       const identity = await lockTargetForManager(client, tenantId, targetUserId, actor);
       if (identity.status === "removed") throw new LocalAccountError("account_state_conflict");
       const removed = await deleteSecondFactors(client, tenantId, targetUserId);
+      if (identity.status === "active" && !await hasSignInMethod(client, tenantId, targetUserId)) {
+        throw new LocalAccountError("last_sign_in_method");
+      }
       await client.query(
-        `UPDATE local_identities SET mfa_enrollment_required = true WHERE tenant_id = $1 AND user_id = $2`,
+        `UPDATE accounts SET mfa_enrollment_required = true WHERE tenant_id = $1 AND user_id = $2`,
         [tenantId, targetUserId]
       );
       await bumpSecurityVersion(change, targetUserId, identity.security_version);
@@ -503,7 +497,7 @@ export class LocalMfaService {
       if (POLICY_RANK[policy] > POLICY_RANK[previous]) {
         const covered = await client.query<{ user_id: string }>(
           `
-            UPDATE local_identities li
+            UPDATE accounts li
             SET security_version = li.security_version + 1, updated_at = now()
             FROM tenant_memberships tm
             WHERE li.tenant_id = $1 AND tm.tenant_id = li.tenant_id AND tm.user_id = li.user_id
@@ -541,7 +535,7 @@ export class LocalMfaService {
     if (policyRequiresMfa(mfaPolicy, previousRole) || !policyRequiresMfa(mfaPolicy, nextRole)) return;
     if (hasAnyFactor(await readFactorState(client, tenantId, userId))) return;
     const bumped = await client.query(
-      `UPDATE local_identities SET security_version = security_version + 1, updated_at = now() WHERE tenant_id = $1 AND user_id = $2`,
+      `UPDATE accounts SET security_version = security_version + 1, updated_at = now() WHERE tenant_id = $1 AND user_id = $2`,
       [tenantId, userId]
     );
     if (bumped.rowCount) change.endActiveWork(userId);

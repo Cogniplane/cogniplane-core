@@ -1,3 +1,5 @@
+import { ProjectStore } from "../services/project-store.js";
+import { TeamStore } from "../services/team-store.js";
 // Email for local accounts against a real Postgres with the production
 // roles: security notices are written in the same transaction as the change
 // (and vanish with its rollback), they are encrypted at rest, and the outbox
@@ -11,6 +13,8 @@ import { decrypt } from "../lib/crypto-utils.js";
 import { withTenantScope } from "../lib/db.js";
 import { PasswordHasher } from "../lib/password-hash.js";
 import { base32Decode, totpCode, totpStep } from "../lib/totp.js";
+import { Invitations } from "../services/auth/invitations.js";
+import { InstallationSetup } from "../services/auth/installation-setup.js";
 import { LocalAccountError, LocalAccountService, type RequestMeta } from "../services/auth/local-account-service.js";
 import { LocalMfaService } from "../services/auth/local-mfa-service.js";
 import { LocalPasskeyService } from "../services/auth/local-passkey-service.js";
@@ -18,6 +22,8 @@ import { encryptMail, MailOutbox } from "../services/mail/mail-outbox.js";
 import { MailOutboxWorker } from "../services/mail/mail-outbox-worker.js";
 import { classifySendError, type MailSender, type OutgoingMail, SmtpMailSender } from "../services/mail/mail-sender.js";
 import { parseSmtpUrl } from "../lib/smtp-settings.js";
+import { attestReturn } from "../scripts/attest-return.js";
+import { applyOperatorEmail } from "../scripts/account-email.js";
 import { bootstrapLocalTenant } from "../scripts/local-auth-commands-lib.js";
 import { TenantMemberStore } from "../services/tenant-member-store.js";
 import { SoftAuthenticator } from "../test-helpers/soft-authenticator.js";
@@ -47,7 +53,7 @@ function services() {
 }
 
 async function versionOf(userId: string): Promise<number> {
-  return (await superuserPool().query(`SELECT security_version FROM local_identities WHERE user_id = $1`, [userId])).rows[0].security_version;
+  return (await superuserPool().query(`SELECT security_version FROM accounts WHERE user_id = $1`, [userId])).rows[0].security_version;
 }
 
 /** Without email: a manager gets the link to pass on. */
@@ -66,6 +72,10 @@ async function tenant(name = "Acme Mail") {
   const memberEmail = `${randomUUID()}@example.test`;
   const member = await accounts.createMember({ tenantId: boot.tenantId, email: memberEmail, displayName: "Max Member", role: "member", actorUserId: boot.userId, meta: META });
   await accounts.redeemLink("account_setup", tokenOf(member.link!.url), PASSWORD, META);
+  // Most delivery tests start with a verified member and an empty outbox.
+  await superuserPool().query(
+    "UPDATE account_email_claims SET proof = 'mailbox_verified', proved_at = now() WHERE user_id = $1", [member.userId]
+  );
   return { tenantId: boot.tenantId, ownerId: boot.userId, memberId: member.userId, memberEmail };
 }
 
@@ -119,6 +129,259 @@ describe.skipIf(!adminDatabaseUrl())("email outbox (migration 074)", () => {
   });
   afterEach(async () => {
     await superuserPool().query(`DELETE FROM email_outbox`);
+  });
+
+  async function invitationFixture(smtp = false) {
+    const { tenantId, ownerId, memberId, memberEmail } = await tenant();
+    const invitations = new Invitations({ db: appPool(), lookupDb: maintenancePool(), origin: SITE.origin,
+      mail: smtp ? new MailOutbox({ secret: SECRET }) : null });
+    const setup = new InstallationSetup({ db: appPool(), hasher: new PasswordHasher(2), invitations, secret: SECRET });
+    const actor = { tenantId, actorUserId: ownerId, actorVersion: await versionOf(ownerId), meta: META };
+    const input = { ...actor, email: randomUUID() + "@example.test", role: "member" as const, destination: "/projects?project=abc" };
+    async function enroll(url: string) {
+      const challenge = await setup.startInvitation({ setupSecret: tokenOf(url), email: input.email, ownerName: "New",
+        method: "totp", password: PASSWORD });
+      if (challenge.method !== "totp") throw new Error("Expected an authenticator challenge");
+      const { claimToken } = await setup.enroll({ method: "totp", enrollmentToken: challenge.enrollmentToken,
+        code: totpCode(base32Decode(challenge.secret), totpStep(Date.now())) });
+      return () => setup.claim(claimToken, "browser", META);
+    }
+    return { input, actor, invitations, enroll, memberId, memberEmail };
+  }
+
+  test.each(["disabled", "removed", "admin", "member"] as const)(
+    "owner notices stop when the recipient becomes %s", async state => {
+      const { tenantId, ownerId, memberId } = await tenant();
+      const mail = new MailOutbox({ secret: SECRET });
+      const queue = () => withTenantScope(appPool(), tenantId, client =>
+        mail.queueOwnerNotice(client, tenantId, {
+          actorUserId: memberId, change: { setting: "tenant_settings", fields: ["Web search"] }
+        }));
+      expect(await queue()).toBe(1);
+      const db = superuserPool();
+      if (state === "disabled" || state === "removed") {
+        await db.query("UPDATE accounts SET status=$2 WHERE user_id=$1", [ownerId, state]);
+        if (state === "removed") await db.query("DELETE FROM tenant_memberships WHERE user_id=$1", [ownerId]);
+      } else {
+        await db.query("UPDATE tenant_memberships SET role=$2 WHERE user_id=$1", [ownerId, state]);
+      }
+      expect(await queue()).toBe(0);
+      const sender = new FakeSender();
+      await worker(sender).tick();
+      expect(sender.sent).toEqual([]);
+      // Removing the membership deletes its outbox via migration 082.
+      const rows = await outboxOf(ownerId);
+      if (state === "removed") expect(rows).toEqual([]);
+      else expect(rows).toMatchObject([{ status: "expired", kind: "tenant_setting_changed" }]);
+    }
+  );
+
+  test("only active managers can test mail and concurrent clicks reuse one delivery", async () => {
+    const t = await tenant();
+    const mail = new MailOutbox({ secret: SECRET });
+    const check = async (userId: string, send: boolean) => {
+      const version = await versionOf(userId);
+      return withTenantScope(appPool(), t.tenantId, client => mail.testDelivery(client, t.tenantId, userId, version, send));
+    };
+    expect(await check(t.memberId, true)).toBeNull();
+    await Promise.all([check(t.ownerId, true), check(t.ownerId, true)]);
+    expect(await check(t.ownerId, false)).toEqual({status:"queued"});
+    await superuserPool().query(`UPDATE email_outbox SET created_at=now()-interval '16 minutes',
+      expires_at=now()-interval '1 minute' WHERE user_id=$1`, [t.ownerId]);
+    expect(await check(t.ownerId, false)).toEqual({status:"expired"});
+    expect(await check(t.ownerId, true)).toEqual({status:"queued"});
+    const sender = new FakeSender();
+    await worker(sender).tick();
+    expect(sender.sent).toHaveLength(1);
+    expect(await check(t.ownerId, false)).toEqual({status:"sent"});
+    expect(await check(t.ownerId, true)).toEqual({status:"sent"});
+    await superuserPool().query("UPDATE email_outbox SET created_at=now()-interval '2 minutes' WHERE user_id=$1", [t.ownerId]);
+    sender.fail = () => Object.assign(new Error("refused"), {code:"EENVELOPE", responseCode:550});
+    expect(await check(t.ownerId, true)).toEqual({status:"queued"});
+    await worker(sender).tick();
+    expect(await check(t.ownerId, false)).toEqual({status:"failed"});
+  });
+
+  test("delegated invitations require current project ownership and create only viewer access", async () => {
+    const { input, invitations, memberId, enroll } = await invitationFixture();
+    const { tenantId } = input;
+    const owner = { userId: input.actorUserId, securityVersion: input.actorVersion };
+    const { projectId } = await new ProjectStore(appPool()).create(tenantId, memberId, "Orders");
+    const offer = { ...input, actorUserId: memberId, actorVersion: await versionOf(memberId), projectId, history: true as const };
+    const teams = new TeamStore(appPool());
+    async function delegate(action: "add" | "remove") {
+      const change = { kind: "invite" as const, action, userId: memberId };
+      await teams.commit(tenantId, owner, change, (await teams.preview(tenantId, owner, change)).version);
+    }
+    await expect(invitations.issue(offer)).rejects.toMatchObject({ code: "link_invalid" });
+    await delegate("add");
+    await expect(invitations.issue({ ...offer, history: undefined })).rejects.toMatchObject({ code: "not_a_manager" });
+    const initial = await invitations.issue(offer);
+    await expect(invitations.issue({ ...input, replace: initial })).rejects.toMatchObject({ code: "concurrent_change" });
+    await invitations.revoke(offer, { invitationId: initial.invitationId, revision: initial.revision }, projectId);
+    await expect(enroll(initial.link!.url)).rejects.toMatchObject({ code: "link_invalid" });
+    const first = await invitations.issue(offer);
+    await delegate("remove");
+    await delegate("add");
+    await expect(enroll(first.link!.url)).rejects.toMatchObject({ code: "link_invalid" });
+    const previous = await invitations.issue(offer);
+    for (const role of ["editor", "owner"]) {
+      await withTenantScope(appPool(), tenantId, client => client.query(
+        "UPDATE project_memberships SET role=$4 WHERE tenant_id=$1 AND project_id=$2 AND user_id=$3",
+        [tenantId, projectId, memberId, role]));
+    }
+    await expect(enroll(previous.link!.url)).rejects.toMatchObject({ code: "link_invalid" });
+    const original = await invitations.issue(offer);
+    const issued = await invitations.issue({ ...offer, replace: original });
+    await expect(enroll(original.link!.url)).rejects.toMatchObject({ code: "link_invalid" });
+    const { identity } = await (await enroll(issued.link!.url))();
+    expect((await superuserPool().query("SELECT role FROM project_memberships WHERE tenant_id=$1 AND project_id=$2 AND user_id=$3",
+      [tenantId, projectId, identity.userId])).rows).toEqual([{role:"viewer"}]);
+  });
+
+  test("People searches active offers and pages through history separately", async () => {
+    const { invitations, input, actor } = await invitationFixture();
+    const first = await invitations.issue(input);
+    await invitations.revoke(actor, first);
+    await invitations.issue({ ...input, displayName:"New colleague" });
+    const page = {history:false, offset:0, search:""};
+    expect(await invitations.list(input.tenantId, {...page, search:"COLLEAGUE"})).toMatchObject([{status:"pending"}]);
+    expect(await invitations.list(input.tenantId, {...page, history:true})).toMatchObject([{status:"revoked"}]);
+    expect(await invitations.list(input.tenantId, {...page, offset:1})).toHaveLength(0);
+  });
+
+  test("revocation before enrollment never presents recovery codes", async () => {
+    const { invitations, input, actor } = await invitationFixture();
+    const issued = await invitations.issue(input);
+    const setup = new InstallationSetup({ db: appPool(), hasher: new PasswordHasher(2), invitations, secret: SECRET });
+    const challenge = await setup.startInvitation({ setupSecret: tokenOf(issued.link!.url), email: input.email,
+      ownerName: null, password: PASSWORD, method: "totp" });
+    await invitations.revoke(actor, issued);
+    await expect(setup.enroll({ enrollmentToken: challenge.enrollmentToken, method: "totp", code: "123456" }))
+      .rejects.toMatchObject({ code: "link_invalid" });
+  });
+
+  test("concurrent offers from two organizations cannot move an account", async () => {
+    const a = await invitationFixture();
+    const b = await invitationFixture();
+    b.input.email = a.input.email;
+    const accept = await Promise.all([a,b].map(async f => f.enroll((await f.invitations.issue(f.input)).link!.url)));
+    const results = await Promise.allSettled(accept.map(claim => claim()));
+    expect(results.filter(r => r.status === "fulfilled")).toHaveLength(1);
+    expect(results.find(r => r.status === "rejected")).toMatchObject({reason:{ code:"link_invalid" }});
+  });
+
+  test.skipIf(!process.env.INTEGRATION_MAILPIT_URL)("a real SMTP invitation proves the recipient address", async () => {
+    const { input, invitations, enroll } = await invitationFixture(true);
+    await invitations.issue(input);
+    const sender = new SmtpMailSender(parseSmtpUrl(smtpUrl,true), { name: "Cogniplane Test", address: "no-reply@example.test" });
+    try { await worker(sender).tick(); } finally { sender.close(); }
+    const [message] = await mailpitSearch(input.email);
+    const full = await (await fetch(`${mailpit}/api/v1/message/${message!.ID}`)).json() as { Text: string };
+    const url = /https:\/\/\S+#token=[A-Za-z0-9_-]{43}/.exec(full.Text)![0];
+    const { identity } = await (await enroll(url))();
+    expect(await plainAccounts().profile(input.tenantId,identity.userId,0)).toMatchObject({mailboxVerified:true});
+  });
+
+  test("a manual invitation creates one account on acceptance and proves no mailbox", async () => {
+    const { input, invitations, enroll } = await invitationFixture();
+    const issued = await invitations.issue(input);
+    const url = issued.link!.url;
+    const db = superuserPool();
+    expect((await db.query("SELECT * FROM users WHERE email=$1", [input.email])).rowCount).toBe(0);
+    await expect(invitations.issue(input)).rejects.toMatchObject({ code: "invitation_exists" });
+    await expect(invitations.inspect(tokenOf(url), "other@example.test")).rejects.toMatchObject({ code: "link_invalid" });
+    const accept = await enroll(url);
+    const results = await Promise.allSettled([accept(), accept()]);
+    expect(results.filter(r => r.status === "fulfilled")).toHaveLength(1);
+    await expect(accept()).rejects.toMatchObject({ code: "link_invalid" });
+    const identity = await plainAccounts().signInWithPassword(input.email, PASSWORD, META);
+    expect(await plainAccounts().profile(input.tenantId, identity.userId, 0)).toMatchObject({ mailboxVerified: false });
+    const rows = await invitations.list(input.tenantId);
+    expect(rows).toMatchObject([{ status: "accepted", delivery: "manual", destination: input.destination }]);
+    const events = await db.query("SELECT payload FROM audit_events WHERE tenant_id=$1 AND event_type LIKE 'auth.invitation%'", [input.tenantId]);
+    expect(events.rows).toHaveLength(2);
+    expect(JSON.stringify([events.rows, rows])).not.toContain(tokenOf(url));
+  });
+
+  test("reissue, revoke, expiry and issuer demotion invalidate outstanding proofs", async () => {
+    const { input, actor, invitations, enroll } = await invitationFixture();
+    const first = await invitations.issue(input);
+    const accept = await enroll(first.link!.url);
+    const second = await invitations.issue({ ...input, replace: first, role: "admin", destination: "//external.test" });
+    await expect(accept()).rejects.toMatchObject({ code: "link_invalid" });
+    await expect(invitations.revoke(actor, first)).rejects.toMatchObject({ code: "concurrent_change" });
+    await invitations.revoke(actor, second);
+    await expect(enroll(second.link!.url)).rejects.toMatchObject({ code: "link_invalid" });
+    expect(await invitations.list(input.tenantId)).toMatchObject([{ status: "revoked", destination: "/" }]);
+    const third = await invitations.issue({ ...input, replace: { ...second, revision: 3 } });
+    await superuserPool().query("UPDATE invitations SET expires_at=now() WHERE tenant_id=$1", [input.tenantId]);
+    await expect(enroll(third.link!.url)).rejects.toMatchObject({ code: "link_invalid" });
+    const fourth = await invitations.issue({ ...input, replace: third, role: "admin" });
+    const claim = await enroll(fourth.link!.url);
+    await superuserPool().query("UPDATE tenant_memberships SET role='admin' WHERE tenant_id=$1 AND user_id=$2", [input.tenantId, input.actorUserId]);
+    await expect(claim()).rejects.toMatchObject({ code: "link_invalid" });
+  });
+
+  test("the owner cannot obtain a return secret and the worker delivers only the operator-approved version", async () => {
+    const { input, invitations, enroll, memberId, memberEmail } = await invitationFixture(true);
+    const db = superuserPool();
+    input.email = memberEmail;
+    const { tenantId, actorUserId } = input;
+    await db.query("DELETE FROM local_passwords WHERE user_id=$1", [memberId]);
+    await db.query("UPDATE accounts SET status='removed', security_version=security_version+1 WHERE user_id=$1", [memberId]);
+    await db.query("DELETE FROM tenant_memberships WHERE user_id=$1", [memberId]);
+    const requested = await invitations.issue({ ...input, returnUserId: memberId });
+    expect(requested).toMatchObject({ link: null, email: null, operatorRequired: true });
+    expect(await outboxOf(actorUserId)).toHaveLength(0);
+    const proof = { tenantId, userId: memberId, email: memberEmail, origin: SITE.origin,
+      invitationId: requested.invitationId, revision: requested.revision };
+    const mail = new MailOutbox({ secret: SECRET });
+    expect(await attestReturn(db, proof, mail)).toBeNull();
+    const [old] = await invitations.list(tenantId);
+    const replaced = await invitations.issue({ ...input, returnUserId: memberId, replace: old });
+    expect(await attestReturn(db, { ...proof, revision: replaced.revision }, mail)).toBeNull();
+    const rows = await outboxOf(actorUserId);
+    await expect(enroll(linkIn(rows[0]!))).rejects.toMatchObject({ code: "link_invalid" });
+    const sender = new FakeSender();
+    await worker(sender).tick();
+    await worker(sender).tick();
+    expect(sender.sent.map(m => m.to)).toEqual([memberEmail]);
+    const { identity } = await (await enroll(linkIn(rows[1]!)))();
+    expect(identity).toMatchObject({ userId: memberId, role: "member" });
+  });
+
+  test("delivery stops when another organization has already claimed the address", async () => {
+    const queued = await invitationFixture(true);
+    await queued.invitations.issue(queued.input);
+    const accepted = await invitationFixture();
+    accepted.input.email = queued.input.email;
+    const offer = await accepted.invitations.issue(accepted.input);
+    await (await accepted.enroll(offer.link!.url))();
+    const sender = new FakeSender();
+    await worker(sender).tick();
+    expect(sender.sent).toHaveLength(0);
+    expect(await queued.invitations.list(queued.input.tenantId)).toMatchObject([{ delivery: "expired" }]);
+  });
+
+  test("only the current invitation leaves the outbox and verifies the invited address", async () => {
+    const { input, invitations, enroll } = await invitationFixture(true);
+    const first = await invitations.issue(input);
+    expect(first.link).toBeNull();
+    const second = await invitations.issue({ ...input, replace: first, role: "admin" });
+    expect(second.link).toBeNull();
+    const rows = await outboxOf(input.actorUserId);
+    const url = linkIn(rows[1]!);
+    const sender = new FakeSender();
+    await worker(sender).tick();
+    await worker(sender).tick();
+    expect(sender.sent.map(message => message.to)).toEqual([input.email]);
+    expect(sender.sent[0].text).toContain(url);
+    const { identity } = await (await enroll(url))();
+    expect(identity.role).toBe("admin");
+    expect(await plainAccounts().profile(input.tenantId, identity.userId, 0)).toMatchObject({ mailboxVerified: true });
+    expect(await invitations.list(input.tenantId)).toMatchObject([{ delivery: "sent", status: "accepted" }]);
+    expect((await outboxOf(input.actorUserId)).some(row => row.kind === "tenant_setting_changed")).toBe(true);
   });
 
   test("a password change queues one encrypted notice in its transaction; account setup queues none", async () => {
@@ -245,7 +508,13 @@ describe.skipIf(!adminDatabaseUrl())("email outbox (migration 074)", () => {
     expect(mailOf(rows[1]!).text).toContain(`made an account for you (${email})`);
     // Only the newer link works; the first email will not be sent.
     await expect(accounts.redeemLink("account_setup", tokenOf(linkIn(rows[0]!)), PASSWORD, META)).rejects.toMatchObject({ code: "link_invalid" });
+    const claim = async () => (await superuserPool().query(
+      "SELECT proof, proved_at FROM account_email_claims WHERE user_id = $1", [pending.userId]
+    )).rows[0];
+    expect(await claim()).toEqual({ proof: "unverified", proved_at: null });
     await accounts.redeemLink("account_setup", tokenOf(linkIn(rows[1]!)), PASSWORD, META);
+    expect(await claim()).toEqual({ proof: "mailbox_verified", proved_at: expect.any(Date) });
+    expect(await accounts.requestPasswordReset(email, META)).toBe("sent");
   });
 
   test("the worker sends a message once and clears its text", async () => {
@@ -405,9 +674,40 @@ describe.skipIf(!adminDatabaseUrl())("email outbox (migration 074)", () => {
     expect((await outboxOf(t.memberId)).map((row) => row.email_id)).toEqual([rows[1]!.email_id]);
   });
 
+  test.each([false, true])("an address change warns the old mailbox unless claimed again (reused=%s)", async (reused) => {
+    const t = await tenant();
+    const next = `${randomUUID()}@example.test`;
+    await applyOperatorEmail(superuserPool(), {
+      tenantId: t.tenantId, userId: t.memberId, expectedVersion: await versionOf(t.memberId),
+      action: "verify", currentEmail: t.memberEmail, verifiedEmail: next
+    }, IGNORE_SECURITY_CHANGE, new MailOutbox({ secret: SECRET }));
+    if (reused) {
+      await plainAccounts().createMember({
+        tenantId: t.tenantId, email: t.memberEmail, displayName: null, role: "member", actorUserId: t.ownerId, meta: META
+      });
+    }
+    const sender = new FakeSender();
+    await worker(sender).tick();
+    expect(sender.sent.map(message => message.to)).toEqual(reused ? [] : [t.memberEmail]);
+    expect((await outboxOf(t.memberId))[0]?.status).toBe(reused ? "expired" : "sent");
+  });
+
+  test("an ordinary notice for a previous mailbox expires without delivery", async () => {
+    const t = await tenant();
+    await withTenantScope(appPool(), t.tenantId, (client) =>
+      new MailOutbox({ secret: SECRET }).queue(client, t.tenantId, t.memberId, { kind: "password_changed" }));
+    await superuserPool().query("DELETE FROM account_email_claims WHERE user_id = $1", [t.memberId]);
+    await superuserPool().query("UPDATE users SET email = $2 WHERE user_id = $1", [t.memberId, `${randomUUID()}@example.test`]);
+    const sender = new FakeSender();
+    await worker(sender).tick();
+    expect(sender.sent).toEqual([]);
+    expect((await outboxOf(t.memberId))[0]).toMatchObject({ status: "expired", message_encrypted: null });
+  });
+
   test("a stored address with list syntax is not sent anywhere", async () => {
     const t = await tenant();
     // Old or hand-edited rows can hold such an address. The sender refuses it.
+    await superuserPool().query("DELETE FROM account_email_claims WHERE user_id = $1", [t.memberId]);
     await superuserPool().query(`UPDATE users SET email = 'alice<attacker@example.test>' WHERE user_id = $1`, [t.memberId]);
     await withTenantScope(appPool(), t.tenantId, (client) => new MailOutbox({ secret: SECRET }).queue(client, t.tenantId, t.memberId, { kind: "password_changed" }));
     const transport = { sendMail: vi.fn(), close: () => {} };
@@ -538,7 +838,7 @@ async function noticeBacklog(count: number, minutesAgo: number): Promise<string>
   const ownerId = `owner-${randomUUID()}`;
   const db = superuserPool();
   await db.query(`INSERT INTO tenants (tenant_id, tenant_name, slug) VALUES ($1, 'Backlog', $1)`, [tenantId]);
-  await db.query(`INSERT INTO users (user_id, email) VALUES ($1, $2)`, [ownerId, `${randomUUID()}@example.test`]);
+  await db.query(`INSERT INTO users (user_id, email) VALUES ($1, $2)`, [ownerId, `${ownerId}@example.test`]);
   await seedMembership(tenantId, ownerId, "owner");
   for (let i = 0; i < count; i += 1) {
     const mail = { to: `${ownerId}@example.test`, subject: `notice ${tenantId} ${i}`, text: "x", html: "<p>x</p>" };
@@ -645,6 +945,22 @@ describe.skipIf(!adminDatabaseUrl())("forgot password (feature 4b)", () => {
     expect((await outboxOf(t.memberId)).map((r) => r.kind)).toEqual(["password_reset_link", "password_changed"]);
   });
 
+  test("a mailbox alone cannot reset an admin password, even with a link issued before promotion", async () => {
+    const t = await tenant();
+    const { accounts } = services();
+    expect(await accounts.requestPasswordReset(t.memberEmail, META)).toBe("sent");
+    const link = linkIn((await outboxOf(t.memberId))[0]!);
+    const version = await versionOf(t.memberId);
+    // Change only the role to isolate the redemption check from session revocation.
+    await superuserPool().query("UPDATE tenant_memberships SET role = 'admin' WHERE user_id = $1", [t.memberId]);
+    await expect(accounts.redeemLink("password_reset", tokenOf(link), NEW_PASSWORD, META)).rejects.toMatchObject({ code: "link_invalid" });
+    expect(await accounts.requestPasswordReset(t.memberEmail, META)).toBe("no_address");
+    await expect(accounts.resetMemberPassword(t.tenantId, t.memberId, t.ownerId, META))
+      .rejects.toMatchObject({ code: "privileged_reset_requires_factor" });
+    expect(await versionOf(t.memberId)).toBe(version);
+    expect(await outboxOf(t.memberId)).toHaveLength(1);
+  });
+
   test("one email per account per 5 minutes; the next one replaces the link", async () => {
     const t = await tenant();
     const { accounts } = services();
@@ -727,7 +1043,7 @@ describe.skipIf(!adminDatabaseUrl())("forgot password (feature 4b)", () => {
     let released: Date;
     try {
       await holder.query("BEGIN");
-      await holder.query(`SELECT 1 FROM local_identities WHERE user_id = $1 FOR UPDATE`, [t.memberId]);
+      await holder.query(`SELECT 1 FROM accounts WHERE user_id = $1 FOR UPDATE`, [t.memberId]);
       const request = accounts.requestPasswordReset(t.memberEmail, META);
       await new Promise((resolve) => setTimeout(resolve, 1_500));
       released = (await holder.query<{ now: Date }>(`SELECT clock_timestamp() AS now`)).rows[0]!.now;
@@ -749,7 +1065,7 @@ describe.skipIf(!adminDatabaseUrl())("forgot password (feature 4b)", () => {
     let outcomes: string[];
     try {
       await holder.query("BEGIN");
-      await holder.query(`SELECT 1 FROM local_identities WHERE user_id = $1 FOR UPDATE`, [t.memberId]);
+      await holder.query(`SELECT 1 FROM accounts WHERE user_id = $1 FOR UPDATE`, [t.memberId]);
       const requests = Promise.all(Array.from({ length: 3 }, () => accounts.requestPasswordReset(t.memberEmail, META)));
       await new Promise((resolve) => setTimeout(resolve, 300));
       await holder.query("COMMIT");
@@ -819,7 +1135,13 @@ describe.skipIf(!adminDatabaseUrl())("manager links by email (feature 4c)", () =
     await expect(accounts.redeemLink("account_setup", tokenOf(linkIn(rows[0]!)), PASSWORD, META)).rejects.toMatchObject({ code: "link_invalid" });
     // One resend per minute per account.
     await expect(accounts.resendMemberLink(t.tenantId, pending.userId, t.ownerId, META)).rejects.toMatchObject({ code: "link_sent_recently" });
+    const claim = async () => (await superuserPool().query(
+      "SELECT proof, proved_at FROM account_email_claims WHERE user_id = $1", [pending.userId]
+    )).rows[0];
+    expect(await claim()).toEqual({ proof: "unverified", proved_at: null });
     await accounts.redeemLink("account_setup", tokenOf(linkIn(rows[1]!)), PASSWORD, META);
+    expect(await claim()).toEqual({ proof: "mailbox_verified", proved_at: expect.any(Date) });
+    expect(await accounts.requestPasswordReset(email, META)).toBe("sent");
     const audit = await superuserPool().query(`SELECT payload FROM audit_events WHERE event_type = 'tenant.member.link_resent' AND tenant_id = $1`, [t.tenantId]);
     expect(audit.rows).toEqual([{ payload: { targetUserId: pending.userId, linkPurpose: "account_setup" } }]);
   });
@@ -870,6 +1192,7 @@ describe.skipIf(!adminDatabaseUrl())("manager links by email (feature 4c)", () =
   test("with email on, an account without an address gets no link, and nothing changes", async () => {
     const t = await tenant();
     const { accounts } = services();
+    await superuserPool().query("DELETE FROM account_email_claims WHERE user_id = $1", [t.memberId]);
     await superuserPool().query(`UPDATE users SET email = NULL WHERE user_id = $1`, [t.memberId]);
     const version = await versionOf(t.memberId);
     await expect(accounts.resetMemberPassword(t.tenantId, t.memberId, t.ownerId, META)).rejects.toMatchObject({ code: "no_email_address" });

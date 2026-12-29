@@ -99,7 +99,7 @@ it("names the project of a project chat and says that the admin reads it with no
   renderPage();
 
   expect(await screen.findByText("Project: Research")).toBeTruthy();
-  expect(screen.getByText(/This is a project chat\. As an owner or admin of the organization you can read it and download its files\s+here, also when you have no role in the project\./)).toBeTruthy();
+  expect(screen.getByText(/This is a project chat\. Your temporary approval covers this session and its files/)).toBeTruthy();
   expect(screen.getByText("Each view of this session writes an audit event (admin.session.viewed) that names the project. The Audit events tab does not list these events.")).toBeTruthy();
 });
 
@@ -147,6 +147,14 @@ it("returns to the filtered session list it came from, special characters includ
   expect(Object.fromEntries(back.searchParams)).toEqual({ status: "errored", userId: "a&b+#%" });
 });
 
+it("hides the transcript when the review ends while the tab stays open", async () => {
+  vi.mocked(getAdminSessionDetail).mockResolvedValue({ ...detail, reviewUntil: new Date(Date.now() + 350).toISOString() });
+  renderPage();
+  expect(await screen.findByText("Sidebar for s1")).toBeTruthy();
+  await waitFor(() => expect(screen.queryByText("Sidebar for s1")).toBeNull());
+  expect(screen.getByText(/Request a time-limited review/)).toBeTruthy();
+});
+
 it("says when the session is missing or in another tenant", async () => {
   const expectedHref = filteredReturnHref();
   vi.mocked(getAdminSessionDetail).mockRejectedValue(
@@ -154,7 +162,8 @@ it("says when the session is missing or in another tenant", async () => {
   );
   renderPage();
 
-  expect(await screen.findByText("Session not found or not in your tenant.")).toBeTruthy();
+  expect(await screen.findByText("Session unavailable. Check the session ID and your review approval.")).toBeTruthy();
+  expect(screen.getByText(/Request a time-limited review/).getAttribute("href")).toBe("/admin/sessions?review=s1");
   expectReturnAction(expectedHref);
   expect(screen.queryByRole("button", { name: /Reload/ })).toBeNull();
   expect(getAdminSessionDetail).toHaveBeenCalledTimes(1);

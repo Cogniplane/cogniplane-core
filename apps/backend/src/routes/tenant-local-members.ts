@@ -1,30 +1,20 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 
-import { CreateLocalMemberRequestSchema, TenantSecuritySettingsSchema } from "@cogniplane/shared-types";
+import { BulkInviteSchema,InvitationCommandSchema, TenantSecuritySettingsSchema } from "@cogniplane/shared-types";
 
 import { requireRole } from "../lib/rbac.js";
 import { parseRequestInput } from "../lib/route-validation.js";
 import { LocalAccountError, managerMayAct, type RequestMeta } from "../services/auth/local-account-service.js";
 import { type LocalAuth, requireStepUp } from "../services/auth/local-auth.js";
 import { MFA_POLICIES } from "../services/auth/local-mfa-service.js";
-import type { DataSettingChange } from "../services/mail/setting-change-notices.js";
-import type { PoolClient } from "pg";
+// A manager can invite members. Only an owner can invite administrators.
+// The enrollment transaction checks the issuer again before granting access.
 
-// Manager actions on local accounts (docs/architecture/local-accounts.md).
-// Same rights as the role routes in tenant.ts: owner and admin manage; nobody
-// acts on themselves; nobody acts on an owner; only an owner acts on an admin
-// or creates an admin. Nobody creates an owner here: a new account is not
-// active yet, so the service refuses it (account_not_active, 409), and an
-// owner promotes the person after setup. Every action that gives sign-in to
-// an account or ends it needs step-up (services/auth/step-up-routes.ts):
-// create, password reset, disable, enable, and second-factor reset. With
-// email off, the manager gets the new account's setup link, and with email on
-// it goes to the address the manager typed: a stolen access token alone must
-// not create an account that outlives the victim's password change. Every
-// action writes an audit event in its own transaction (LocalAccountService).
-// With email on, setup and reset links go to the person by email, and the
-// manager sees only where they went.
+export const directoryPageSchema = z.object({
+  offset: z.coerce.number().int().min(0).max(1_000_000).default(0),
+  search: z.string().max(320).default("")
+});
 
 const memberParamsSchema = z.object({
   userId: z.string().trim().min(1).max(80).regex(/^[a-z0-9][a-z0-9-_]*$/)
@@ -53,13 +43,7 @@ function managerActor(request: FastifyRequest) {
 
 export async function registerLocalMemberRoutes(
   app: FastifyInstance,
-  {
-    localAuth,
-    ownerNotice
-  }: {
-    localAuth: LocalAuth;
-    ownerNotice?: (request: FastifyRequest, change: DataSettingChange) => ((client: PoolClient) => Promise<void>) | undefined;
-  }
+  { localAuth }: { localAuth: LocalAuth }
 ): Promise<void> {
   const { accounts } = localAuth;
 
@@ -88,38 +72,55 @@ export async function registerLocalMemberRoutes(
     return targetUserId;
   }
 
-  app.post("/tenant/members", async (request, reply) => {
+  app.get("/tenant/invitations", async (request, reply) => {
     if (!requireRole(request, reply, "owner", "admin")) return;
-    const body = parseRequestInput(reply, CreateLocalMemberRequestSchema, request.body);
+    reply.header("Cache-Control", "no-store");
+    const query = parseRequestInput(reply, directoryPageSchema.extend({
+      history: z.enum(["0","1"]).default("0")
+    }), request.query);
+    if (!query.ok) return query.response;
+    return localAuth.invitations.list(request.auth.tenantId, { ...query.value, history: query.value.history === "1" });
+  });
+
+  app.post("/tenant/members/bulk",async(request,reply)=>{
+    if(!requireRole(request,reply,"owner","admin"))return;
+    const body=parseRequestInput(reply,BulkInviteSchema,request.body);
+    if(!body.ok)return body.response;
+    if(!await requireStepUp(request,reply,localAuth,"POST /tenant/members/bulk"))return reply;
+    reply.header("Cache-Control","private, no-store");
+    const results=[];
+    for(const email of new Set(body.value.emails.map(e=>e.toLowerCase()))){
+      try{
+        const result=await localAuth.invitations.issue({tenantId:request.auth.tenantId,actorUserId:request.auth.userId,actorVersion:request.auth.session?.securityVersion,meta:requestMeta(request),email,role:"member"});
+        results.push({email,status:result.link?"manual":"queued",link:result.link?.url??null});
+      }catch(error){
+        if(!(error instanceof LocalAccountError))throw error;
+        const reason = error.code === "invitation_exists" || error.code === "email_in_use" ? error.code : "unavailable";
+        results.push({ email, status: "failed", reason, link: null });
+      }
+    }
+    return results;
+  });
+
+  app.post("/tenant/members", async (request, reply) => {
+    const body = parseRequestInput(reply, InvitationCommandSchema, request.body);
     if (!body.ok) return body.response;
+    if (!("projectId" in body.value && body.value.projectId) && !requireRole(request, reply, "owner", "admin")) return;
     // Same rule as role changes: an admin who could mint admins could
     // entrench accomplices the owner cannot remove in one action.
-    if (body.value.role !== "member" && request.auth.role !== "owner") {
+    if (!("revoke" in body.value) && body.value.role !== "member" && request.auth.role !== "owner") {
       return reply.code(403).send({ error: body.value.role === "owner" ? "only_owner_can_assign_owner" : "only_owner_can_assign_admin" });
     }
     if (!(await requireStepUp(request, reply, localAuth, "POST /tenant/members"))) return reply;
     try {
-      const created = await accounts.createMember({
-        tenantId: request.auth.tenantId,
-        email: body.value.email,
-        displayName: body.value.displayName || null,
-        role: body.value.role,
-        actorUserId: request.auth.userId,
-        actorVersion: request.auth.session?.securityVersion,
-        meta: requestMeta(request),
-        alsoInTransaction:
-          (body.value.role === "owner" || body.value.role === "admin") && ownerNotice
-            ? async (client, createdUserId) => {
-                await ownerNotice(request, {
-                  setting: "member_role",
-                  targetUserId: createdUserId,
-                  previousRole: "none",
-                  role: body.value.role
-                })?.(client);
-              }
-            : undefined
-      });
-      return reply.code(201).send(created);
+      reply.header("Cache-Control", "no-store");
+      const actor = { tenantId: request.auth.tenantId, actorUserId: request.auth.userId,
+        actorVersion: request.auth.session?.securityVersion, meta: requestMeta(request) };
+      if ("revoke" in body.value) {
+        await localAuth.invitations.revoke(actor, body.value.revoke, body.value.projectId);
+        return reply.code(204).send();
+      }
+      return reply.code(201).send(await localAuth.invitations.issue({ ...body.value, ...actor }));
     } catch (error) {
       if (sendServiceError(reply, error)) return reply;
       throw error;

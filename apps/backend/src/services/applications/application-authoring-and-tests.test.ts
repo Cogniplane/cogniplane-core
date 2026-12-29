@@ -66,6 +66,7 @@ describe("ApplicationAuthoringService (Turn this into an application)", () => {
     };
 
     const applications = {
+      assertExecutorConfigured: vi.fn(),
       createApplication: vi.fn().mockResolvedValue({
         applicationId: "app-new",
         tenantId: TENANT_ID,
@@ -215,6 +216,18 @@ describe("ApplicationAuthoringService (Turn this into an application)", () => {
     return { service, datasets, applications };
   }
 
+  test("missing execution capacity leaves no dataset after chat authoring", async () => {
+    const { service, datasets, applications } = makeBaseDeps();
+    applications.assertExecutorConfigured.mockImplementation(() => {
+      throw new ApplicationDomainError(503, "executor_not_configured", "Executor unavailable.");
+    });
+    await expect(service.authorFromSession(TENANT_ID, USER_ID, {
+      sessionId: SESSION_ID, scheduleTimezone: "UTC", submitForApproval: false, previewOnly: false
+    })).rejects.toMatchObject({ code: "executor_not_configured" });
+    expect(datasets.createDataset).not.toHaveBeenCalled();
+    expect(applications.createApplication).not.toHaveBeenCalled();
+  });
+
   test("previews and creates pilot-equivalent application, draft release, and 3 test cases deterministically", async () => {
     const { service, datasets, applications } = makeBaseDeps();
 
@@ -236,7 +249,7 @@ describe("ApplicationAuthoringService (Turn this into an application)", () => {
       scheduleTimezone: "UTC",
       submitForApproval: true,
       previewOnly: false
-    });
+    }, 7);
     expect(created.previewOnly).toBe(false);
     if (created.previewOnly) throw new Error("expected created");
     expect(datasets.createDataset).toHaveBeenCalledTimes(1);
@@ -245,6 +258,9 @@ describe("ApplicationAuthoringService (Turn this into an application)", () => {
     expect(applications.createDraftRelease).toHaveBeenCalledTimes(1);
     expect(applications.submitReleaseForApproval).toHaveBeenCalledTimes(1);
     expect(applications.createTestCase).toHaveBeenCalledTimes(3);
+    expect(applications.createTestCase).toHaveBeenCalledWith(
+      TENANT_ID, expect.any(String), expect.any(Object), USER_ID, { userId: USER_ID, role: "member", securityVersion: 7 }
+    );
   });
 
   test("uses UtilityLlmClient when valid AST JSON is returned and falls back when LLM emits invalid SQL", async () => {
@@ -472,9 +488,61 @@ describe("ApplicationTestRunner", () => {
       })
     };
 
+    const requireHealthy = vi.fn().mockRejectedValue(new ApplicationDomainError(503, "executor_unavailable", "Unavailable"));
+    const unconfigured = new ApplicationTestRunner({
+      applications, executor: { ...passingExecutor, templateVersion: "missing" },
+      capacity: { configured: [], requireHealthy }
+    });
+    await expect(unconfigured.runReleaseTests(TENANT_ID, "app-1", "rel-1", USER_ID))
+      .rejects.toMatchObject({ statusCode: 503, code: "executor_not_configured" });
+    expect(requireHealthy).not.toHaveBeenCalled();
+
+    const unavailable = new ApplicationTestRunner({
+      applications, executor: passingExecutor,
+      capacity: { configured: ["e2b_duckdb"], requireHealthy }
+    });
+    await expect(unavailable.runReleaseTests(TENANT_ID, "app-1", "rel-1", USER_ID))
+      .rejects.toMatchObject({ statusCode: 503, code: "executor_unavailable" });
+    expect(applications.reserveTestCaseExecution).not.toHaveBeenCalled();
+    expect(applications.recordTestResult).not.toHaveBeenCalled();
+    expect(passingExecutor.executeDuckDb).not.toHaveBeenCalled();
+
+    const completeTestExecution = vi.fn();
+    const startupFailure = new ApplicationTestRunner({
+      applications: { ...applications, completeTestExecution },
+      executor: {
+        ...passingExecutor,
+        executeDuckDb: vi.fn().mockRejectedValue(new ApplicationExecutorError("executor_unavailable", "Private detail"))
+      }
+    });
+    await expect(startupFailure.runReleaseTests(TENANT_ID, "app-1", "rel-1", USER_ID)).rejects.toMatchObject({
+      code: "executor_unavailable", statusCode: 503, message: "The report executor is unavailable. Try again later."
+    });
+    expect(completeTestExecution).toHaveBeenCalledWith(TENANT_ID, "exec-1", "failed", 0);
+    expect(applications.recordTestResult).not.toHaveBeenCalled();
+
     const runner = new ApplicationTestRunner({ applications, executor: passingExecutor });
     const passRes = await runner.runReleaseTests(TENANT_ID, "app-1", "rel-1", USER_ID);
     expect(passRes.results[0]?.passed).toBe(true);
+
+    applications.listTestCases.mockResolvedValueOnce([{
+      ...testCase, expectedRows:[{...testCase.expectedRows[0], updated_at:"2026-02-29"}]
+    }]);
+    vi.mocked(passingExecutor.executeDuckDb).mockResolvedValueOnce({
+      sandboxId:null,columns:manifest.outputColumns,
+      rows:[{...testCase.expectedRows[0],updated_at:"2026-03-01"}],
+      totalRowCount:1,executorStartMs:10,executorDurationMs:20,inputBytes:80,outputBytes:120,estimatedCostMicrousd:1
+    });
+    const rollover = await runner.runReleaseTests(TENANT_ID,"app-1","rel-1",USER_ID);
+    expect(rollover.results[0]).toMatchObject({passed:false,diffSummary:"Invalid timestamp in the synthetic test."});
+
+    applications.listTestCases.mockResolvedValueOnce([{
+      ...testCase, fixtureInputs: [{ ...testCase.fixtureInputs[0]!, csvText: testCase.fixtureInputs[0]!.csvText.replace("assignee", "Assignee") }]
+    }]);
+    const callsBefore = vi.mocked(passingExecutor.executeDuckDb).mock.calls.length;
+    const missing = await runner.runReleaseTests(TENANT_ID, "app-1", "rel-1", USER_ID);
+    expect(missing.results[0]).toMatchObject({ passed: false, diffSummary: expect.stringContaining("missing required columns") });
+    expect(passingExecutor.executeDuckDb).toHaveBeenCalledTimes(callsBefore);
 
     const mismatchExecutor: ApplicationExecutor = {
       ...passingExecutor,

@@ -11,9 +11,8 @@ import { StepUpDialog } from "./step-up-dialog";
 
 // From the weakest to the strictest, the same order as the backend check.
 export const MFA_POLICY_OPTIONS: { value: MfaPolicy; label: string; summary: string }[] = [
-  { value: "optional", label: "Optional", summary: "Each person decides to add an authenticator app." },
-  { value: "required_for_admins", label: "Required for owners and admins", summary: "Owners and admins must add an authenticator app at their next sign-in." },
-  { value: "required_for_all", label: "Required for everyone", summary: "Every person must add an authenticator app at their next sign-in." }
+  { value: "required_for_admins", label: "Required for owners and admins", summary: "Other members can choose whether to enroll." },
+  { value: "required_for_all", label: "Required for everyone", summary: "All members must enroll at their next sign-in." }
 ];
 
 export function isWeakerPolicy(next: MfaPolicy, current: MfaPolicy): boolean {
@@ -37,7 +36,7 @@ export function TenantMfaPolicy({ actorRole }: { actorRole: "owner" | "admin" })
   const saving = useRef(false);
   const retrying = useRef(false);
   const draftRevision = useRef(0);
-  const current = policy.data;
+  const current = policy.data === "optional" ? "required_for_admins" : policy.data;
   const selected = draft ?? current;
   const weaker = selected !== undefined && current !== undefined && isWeakerPolicy(selected, current);
   const blocked = weaker && actorRole !== "owner";
@@ -80,7 +79,7 @@ export function TenantMfaPolicy({ actorRole }: { actorRole: "owner" | "admin" })
     <section aria-labelledby="mfa-policy-heading" className="flex flex-col gap-3 border-t border-outline-variant pt-5">
       <div>
         <h3 id="mfa-policy-heading" className="text-base font-semibold text-on-surface">Two-step verification</h3>
-        <p className="mt-1 text-sm text-on-surface-variant">Who must sign in with a code from an authenticator app.</p>
+        <p className="mt-1 text-sm text-on-surface-variant">Owners and admins must use a passkey or an authenticator app. Choose whether other members must also use one.</p>
       </div>
       {!current && !policy.isError ? <p role="status" className="text-sm text-on-surface-variant">Loading the saved rule…</p> : null}
       {policy.isError || retryPending ? (

@@ -41,12 +41,16 @@ async function buildHarness(opts: {
   limits?: RequestLimitsInterface;
   passkeys?: boolean;
   mail?: boolean;
+  emailCode?: boolean;
+  member?: boolean;
   db?: FakePool;
 } = {}) {
   const redis = new FakeRefreshTokenRedis();
   const refreshTokens = new RefreshTokenRotationService(redis, 60);
   const throttle = new InMemoryLoginThrottle();
   const accounts = {
+    profile: vi.fn(async () => ({ displayName: null, email: IDENTITY.email, mailboxVerified: false })),
+    updateDisplayName: vi.fn(async () => ({ displayName: "Alex", email: IDENTITY.email, mailboxVerified: false })),
     signInWithPassword: vi.fn(async (): Promise<LocalSessionIdentity> => IDENTITY),
     redeemLink: vi.fn(async (): Promise<LocalSessionIdentity> => IDENTITY),
     verifyOwnPassword: vi.fn(async () => ({ email: IDENTITY.email, passwordHash: "x" })),
@@ -91,6 +95,11 @@ async function buildHarness(opts: {
   if (opts.session?.familyId) await refreshTokens.issue({ jti: `jti-${opts.session.familyId}`, familyId: opts.session.familyId });
   const flows = new LoginFlowStore(redis);
   const localAuth = {
+    devices: opts.emailCode ? {
+      challenge: async () => ({ emailNonce: "nonce", emailDigest: "digest" }),
+      verify: async () => IDENTITY,
+      remember: vi.fn()
+    } : undefined,
     accounts, mfa, flows, throttle, stepUp: new StepUpStore(redis), refreshTokens,
     passkeys: opts.passkeys ? passkeys : null, challenges: new PasskeyChallengeStore(redis)
   } as unknown as LocalAuth;
@@ -101,7 +110,7 @@ async function buildHarness(opts: {
   if (opts.session !== undefined) {
     const session = opts.session ?? undefined;
     app.addHook("preHandler", async (request) => {
-      request.auth = { userId: "user-1", tenantId: "tenant-1", role: "admin", isAdmin: true, email: "alice@example.com", session };
+      request.auth = { userId: "user-1", tenantId: "tenant-1", role: opts.member ? "member" : "admin", isAdmin: !opts.member, email: "alice@example.com", session };
     });
   }
   const { passwordResets } = await registerLocalAuthRoutes(app, {
@@ -119,6 +128,15 @@ async function buildHarness(opts: {
 function refreshCookie(res: { cookies: Array<{ name: string; value: string }> }) {
   return res.cookies.find((c) => c.name === "cogniplane_refresh");
 }
+
+test("test email requires a manager, configured mail and the browser origin", async () => {
+  const session: SessionAuth = { familyId: "family-1", securityVersion: 7, amr: ["pwd","otp"] };
+  const owner = await buildHarness({ session });
+  expect((await owner.post("/me/test-email", {})).statusCode).toBe(409);
+  expect((await owner.post("/me/test-email", {}, { origin: "https://unrelated.test" })).statusCode).toBe(403);
+  const member = await buildHarness({ session, member: true });
+  expect((await member.post("/me/test-email", {})).statusCode).toBe(403);
+});
 
 describe("POST /auth/local/login", () => {
   test("starts a session that records the password method and the security version", async () => {
@@ -478,6 +496,23 @@ describe("second-factor sign-in", () => {
     const res = await harness.post("/auth/local/login", { email: "alice@example.com", password: "a long passphrase here" });
     return { res, flow: flowCookie(res)?.value ?? "" };
   }
+
+  test("email verification preserves the original deadline and still requires the authenticator", async () => {
+    const harness = await buildHarness({ mail: true, emailCode: true });
+    harness.mfa.state.totpEnabled = true;
+    const { res, flow } = await passwordStep(harness);
+    expect(res.json()).toEqual({ next: "email" });
+    const original = await harness.flows.read(flow);
+    const verify = () => harness.app.inject({ method: "POST", url: "/auth/local/mfa/email", payload: { code: "123456" },
+      headers: { origin: ORIGIN }, cookies: { cogniplane_login_flow: flow } });
+    const result = await verify();
+    expect(result.json()).toEqual({ next: "mfa", methods: ["totp", "recovery_code"] });
+    expect(refreshCookie(result)).toBeUndefined();
+    expect(await harness.flows.read(flowCookie(result)?.value)).toMatchObject({
+      createdAtMs: original!.createdAtMs, purpose: "mfa", amr: ["pwd"]
+    });
+    expect((await verify()).statusCode).toBe(401);
+  });
 
   test("an account with an authenticator gets the second step, not a session", async () => {
     const harness = await buildHarness();
@@ -1038,5 +1073,31 @@ describe("passkeys", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+});
+
+describe("account profile", () => {
+  const session: SessionAuth = { familyId: "profile", securityVersion: 7, amr: ["pwd"] };
+  test("reads and edits the current name using only the authenticated identity and version", async () => {
+    const { app, accounts } = await buildHarness({ session });
+    const loaded = await app.inject({ method: "GET", url: "/me/profile" });
+    expect(loaded.json()).toMatchObject({ displayName: null, mailboxVerified: false });
+    expect(accounts.profile).toHaveBeenCalledWith("tenant-1", "user-1", 7);
+    const save = (payload: object, origin = ORIGIN) => app.inject({ method: "PATCH", url: "/me/profile", payload, headers: { origin } });
+    expect((await save({ displayName: "Alex" }, "https://other.test")).statusCode).toBe(403);
+    for (const payload of [{ displayName: " " }, { displayName: "a\nb" }, { displayName: "Alex", email: "a@example.test" },
+      { displayName: "Alex", userId: "other" }, { displayName: "Alex", role: "owner" }]) {
+      expect((await save(payload)).statusCode).toBe(400);
+    }
+    expect(accounts.updateDisplayName).not.toHaveBeenCalled();
+    const result = await save({ displayName: " Alex " });
+    expect(result.json().displayName).toBe("Alex");
+    expect(result.headers["cache-control"]).toBe("no-store");
+    expect(accounts.updateDisplayName).toHaveBeenCalledWith("tenant-1", "user-1", 7, "Alex", expect.any(Object));
+  });
+  test("requires a sign-in session", async () => {
+    const { app } = await buildHarness({ session: null });
+    expect((await app.inject({ method: "GET", url: "/me/profile" })).statusCode).toBe(403);
+    expect((await app.inject({ method: "PATCH", url: "/me/profile", payload: { displayName: "Alex" }, headers: { origin: ORIGIN } })).statusCode).toBe(403);
   });
 });

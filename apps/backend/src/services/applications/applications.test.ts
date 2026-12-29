@@ -981,9 +981,9 @@ describe("DatasetStore Phase 2 unit coverage", () => {
         rowCount: 1
       }))
       .onQuery("SELECT dataset_id FROM datasets", () => ({ rows: [{ dataset_id: "ds-1" }], rowCount: 1 }))
-      .onQuery("SELECT user_id FROM tenant_memberships", (_s, v) => ({
-        rows: v[1] === "u-2" ? [{ user_id: "u-2" }] : [],
-        rowCount: v[1] === "u-2" ? 1 : 0
+      .onQuery("role AS actor_role", (_s, v) => ({
+        rows: v[1] === "non-member" ? [] : [{ actor_role: v[1] === "u-1" ? "owner" : "member" }],
+        rowCount: v[1] === "non-member" ? 0 : 1
       }))
       .onQuery("DELETE FROM dataset_access_grants", (_s, v) => ({
         rows: [],

@@ -155,7 +155,7 @@ describe.skipIf(!adminDatabaseUrl())("MCP gateway after a security change of the
     expect((await superuserPool().query("SELECT 1 FROM tool_execution_contexts WHERE tool_context_id = $1", [turn.toolContextId])).rowCount).toBe(1);
 
     // A turn that the new session admits uses its tools.
-    const current = (await superuserPool().query("SELECT security_version FROM local_identities WHERE user_id = $1", [owner.userId])).rows[0];
+    const current = (await superuserPool().query("SELECT security_version FROM accounts WHERE user_id = $1", [owner.userId])).rows[0];
     const next = await turnInProgress(owner, current.security_version, secret);
     expect((await rpc(app, next, "tools/call")).error).toBeUndefined();
     expect(calls).toEqual([owner.userId, owner.userId]);

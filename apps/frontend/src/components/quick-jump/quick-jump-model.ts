@@ -6,7 +6,7 @@ import { formatTimestamp } from "../../lib/time-format";
 import { getMcpAvailability } from "../admin/mcp/admin-mcp-card.logic";
 import { personHref } from "../admin/people/people-directory";
 
-export type QuickJumpCategory = "pages" | "mySessions" | "projects" | "people" | "skills" | "connections" | "sessions";
+export type QuickJumpCategory = "work" | "pages" | "mySessions" | "projects" | "people" | "skills" | "connections" | "sessions";
 
 export type QuickJumpItem = {
   id: string;
@@ -24,6 +24,7 @@ export const RECENT_SESSION_LIMIT = 50;
 export const MAX_RESULTS_PER_CATEGORY = 6;
 
 export const CATEGORY_LABELS: Record<QuickJumpCategory, string> = {
+  work:"Shared and personal work",
   pages: "Pages",
   mySessions: "Your sessions",
   projects: "Projects",
@@ -52,7 +53,11 @@ const PAGE_KEYWORDS: Record<AdminSectionId, string> = {
 };
 
 const APP_PAGES: readonly QuickJumpItem[] = [
-  page("page:chat", "Chat", "Workspace", "/", "home sessions conversations"),
+  page("page:home", "Home", "Workspace", "/", "shared work"),
+  page("page:chat", "Chat", "Workspace", "/?chat=1", "sessions conversations"),
+  page("page:inbox","Inbox","Workspace","/#inbox","requests approvals tasks"),
+  page("page:access","Access","Workspace","/access","catalog permissions sharing"),
+  page("page:teams","Teams","Workspace","/teams","members managers"),
   page("page:projects", "Projects", "Workspace", "/projects", "folders"),
   page("page:applications", "Applications", "Workspace", "/applications", "apps reports datasets runs"),
   page("page:artifacts", "Artifacts", "Workspace", "/artifacts", "files downloads"),
@@ -67,14 +72,15 @@ const ADMIN_PAGES: readonly QuickJumpItem[] = [
 ];
 
 /** Pages the person can open. The area of the current page comes first. */
-export function quickJumpPages(input: { isAdmin: boolean; pathname: string }): QuickJumpItem[] {
+export function quickJumpPages(input: { isAdmin: boolean; pathname: string; chatAvailable: boolean }): QuickJumpItem[] {
   // Read at call time: private overlays register more settings sections at startup.
   const settings = listSettingsNavigationItems().map((item) =>
     page(`page:settings-${item.id}`, item.label, "Settings", `/settings/${item.id}`, "settings preferences"));
+  const workspace = input.chatAvailable ? APP_PAGES : APP_PAGES.filter((item) => item.id !== "page:chat");
   const admin = input.isAdmin ? ADMIN_PAGES : [];
-  if (input.pathname.startsWith("/admin")) return [...admin, ...APP_PAGES, ...settings];
-  if (input.pathname.startsWith("/settings")) return [...settings, ...APP_PAGES, ...admin];
-  return [...APP_PAGES, ...settings, ...admin];
+  if (input.pathname.startsWith("/admin")) return [...admin, ...workspace, ...settings];
+  if (input.pathname.startsWith("/settings")) return [...settings, ...workspace, ...admin];
+  return [...workspace, ...settings, ...admin];
 }
 
 function page(id: string, title: string, detail: string, href: string, keywords: string): QuickJumpItem {

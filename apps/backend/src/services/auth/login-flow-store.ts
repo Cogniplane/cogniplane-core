@@ -23,7 +23,7 @@ export const LOGIN_FLOW_MAX_FAILURES = 5;
  * enroll: password done (or setup link used); the account must enrol a factor.
  * recover: a recovery code was used; the account must enrol a new factor.
  */
-export type LoginFlowPurpose = "mfa" | "enroll" | "recover";
+export type LoginFlowPurpose = "email" | "mfa" | "enroll" | "recover";
 
 export type LoginFlow = {
   tenantId: string;
@@ -34,6 +34,8 @@ export type LoginFlow = {
   purpose: LoginFlowPurpose;
   /** recover: the hash of the checked recovery code, spent by the enrolment. */
   recoveryCodeHash?: string;
+  emailDigest?:string;
+  emailNonce?:string;
   createdAtMs: number;
 };
 

@@ -39,7 +39,7 @@ export type MemberChangeNotice = {
   noOwnerWarning: string | null;
   /** Sent as `confirmNoOwner`: true when the dialog shows the warning. */
   confirmNoOwner: true | undefined;
-  /** The access that organization sharing still gives. The backend asks for it. */
+  /** The access that other grants still give. The backend asks for it. */
   confirmRetainedRole: "viewer" | "editor" | undefined;
   confirmLabel: string;
 };
@@ -57,16 +57,18 @@ export function describeMemberChange(
   const { member, role } = change;
   const name = memberName(member);
   const noOwner = backendNoOwner || leavesNoOwner(access.members, change);
-  // The same rule as the backend: sharing keeps access after a removal, or after
-  // a change to viewer when the organization role is editor.
-  const retained = access.visibility === "organization" && (role === null || (role === "viewer" && access.organizationRole === "editor"));
+  const org = access.visibility === "organization" ? access.organizationRole : undefined;
+  const baseline = member.otherRole === "editor" ? "editor" : org ?? member.otherRole;
+  const retained = role === null || (role === "viewer" && baseline === "editor") ? baseline : undefined;
   const details: string[] = [];
   if (role === null) details.push(self ? "You lose your own role in this project." : `${name} loses their role in this project.`);
   else details.push(`${self ? "You" : name} will be ${ROLE_PHRASE[role]}.`);
   if (!noOwner && self && member.role === "owner" && role !== "owner") {
     details.push("You will no longer be able to manage this project.");
   }
-  if (retained) {
+  if (retained && retained !== org) {
+    details.push(`Other grants still give ${self ? "you" : name} ${retained === "editor" ? "edit" : "view"} access.`);
+  } else if (retained) {
     details.push(
       `Organization sharing still gives everyone in the organization ${access.organizationRole === "editor" ? "edit" : "view"} access, including ${self ? "you" : name}.`
     );
@@ -78,7 +80,7 @@ export function describeMemberChange(
     details,
     noOwnerWarning: noOwner ? NO_OWNER_WARNING : null,
     confirmNoOwner: noOwner ? true : undefined,
-    confirmRetainedRole: retained ? access.organizationRole : undefined,
+    confirmRetainedRole: retained,
     confirmLabel: role === null ? (self ? "Leave project" : "Remove member") : "Change role"
   };
 }

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import type {
   DatasetAccessGrantRecord,
+  DatasetGrantInput,
   DatasetColumn,
   DatasetDetailResponse,
   DatasetProxyMcpSourceConfig,
@@ -14,6 +15,11 @@ import type {
   DatasetSyncStatus
 } from "@cogniplane/shared-types";
 
+import { currentRole, lockTenantMembership } from "../member-authority.js";
+import { checkSource, datasetAccess, liveActor, sourcePresetsSql } from "./work-access.js";
+import { approvedContractSql, sourceNotRetiredSql } from "./publication-audience.js";
+import { assertLiveManagerInTx } from "./application-errors.js";
+import { validTimestamp } from "./input-contract.js";
 import { isoTimestamp } from "../../lib/db-mappers.js";
 import { type Pool, withTenantScope } from "../../lib/db.js";
 import type { PoolClient } from "pg";
@@ -109,7 +115,10 @@ export function parseCsvRecords(
   if (headers.length === 0 || headers.some((h) => !h)) {
     throw new CsvValidationError("CSV header row contains an empty column name.");
   }
-  if (new Set(headers).size !== headers.length) {
+  // DuckDB folds ASCII identifiers and silently renames duplicate headers.
+  // A duplicate could bind an approved column to another column's values.
+  const identifiers = headers.map((name) => name.replace(/[A-Z]/g, (letter) => letter.toLowerCase()));
+  if (new Set(identifiers).size !== headers.length) {
     throw new CsvValidationError("CSV header row contains duplicate column names.");
   }
   const dataRows = nonEmpty.slice(1);
@@ -124,6 +133,12 @@ export function parseCsvRecords(
   return { headers, rows: dataRows };
 }
 
+// DuckDB requires seconds when a timestamp includes a zone.
+function validCsvTimestamp(value: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?)?$/.test(value)
+    && validTimestamp(value);
+}
+
 function inferColumnType(values: string[]): DatasetColumn["type"] {
   const nonBlank = values.map((v) => v.trim()).filter((v) => v.length > 0);
   if (nonBlank.length === 0) return "text";
@@ -132,7 +147,7 @@ function inferColumnType(values: string[]): DatasetColumn["type"] {
   if (nonBlank.some((v) => /^-?0\d+$/.test(v))) return "text";
   if (nonBlank.every((v) => /^-?\d+$/.test(v))) return "integer";
   if (nonBlank.every((v) => /^-?\d+(\.\d+)?$/.test(v))) return "number";
-  if (nonBlank.every((v) => /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/.test(v) && !Number.isNaN(Date.parse(v)))) {
+  if (nonBlank.every(validCsvTimestamp)) {
     return "timestamp";
   }
   return "text";
@@ -166,8 +181,9 @@ export function validateInputCsvContent(
     const idx = headerIdx.get(col);
     if (idx === undefined) continue;
     for (let r = 0; r < rows.length; r += 1) {
-      const val = (rows[r]![idx] ?? "").trim();
-      if (!val) continue;
+      const cell = rows[r]![idx] ?? "";
+      if (cell === "") continue;
+      const val = cell.trim();
       if (expectedType === "integer" && !/^-?\d+$/.test(val)) {
         throw new CsvValidationError(`Row ${r + 2} column "${col}" is not a valid integer.`);
       }
@@ -179,7 +195,7 @@ export function validateInputCsvContent(
       }
       if (
         expectedType === "timestamp" &&
-        (!/^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/.test(val) || Number.isNaN(Date.parse(val)))
+        !validCsvTimestamp(val)
       ) {
         throw new CsvValidationError(`Row ${r + 2} column "${col}" is not a valid timestamp.`);
       }
@@ -298,6 +314,11 @@ function mapGrant(row: Record<string, unknown>): DatasetAccessGrantRecord {
     datasetId: String(row.dataset_id),
     userId: String(row.user_id),
     role: row.role === "data_owner" ? "data_owner" : "reader",
+    allowPresets: row.allow_presets === true,
+    canUpload: row.can_upload === true,
+    canBuild: row.can_build === true,
+    canSubmit: row.can_submit === true,
+    canReview: row.can_review === true,
     grantedByUserId: row.granted_by_user_id ? String(row.granted_by_user_id) : null,
     createdAt: isoTimestamp(row.created_at),
     updatedAt: isoTimestamp(row.updated_at)
@@ -330,20 +351,11 @@ function mapSyncRun(row: Record<string, unknown>): DatasetSyncRunRecord {
 
 export type DatasetViewer = {
   userId: string;
+  securityVersion?: number;
   role: string;
 };
 
-/** SQL: the member `m` can read every restricted dataset among `datasetIds` (a text[] parameter). */
-export function readsAllDatasets(member: string, datasetIds: string): string {
-  return `NOT EXISTS (
-    SELECT 1 FROM datasets d
-    WHERE d.tenant_id = ${member}.tenant_id AND d.dataset_id = ANY(${datasetIds}::text[]) AND d.sensitivity = 'restricted'
-      AND NOT EXISTS (
-        SELECT 1 FROM dataset_access_grants g
-        WHERE g.tenant_id = d.tenant_id AND g.dataset_id = d.dataset_id AND g.user_id = ${member}.user_id
-      )
-  )`;
-}
+export { readsAllDatasets } from "./work-access.js";
 
 /**
  * In-transaction check verifying that `viewer` can read/use every referenced
@@ -355,7 +367,7 @@ export async function assertReadableDatasetsInTx(
   client: PoolClient,
   tenantId: string,
   datasetIds: readonly string[],
-  viewer: DatasetViewer | undefined,
+  viewer: Pick<DatasetViewer, "userId"> | undefined,
   auditContext?: { action: string; applicationId?: string; releaseId?: string; runId?: string }
 ): Promise<void> {
   const uniqueIds = [...new Set(datasetIds.filter(Boolean))];
@@ -414,12 +426,37 @@ export class DatasetStore {
   async listDatasets(tenantId: string, viewer?: DatasetViewer): Promise<DatasetRecord[]> {
     return withTenantScope(this.db, tenantId, async (client) => {
       const dsRes = await client.query<Record<string, unknown>>(
-        `SELECT d.*,
+        `SELECT d.*, grant_row.role AS grant_role,grant_row.can_build,grant_row.can_upload,
+                ${sourcePresetsSql("grant_row")} AS work_presets,
+                CASE WHEN d.source_kind='csv_upload' AND grant_row.role='data_owner' AND EXISTS (
+                  SELECT FROM accounts ac JOIN tenant_memberships tm USING(tenant_id,user_id)
+                  WHERE ac.tenant_id=d.tenant_id AND ac.user_id=$2 AND ac.status='active'
+                    AND ($3::integer IS NULL OR ac.security_version=$3)
+                ) THEN (
+                  SELECT jsonb_agg(jsonb_build_object('applicationId',c.application_id,'title',c.terms->>'title',
+                    'revision',c.revision,'state',app.report_state,'applicationStatus',app.status,'replaced',app.successor_id IS NOT NULL,
+                    'sourceWithdrawn',NOT (${sourceNotRetiredSql}),
+                    'audience',CASE WHEN c.terms->'team'->>'mode' IS NULL THEN 'fixed'
+                      WHEN cl.contract_id IS NULL THEN 'open' ELSE 'closed' END,
+                    'lastDeliveredAt',(SELECT max(p.published_at) FROM application_publications p
+                      WHERE p.tenant_id=app.tenant_id AND p.application_id=app.application_id))
+                    ORDER BY c.terms->>'title',c.application_id)
+                  FROM applications app JOIN LATERAL (
+                    SELECT c.* FROM application_publication_contracts c
+                    WHERE c.tenant_id=app.tenant_id AND c.application_id=app.application_id AND ${approvedContractSql}
+                    ORDER BY c.revision DESC LIMIT 1
+                  ) c ON true
+                  LEFT JOIN application_audience_closures cl ON cl.tenant_id=c.tenant_id AND cl.contract_id=c.contract_id
+                  WHERE app.tenant_id=d.tenant_id AND app.builder_dataset_id=d.dataset_id
+                    AND c.terms->'candidate'->>'datasetId'=d.dataset_id
+                ) END AS governed_reports,
                 s.snapshot_id, s.version AS s_version, s.source_format,
                 s.quality_tier AS s_quality_tier,
                 s.row_count, s.file_size_bytes, s.checksum_sha256, s.schema_json,
                 s.source_snapshot_at, s.created_at AS s_created_at
          FROM datasets d
+         LEFT JOIN dataset_access_grants grant_row ON grant_row.tenant_id=d.tenant_id
+           AND grant_row.dataset_id=d.dataset_id AND grant_row.user_id=$2
          LEFT JOIN LATERAL (
            SELECT *
            FROM dataset_snapshots ds
@@ -442,9 +479,21 @@ export class DatasetStore {
              )
            )
          ORDER BY d.created_at DESC`,
-        [tenantId, viewer?.userId ?? null]
+        [tenantId, viewer?.userId ?? null, viewer?.securityVersion ?? null]
       );
-      const records = dsRes.rows.map(mapDataset);
+      const records = dsRes.rows.map((row): DatasetRecord => {
+        const dataset = { ...mapDataset(row), ...(viewer && { access: datasetAccess(row, viewer.role) }) };
+        if (!Array.isArray(row.governed_reports)) return dataset;
+        const governedReports = row.governed_reports.map(report => ({
+          ...report,
+          audience: report.sourceWithdrawn && report.audience === "open" ? "closed" : report.audience,
+          lastDeliveredAt: report.lastDeliveredAt && new Date(report.lastDeliveredAt).toISOString()
+        })) as NonNullable<DatasetRecord["governedReports"]>;
+        const continuingReports = governedReports
+          .filter(report => report.audience !== "fixed" && report.state !== "retired" && !report.sourceWithdrawn)
+          .map(({ applicationId, title, audience }) => ({ applicationId, title, closed: audience === "closed" }));
+        return { ...dataset, governedReports, ...(continuingReports.length && { continuingReports }) };
+      });
       if (viewer) {
         const restrictedIds = records.filter((d) => d.sensitivity === "restricted").map((d) => d.datasetId);
         if (restrictedIds.length > 0) {
@@ -534,7 +583,7 @@ export class DatasetStore {
       maxFreshnessSeconds?: number | null;
     },
     actorUserId: string,
-    options?: { alsoInTransaction?: (client: PoolClient, datasetId: string) => Promise<void> }
+    options?: { securityVersion?: number; alsoInTransaction?: (client: PoolClient, datasetId: string) => Promise<void> }
   ): Promise<DatasetRecord> {
     const datasetId = uuidv7();
     const sourceKind = input.sourceKind ?? "csv_upload";
@@ -550,6 +599,7 @@ export class DatasetStore {
     const syncIntervalSeconds = sourceConfig ? sourceConfig.syncIntervalSeconds : null;
 
     return withTenantScope(this.db, tenantId, async (client) => {
+      await assertLiveManagerInTx(client, tenantId, { userId: actorUserId, securityVersion: options?.securityVersion });
       const res = await client.query<Record<string, unknown>>(
         `INSERT INTO datasets (
            tenant_id, dataset_id, name, description, source_kind, sensitivity,
@@ -604,6 +654,18 @@ export class DatasetStore {
     });
   }
 
+  async grantCandidates(tenantId: string, datasetId: string, viewer: DatasetViewer) {
+    return withTenantScope(this.db, tenantId, async client => {
+      const actor = await liveActor(client,tenantId,viewer.userId,viewer.securityVersion);
+      await checkSource(client,tenantId,datasetId,actor,"manage_grants");
+      const res = await client.query<{ userId: string; name: string }>(
+        `SELECT m.user_id AS "userId",COALESCE(u.display_name || ' · ' || u.email,u.email,u.display_name,m.user_id) AS name
+         FROM tenant_memberships m JOIN accounts a USING (tenant_id,user_id) JOIN users u USING (user_id)
+         WHERE m.tenant_id=$1 AND a.status='active' ORDER BY name,m.user_id`, [tenantId]);
+      return res.rows;
+    });
+  }
+
   async uploadCsvSnapshot(
     tenantId: string,
     datasetId: string,
@@ -629,6 +691,16 @@ export class DatasetStore {
     const storageKey = `tenants/${tenantId}/datasets/${datasetId}/${snapshotId}.csv`;
     const sourceSnapshotAt = options.sourceSnapshotAt ?? new Date();
 
+    const authorize = async (client: PoolClient) => {
+      if (options.syncRunId) return;
+      const userId = options.uploadedByUserId;
+      if (!userId || (options.viewer && options.viewer.userId !== userId)) {
+        throw new DatasetAccessDeniedError("A CSV upload requires a current member.");
+      }
+      const actor = await liveActor(client, tenantId, userId, options.viewer?.securityVersion);
+      await checkSource(client, tenantId, datasetId, actor, "upload_csv");
+    };
+
     // Verify dataset existence, source_kind eligibility (H4), and leased GC intent before writing to object storage (M5).
     await withTenantScope(this.db, tenantId, async (client) => {
       const dsCheck = await client.query<{ dataset_id: string; source_kind: string }>(
@@ -645,6 +717,7 @@ export class DatasetStore {
       if (!options.syncRunId && sourceKind === "proxy_mcp") {
         throw new DatasetValidationError("Manual CSV uploads are not allowed on proxy_mcp datasets.");
       }
+      await authorize(client);
       await enqueueApplicationStorageGc(client, {
         tenantId,
         applicationId: datasetId,
@@ -657,6 +730,7 @@ export class DatasetStore {
 
     try {
       return await withStoredFileTransaction(this.db, tenantId, async (client) => {
+        await authorize(client);
         const dsCheck = await client.query<Record<string, unknown>>(
           `SELECT * FROM datasets WHERE tenant_id = $1 AND dataset_id = $2 FOR UPDATE`,
           [tenantId, datasetId]
@@ -899,12 +973,14 @@ export class DatasetStore {
   async upsertDatasetGrant(
     tenantId: string,
     datasetId: string,
-    input: { userId: string; role: "data_owner" | "reader" },
+    input: DatasetGrantInput,
     actor: string | DatasetViewer
   ): Promise<DatasetAccessGrantRecord> {
     const actorUserId = typeof actor === "string" ? actor : actor.userId;
-    const actorRole = typeof actor === "string" ? "owner" : actor.role;
     return withTenantScope(this.db, tenantId, async (client) => {
+      await lockTenantMembership(client, tenantId);
+      const actorRole = await currentRole(client, tenantId, actor);
+      if (!actorRole) throw new DatasetAccessDeniedError("Only an active member can change dataset grants.");
       const dsCheck = await client.query<{ dataset_id: string; sensitivity: string }>(
         `SELECT dataset_id, sensitivity FROM datasets WHERE tenant_id = $1 AND dataset_id = $2 FOR UPDATE`,
         [tenantId, datasetId]
@@ -917,8 +993,9 @@ export class DatasetStore {
          FROM dataset_access_grants g
          JOIN tenant_memberships tm
            ON tm.tenant_id = g.tenant_id AND tm.user_id = g.user_id
+         JOIN accounts a ON a.tenant_id = g.tenant_id AND a.user_id = g.user_id AND a.status = 'active'
          WHERE g.tenant_id = $1 AND g.dataset_id = $2 AND g.role = 'data_owner'
-         FOR UPDATE OF g`,
+         FOR UPDATE OF g FOR SHARE OF a`,
         [tenantId, datasetId]
       );
       const ownerIds = ownersRes.rows.map((r) => r.user_id);
@@ -946,23 +1023,25 @@ export class DatasetStore {
         throw new DatasetValidationError("Cannot demote the last data_owner of a restricted dataset.");
       }
 
-      const memberCheck = await client.query<{ user_id: string }>(
-        `SELECT user_id FROM tenant_memberships WHERE tenant_id = $1 AND user_id = $2`,
-        [tenantId, input.userId]
-      );
-      if (memberCheck.rowCount === 0) {
+      if (!await currentRole(client, tenantId, input.userId)) {
         throw new DatasetValidationError("Target user must be an active member of the tenant.");
       }
 
+      if (input.allowPresets || input.canBuild || input.canSubmit || input.canUpload || input.canReview) {
+        if (input.canSubmit && !input.canBuild) throw new DatasetValidationError("Submission needs Builder access.");
+        const csv = await client.query("SELECT 1 FROM datasets WHERE tenant_id=$1 AND dataset_id=$2 AND source_kind='csv_upload'", [tenantId,datasetId]);
+        if (!csv.rowCount) throw new DatasetValidationError("These permissions apply only to CSV datasets.");
+      }
       const res = await client.query<Record<string, unknown>>(
-        `INSERT INTO dataset_access_grants (tenant_id, dataset_id, user_id, role, granted_by_user_id)
-         VALUES ($1, $2, $3, $4, $5)
+        `INSERT INTO dataset_access_grants (tenant_id, dataset_id, user_id, role, granted_by_user_id,can_upload,can_build,can_submit,can_review,allow_presets)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
          ON CONFLICT (tenant_id, dataset_id, user_id)
          DO UPDATE SET role = EXCLUDED.role,
+                       can_upload=EXCLUDED.can_upload,can_build=EXCLUDED.can_build,can_submit=EXCLUDED.can_submit,can_review=EXCLUDED.can_review, allow_presets=EXCLUDED.allow_presets,
                        granted_by_user_id = EXCLUDED.granted_by_user_id,
                        updated_at = now()
          RETURNING *`,
-        [tenantId, datasetId, input.userId, input.role, actorUserId]
+        [tenantId, datasetId, input.userId, input.role, actorUserId, !!input.canUpload, !!input.canBuild, !!input.canSubmit, !!input.canReview, !!input.allowPresets]
       );
       await AuditEventStore.createInTransaction(client, {
         tenantId,
@@ -971,7 +1050,7 @@ export class DatasetStore {
         type: isOrphanedRestrictedOwnerRecovery
           ? "application.restricted_dataset_owner_recovered"
           : "application.dataset_grant_updated",
-        payload: { datasetId, targetUserId: input.userId, role: input.role, ownerRecovery: isOrphanedRestrictedOwnerRecovery }
+        payload: { datasetId, targetUserId: input.userId, role: input.role, canUpload: !!input.canUpload, canBuild: !!input.canBuild, canSubmit: !!input.canSubmit, canReview: !!input.canReview, allowPresets: !!input.allowPresets, ownerRecovery: isOrphanedRestrictedOwnerRecovery }
       });
       return mapGrant(res.rows[0]!);
     });
@@ -984,8 +1063,10 @@ export class DatasetStore {
     actor: string | DatasetViewer
   ): Promise<boolean> {
     const actorUserId = typeof actor === "string" ? actor : actor.userId;
-    const actorRole = typeof actor === "string" ? "owner" : actor.role;
     return withTenantScope(this.db, tenantId, async (client) => {
+      await lockTenantMembership(client, tenantId);
+      const actorRole = await currentRole(client, tenantId, actor);
+      if (!actorRole) throw new DatasetAccessDeniedError("Only an active member can change dataset grants.");
       const dsCheck = await client.query<{ dataset_id: string; sensitivity: string }>(
         `SELECT dataset_id, sensitivity FROM datasets WHERE tenant_id = $1 AND dataset_id = $2 FOR UPDATE`,
         [tenantId, datasetId]
@@ -998,8 +1079,9 @@ export class DatasetStore {
          FROM dataset_access_grants g
          JOIN tenant_memberships tm
            ON tm.tenant_id = g.tenant_id AND tm.user_id = g.user_id
+         JOIN accounts a ON a.tenant_id = g.tenant_id AND a.user_id = g.user_id AND a.status = 'active'
          WHERE g.tenant_id = $1 AND g.dataset_id = $2 AND g.role = 'data_owner'
-         FOR UPDATE OF g`,
+         FOR UPDATE OF g FOR SHARE OF a`,
         [tenantId, datasetId]
       );
       const ownerIds = ownersRes.rows.map((r) => r.user_id);
@@ -1407,14 +1489,17 @@ export class DatasetStore {
     });
   }
 
-  async getLatestSnapshot(tenantId: string, datasetId: string): Promise<DatasetSnapshotRecord | null> {
+  async getLatestSnapshot(tenantId: string, datasetId: string, reviewedSource = false, maxSnapshotAt?: Date): Promise<DatasetSnapshotRecord | null> {
     return withTenantScope(this.db, tenantId, async (client) => {
       const res = await client.query<Record<string, unknown>>(
         `SELECT * FROM dataset_snapshots
          WHERE tenant_id = $1 AND dataset_id = $2
-         ORDER BY version DESC
+           AND (NOT $3::boolean OR NOT EXISTS (SELECT FROM application_publication_withdrawals w
+             WHERE w.tenant_id=$1 AND w.dataset_id=$2 AND w.through_version>=dataset_snapshots.version))
+           AND ($4::timestamptz IS NULL OR source_snapshot_at <= $4)
+         ORDER BY CASE WHEN $4::timestamptz IS NOT NULL THEN source_snapshot_at END DESC, version DESC
          LIMIT 1`,
-        [tenantId, datasetId]
+        [tenantId, datasetId, reviewedSource, maxSnapshotAt ?? null]
       );
       return res.rowCount ? mapSnapshot(res.rows[0]!) : null;
     });

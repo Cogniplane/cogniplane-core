@@ -13,7 +13,7 @@ const browser = vi.hoisted(() => ({ passkeysSupported: vi.fn(() => true) }));
 vi.mock("../../lib/passkey-browser", async (importOriginal) => ({ ...(await importOriginal<object>()), ...browser }));
 
 vi.mock("../../lib/auth-context", () => ({ useAuth: () => ({ completeLogin }) }));
-vi.mock("next/navigation", () => ({ useRouter: () => ({ replace }) }));
+vi.mock("next/navigation", () => ({ useRouter: () => ({ replace }), useSearchParams: () => new URLSearchParams(window.location.search) }));
 vi.mock("../../lib/local-auth-api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../lib/local-auth-api")>();
   return { ...actual, ...api };
@@ -272,4 +272,15 @@ describe("field and request feedback", () => {
     expect((screen.getByLabelText("Type the password again") as HTMLInputElement).type).toBe("password");
     expect(screen.getByRole("button", { name: "Show the password typed again" })).toBeTruthy();
   });
+});
+
+it("continues to the validated destination after activation without the link secret", async () => {
+  openWithHash(`?returnTo=%2Fprojects%3Fproject%3Dteam#token=${TOKEN}`);
+  api.completeAccountSetup.mockResolvedValue({ accessToken: "token", user: {} });
+  completeLogin.mockResolvedValue(true);
+  render(<SetPasswordForm purpose="account_setup" />);
+  await fill(GOOD);
+  fireEvent.click(screen.getByRole("button", { name: /set password/i }));
+  await waitFor(() => expect(replace).toHaveBeenCalledWith("/projects?project=team"));
+  expect(window.location.hash).toBe("");
 });

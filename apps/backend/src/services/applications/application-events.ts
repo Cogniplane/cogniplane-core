@@ -19,7 +19,7 @@ export async function recordDatasetRefreshEventsInTx(
      FROM application_triggers t
      JOIN applications a ON a.tenant_id = t.tenant_id AND a.application_id = t.application_id
      WHERE t.tenant_id = $1 AND t.dataset_id = $2 AND t.kind = 'dataset_refresh' AND t.enabled
-       AND a.status = 'active' AND a.active_release_id IS NOT NULL
+       AND a.status = 'active' AND a.report_state = 'active' AND a.active_release_id IS NOT NULL
      ORDER BY t.trigger_id`,
     [input.tenantId, input.datasetId]
   );
@@ -33,7 +33,7 @@ export async function recordDatasetRefreshEventsInTx(
   }
 }
 
-/** A revoked mandate ends the events that have no run yet. The caller holds the application lock. */
+/** Discard events that have no run when the mandate or delivery stops. The caller holds the application lock. */
 export async function discardPendingEventsInTx(
   client: PoolClient,
   tenantId: string,

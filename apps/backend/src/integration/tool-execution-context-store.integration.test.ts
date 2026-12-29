@@ -86,7 +86,7 @@ describe.skipIf(!adminDatabaseUrl())("tool execution context store", () => {
     });
     const { tenantId, userId } = boot;
     const version = async () => (await superuserPool().query(
-      "SELECT security_version FROM local_identities WHERE user_id = $1", [userId])).rows[0].security_version as number;
+      "SELECT security_version FROM accounts WHERE user_id = $1", [userId])).rows[0].security_version as number;
     const contexts = new ToolExecutionContextStore(appPool());
     const scheduledContext = async (ownerSecurityVersion: number | null, ttlMs = 300_000) => {
       const sessionId = await seedSession(tenantId, userId);
@@ -113,7 +113,7 @@ describe.skipIf(!adminDatabaseUrl())("tool execution context store", () => {
     expect(await contexts.liveness(await seedTenant(), live)).toBe("ended");
 
     await superuserPool().query(
-      "UPDATE local_identities SET security_version = security_version + 1 WHERE user_id = $1", [userId]);
+      "UPDATE accounts SET security_version = security_version + 1 WHERE user_id = $1", [userId]);
 
     expect(await both(live)).toEqual({ liveness: "security_change", found: false });
     // The change is the reason, also when the TTL expired too.

@@ -1,3 +1,4 @@
+import { applyOperatorEmail } from "../scripts/account-email.js";
 import { IntegrationRegistry } from "../services/integrations/integration-registry.js";
 // Every place that changes a security version must stop the account's active
 // work after the commit (services/auth/security-change.ts). SECURITY_CHANGE_SITES lists the places,
@@ -58,7 +59,7 @@ function services(afterSecurityChange: AfterSecurityChange) {
 type Services = ReturnType<typeof services>;
 
 async function versionOf(userId: string): Promise<number> {
-  return (await superuserPool().query(`SELECT security_version FROM local_identities WHERE user_id = $1`, [userId])).rows[0].security_version;
+  return (await superuserPool().query(`SELECT security_version FROM accounts WHERE user_id = $1`, [userId])).rows[0].security_version;
 }
 
 type Fixture = { tenantId: string; ownerId: string; ownerEmail: string; memberId: string };
@@ -161,6 +162,13 @@ const CASES: Record<SecurityChangeSite, Case> = {
   "LocalAccountService.revokeSessions": async (t, s) => ({
     changed: [t.memberId], act: () => s.accounts.revokeSessions(t.tenantId, t.memberId, t.memberId, META)
   }),
+  "applyOperatorEmail": async (t, s) => ({
+    changed: [t.ownerId],
+    act: () => applyOperatorEmail(superuserPool(), {
+      tenantId: t.tenantId, userId: t.ownerId, currentEmail: t.ownerEmail, expectedVersion: 1,
+      action: "verify", verifiedEmail: `${randomUUID()}@example.test`
+    }, s.afterSecurityChange)
+  }),
   "LocalAccountService.recoverOwner": async (t, s) => ({
     changed: [t.ownerId], act: () => s.accounts.recoverOwner(t.tenantId, t.ownerEmail)
   }),
@@ -219,7 +227,7 @@ const CASES: Record<SecurityChangeSite, Case> = {
     return {
       changed: [t.memberId],
       act: async () => {
-        const response = await app.inject({ method: "DELETE", url: `/tenant/members/${t.memberId}` });
+        const response = await app.inject({ method: "DELETE", url: `/tenant/members/${t.memberId}`, payload: { emergency: true } });
         expect(response.statusCode, response.body).toBe(200);
       }
     };
@@ -297,7 +305,7 @@ describe.skipIf(!adminDatabaseUrl())("a failure to stop the runtimes", () => {
 
     // A removal through the route commits too.
     const app = await tenantRoutes(t, s.afterSecurityChange);
-    const removed = await app.inject({ method: "DELETE", url: `/tenant/members/${t.memberId}` });
+    const removed = await app.inject({ method: "DELETE", url: `/tenant/members/${t.memberId}`, payload: { emergency: true } });
     expect(removed.statusCode, removed.body).toBe(200);
     expect((await superuserPool().query(`SELECT 1 FROM tenant_memberships WHERE user_id = $1`, [t.memberId])).rowCount).toBe(0);
     expect(logger.error).toHaveBeenCalledTimes(2);

@@ -184,7 +184,7 @@ describe("archiving sessions", () => {
     act(() => result.current.archiveSession("s-1"));
     await waitFor(() => expect(result.current.sessions).toHaveLength(last ? 0 : 1));
     expect(window.history.length).toBe(historyLength);
-    expect(window.location.search).toBe(last ? "" : "?session=s-2");
+    expect(window.location.search).toBe(last ? "?chat=1" : "?session=s-2");
     expect(result.current.selectedSessionId).toBe(last ? null : "s-2");
     expect(window.localStorage.getItem("cogniplane:selected-session-id:v2:t-1:u-1")).toBe(last ? null : "s-2");
   });
@@ -213,7 +213,11 @@ it("opens a linked session before the stored selection and updates the link when
 it("does not select an inaccessible session from a link", async () => {
   window.history.replaceState(null, "", "/?session=someone-elses-session");
   const { result } = renderSessionList();
-  await waitFor(() => expect(result.current.selectedSessionId).toBe("s-1"));
+  await waitFor(() => expect(result.current.missingLink).toBe(true));
+  expect(result.current.selectedSessionId).toBeNull();
+  act(() => result.current.selectSession("s-1"));
+  expect(result.current.missingLink).toBe(false);
+  expect(window.location.search).toBe("?session=s-1");
 });
 
 it("navigates between sessions with Back and Forward", async () => {
@@ -249,7 +253,7 @@ it("clears the session URL on sign-out and preserves an initial link during auth
   await waitFor(() => expect(result.current.selectedSessionId).toBe("s-2"));
   rerender({ enabled: false });
   await waitFor(() => expect(result.current.selectedSessionId).toBeNull());
-  expect(window.location.search).toBe("");
+  expect(window.location.search).toBe("?chat=1");
   window.history.replaceState(null, "", "/?session=s-1");
   rerender({ enabled: false });
   await waitFor(() => expect(window.location.search).toBe("?session=s-1"));
@@ -271,8 +275,8 @@ it("replaces a deleted session URL without adding history and rejects stale hist
     window.history.replaceState(null, "", "/?session=s-2");
     window.dispatchEvent(new PopStateEvent("popstate"));
   });
-  expect(result.current.selectedSessionId).toBe("s-1");
-  await waitFor(() => expect(window.location.search).toBe("?session=s-1"));
+  await waitFor(() => expect(result.current.missingLink).toBe(true));
+  expect(result.current.selectedSessionId).toBeNull();
 });
 
 it("loads older pages, retains rows on failure, retries and deduplicates sessions moved between pages", async () => {
@@ -368,7 +372,7 @@ it("keeps a saved URL on lookup failure and restores it after retry", async () =
   await waitFor(() => expect(result.current.selectedSession?.sessionId).toBe("old"));
 });
 
-it("resolves an older history link and falls back when the server no longer grants access", async () => {
+it("resolves an older history link and clears the selection when access ends", async () => {
   api.listSessions.mockImplementation(async ({ ids }: { ids?: string[] } = {}) => ({
     sessions: ids ? ids.includes("old") ? [makeSession("old")] : [] : [makeSession("recent")], nextCursor: null, trashRetentionDays: 7
   }));
@@ -383,8 +387,9 @@ it("resolves an older history link and falls back when the server no longer gran
     window.history.pushState(null, "", "/?session=denied");
     window.dispatchEvent(new PopStateEvent("popstate"));
   });
-  await waitFor(() => expect(window.location.search).toBe("?session=old"));
-  expect(result.current.selectedSessionId).toBe("old");
+  await waitFor(() => expect(result.current.missingLink).toBe(true));
+  expect(result.current.selectedSessionId).toBeNull();
+  expect(window.location.search).toBe("?session=denied");
 });
 
 it("resolves more than one page of saved pins through bounded requests", async () => {
@@ -440,10 +445,10 @@ it.each(["delete", "archive"])("excludes search-only hits after clearing and fro
     act(() => result.current.archiveSession("recent"));
   }
   await waitFor(() => expect(result.current.selectedSessionId).toBeNull());
-  expect(window.location.search).toBe("");
+  expect(window.location.search).toBe("?chat=1");
 });
 
-it.each([false, true])("restores only base or saved sessions when search finishes before the initial list, base exists: %s", async (hasBase) => {
+it.each([false, true])("does not substitute another session for an unavailable link when search finishes first, base exists: %s", async (hasBase) => {
   window.history.replaceState(null, "", "/?session=missing");
   window.localStorage.setItem("cogniplane:selected-session-id:v2:t-1:u-1", "also-missing");
   let resolveBase!: (page: { sessions: Session[]; trashRetentionDays: number }) => void;
@@ -458,9 +463,10 @@ it.each([false, true])("restores only base or saved sessions when search finishe
   await waitFor(() => expect(result.current.sidebarSessions[0]?.sessionId).toBe("search-only"));
   expect(result.current.selectedSessionId).toBeNull();
   await act(async () => { resolveBase({ sessions: hasBase ? [makeSession("recent")] : [], trashRetentionDays: 7 }); });
-  await waitFor(() => expect(window.location.search).toBe(hasBase ? "?session=recent" : ""));
-  expect(result.current.selectedSessionId).toBe(hasBase ? "recent" : null);
-  expect(window.localStorage.getItem("cogniplane:selected-session-id:v2:t-1:u-1")).toBe(hasBase ? "recent" : null);
+  await waitFor(() => expect(result.current.missingLink).toBe(true));
+  expect(window.location.search).toBe("?session=missing");
+  expect(result.current.selectedSessionId).toBeNull();
+  expect(window.localStorage.getItem("cogniplane:selected-session-id:v2:t-1:u-1")).toBe("also-missing");
   expect(result.current.sidebarSessions[0]?.sessionId).toBe("search-only");
 });
 
@@ -479,10 +485,10 @@ describe("useSessionList: New session link", () => {
 
     // The request shows while the list loads, and the link leaves the address bar at once.
     await waitFor(() => expect(result.current.newSessionRequested).toBe(true));
-    expect(window.location.search).toBe("?session=s-2");
+    expect(window.location.search).toBe("?chat=1");
     await act(async () => { resolveList({ sessions: serverSessions, trashRetentionDays: 7 }); });
 
-    await waitFor(() => expect(window.location.search).toBe(""));
+    await waitFor(() => expect(window.location.search).toBe("?chat=1"));
     expect(result.current.selectedSessionId).toBeNull();
     expect(window.localStorage.getItem(SAVED)).toBeNull();
     expect(result.current.newSessionRequested).toBe(false);
@@ -504,7 +510,7 @@ describe("useSessionList: New session link", () => {
     first.unmount();
 
     // A plain reload restores the new session.
-    window.history.replaceState(null, "", "/");
+    expect(window.location.search).toBe("?session=new-session");
     const reload = renderSessionList();
     await waitFor(() => expect(reload.result.current.selectedSessionId).toBe("new-session"));
     expect(reload.result.current.newSessionRequested).toBe(false);

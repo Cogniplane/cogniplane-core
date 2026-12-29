@@ -4,6 +4,7 @@ import { test, expect } from "vitest";
 import type { EffortLevel, ModelProvider } from "@cogniplane/shared-types";
 import { MODEL_PROVIDERS } from "@cogniplane/shared-types";
 
+import { createTestConfig } from "../test-helpers/test-config.js";
 import type { TenantSettingsRecord } from "../services/tenant-settings-store.js";
 import type { RuntimeAdapter } from "../runtime-contracts.js";
 import { resolveRuntimeModel } from "../services/runtime/runtime-model-resolver.js";
@@ -412,6 +413,21 @@ test("/models states for each model whether it accepts image input", async () =>
     expect(flag("zai/glm-5.3")).toBe(false);
     // A custom model has no record of the capability, so it gets no image.
     expect(flag("openrouter/acme/vision-1")).toBe(false);
+  } finally {
+    await app.close();
+  }
+});
+
+test("workspace status separates model policy, mail and execution without exposing credentials", async () => {
+  const app = await makeModelsApp(makeStores({ availableExecutors: async () => ["e2b_duckdb"] }));
+  app.decorate("config", createTestConfig({ E2B_API_KEY: "private-key", E2B_TEMPLATE_ID: "private-template" }));
+  try {
+    const response = await app.inject({ method: "GET", url: "/models" });
+    expect(response.json()).toMatchObject({
+      models: [],
+      workspace: { mail: false, sandbox: false, applicationExecutors: ["e2b_duckdb"] }
+    });
+    expect(response.body).not.toContain("private-");
   } finally {
     await app.close();
   }

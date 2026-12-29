@@ -11,8 +11,8 @@ import { DEV_MODE_LOCK, type Actor, type MemberRole } from "./person-access.logi
 
 export const ACCOUNT_STATUS_INFO: Record<Exclude<LocalAccountStatus, "removed">, { label: string; summary: string }> = {
   pending_setup: { label: "Not set up", summary: "Has not set a password yet. The setup link works for 72 hours." },
-  active: { label: "Active", summary: "Signs in with email and password." },
-  disabled: { label: "Disabled", summary: "Cannot sign in. Scheduled jobs are off." }
+  active: { label: "Active", summary: "Can sign in with an enrolled method." },
+  disabled: { label: "Suspended", summary: "Cannot sign in. Scheduled jobs are off." }
 };
 
 export function accountStatusOf(person: Pick<AdminUser, "accountStatus">): Exclude<LocalAccountStatus, "removed"> | null {

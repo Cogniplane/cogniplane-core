@@ -1,3 +1,4 @@
+import {roleDecisions} from "@cogniplane/shared-types";
 import type { PoolClient } from "pg";
 
 export type ProjectRole = "owner" | "editor" | "viewer";
@@ -10,15 +11,31 @@ export class ProjectAccessError extends Error {
 }
 
 // Arguments are SQL expressions supplied by stores, never request values.
+export function teamTreeSql(tenant:string,root:string,recursive="true"){
+  return `WITH RECURSIVE branch(id) AS (
+    SELECT ${root}::text UNION SELECT child.team_id FROM teams child JOIN branch ON child.parent_id=branch.id
+    WHERE child.tenant_id=${tenant} AND ${recursive}
+  ) SELECT id FROM branch`;
+}
+
+export function projectSharesSql(project: string, user: string, projection: "access" | "revision" = "access") {
+  // Approval and download checks use the maintenance role, which can read
+  // only the access columns. Only the archive preview needs row versions.
+  const columns = projection === "revision"
+    ? "ps.role,ps.share_id,ps.xmin::text AS version"
+    : "ps.tenant_id,ps.team_id,ps.role,ps.expires_at,ps.include_children";
+  return `SELECT ${columns}
+      FROM project_shares ps WHERE ps.tenant_id=${project}.tenant_id
+      AND ps.project_id=${project}.project_id AND ps.state='granted'
+      AND (ps.expires_at IS NULL OR ps.expires_at>clock_timestamp())
+      AND (ps.user_id=${user} OR EXISTS(SELECT FROM team_assignments seat
+        WHERE seat.tenant_id=ps.tenant_id AND seat.team_id IN (${teamTreeSql("ps.tenant_id","ps.team_id","ps.include_children")}) AND seat.user_id=${user}
+        AND seat.duty='member' AND NOT seat.pending))`;
+}
+
 export function projectRoleSql(project: string, user: string): string {
-  return `(SELECT CASE
-    WHEN pm.role = 'owner' THEN 'owner'
-    WHEN pm.role = 'editor' OR (${project}.visibility = 'organization' AND ${project}.organization_role = 'editor') THEN 'editor'
-    WHEN pm.role = 'viewer' OR ${project}.visibility = 'organization' THEN 'viewer'
-    ELSE NULL END
-    FROM tenant_memberships tm LEFT JOIN project_memberships pm
-      ON pm.tenant_id = tm.tenant_id AND pm.user_id = tm.user_id AND pm.project_id = ${project}.project_id
-    WHERE tm.tenant_id = ${project}.tenant_id AND tm.user_id = ${user})`;
+  return `public.effective_project_role(${project}.tenant_id, ${project}.project_id, ${user},
+    ${project}.visibility, ${project}.organization_role)`;
 }
 
 export async function requireProjectAccess(
@@ -39,7 +56,9 @@ export async function requireProjectAccess(
   const row = result.rows[0];
   if (!row?.role) throw new ProjectAccessError("project_not_found", "This project is unavailable.", 404);
   const role = row.role as ProjectRole;
-  if ((minimum === "owner" && role !== "owner") || (minimum === "editor" && role === "viewer"))
+  // Check the role separately from archive state so callers can still restore or remove access.
+  const required = minimum === "owner" ? "share" : minimum === "editor" ? "edit" : "open";
+  if (!roleDecisions(role, false, "project", "project").some(d => d.action === required))
     throw new ProjectAccessError("project_role_required", "Your project role does not allow this action.");
   if (options.active && row.archived_at)
     throw new ProjectAccessError("project_archived", "Restore the project before changing it.", 409);

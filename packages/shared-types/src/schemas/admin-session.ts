@@ -196,6 +196,7 @@ export const AdminSessionToolEventsPageSchema = z.object({
 export type AdminSessionToolEventsPage = z.infer<typeof AdminSessionToolEventsPageSchema>;
 
 export const AdminSessionDetailResponseSchema = z.object({
+  reviewUntil: z.string().datetime().optional(),
   overview: AdminSessionDetailOverviewSchema,
   messages: z.array(AdminSessionDetailMessageSchema),
   approvals: z.array(AdminSessionDetailApprovalSchema),

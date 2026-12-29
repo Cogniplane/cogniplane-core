@@ -14,6 +14,7 @@ export const AdminUserSchema = z.object({
   updatedAt: IsoDateSchema,
   /** Absent in the answer of a test access change. */
   accountStatus: LocalAccountStatusSchema.optional(),
+  ownershipRequestedBy: z.string().optional(),
   /** A second factor (authenticator app or passkey) is set up. */
   mfaEnabled: z.boolean().optional(),
   passkeyCount: z.number().int().optional(),

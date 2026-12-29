@@ -17,6 +17,8 @@ import {
   markLocalIdentityRemoved,
   type RequestMeta
 } from "../services/auth/local-account-service.js";
+import { Devices } from "../services/auth/devices.js";
+import { Invitations } from "../services/auth/invitations.js";
 import { LocalMfaService } from "../services/auth/local-mfa-service.js";
 import { RefreshTokenRotationService } from "../services/auth/refresh-token-rotation-service.js";
 import { type StepUpAction, StepUpStore } from "../services/auth/step-up-store.js";
@@ -24,6 +26,7 @@ import { TENANT_MEMBERSHIP_LOCK_SQL } from "../services/member-authority.js";
 import { FakeRefreshTokenRedis } from "../test-helpers/fake-refresh-token-redis.js";
 import { TenantMemberStore } from "../services/tenant-member-store.js";
 import { TenantOrgSettingsStore } from "../services/tenant-org-settings-store.js";
+import { TeamStore } from "../services/team-store.js";
 import { registerTenantRoutes } from "../routes/tenant.js";
 import { ensureDevAccount } from "../services/auth/dev-account.js";
 import { registerLocalMemberRoutes } from "../routes/tenant-local-members.js";
@@ -66,12 +69,12 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
       const boot = await localTenant();
       const others = [await seedTenant(), await seedTenant()];
       const results = await Promise.allSettled(others.map((tenantId) => superuserPool().query(
-        `INSERT INTO local_identities (tenant_id, user_id, status) VALUES ($1, $2, 'active')`,
+        `INSERT INTO accounts (tenant_id, user_id, status) VALUES ($1, $2, 'active')`,
         [tenantId, boot.userId]
       )));
       for (const result of results) {
         expect(result).toMatchObject({
-          status: "rejected", reason: { code: "23505", constraint: "local_identities_user_id_key" }
+          status: "rejected", reason: { code: "23505", constraint: "accounts_user_id_key" }
         });
       }
     });
@@ -86,7 +89,7 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
         )).rejects.toMatchObject({ code: "23503", constraint: "tenant_memberships_account_fkey" });
       }
       await expect(superuserPool().query(
-        `DELETE FROM local_identities WHERE tenant_id = $1 AND user_id = $2`, [boot.tenantId, boot.userId]
+        `DELETE FROM accounts WHERE tenant_id = $1 AND user_id = $2`, [boot.tenantId, boot.userId]
       )).rejects.toMatchObject({ code: "23503", constraint: "tenant_memberships_account_fkey" });
     });
 
@@ -185,6 +188,7 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
     test("an email that any user holds is refused, also for a user without an account", async () => {
       const service = accounts();
       const boot = await localTenant();
+      await service.redeemLink("account_setup", tokenOf(boot.link.url), PASSWORD, META);
       const existingUser = await seedUser();
       const taken = (await superuserPool().query(`SELECT email FROM users WHERE user_id = $1`, [existingUser])).rows[0].email as string;
       expect(await codeOf(service.createMember({ tenantId: boot.tenantId, email: taken.toUpperCase(), displayName: null, role: "member", actorUserId: boot.userId, meta: META })))
@@ -203,7 +207,7 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
       // Two reset links at the same version, as if two managers clicked at once
       // and both inserts landed before either bump (seeded directly).
       const version = (await superuserPool().query(
-        `SELECT security_version FROM local_identities WHERE user_id = $1`, [created.userId]
+        `SELECT security_version FROM accounts WHERE user_id = $1`, [created.userId]
       )).rows[0].security_version as number;
       const raw = [randomUUID().replace(/-/g, "") + "abcdefghijk", randomUUID().replace(/-/g, "") + "lmnopqrstuv"];
       for (const token of raw) {
@@ -236,7 +240,7 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
         ]);
 
         expect(["ok", "link_invalid"]).toContain(redeemed);
-        const status = (await superuserPool().query(`SELECT status FROM local_identities WHERE user_id = $1`, [created.userId])).rows[0].status;
+        const status = (await superuserPool().query(`SELECT status FROM accounts WHERE user_id = $1`, [created.userId])).rows[0].status;
         expect(status).toBe("disabled");
       }
     });
@@ -264,7 +268,7 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
      */
     async function localSession(actor: Actor) {
       const securityVersion = (await superuserPool().query(
-        `SELECT security_version FROM local_identities WHERE user_id = $1`, [actor.userId]
+        `SELECT security_version FROM accounts WHERE user_id = $1`, [actor.userId]
       )).rows[0].security_version as number;
       const redis = new FakeRefreshTokenRedis();
       const refreshTokens = new RefreshTokenRotationService(redis, 60);
@@ -273,7 +277,7 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
       const mfa = new LocalMfaService({ afterSecurityChange: IGNORE_SECURITY_CHANGE, db: appPool(), secret: "local-accounts-integration-secret-32-chars", issuer: "Cogniplane" });
       const stepUp = async (action: StepUpAction) => ({
         "x-step-up": (await store.create(
-          { userId: actor.userId, tenantId: actor.tenantId, familyId: "family-1", securityVersion, action }, ["pwd"]
+          { userId: actor.userId, tenantId: actor.tenantId, familyId: "family-1", securityVersion, action }, ["otp"]
         )).token
       });
       const app = Fastify();
@@ -290,6 +294,7 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
       const { app, stepUp, stepUpServices } = await localSession(actor);
       await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE,
         db: appPool(),
+        teams: new TeamStore(appPool()),
         tenantOrgSettings: new TenantOrgSettingsStore(appPool(), "local-accounts-integration-secret-32-chars"),
         localAuth: { accounts: accounts(), ...stepUpServices } as unknown as LocalAuth
       });
@@ -299,8 +304,8 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
 
     async function memberRouteAs(service: LocalAccountService, actor: Actor) {
       const { app, stepUp, stepUpServices } = await localSession(actor);
-      // POST /tenant/members uses the account service and step-up.
-      await registerLocalMemberRoutes(app, { localAuth: { accounts: service, ...stepUpServices } as unknown as LocalAuth });
+      const invitations = new Invitations({ db: appPool(), lookupDb: maintenancePool(), origin: "https://app.example.test", mail: null });
+      await registerLocalMemberRoutes(app, { localAuth: { accounts: service, invitations, ...stepUpServices } as unknown as LocalAuth });
       await app.ready();
       return { app, stepUp };
     }
@@ -326,6 +331,54 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
       expect(await codeOf(service.createMember({ tenantId: boot.tenantId, email: address, displayName: null, role: "owner", actorUserId: adminId, meta: META })))
         .toBe("only_owner_can_assign_owner");
       expect(await userCount(address)).toBe(0);
+    });
+
+    test("bulk invitations deduplicate addresses and keep existing accounts intact",async()=>{
+      const {service,boot}=await ownerAndAdmin();
+      const {app,stepUp}=await memberRouteAs(service,{userId:boot.userId,tenantId:boot.tenantId,role:"owner"});
+      try{
+        const address=email();
+        const payload={emails:[address,address.toUpperCase(),email()]};
+        const response=await app.inject({method:"POST",url:"/tenant/members/bulk",payload,headers:await stepUp("member.bulk_invite")});
+        expect(response.json()).toHaveLength(2);
+        expect(response.json()[0]).toMatchObject({status:"manual",email:address});
+        expect(await userCount(address)).toBe(0);
+      }finally{await app.close()}
+    });
+    test("optional codes require a verified address and bind to the account version",async()=>{
+      const {boot,memberId}=await ownerAndAdmin();
+      const tenantId=boot.tenantId;
+      const row=(await superuserPool().query("SELECT email,security_version FROM accounts JOIN users USING(user_id) WHERE user_id=$1",[memberId])).rows[0];
+      const actor={tenantId,userId:memberId,email:row.email,role:"member" as const,displayName:null,familyId:"current",securityVersion:row.security_version};
+      let code="";
+      const service=new Devices(appPool(),{isActive:async()=>true,revoke:async()=>{}},{queueLoginCode:async(_db,_t,_u,_to,c)=>{code=c}},"test");
+      await expect(service.change(actor,{enabled:true})).rejects.toThrow();
+      await superuserPool().query("UPDATE account_email_claims SET proof='mailbox_verified',proved_at=now() WHERE user_id=$1",[memberId]);
+      await service.change(actor,{enabled:true});
+      const proof=await service.challenge(actor);
+      expect(code).toMatch(/^[0-9]{6}$/);
+      const flow={...actor,...proof,purpose:"email" as const,createdAtMs:Date.now(),amr:[]};
+      await expect(service.verify(flow,"000000")).rejects.toMatchObject({code:"invalid_code"});
+      await expect(service.verify({...flow,securityVersion:-1},code)).rejects.toThrow();
+      expect((await service.verify(flow,code)).userId).toBe(memberId);
+    });
+    test("device history reconciles live families, rejects cross-account revocation and ends a single family",async()=>{
+      const {boot,memberId}=await ownerAndAdmin();
+      const tenantId=boot.tenantId;
+      const redis=new FakeRefreshTokenRedis();
+      const families=new RefreshTokenRotationService(redis,3600);
+      const service=new Devices(appPool(),families,null,"unused");
+      const identity=async(userId:string)=>({tenantId,userId,familyId:"current",securityVersion:(await superuserPool().query("SELECT security_version FROM accounts WHERE user_id=$1",[userId])).rows[0].security_version});
+      const owner=await identity(boot.userId);
+      for(const familyId of ["current","remote"])await families.issue({familyId,jti:randomUUID()});
+      const id=await service.remember(owner,"remote","Firefox/130");
+      expect((await service.list(owner)).devices[0]).toMatchObject({id,active:true,current:false});
+      await expect(service.change(await identity(memberId),{revoke:id})).rejects.toThrow();
+      expect(await families.isActive("remote")).toBe(true);
+      await service.change(owner,{revoke:id});
+      expect((await service.list(owner)).devices[0]?.active).toBe(false);
+      expect(await families.isActive("current")).toBe(true);
+      await expect(service.change(owner,{enabled:true})).rejects.toThrow();
     });
 
     test("POST /tenant/members refuses a new owner with 409 and writes nothing", async () => {
@@ -365,6 +418,38 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
       expect(await userCount(address)).toBe(0);
     });
 
+    test("a team change consumes proof for this action once and checks the current membership", async () => {
+      const { boot, memberId, service } = await ownerAndAdmin();
+      const { app, stepUp } = await roleRouteAs({ tenantId: boot.tenantId, userId: boot.userId, role: "owner" });
+      try {
+        const change = { kind: "personal", userId: memberId, action: "add", preset: "builder" };
+        const preview = await app.inject({ method: "POST", url: "/teams/preview", payload: change });
+        expect(preview.statusCode).toBe(200);
+        const commit = (headers: Record<string, string>) => app.inject({
+          method: "POST", url: "/teams/changes", headers, payload: { change, version: preview.json().version }
+        });
+        expect((await commit(await stepUp("member.role_change"))).statusCode).toBe(403);
+        const headers = await stepUp("team.change");
+        expect((await commit(headers)).statusCode).toBe(200);
+        expect((await commit(headers)).statusCode).toBe(403);
+        const next = { ...change, preset: "contributor" };
+        const proposed = await app.inject({ method: "POST", url: "/teams/preview", payload: next });
+        expect(proposed.statusCode).toBe(200);
+        await service.disableMember(boot.tenantId, memberId, boot.userId, META);
+        const refused = await app.inject({
+          method: "POST", url: "/teams/changes", headers: await stepUp("team.change"),
+          payload: { change: next, version: proposed.json().version }
+        });
+        expect(refused.statusCode).toBe(403);
+        const people = (await app.inject({ method: "GET", url: "/teams" })).json().people;
+        expect(people.find((p: { userId: string }) => p.userId === memberId)).toMatchObject({
+          active: false, presets: ["builder"]
+        });
+      } finally {
+        await app.close();
+      }
+    });
+
     test("PUT role without a step-up token leaves a local member's role as it was", async () => {
       const { boot, adminId } = await ownerAndAdmin();
       const { app } = await roleRouteAs({ userId: boot.userId, tenantId: boot.tenantId, role: "owner" });
@@ -383,7 +468,7 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
       const row = (await superuserPool().query(
         `
           SELECT tm.role, li.status FROM tenant_memberships tm
-          JOIN local_identities li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
+          JOIN accounts li ON li.tenant_id = tm.tenant_id AND li.user_id = tm.user_id
           WHERE tm.tenant_id = $1 AND tm.user_id = $2
         `,
         [boot.tenantId, boot.userId]
@@ -392,10 +477,46 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
       expect(boot.link.purpose).toBe("account_setup");
     });
 
+    async function readyForOwnership(userId: string) {
+      await superuserPool().query(`INSERT INTO user_totp_factors (tenant_id,user_id,secret_encrypted,confirmed_at)
+        SELECT tenant_id,user_id,'fixture',now() FROM accounts WHERE user_id=$1`, [userId]);
+      await superuserPool().query(`INSERT INTO user_recovery_codes (tenant_id,user_id,code_hash,key_label)
+        SELECT tenant_id,user_id,'fixture','test' FROM accounts WHERE user_id=$1`, [userId]);
+    }
+
+    test("ownership needs a recoverable successor and independent approval when another owner is available", async () => {
+      const { boot, adminId, memberId } = await ownerAndAdmin();
+      const { tenantId, userId } = boot;
+      const change = async (actor: string, target: string, stepDown = false) => {
+        const { app, stepUp } = await roleRouteAs({ userId: actor, tenantId, role: "owner" });
+        try {
+          return (await app.inject({ method:"PUT",url:`/tenant/members/${target}/role`,
+            payload: stepDown ? { role:"member", stepDown } : { role:"owner" }, headers:await stepUp("member.role_change") })).statusCode;
+        } finally { await app.close(); }
+      };
+      await readyForOwnership(userId);
+      expect(await change(userId,userId,true)).toBe(409);
+      expect(await change(userId,adminId)).toBe(409);
+      await readyForOwnership(adminId);
+      await readyForOwnership(memberId);
+      expect(await change(userId,adminId)).toBe(200);
+      expect(await change(userId,memberId)).toBe(202);
+      expect(await change(userId,memberId)).toBe(202);
+      expect((await new TenantMemberStore(appPool()).listTenantMembers(tenantId)).find(m => m.userId === memberId))
+        .toMatchObject({ownershipRequestedBy:userId});
+      expect(await roleOf(memberId)).toBe("member");
+      expect(await change(adminId,memberId)).toBe(200);
+      expect(await change(adminId,userId,true)).toBe(409);
+      expect(await change(userId,userId,true)).toBe(202);
+      expect(await change(adminId,userId,true)).toBe(200);
+      expect(await roleOf(userId)).toBe("member");
+    });
+
     test("an admin who finished setup can become an owner", async () => {
       const { service, boot } = await ownerAndAdmin();
       const created = await service.createMember({ tenantId: boot.tenantId, email: email(), displayName: null, role: "admin", actorUserId: boot.userId, meta: META });
       await service.redeemLink("account_setup", tokenOf(created.link!.url), PASSWORD, META);
+      await readyForOwnership(created.userId);
       const { app, stepUp } = await roleRouteAs({ userId: boot.userId, tenantId: boot.tenantId, role: "owner" });
       try {
         const res = await app.inject({
@@ -414,6 +535,7 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
     // become a way into an owner account after a promotion.
     test("a reset link issued before a promotion to owner is dead after it", async () => {
       const { service, boot, adminId, memberId } = await ownerAndAdmin();
+      await readyForOwnership(memberId);
       const link = await service.resetMemberPassword(boot.tenantId, memberId, adminId, META);
 
       const { app, stepUp } = await roleRouteAs({ userId: boot.userId, tenantId: boot.tenantId, role: "owner" });
@@ -506,7 +628,7 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
         await demotion.query("ROLLBACK").catch(() => undefined);
         demotion.release();
       }
-      const status = (await superuserPool().query(`SELECT status FROM local_identities WHERE user_id = $1`, [memberId])).rows[0].status;
+      const status = (await superuserPool().query(`SELECT status FROM accounts WHERE user_id = $1`, [memberId])).rows[0].status;
       expect(status).toBe("active");
     });
 
@@ -550,6 +672,7 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
     test("a promotion racing a reset: never a live link for an owner held by the admin", async () => {
       for (let round = 0; round < 5; round += 1) {
         const { service, boot, adminId, memberId } = await ownerAndAdmin();
+        await readyForOwnership(memberId);
         const { app, stepUp } = await roleRouteAs({ userId: boot.userId, tenantId: boot.tenantId, role: "owner" });
         const headers = await stepUp("member.role_change");
         try {
@@ -574,10 +697,10 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
   describe("roles and access", () => {
     test("the maintenance role reads the lookup tables but cannot write them", async () => {
       const boot = await localTenant();
-      expect((await maintenancePool().query(`SELECT 1 FROM local_identities WHERE user_id = $1`, [boot.userId])).rowCount).toBe(1);
+      expect((await maintenancePool().query(`SELECT 1 FROM accounts WHERE user_id = $1`, [boot.userId])).rowCount).toBe(1);
       expect((await maintenancePool().query(`SELECT 1 FROM auth_action_tokens WHERE user_id = $1`, [boot.userId])).rowCount).toBe(1);
       for (const statement of [
-        `UPDATE local_identities SET status = 'active' WHERE user_id = $1`,
+        `UPDATE accounts SET status = 'active' WHERE user_id = $1`,
         `DELETE FROM auth_action_tokens WHERE user_id = $1`,
         `SELECT 1 FROM local_passwords WHERE user_id = $1`
       ]) {
@@ -589,7 +712,7 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
       const boot = await localTenant();
       const peer = await seedTenant();
       const count = (tenantId: string) => withTenantScope(appPool(), tenantId, async (client) =>
-        (await client.query(`SELECT 1 FROM local_identities WHERE user_id = $1`, [boot.userId])).rowCount);
+        (await client.query(`SELECT 1 FROM accounts WHERE user_id = $1`, [boot.userId])).rowCount);
       expect(await count(boot.tenantId)).toBe(1);
       expect(await count(peer)).toBe(0);
     });
@@ -616,7 +739,10 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
   test("member removal keeps the identity, marked removed, with no credentials", async () => {
     const service = accounts();
     const boot = await localTenant();
-    const created = await service.createMember({ tenantId: boot.tenantId, email: email(), displayName: null, role: "member", actorUserId: boot.userId, meta: META });
+    const member = { tenantId: boot.tenantId, email: email(), displayName: null, role: "member" as const, actorUserId: boot.userId, meta: META };
+    expect(await codeOf(service.createMember(member))).toBe("not_a_manager");
+    await service.redeemLink("account_setup", tokenOf(boot.link.url), PASSWORD, META);
+    const created = await service.createMember(member);
     await service.redeemLink("account_setup", tokenOf(created.link!.url), PASSWORD, META);
 
     await withSecurityChange(appPool(), boot.tenantId, IGNORE_SECURITY_CHANGE, async (client, change) => {
@@ -628,7 +754,7 @@ describe.skipIf(!adminDatabaseUrl())("local accounts (migration 071)", () => {
       `SELECT li.status,
               (SELECT count(*) FROM local_passwords lp WHERE lp.user_id = li.user_id)::int AS passwords,
               (SELECT count(*) FROM auth_action_tokens t WHERE t.user_id = li.user_id)::int AS links
-       FROM local_identities li WHERE li.user_id = $1`,
+       FROM accounts li WHERE li.user_id = $1`,
       [created.userId]
     );
     expect(rows.rows[0]).toEqual({ status: "removed", passwords: 0, links: 0 });

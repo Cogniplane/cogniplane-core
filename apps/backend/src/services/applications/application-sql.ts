@@ -1,3 +1,4 @@
+import { validTimestamp } from "./input-contract.js";
 import { createHash } from "node:crypto";
 import {
   parse,
@@ -1060,7 +1061,7 @@ function isValidCellValue(value: unknown, expectedType: DatasetColumn["type"]): 
     case "boolean":
       return typeof value === "boolean";
     case "timestamp":
-      return typeof value === "string" && !Number.isNaN(Date.parse(value));
+      return typeof value === "string" && validTimestamp(value);
     case "unknown":
       return typeof value === "string" || typeof value === "number" || typeof value === "boolean";
   }

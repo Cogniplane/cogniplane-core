@@ -7,6 +7,9 @@ import { usePathname, useRouter } from "next/navigation";
 import { Fragment, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { listAdminMcpServers, listAdminSessions, listAdminSkills, listAdminUsers } from "../../lib/admin-api";
+import {WorkListSchema,explainWork} from "@cogniplane/shared-types";
+import {workLink} from "../work-access-view";
+import { requestJson, fetchModels } from "../../lib/api-client";
 import { useAuth } from "../../lib/auth-context";
 import { SHORTCUTS, ariaKeyShortcut, isApplePlatform, matchesShortcut, otherOverlayOpen, shortcutKeys, useApplePlatform } from "../../lib/keyboard-shortcuts";
 import type { Project } from "@cogniplane/shared-types";
@@ -33,6 +36,7 @@ import {
 } from "./quick-jump-model";
 
 const CATEGORY_ICONS: Record<QuickJumpCategory, typeof Compass> = {
+  work:Search,
   pages: Compass,
   mySessions: MessageSquare,
   projects: FolderIcon,
@@ -116,8 +120,8 @@ export function QuickJump({ compact = false, className }: { compact?: boolean; c
 }
 
 type SearchedCategory = Exclude<QuickJumpCategory, "pages">;
-const MEMBER_CATEGORIES: readonly SearchedCategory[] = ["mySessions", "projects"];
-const ADMIN_CATEGORIES: readonly SearchedCategory[] = ["mySessions", "projects", "people", "skills", "connections", "sessions"];
+const MEMBER_CATEGORIES: readonly SearchedCategory[] = ["mySessions", "projects","work"];
+const ADMIN_CATEGORIES: readonly SearchedCategory[] = ["mySessions", "projects","work", "people", "skills", "connections", "sessions"];
 
 type CategoryState = { status: "loading" | "error" | "ready"; items: QuickJumpItem[]; retry?: () => void };
 
@@ -142,6 +146,8 @@ function QuickJumpPanel({ onClose, onNavigate }: { onClose: () => void; onNaviga
 
   // These reads run only while the dialog is open. Admin lists share cache keys with the admin pages
   // and are read only for admins.
+  const models = useQuery({ queryKey: queryKeys.models.list(), queryFn: fetchModels });
+  const chatAvailable = Boolean(models.data?.models.length);
   const mySessions = useQuery({
     queryKey: [...queryKeys.sessions.list(), "quick-jump"],
     queryFn: () => listSessions()
@@ -165,6 +171,7 @@ function QuickJumpPanel({ onClose, onNavigate }: { onClose: () => void; onNaviga
     refetch: projectList.query.refetch
   }), [projectList.query.data, projectList.query.isError, projectList.query.refetch, projectList.projects,
     searchServer, projectSearch.projects]);
+  const work=useQuery({queryKey:["work",user?.tenantId,user?.userId],queryFn:({signal})=>requestJson("/work",WorkListSchema,{signal,cache:"no-store"}),enabled:!!user&&!!projectTerm,gcTime:0,retry:false});
   const people = useQuery({ queryKey: queryKeys.admin.users(), queryFn: listAdminUsers, enabled: isAdmin });
   const skills = useQuery({ queryKey: queryKeys.admin.skills(), queryFn: listAdminSkills, enabled: isAdmin });
   const connections = useQuery({ queryKey: queryKeys.admin.mcpServers(), queryFn: listAdminMcpServers, enabled: isAdmin });
@@ -176,15 +183,18 @@ function QuickJumpPanel({ onClose, onNavigate }: { onClose: () => void; onNaviga
 
   const categories = useMemo(() => isAdmin ? ADMIN_CATEGORIES : MEMBER_CATEGORIES, [isAdmin]);
   const states = useMemo<Record<SearchedCategory, CategoryState>>(() => ({
+    work:!projectTerm||work.isFetching?{status:"loading",items:[]}:categoryState(work,data=>data.filter(i=>!["project","conversation"].includes(i.access.resource.kind)).map(i=>({
+      id:"work:"+JSON.stringify(i.access.resource),category:"work",title:i.name,detail:i.access.resource.kind,href:workLink(i),searchText:[i.name,i.access.resource.kind,...explainWork(i.access)].join(" ")
+    }))),
     mySessions: categoryState(mySessions, (data) => mySessionItems(data.sessions, projects.data)),
     projects: categoryState(projects, projectItems),
     people: categoryState(people, personItems),
     skills: categoryState(skills, skillItems),
     connections: categoryState(connections, connectionItems),
     sessions: categoryState(sessions, (data) => sessionItems(data.items, people.data))
-  }), [mySessions, projects, people, skills, connections, sessions]);
+  }), [work,projectTerm,mySessions, projects, people, skills, connections, sessions]);
 
-  const pages = useMemo(() => quickJumpPages({ isAdmin, pathname }), [isAdmin, pathname]);
+  const pages = useMemo(() => quickJumpPages({ isAdmin, pathname, chatAvailable }), [isAdmin, pathname, chatAvailable]);
   const searching = searchTerms(query).length > 0;
   const groups = useMemo(() => {
     const matchedPages = matchItems(pages, query);

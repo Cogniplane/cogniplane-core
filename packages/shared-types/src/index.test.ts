@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  CreateLocalMemberRequestSchema, InstallationStartSchema, InvitationStartSchema, UpdateProfileSchema,
   CreateDatasetRequestSchema,
   UpsertDatasetGrantRequestSchema,
   displayedToolStatus,
@@ -7,6 +8,14 @@ import {
   parseGithubRepositoryName,
   showNonPrintingCharacters
 } from "./index.js";
+
+it.each(["a\nb", "a\u2028b", "a\u0000b"])("names must fit one line at each entry point", name => {
+  for (const schema of [CreateLocalMemberRequestSchema.shape.displayName, InstallationStartSchema.shape.ownerName,
+    InvitationStartSchema.shape.ownerName, UpdateProfileSchema.shape.displayName]) {
+    expect(schema.safeParse(name).success).toBe(false);
+    expect(schema.parse(" María Li ")).toBe("María Li");
+  }
+});
 
 describe("parseGithubRepositoryName", () => {
   it.each(["./repo", "../repo", "owner/.", "owner/..", "owner", "owner/name/other"])("rejects %s", (value) => {

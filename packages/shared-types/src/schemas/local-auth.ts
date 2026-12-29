@@ -17,7 +17,8 @@ export const AuthConfigResponseSchema = z.object({
   mode: z.enum(["jwt", "dev-headers"]),
   /** Self-service "forgot password" by email; needs SMTP. */
   passwordRecovery: z.boolean(),
-  passkeys: z.boolean()
+  passkeys: z.boolean(),
+  setupAvailable: z.boolean().optional()
 });
 export type AuthConfigResponse = z.infer<typeof AuthConfigResponseSchema>;
 
@@ -47,7 +48,7 @@ export type AuthSessionResponse = z.infer<typeof AuthSessionResponseSchema>;
 
 /** A sign-in step is still due: the second factor, or a forced enrolment. */
 export const NextStepResponseSchema = z.object({
-  next: z.enum(["mfa", "enroll"]),
+  next: z.enum(["mfa", "enroll","email"]),
   methods: z.array(z.enum(["totp", "passkey", "recovery_code"])).optional()
 });
 export type NextStepResponse = z.infer<typeof NextStepResponseSchema>;
@@ -109,6 +110,12 @@ export type ForgotPasswordRequest = z.infer<typeof ForgotPasswordRequestSchema>;
 export const StepUpActionSchema = z.enum([
   "member.create",
   "member.role_change",
+  "review.session",
+  "team.credential",
+  "self.device",
+  "member.bulk_invite",
+  "project.access",
+  "team.change",
   "member.password_reset",
   "member.disable",
   "member.enable",
@@ -142,6 +149,8 @@ export const StepUpActionSchema = z.enum([
   "skill.submission_release",
   "skill.project_release",
   "application.release_approve",
+  "application.publication_decide",
+  "application.report_lifecycle",
   "dataset.proxy_create",
   "dataset.sync_enable",
   "application.webhook_create",
@@ -313,12 +322,36 @@ export const IssuedLinkSchema = z.object({
 });
 export type IssuedLink = z.infer<typeof IssuedLinkSchema>;
 
-/** POST /tenant/members (local tenants only). */
+export const InvitationRevisionSchema = z.object({
+  invitationId: z.string().uuid(), revision: z.number().int().positive()
+}).strict();
+export type InvitationRevision = z.infer<typeof InvitationRevisionSchema>;
+export const InvitationSchema = InvitationRevisionSchema.extend({
+  email: z.string(), displayName: z.string().nullable(), role: z.enum(["member","admin"]),
+  destination: z.string(), expiresAt: z.string(),
+  status: z.enum(["pending","expired","revoked","accepted"]),
+  returnUserId: z.string().nullable().optional(),
+  projectId: z.string().nullable().optional(),
+  delivery: z.enum(["operator","manual","queued","sending","sent","expired","failed","unknown"])
+});
+export type Invitation = z.infer<typeof InvitationSchema>;
+export const InvitationsSchema = z.array(InvitationSchema);
+
+const PersonNameSchema = z.string().trim().min(1).max(200).regex(/^[^\p{Cc}\p{Zl}\p{Zp}]+$/u);
+
+/** POST /tenant/members issues or replaces an invitation. */
 export const CreateLocalMemberRequestSchema = z.object({
   email: z.string().min(3).max(320),
-  displayName: z.string().trim().max(200).optional(),
-  role: z.enum(["owner", "admin", "member"])
-});
+  displayName: PersonNameSchema.optional(),
+  role: z.enum(["owner", "admin", "member"]),
+  destination: z.string().max(2048).optional(),
+  returnUserId: z.string().min(1).max(100).optional(),
+  projectId: z.string().min(1).max(256).optional(),
+  history: z.literal(true).optional(),
+  replace: InvitationRevisionSchema.optional()
+}).strict().refine(input => !!input.projectId === !!input.history);
+export const InvitationCommandSchema = z.union([CreateLocalMemberRequestSchema,
+  z.object({ revoke: InvitationRevisionSchema, projectId: z.string().min(1).max(256).optional() }).strict()]);
 export type CreateLocalMemberRequest = z.infer<typeof CreateLocalMemberRequestSchema>;
 
 /** A link sent to the person by email. The manager never sees the link itself. */
@@ -338,9 +371,8 @@ const LinkDeliveryFields = {
   email: EmailedLinkSchema.nullable()
 };
 
-export const CreateLocalMemberResponseSchema = z.object({
-  userId: z.string(),
-  ...LinkDeliveryFields
+export const CreateLocalMemberResponseSchema = InvitationRevisionSchema.extend({
+  operatorRequired: z.boolean().optional(), ...LinkDeliveryFields
 });
 export type CreateLocalMemberResponse = z.infer<typeof CreateLocalMemberResponseSchema>;
 
@@ -360,8 +392,94 @@ export const LinkEmailStatusSchema = z.object({
   /** A short error code from the last attempt (never server text), or null. */
   error: z.string().nullable()
 });
+export const TestEmailStatusSchema = z.object({ status: LinkEmailStatusSchema.shape.status });
 export type LinkEmailStatus = z.infer<typeof LinkEmailStatusSchema>;
 
 /** POST /tenant/members/:userId/enable. */
 export const MemberStatusResponseSchema = z.object({ status: LocalAccountStatusSchema });
 export type MemberStatusResponse = z.infer<typeof MemberStatusResponseSchema>;
+
+// First installation. No IDs, roles or enrollment results come from the client.
+export const InstallationProofSchema = z.object({ setupSecret: z.string().trim().regex(/^[A-Za-z0-9_-]{43}$/) }).strict();
+export const InstallationStartSchema = InstallationProofSchema.extend({
+  mode: z.enum(["personal", "organization"]),
+  tenantName: z.string().trim().min(1).max(200),
+  ownerName: PersonNameSchema.nullable(),
+  ownerEmail: z.string().trim().min(1).max(320),
+  method: z.enum(["totp", "passkey"]),
+  password: PasswordInputSchema
+});
+export type InstallationStart = z.infer<typeof InstallationStartSchema>;
+export const InvitationProofSchema = InstallationProofSchema.extend({ email: z.string().trim().min(3).max(320) });
+export const InvitationStartSchema = InvitationProofSchema.extend(InstallationStartSchema.pick({
+  method: true, password: true, ownerName: true
+}).shape);
+export type InvitationStart = z.infer<typeof InvitationStartSchema>;
+export const InvitationPreviewSchema = z.object({
+  returning: z.boolean().optional(), tenantName: z.string(), role: z.enum(["member", "admin"]), destination: z.string(), displayName: z.string().nullable()
+});
+export type InvitationPreview = z.infer<typeof InvitationPreviewSchema>;
+const SetupToken = z.string().min(1).max(32768);
+export const InstallationChallengeSchema = z.discriminatedUnion("method", [
+  TotpEnrollmentResponseSchema.extend({ method: z.literal("totp"), enrollmentToken: SetupToken }),
+  PasskeyOptionsResponseSchema.extend({ method: z.literal("passkey"), enrollmentToken: SetupToken })
+]);
+export type InstallationChallenge = z.infer<typeof InstallationChallengeSchema>;
+export const InstallationEnrollSchema = z.discriminatedUnion("method", [
+  z.object({ method: z.literal("totp"), enrollmentToken: SetupToken, code: z.string().trim().regex(/^\d{6}$/) }).strict(),
+  z.object({ method: z.literal("passkey"), enrollmentToken: SetupToken, credential: PasskeyRegistrationCredentialSchema }).strict()
+]);
+export type InstallationEnroll = z.infer<typeof InstallationEnrollSchema>;
+export const InstallationRecoverySchema = z.object({ claimToken: SetupToken, recoveryCodes: z.array(z.string()).length(10) });
+export type InstallationRecovery = z.infer<typeof InstallationRecoverySchema>;
+export const InstallationClaimSchema = z.object({ claimToken: SetupToken, codesSaved: z.literal(true) }).strict();
+
+export const UpdateProfileSchema = z.object({
+  displayName: PersonNameSchema
+}).strict();
+
+export const AccountProfileSchema = z.object({
+  displayName: z.string().nullable(),
+  email: z.string().nullable(),
+  mailboxVerified: z.boolean()
+});
+export type AccountProfile = z.infer<typeof AccountProfileSchema>;
+
+export const ArchivedAccountsSchema = z.array(z.object({
+  invitationId: z.string().nullish(), revision: z.number().nullish(), needsOperator: z.boolean().optional(),
+  userId: z.string(), email: z.string().nullable(), displayName: z.string().nullable()
+}));
+const ResponsibilitySchema = z.object({
+  kind: z.enum(["project", "dataset", "application"]),
+  id: z.string().min(1), name: z.string(), role: z.string(),
+  needsSuccessor: z.boolean(), restricted: z.boolean(), scheduled: z.boolean(),
+  maintainers: z.array(z.object({ userId: z.string(), requiredTransfers: z.array(z.string()) })).optional()
+});
+export const DepartureSchema = z.object({
+  teamAssignments: z.array(z.string()).optional(),
+  publications: z.array(z.object({
+    name: z.string(), revision: z.number().int(), scheduled: z.boolean(), retired: z.literal(true).optional(),
+    sourceWithdrawn: z.literal(true).optional(), historyOnly: z.literal(true).optional(),
+    readerImpact: z.enum(["named", "team_remaining", "team_empty", "open_empty"]).optional(),
+    maintains: z.boolean(), submitted: z.boolean(), reviews: z.boolean(), reads: z.boolean(),
+    uploads: z.boolean(), otherUploader: z.boolean(), pendingHandover: z.boolean(), pendingReview: z.boolean().optional()
+  })).optional(),
+  revision: z.string(), role: z.string(), status: z.string(), platform: z.boolean(), testAccess: z.boolean(),
+  resources: z.array(ResponsibilitySchema),
+  jobs: z.number(), connections: z.array(z.string()), reviews: z.number(), invitations: z.number(),
+  candidates: z.array(z.object({ userId: z.string(), name: z.string(), role: z.enum(["member","admin","owner"]) }))
+});
+export type Departure = z.infer<typeof DepartureSchema>;
+export const ArchiveRequestSchema = z.object({
+  revision: z.string().length(64),
+  successors: z.array(ResponsibilitySchema.pick({ kind: true, id: true }).extend({ userId: z.string().min(1) }).strict())
+}).strict();
+export type ArchiveRequest = z.infer<typeof ArchiveRequestSchema>;
+
+export const DeviceSettingsSchema=z.object({
+  enabled:z.boolean(),available:z.boolean(),
+  devices:z.array(z.object({id:z.string(),browser:z.string(),startedAt:z.string(),current:z.boolean(),active:z.boolean()}))
+});
+export const DeviceChangeSchema=z.union([z.object({revoke:z.string().uuid()}).strict(),z.object({enabled:z.boolean()}).strict()]);
+export const BulkInviteSchema=z.object({emails:z.array(z.string().trim().email().max(320)).min(1).max(50)}).strict();
+export const BulkResultsSchema=z.array(z.object({email:z.string(),status:z.enum(["queued","manual","failed"]),reason:z.enum(["invitation_exists","email_in_use","unavailable"]).optional(),link:z.string().nullable()}));

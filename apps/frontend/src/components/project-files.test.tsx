@@ -30,12 +30,16 @@ import {
   TEXT_PREVIEW_MAX_BYTES,
   TEXT_PREVIEW_TOO_LARGE_MESSAGE,
 } from "../lib/artifact-preview";
+const configuredModel = vi.hoisted(() => ({
+  id: "configured", displayName: "Configured", description: "", isDefault: true, provider: "openai" as const,
+  supportedEfforts: [], defaultEffort: null, contextWindow: 1000
+}));
 const routerPush = vi.hoisted(() => vi.fn());
 vi.mock("next/navigation", () => ({ useRouter: () => ({ push: routerPush }) }));
 vi.mock("../lib/artifact-api", () => ({ uploadArtifact: vi.fn() }));
 vi.mock("../lib/api-client", () => ({
   fetchModels: vi.fn(async () => ({
-    models: [],
+    models: [configuredModel],
     showEffortSelector: false,
     enabledToolIds: ["project_get_conflict_context", "project_reconcile_conflict"]
   }))
@@ -261,7 +265,7 @@ let client: QueryClient;
 beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(apiClient.fetchModels).mockResolvedValue({
-    models: [],
+    models: [configuredModel],
     showEffortSelector: false,
     enabledToolIds: ["project_get_conflict_context", "project_reconcile_conflict"]
   });
@@ -353,11 +357,11 @@ it.each(["session", "leave"])("binds the resolution click to its destination whe
   expect(takeDraftResolution(client, href)).toBeNull();
   expect(client.getQueryData(queryKeys.sessions.list())).toBeUndefined();
 });
-it("hides conflict resolution when either managed tool is disabled", async () => {
+it.each(["tool", "model"])("hides conflict resolution when a %s is unavailable", async missing => {
   vi.mocked(apiClient.fetchModels).mockResolvedValue({
-    models: [],
+    models: missing === "model" ? [] : [configuredModel],
     showEffortSelector: false,
-    enabledToolIds: ["project_get_conflict_context"]
+    enabledToolIds: missing === "tool" ? ["project_get_conflict_context"] : ["project_get_conflict_context", "project_reconcile_conflict"]
   });
   setLibrary([
       { ...draft, baseVersionId: "v1" },

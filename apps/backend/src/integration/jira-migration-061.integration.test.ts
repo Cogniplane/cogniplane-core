@@ -83,7 +83,7 @@ describe.skipIf(!adminDatabaseUrl())("Jira migration 061", () => {
 
       // Seed a later connection through the store, as on an older deployment.
       // Then run the old cleanup through the removal callback.
-      await db.query("INSERT INTO local_identities (tenant_id, user_id, status) VALUES ($1, $2, 'active')", [tenant, user]);
+      await db.query("INSERT INTO accounts (tenant_id, user_id, status) VALUES ($1, $2, 'active')", [tenant, user]);
       await db.query("INSERT INTO tenant_memberships (tenant_id, user_id, role) VALUES ($1, $2, 'member')", [tenant, user]);
       await store.bindIdentity(tenant, user, { projectId: "proj_abc123", environment: "development" },
         (generation) => service.externalUserIdFor(tenant, user, generation), true);

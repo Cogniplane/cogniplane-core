@@ -58,7 +58,7 @@ export default function SettingsLayout({ children }: { children: ReactNode }) {
           <ConsolePageHeader
             title={activeSection?.title ?? activeSection?.label ?? "Connected accounts"}
             subtitle={activeSection?.subtitle}
-            destinations={["chat", "artifacts", "admin"]}
+            destinations={["home", "artifacts", "admin"]}
           />
 
           {children}

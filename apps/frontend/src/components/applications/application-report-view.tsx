@@ -1,14 +1,18 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { permits } from "@cogniplane/shared-types";
+import { useDraftSlot } from "./use-draft-slot";
+import { RefreshRecovery } from "./refresh-recovery";
+import { CopyReportLink } from "../reports/copy-report-link";
+import { SyntheticCase } from "./synthetic-case";
+import { CsvDraft } from "./csv-draft";
+import { useEffect, useState } from "react";
 import type {
   AdminUser,
-  ApplicationDetailResponse,
   ApplicationErrorReportRecord,
   ApplicationManifest,
-  ApplicationReleaseRecord,
-  ApplicationRunEventRecord
+  ApplicationReleaseRecord
 } from "@cogniplane/shared-types";
 
 import {
@@ -26,6 +30,7 @@ import {
   submitApplicationRelease,
   triggerApplicationRun
 } from "../../lib/applications-api";
+import { useReportQuery } from "../reports/use-report-query";
 import { listAdminUsers } from "../../lib/admin-api";
 import { useAuth } from "../../lib/auth-context";
 import { Button } from "../ui/button";
@@ -72,14 +77,22 @@ function buildDefaultFixtureInputs(
   });
 }
 
-export function ApplicationReportView({ applicationId }: { applicationId: string }) {
+type ReportProps = { applicationId: string; linkedRun?: string | null };
+
+export function ApplicationReportView(props: ReportProps) {
+  const { user } = useAuth();
+  return <ReportView key={JSON.stringify([user?.tenantId, user?.userId, user?.role, props.applicationId])} {...props} />;
+}
+
+function ReportView({ applicationId, linkedRun }: ReportProps) {
   const { user } = useAuth();
   const isAdminOrOwner = user?.role === "owner" || user?.role === "admin";
 
-  const [detail, setDetail] = useState<ApplicationDetailResponse | null>(null);
+  const { data: detail, error: loadError, refresh, keepDraft } = useReportQuery(
+    "/applications/" + encodeURIComponent(applicationId),
+    (signal) => getApplicationDetail(applicationId, signal)
+  );
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
-  const [runEvents, setRunEvents] = useState<ApplicationRunEventRecord[]>([]);
-  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -118,61 +131,14 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
   const [tcFixtureInputs, setTcFixtureInputs] = useState<Array<{ alias: string; csvText: string }>>([]);
   const [tcExpectedRowsJson, setTcExpectedRowsJson] = useState("[]");
 
-  const refresh = useCallback(async () => {
-    try {
-      const next = await getApplicationDetail(applicationId);
-      setDetail(next);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load application.");
-    } finally {
-      setLoading(false);
-    }
-  }, [applicationId]);
-
-  useEffect(() => {
-    let active = true;
-    void getApplicationDetail(applicationId)
-      .then((next) => {
-        if (!active) return;
-        setDetail(next);
-        setError(null);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : "Failed to load application.");
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [applicationId]);
-
   useEffect(() => {
     const hasActive = detail?.recentRuns.some((r) => r.status === "queued" || r.status === "running");
-    if (!hasActive) return;
+    if (!hasActive || detail?.executionAvailable === false) return;
     const id = setInterval(() => {
       void refresh();
     }, 2000);
     return () => clearInterval(id);
   }, [detail, refresh]);
-
-  async function handleInspectRun(runId: string) {
-    if (selectedRunId === runId) {
-      setSelectedRunId(null);
-      setRunEvents([]);
-      return;
-    }
-    setSelectedRunId(runId);
-    try {
-      const events = await listApplicationRunEvents(applicationId, runId);
-      setRunEvents(events);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load run events.");
-    }
-  }
 
   async function handleAction(fn: () => Promise<unknown>, successMessage: string) {
     setBusy(true);
@@ -262,8 +228,44 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
     }, "Draft release created and checked.");
   }
 
-  if (loading) {
-    return (
+  const checking = !detail && keepDraft;
+  const baseForDraft = detail?.releases[0] ?? detail?.activeRelease;
+  const access = detail?.application.access;
+  const canRun = permits(access, "run") || (!access && isAdminOrOwner);
+  const canDraft = permits(access, "draft") || (!access && isAdminOrOwner);
+  const recovery = useDraftSlot(checking, detail?.refreshProblem && detail.application.builderDatasetId && canRun ? (
+    <RefreshRecovery
+      key={JSON.stringify([detail.application.builderDatasetId, detail.refreshProblem.runId])}
+      problem={detail.refreshProblem}
+      timezone={detail.application.scheduleTimezone}
+      datasetId={detail.application.builderDatasetId}
+      available={detail.executionAvailable !== false}
+      busy={busy}
+      save={handleAction}
+    />
+  ) : null);
+  const editor = useDraftSlot(checking, draftOpen && canDraft && detail?.application.builderDatasetId ? (
+    <CsvDraft
+      key={JSON.stringify([detail.application.builderDatasetId, baseForDraft?.releaseId])}
+      id={detail.application.builderDatasetId}
+      base={baseForDraft?.sqlQuery ? baseForDraft : null}
+      busy={busy}
+      onSave={input => void handleCreateDraft(input)}
+    />
+  ) : draftOpen && canDraft && isAdminOrOwner && baseForDraft ? (
+    <ReleaseDraftForm key={baseForDraft.releaseId} base={baseForDraft} members={members} busy={busy}
+      onSave={input => void handleCreateDraft(input)} />
+  ) : null);
+  const synthetic = useDraftSlot(checking, isAdminOrOwner && detail?.application.builderDatasetId && baseForDraft && (
+    <SyntheticCase key={baseForDraft.releaseId} release={baseForDraft} busy={busy}
+      save={action => handleAction(action, "Test case added. Run the test suite for this release.")} />
+  ));
+  function withDrafts(page: React.ReactNode) {
+    return <>{recovery.draft}{editor.draft}{synthetic.draft}{page}</>;
+  }
+
+  if (checking && !loadError) {
+    return withDrafts(
       <p role="status" className="text-sm text-on-surface-variant">
         Loading application report…
       </p>
@@ -271,14 +273,16 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
   }
 
   if (!detail) {
-    return (
+    return withDrafts(
       <div className="space-y-3">
         <p role="alert" className="text-sm text-danger">
-          {error ?? "Application not found."}
+          This report could not be opened. It may be unavailable or your access may have changed.
         </p>
-        <Link href="/applications" className="text-sm underline">
-          Back to applications
-        </Link>
+        <div className="flex flex-wrap gap-4 text-sm">
+          <button className="underline" onClick={() => void refresh()}>Try again</button>
+          <Link href="/applications" className="underline">Back to applications</Link>
+          <Link href="/" className="underline">Go to Home</Link>
+        </div>
       </div>
     );
   }
@@ -293,13 +297,12 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
   const producingRelease = currentOutput
     ? releases.find((r) => r.releaseId === currentOutput.releaseId) ?? activeRelease
     : activeRelease;
-  const baseForDraft = releases[0] ?? activeRelease;
   const waitsForApproval = recentRuns.some((run) => run.status === "awaiting_approval");
   const triggerDatasets = [...new Set(releases.flatMap((rel) => rel.manifest.inputs.map((input) => input.datasetId)))].map(
     (datasetId) => ({ datasetId, name: datasetNames[datasetId] ?? datasetId })
   );
 
-  return (
+  return withDrafts(
     <div className="space-y-8">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1">
@@ -311,6 +314,14 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
           </div>
           <h2 className="text-2xl font-semibold text-on-surface">{application.name}</h2>
           <p className="text-sm text-on-surface-variant">{application.description}</p>
+          <p className="text-sm">Maintainer · {application.maintainerName ?? "Unassigned"}</p>
+          {!application.builderDatasetId && canDraft && (
+            <p className="text-sm text-on-surface-variant">
+              Publication review requires a CSV dataset linked at creation. To share a report, select
+              {" "}<strong>Create application</strong> on the CSV dataset in{" "}
+              <Link className="underline" href="/applications">Applications</Link>.
+            </p>
+          )}
           <div className="text-xs text-on-surface-variant">
             Status: <strong>{application.status}</strong> · Scope: <strong>Enterprise (tenant-owned)</strong> · Mandate v
             {application.mandateVersion}
@@ -318,12 +329,28 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
           </div>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button
-            onClick={() => handleAction(() => triggerApplicationRun(applicationId), "Run queued.")}
-            disabled={busy || application.status !== "active" || !application.activeReleaseId}
+          {application.reportState && application.reportState !== "active" && (
+            <p role="status" className="text-sm">Report {application.reportState}. Manual runs stay internal.</p>
+          )}
+          {detail.currentPublicationId && (
+            <CopyReportLink reportId={applicationId} publicationId={detail.currentPublicationId} />
+          )}
+          {application.builderDatasetId && permits(application.access, "submit") && (
+            <Button asChild variant="outline">
+              <Link href={`/applications/${encodeURIComponent(applicationId)}/publication`}>Publication review</Link>
+            </Button>
+          )}
+          {canRun && !detail.refreshProblem?.runId && <Button
+            onClick={() => handleAction(
+              () => application.reportState && application.reportState !== "active"
+                ? triggerApplicationRun(applicationId, undefined, true)
+                : triggerApplicationRun(applicationId),
+              application.reportState && application.reportState !== "active" ? "Internal validation queued. Readers will not receive this run." : "Run queued."
+            )}
+            disabled={busy || application.status !== "active" || !application.activeReleaseId || detail.executionAvailable === false}
           >
-            Run now
-          </Button>
+            {application.reportState && application.reportState !== "active" ? "Run for internal validation" : "Run now"}
+          </Button>}
           {isAdminOrOwner ? (
             <Button
               variant="outline"
@@ -336,6 +363,12 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
         </div>
       </div>
 
+      {application.status === "active" && detail.executionAvailable === false ? (
+        <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-surface-container px-4 py-3 text-sm">
+          <p>Updates are paused. No worker is ready to run this release.{currentOutput?.internalOnly ? " The saved calculation is internal only." : currentOutput ? " The last published report is still available." : ""}</p>
+          <Button size="sm" variant="outline" onClick={() => void refresh()}>Check again</Button>
+        </div>
+      ) : null}
       {error ? (
         <p role="alert" className="rounded-lg border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger">
           {error}
@@ -364,11 +397,16 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
         </div>
       ) : null}
 
-      {latestRunFailed ? (
+      {linkedRun && linkedRun !== detail.refreshProblem?.runId && (
+        <p role="status" className="text-sm text-on-surface-variant">
+          The linked run is no longer the current refresh problem. Check the run history below.
+        </p>
+      )}
+      {recovery.slot ?? (latestRunFailed ? (
         <div role="alert" className="rounded-xl border border-danger/40 bg-danger/10 p-4 text-sm text-danger">
           Latest run ({latestRun.status}: {latestRun.errorCode}) did not publish. Showing the last valid result below so no false zero is displayed.
         </div>
-      ) : null}
+      ) : null)}
 
       <section className="space-y-3 rounded-xl border border-outline-variant bg-surface-container-lowest p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -380,7 +418,13 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
               {currentOutput.executedAt ? (
                 <span>Executed: {new Date(currentOutput.executedAt).toLocaleString()}</span>
               ) : null}
-              <span>Published: {new Date(currentOutput.publishedAt).toLocaleString()}</span>
+              {currentOutput.internalOnly ? (
+                <span className="font-medium text-warning">
+                  Internal only · Saved {new Date(currentOutput.publishedAt).toLocaleString()}
+                  {currentOutput.approvalChecked === true && " · Checked against the approval"}
+                  {currentOutput.approvalChecked === false && " · Calculation only. No matching approval."}
+                </span>
+              ) : <span>Published: {new Date(currentOutput.publishedAt).toLocaleString()}</span>}
               <span>Total rows: {currentOutput.rowCount}</span>
             </div>
           ) : null}
@@ -438,7 +482,7 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
         <div className="space-y-3 rounded-xl border border-outline-variant bg-surface-container-lowest p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-base font-semibold text-on-surface">Releases (D-3 governance)</h3>
-            {isAdminOrOwner && baseForDraft ? (
+            {canDraft && (baseForDraft || application.builderDatasetId) ? (
               <Button
                 size="sm"
                 variant="outline"
@@ -449,15 +493,7 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
             ) : null}
           </div>
 
-          {draftOpen && baseForDraft ? (
-            <ReleaseDraftForm
-              key={baseForDraft.releaseId}
-              base={baseForDraft}
-              members={members}
-              busy={busy}
-              onSave={(input) => void handleCreateDraft(input)}
-            />
-          ) : null}
+          {editor.slot}
 
           <div className="space-y-3">
             {releases.map((rel) => {
@@ -490,6 +526,17 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
                     Engine: {rel.engineVersion} · Template: {rel.templateVersion} · Mandate v{rel.mandateVersion}
                     {rel.approvedByUserId ? ` · Approved by ${rel.approvedByUserId}` : ""}
                   </div>
+                  {!isAdminOrOwner && canDraft && rel.sqlQuery && (
+                    <div className="space-y-2">
+                      <p>{rel.metricDefinition}</p>
+                      <pre className="overflow-x-auto whitespace-pre-wrap font-mono text-xs">{rel.sqlQuery}</pre>
+                      {rel.status === "draft" && (permits(application.access,"submit") ?
+                        <Button size="sm" disabled={busy} onClick={() => handleAction(
+                          () => submitApplicationRelease(applicationId,rel.releaseId), "Release submitted for approval."
+                        )}>Submit for approval</Button>
+                        : <p>Ask the data owner for permission to submit drafts.</p>)}
+                    </div>
+                  )}
                   {isAdminOrOwner && rel.sqlQuery ? (
                     <details
                       open={rel.status === "pending_approval"}
@@ -837,9 +884,10 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
       {isAdminOrOwner ? (
         <section className="space-y-3 rounded-xl border border-outline-variant bg-surface-container-lowest p-5">
           <h3 className="text-base font-semibold text-on-surface">Regression test suite (Principle 12)</h3>
+          {synthetic.slot}
           {testCases.length === 0 ? (
             <p className="text-sm text-on-surface-variant">
-              No test cases registered yet. Author from chat or convert a reviewed error report above.
+              No test cases registered yet.
             </p>
           ) : (
             <div className="space-y-2">
@@ -893,34 +941,46 @@ export function ApplicationReportView({ applicationId }: { applicationId: string
         ) : (
           <div className="space-y-2">
             {recentRuns.map((run) => (
-              <div key={run.runId} className="rounded-lg border border-outline-variant p-3 text-xs">
+              <div key={run.runId} id={`run-${run.runId}`} tabIndex={-1}
+                className={`rounded-lg border p-3 text-xs ${linkedRun === run.runId ? "border-brand" : "border-outline-variant"}`}>
+                {linkedRun === run.runId && <p className="mb-1 font-medium text-brand-strong">Run linked from Home</p>}
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-medium text-on-surface">
-                    {RUN_STATUS[run.status] ?? run.status} · {TRIGGER_KIND[run.triggerKind] ?? run.triggerKind} · ref {new Date(run.referenceTime).toLocaleString()}
+                    {RUN_STATUS[run.status] ?? run.status}{run.internalOnly && " · Internal only"} · {TRIGGER_KIND[run.triggerKind] ?? run.triggerKind} · ref {new Date(run.referenceTime).toLocaleString()}
                   </span>
                   {isAdminOrOwner ? (
-                    <Button size="sm" variant="ghost" onClick={() => void handleInspectRun(run.runId)}>
+                    <Button size="sm" variant="ghost" onClick={() => setSelectedRunId(selectedRunId === run.runId ? null : run.runId)}>
                       {selectedRunId === run.runId ? "Hide events" : "Inspect run ledger"}
                     </Button>
                   ) : null}
                 </div>
                 {run.errorMessage ? <p className={run.status === "cancelled" ? "mt-1 text-on-surface-variant" : "mt-1 text-danger"}>{run.errorMessage}</p> : null}
-                {selectedRunId === run.runId ? (
-                  <div className="mt-2 space-y-1 border-t border-outline-variant pt-2 font-mono">
-                    {runEvents.map((ev) => (
-                      <div key={ev.eventId} className="text-on-surface-variant">
-                        [{new Date(ev.occurredAt).toISOString()}] {ev.eventType} ({ev.severity})
-                        {ev.durationMs !== null ? ` ${ev.durationMs}ms` : ""}{" "}
-                        {Object.keys(ev.attributes).length > 0 ? JSON.stringify(ev.attributes) : ""}
-                      </div>
-                    ))}
-                  </div>
+                {isAdminOrOwner && selectedRunId === run.runId ? (
+                  <RunLedger applicationId={applicationId} runId={run.runId} />
                 ) : null}
               </div>
             ))}
           </div>
         )}
       </section>
+    </div>
+  );
+}
+
+function RunLedger({ applicationId, runId }: { applicationId: string; runId: string }) {
+  const path = "/applications/" + encodeURIComponent(applicationId) + "/runs/" + encodeURIComponent(runId) + "/events";
+  const { data, error, retry } = useReportQuery(path, (signal) => listApplicationRunEvents(applicationId, runId, signal));
+  if (error) return <Button size="sm" variant="link" onClick={retry}>Could not check run events. Try again</Button>;
+  if (!data) return <p role="status">Checking run events…</p>;
+  return (
+    <div className="mt-2 space-y-1 border-t border-outline-variant pt-2 font-mono">
+      {data.map((ev) => (
+        <div key={ev.eventId} className="text-on-surface-variant">
+          [{new Date(ev.occurredAt).toISOString()}] {ev.eventType} ({ev.severity})
+          {ev.durationMs !== null ? ` ${ev.durationMs}ms` : ""}{" "}
+          {Object.keys(ev.attributes).length > 0 ? JSON.stringify(ev.attributes) : ""}
+        </div>
+      ))}
     </div>
   );
 }

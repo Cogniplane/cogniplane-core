@@ -79,7 +79,7 @@ async function accountMember(securityVersion: number): Promise<{ tenantId: strin
   const tenantId = await tenant();
   const userId = await member(tenantId);
   await superuserPool().query(
-    "UPDATE local_identities SET security_version = $3 WHERE tenant_id = $1 AND user_id = $2",
+    "UPDATE accounts SET security_version = $3 WHERE tenant_id = $1 AND user_id = $2",
     [tenantId, userId, securityVersion]
   );
   return { tenantId, userId };

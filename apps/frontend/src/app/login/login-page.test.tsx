@@ -9,8 +9,18 @@ const api = vi.hoisted(() => ({ fetchAuthConfig: vi.fn(), signInWithPassword: vi
 const browser = vi.hoisted(() => ({ passkeysSupported: vi.fn(() => true) }));
 vi.mock("../../lib/passkey-browser", async (importOriginal) => ({ ...(await importOriginal<object>()), ...browser }));
 
-vi.mock("../../lib/auth-context", () => ({ useAuth: () => ({ completeLogin }) }));
-vi.mock("next/navigation", () => ({ useRouter: () => ({ replace }) }));
+vi.mock("../../lib/auth-context", async () => {
+  const { useState } = await import("react");
+  return { useAuth: function useMockAuth() {
+    const [user, setUser] = useState<object | null>(null);
+    return { user, completeLogin: async (token: string) => {
+      const ok = await completeLogin(token);
+      if (ok) setUser({});
+      return ok;
+    } };
+  } };
+});
+vi.mock("next/navigation", () => ({ useRouter: () => ({ replace }), useSearchParams: () => new URLSearchParams(window.location.search) }));
 vi.mock("../../lib/local-auth-api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../lib/local-auth-api")>();
   return { ...actual, ...api };
@@ -26,6 +36,7 @@ function renderPage() {
 }
 
 beforeEach(() => {
+  window.history.replaceState(null, "", "/login");
   api.fetchAuthConfig.mockResolvedValue(CONFIG);
 });
 
@@ -37,6 +48,7 @@ afterEach(() => {
 describe("login page, sign-in", () => {
   async function fillAndSubmit() {
     fireEvent.change(await screen.findByLabelText("Email"), { target: { value: "alice@example.com" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "a long passphrase here" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
   }
@@ -54,6 +66,7 @@ describe("login page, sign-in", () => {
   });
 
   it("asks for the authenticator code after the password, then opens the workspace", async () => {
+    window.history.replaceState(null, "", "/login?returnTo=%2Fprojects%3Fproject%3Dacme");
     api.signInWithPassword.mockResolvedValue({ next: "mfa", methods: ["totp", "recovery_code"] });
     api.submitTotpCode.mockResolvedValue({ accessToken: "tok-2", user: {} });
     completeLogin.mockResolvedValue(true);
@@ -64,20 +77,21 @@ describe("login page, sign-in", () => {
     expect(completeLogin).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
 
-    await waitFor(() => expect(replace).toHaveBeenCalledWith("/"));
+    await waitFor(() => expect(replace).toHaveBeenCalledWith("/projects?project=acme"));
     expect(completeLogin).toHaveBeenCalledWith("tok-2");
   });
 
   it("signs in with a passkey when the installation offers passkeys", async () => {
     api.fetchAuthConfig.mockResolvedValue({ ...CONFIG, passkeys: true });
     browser.passkeysSupported.mockReturnValue(true);
+    window.history.replaceState(null, "", "/login?returnTo=%2Fprojects%3Fproject%3Dacme");
     api.signInWithPasskey.mockResolvedValue({ accessToken: "tok-pk", user: {} });
     completeLogin.mockResolvedValue(true);
 
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Sign in with a passkey" }));
 
-    await waitFor(() => expect(replace).toHaveBeenCalledWith("/"));
+    await waitFor(() => expect(replace).toHaveBeenCalledWith("/projects?project=acme"));
     expect(completeLogin).toHaveBeenCalledWith("tok-pk");
     expect(api.signInWithPassword).not.toHaveBeenCalled();
   });
@@ -97,13 +111,14 @@ describe("login page, sign-in", () => {
   });
 
   it("goes back to an empty password form from the code step, with the email kept and in focus", async () => {
+    window.history.replaceState(null, "", "/login?returnTo=%2Fprojects%3Fproject%3Dacme");
     api.signInWithPassword.mockResolvedValue({ next: "mfa", methods: ["totp", "recovery_code"] });
 
     renderPage();
     await fillAndSubmit();
     fireEvent.click(await screen.findByRole("button", { name: "Start again" }));
 
-    expect((screen.getByLabelText("Password") as HTMLInputElement).value).toBe("");
+    expect(screen.queryByLabelText("Password")).toBeNull();
     expect(screen.queryByLabelText("Code")).toBeNull();
     // Start again unmounts itself; focus returns to the kept email.
     const email = screen.getByLabelText("Email") as HTMLInputElement;
@@ -119,7 +134,7 @@ describe("login page, sign-in", () => {
       .mockResolvedValue(CONFIG);
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Try again" }, { timeout: 4000 }));
-    expect(await screen.findByLabelText("Password")).toBeTruthy();
+    expect(await screen.findByLabelText("Email")).toBeTruthy();
   });
 });
 
@@ -146,6 +161,7 @@ it("holds the sign-in fields read-only and starts one request for repeated submi
   renderPage();
   const email = await screen.findByLabelText("Email") as HTMLInputElement;
   fireEvent.change(email, { target: { value: "synthetic@example.test" } });
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
   fireEvent.change(screen.getByLabelText("Password"), { target: { value: "synthetic password" } });
   email.focus();
   fireEvent.submit(email.closest("form")!);
@@ -162,4 +178,20 @@ it("holds the sign-in fields read-only and starts one request for repeated submi
   expect(passkey.disabled).toBe(true);
   fireEvent.click(passkey);
   expect(api.signInWithPasskey).not.toHaveBeenCalled();
+});
+
+it("offers the same password step for any email without probing for an account", async () => {
+  renderPage();
+  const email = await screen.findByLabelText("Email");
+  expect(screen.queryByLabelText("Password")).toBeNull();
+  fireEvent.change(email, { target: { value: "unknown@example.test" } });
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+  const password = screen.getByLabelText("Password");
+  expect(document.activeElement).toBe(password);
+  expect(api.signInWithPassword).not.toHaveBeenCalled();
+  fireEvent.change(password, { target: { value: "a secret to clear" } });
+  fireEvent.click(screen.getByRole("button", { name: "Change email" }));
+  expect(document.activeElement).toBe(email);
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+  expect((screen.getByLabelText("Password") as HTMLInputElement).value).toBe("");
 });

@@ -235,7 +235,8 @@ it("warns that the project will have no owner when the only owner leaves from th
 
 it("shows no member controls to a person who cannot manage the project, or when it is archived", async () => {
   const view = renderSharing({ canManage: false, currentUserId: "u1" });
-  await screen.findByLabelText("Who can access");
+  expect(screen.getByRole("button", { name: "Request access" })).toBeTruthy();
+  expect(screen.queryByLabelText("Who can access")).toBeNull();
   expect(screen.queryByRole("button", { name: "Leave project" })).toBeNull();
   expect(screen.queryByLabelText("Role of Owner")).toBeNull();
   view.unmount();

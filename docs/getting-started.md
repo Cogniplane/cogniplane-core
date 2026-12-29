@@ -14,11 +14,6 @@ stack, see [Docker deploy](docker-deploy.md). For production, see
   text extraction; `PDFTOTEXT_BINARY_PATH`), and `pdfinfo` and `pdftoppm` ([PDF
   page previews](architecture/projects-and-files.md#pdf-page-preview)). On
   Linux, page previews also use `prlimit` (util-linux).
-- An API key for at least one [model
-  provider](architecture/models.md#model-providers). For Anthropic, a paid API
-  key; consumer Claude subscriptions do not work.
-- An E2B account. The backend does not start without `E2B_API_KEY` and a real
-  `E2B_TEMPLATE_ID`. There is no local execution mode.
 
 ## Steps
 
@@ -28,15 +23,15 @@ cd cogniplane-core
 corepack pnpm install --frozen-lockfile
 cp apps/backend/.env.example apps/backend/.env
 cp apps/frontend/.env.example apps/frontend/.env.local
-E2B_API_KEY=e2b_... make e2b-build    # builds template deep-agents-runtime-dev
 ```
 
-In `apps/backend/.env`, set:
-
-- `E2B_API_KEY`, and `E2B_TEMPLATE_ID`: the id of template
-  `deep-agents-runtime-dev` (build log or E2B dashboard).
-- One provider key, for example `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. You can
-  also save a key per tenant later in Admin > Models.
+For chat, set a [provider key](architecture/models.md#model-providers) in
+`apps/backend/.env` or add one later in Admin > Models. For shell commands,
+run `E2B_API_KEY=e2b_... make e2b-build` and set both `E2B_API_KEY` and
+`E2B_TEMPLATE_ID` in the backend environment. Use the template id from the
+build. For application runs, also set `APPLICATION_WORKER_ENABLED=true`
+or start a [separate worker](architecture/applications.md#execution-availability)
+with Redis.
 
 Keep the defaults for the rest: `AUTH_MODE=dev-headers`, local database URLs. Do
 not commit `.env` files.
@@ -55,7 +50,8 @@ starts the backend (`http://localhost:3001`) and the frontend
    frontend sends `X-User-Id: local-dev-user` and `X-Tenant-Id:
    local-dev-tenant`. Users in `ADMIN_USER_IDS` (by default the dev user) are
    owners; others are members.
-2. Select a model and send "What files are in this workspace?". A tool card
+2. Check Home and open Projects. If you configured a model, open Chat,
+   select a model and send "What files are in this workspace?". A tool card
    appears and the answer streams.
 3. Open `http://localhost:3000/admin` for tenant settings, skills and MCP
    servers.
@@ -78,13 +74,17 @@ starts the backend (`http://localhost:3001`) and the frontend
 3. In `apps/frontend/.env.local`, remove `NEXT_PUBLIC_DEV_USER_ID` and
    `NEXT_PUBLIC_DEV_TENANT_ID`.
 4. Start `make dev` again, so that both servers load the new values.
-5. Create a tenant and owner ([operator
-   commands](architecture/local-accounts.md#operator-commands)):
+5. On a fresh installation, get a setup code in a private terminal.
+
    ```bash
    MIGRATION_DATABASE_URL=postgres://postgres:postgres@localhost:5432/cogniplane \
-     pnpm --filter @cogniplane/backend auth:bootstrap --tenant-name Dev --owner-email you@example.test
+     pnpm --filter @cogniplane/backend auth:setup-code
    ```
-   Open the printed setup link (or the email in Mailpit).
+
+   Open `http://localhost:3000/login` and complete [first setup](architecture/local-accounts.md#first-setup).
+   If setup is already closed, sign in with an existing owner or create a
+   separate development organization with
+   [`auth:create-organization`](architecture/local-accounts.md#operator-commands).
 
 Startup rules for these values: [configuration](configuration.md#startup-rules).
 

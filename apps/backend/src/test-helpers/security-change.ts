@@ -29,6 +29,7 @@ export const SECURITY_CHANGE_SITES = [
   "LocalAccountService.changeOwnPassword",
   "LocalAccountService.revokeSessions",
   "LocalAccountService.recoverOwner",
+  "applyOperatorEmail",
   "LocalAccountService.resetMemberPassword",
   "LocalAccountService.disableMember",
   "LocalAccountService.enableMember",

@@ -148,10 +148,32 @@ Other auth rules are in the subsystem documents.
 - POST `/datasets/:datasetId/snapshots/csv`
 - POST `/datasets/:datasetId/sync`
 - PUT `/datasets/:datasetId/sync-schedule` (step-up)
+- GET `/datasets/:datasetId/grant-candidates`
 - POST `/datasets/:datasetId/grants`
 - DELETE `/datasets/:datasetId/grants/:userId`
 - GET `/applications`
 - POST `/applications`
+- GET `/report-tasks`
+- GET `/reports`
+- GET `/reports/:applicationId`
+- GET `/reports/:applicationId/periods/:publicationId`
+- POST `/publications/:publicationId/questions`
+- GET `/publications/:publicationId/projects`
+- POST `/publications/:publicationId/projects`
+- DELETE `/projects/:projectId/reports/:publicationId`
+- GET `/projects/:projectId/reports`
+- GET `/publications/:publicationId/export`
+- GET `/publications/:publicationId`
+- GET `/reports/:applicationId/publications`
+- POST `/datasets/:datasetId/withdrawals/preview`
+- POST `/datasets/:datasetId/withdrawals`
+- GET `/publication-reviews`
+- GET `/applications/:applicationId/publication`
+- POST `/applications/:applicationId/publication`
+- POST `/applications/:applicationId/publication/lifecycle` (step-up)
+- POST `/applications/:applicationId/publication/close-audience`
+- POST `/applications/:applicationId/publication/decisions` (step-up)
+- POST `/applications/:applicationId/maintenance`
 - POST `/applications/pilot-seed`
 - GET `/applications/:applicationId`
 - POST `/applications/:applicationId/releases`
@@ -190,15 +212,29 @@ Other auth rules are in the subsystem documents.
 
 ## [routes/auth-local.ts](../apps/backend/src/routes/auth-local.ts)
 
+- POST `/auth/invitations/preview`
+- POST `/auth/invitations/start`
+- POST `/auth/installation/verify`
+- POST `/auth/installation/start`
+- POST `/auth/installation/enroll`
+- POST `/auth/installation/claim`
+- GET `/me/test-email`
+- POST `/me/test-email`
+- POST `/me/setup-checklist/dismiss`
 - POST `/auth/local/login`
 - POST `/auth/local/setup`
 - POST `/auth/local/password/reset`
 - POST `/auth/local/password/forgot`
+- POST `/auth/local/mfa/email`
 - POST `/auth/local/mfa/totp`
 - POST `/auth/local/mfa/recovery`
 - POST `/auth/local/enroll/totp/start`
 - POST `/auth/local/enroll/totp/confirm`
 - POST `/auth/step-up`
+- GET `/me/profile`
+- PATCH `/me/profile`
+- GET `/me/security/devices`
+- POST `/me/security/devices` (step-up)
 - GET `/me/security`
 - POST `/me/security/password` (step-up)
 - POST `/me/security/totp/start` (step-up)
@@ -393,8 +429,16 @@ Other auth rules are in the subsystem documents.
 - DELETE `/me/scheduled-jobs/:jobId`
 - GET `/me/token-usage`
 
+## [routes/teams.ts](../apps/backend/src/routes/teams.ts)
+
+- GET `/teams`
+- POST `/teams/preview`
+- POST `/teams/changes` (step-up)
+
 ## [routes/tenant-local-members.ts](../apps/backend/src/routes/tenant-local-members.ts)
 
+- GET `/tenant/invitations`
+- POST `/tenant/members/bulk` (step-up)
 - POST `/tenant/members` (step-up)
 - POST `/tenant/members/:userId/password-reset` (step-up)
 - POST `/tenant/members/:userId/link/resend`
@@ -413,7 +457,20 @@ Other auth rules are in the subsystem documents.
 - PUT `/tenant/settings/marketplace` (step-up)
 - GET `/tenant/members`
 - PUT `/tenant/members/:userId/role` (step-up)
+- GET `/tenant/archives`
+- GET `/tenant/members/:userId/departure`
 - DELETE `/tenant/members/:userId` (step-up)
+
+## [routes/work.ts](../apps/backend/src/routes/work.ts)
+
+- GET `/work/reviews`
+- POST `/work/reviews` (step-up)
+- POST `/work/credentials` (step-up)
+- GET `/work/audience`
+- POST `/work/requests`
+- POST `/work/changes` (step-up)
+- GET `/work/inbox`
+- GET `/work`
 
 ## [services/integrations/github/github-oauth-routes.ts](../apps/backend/src/services/integrations/github/github-oauth-routes.ts)
 

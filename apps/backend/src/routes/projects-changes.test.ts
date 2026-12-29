@@ -157,7 +157,7 @@ describe("creation of projects and chats", () => {
     expect((await h.send("POST", "", { name: "" })).statusCode).toBe(400);
     expect((await h.send("POST", "", { name: "Plan" })).statusCode).toBe(201);
     expect(h.db.queries.map((query) => query.values)).toEqual([[USER_ID]]);
-    expect(h.projects.create).toHaveBeenCalledExactlyOnceWith(TENANT_ID, USER_ID, "Plan");
+    expect(h.projects.create).toHaveBeenCalledExactlyOnceWith(TENANT_ID, USER_ID, "Plan", undefined);
   });
 
   test("creates a chat for an editor", async () => {

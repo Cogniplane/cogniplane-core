@@ -16,6 +16,12 @@ const SESSION_PUBLIC_AUTH_PATHS: readonly string[] = ["/auth/config", "/auth/ref
 
 // Local sign-in and the one-time links (routes/auth-local.ts).
 const LOCAL_PUBLIC_AUTH_PATHS: readonly string[] = [
+  "/auth/invitations/preview",
+  "/auth/invitations/start",
+  "/auth/installation/verify",
+  "/auth/installation/start",
+  "/auth/installation/enroll",
+  "/auth/installation/claim",
   "/auth/local/login",
   "/auth/local/setup",
   "/auth/local/password/reset",
@@ -38,7 +44,7 @@ const PASSKEY_PUBLIC_AUTH_PATHS: readonly string[] = [
 
 // Self-service password recovery sends a link by email. Public only when
 // email is on (SMTP_URL and MAIL_FROM).
-const RECOVERY_PUBLIC_AUTH_PATHS: readonly string[] = ["/auth/local/password/forgot"];
+const RECOVERY_PUBLIC_AUTH_PATHS: readonly string[] = ["/auth/local/password/forgot","/auth/local/mfa/email"];
 
 /**
  * OAuth callback paths come from the integration registry. A private overlay's
@@ -64,7 +70,8 @@ export function jwtPublicAuthPaths(
 export function jwtAuth(
   config: AppConfig,
   authStates: Pick<PrivilegedAuthStateLookup, "getAuthState">,
-  oauthCallbackPaths: readonly string[]
+  oauthCallbackPaths: readonly string[],
+  families?:{isActive(id:string):Promise<boolean>}
 ) {
   const publicAuthPaths = jwtPublicAuthPaths(config, oauthCallbackPaths);
 
@@ -119,6 +126,10 @@ export function jwtAuth(
     // the session.
     let authState: TenantAuthState | null;
     try {
+      if(families&&(!payload.fid||!await families.isActive(payload.fid))){
+        reply.code(401).send({error:"invalid_token"});
+        return;
+      }
       authState = await authStates.getAuthState(payload.tid, payload.sub);
     } catch (err) {
       request.log.error(

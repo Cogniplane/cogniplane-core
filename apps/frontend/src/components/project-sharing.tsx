@@ -19,6 +19,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import type { Project, ProjectSharingState } from "@cogniplane/shared-types";
 import { PROJECT_SELECT } from "@/lib/project-ui";
+import { ShareProject } from "./share-project";
 import { ProjectMembers } from "./project-members";
 
 /** A sharing save: the saved access that the owner saw, and the access they chose. */
@@ -41,6 +42,7 @@ export function ProjectSharing({ project, canManage = true, currentUserId }: {
   const access = useQuery({
     queryKey: ["projects", project.projectId, "access"],
     queryFn: () => getProjectAccess(project.projectId),
+    enabled: canManage,
     retry: false
   });
   const [draft, setDraft] = useState<ProjectSharingState | null>(null);
@@ -79,6 +81,13 @@ export function ProjectSharing({ project, canManage = true, currentUserId }: {
     }
   });
 
+  if (!canManage) return (
+    <section aria-label="Project access" className="rounded-lg border p-5">
+      <h3 className="font-semibold">Project access</h3>
+      <p className="mt-1 text-sm">Only project owners can manage access.</p>
+      {!project.archivedAt && <ShareProject owner={false} projectId={project.projectId} name={project.name} />}
+    </section>
+  );
   const errorIsPermission = access.error instanceof ApiError && access.error.code === "project_role_required";
 
   return (
@@ -101,6 +110,7 @@ export function ProjectSharing({ project, canManage = true, currentUserId }: {
         ) : null}
       </div>
 
+      {!project.archivedAt && <ShareProject owner={canManage} projectId={project.projectId} name={project.name} />}
       {access.isPending ? <Skeleton aria-label="Loading project access" className="mt-5 h-24" /> : null}
 
       {access.isError ? (

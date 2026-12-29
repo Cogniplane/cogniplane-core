@@ -10,12 +10,12 @@ decisions to make.
 |---|---|
 | Backend | The [Node.js version](getting-started.md#prerequisites) and Poppler `pdftotext`, `pdfinfo` and `pdftoppm` (PDF text and [page previews](architecture/projects-and-files.md#pdf-page-preview)); on Linux also `prlimit` (util-linux), or set `PDF_PREVIEW_MEMORY_LIMIT_MB=0`. The backend image includes them. Keeps only caches and running turns in memory |
 | Frontend | Next.js; any Next.js host. This repository builds for Cloudflare Workers (`pnpm --filter @cogniplane/frontend cf:build`) |
-| PostgreSQL | 17 (the version CI and Compose use), with RLS. All durable state except stored files |
+| PostgreSQL | 18 (the version CI and Compose use), with RLS. All durable state except stored files |
 | Redis | Required with `AUTH_MODE=jwt` ([startup rules](configuration.md#startup-rules)). One dedicated database per environment ([contents](architecture/data.md#redis)) |
 | File storage | Artifacts and skill bundles: an S3-compatible bucket, or local disk on a persistent volume ([storage](#other-backend-settings)) |
-| E2B | Account and template for code execution |
+| E2B | Optional account and template for shell commands and E2B application runs |
 | SMTP relay | Optional; account emails and owner notices |
-| Model provider | At least one platform key, or tenant keys |
+| Model provider | Optional platform or tenant keys for chat |
 
 The backend makes outbound calls to model providers, E2B, SMTP and proxy MCP
 servers. Proxy MCP URLs must be reachable from the backend; put upstream
@@ -58,17 +58,25 @@ The roles and their grants are in [database roles](database-roles.md).
 ## Authentication
 
 ```bash
-NODE_ENV=production                  # production startup checks; the backend image sets it
+# The backend image already sets this value.
+NODE_ENV=production
 AUTH_MODE=jwt
 JWT_SECRET=<32+ random bytes>
 JWT_KEY_ID=v1
 DATA_ENCRYPTION_SECRET=<32+ random bytes>
 REDIS_URL=rediss://...
-API_ORIGIN=https://app.example.com   # the frontend origin; exactly one origin
+# Use exactly one frontend origin.
+API_ORIGIN=https://app.example.com
 ```
 
-- Create each tenant and its owner with `auth:bootstrap` ([operator
-  commands](architecture/local-accounts.md#operator-commands)).
+- On a fresh installation, set `MIGRATION_DATABASE_URL` in a private operator
+  terminal. From the source checkout run `pnpm --filter @cogniplane/backend auth:setup-code`.
+  For Docker, see [step 4](#deploy-with-the-images). Complete
+  [first setup](architecture/local-accounts.md#first-setup) at `/login` or
+  with the interactive CLI. An existing organization keeps its accounts
+  during a [v2 upgrade](operations.md#upgrade-v2-accounts-from-migration-118). Use
+  [`auth:create-organization`](architecture/local-accounts.md#operator-commands)
+  for each additional organization.
 - Passkeys: set `WEBAUTHN_RP_ID` to the frontend host name or a parent domain.
   Choose it once ([local
   accounts](architecture/local-accounts.md#second-factors-and-passkeys)).
@@ -107,13 +115,36 @@ API_ORIGIN=https://app.example.com   # the frontend origin; exactly one origin
   multipart uploads, so on AWS also allow `s3:AbortMultipartUpload`. Keep it
   private: downloads stream through the backend. Check: upload a file in a chat,
   download it, and import a skill in Admin > Skills.
-- Runtime: `E2B_API_KEY`, `E2B_TEMPLATE_ID`.
-- Model providers: set at least one platform key, or let tenants add keys
+- For shell commands, set `E2B_API_KEY` and `E2B_TEMPLATE_ID` together.
+- For chat, set a platform key or let tenants add keys
   ([model providers](architecture/models.md#model-providers)). Provider terms
   apply to each key owner.
-- Workers: `SCHEDULER_*`. Many replicas can run them.
+- `SCHEDULER_*` controls scheduled chat jobs. Report updates use a separate
+  [application worker](#report-updates).
 - Spending defaults: `MODEL_SPENDING_*` ([model
   spending](architecture/model-spending.md)).
+
+## Report updates
+
+To refresh CSV reports, configure both E2B settings on the API. Choose one
+of the following ways to run the [application worker](architecture/applications.md#execution-availability).
+
+- Set `APPLICATION_WORKER_ENABLED=true` on the API to run the worker there.
+- For a separate worker, leave the API setting off and run
+  `node apps/backend/dist/application-worker.js` in a second backend
+  container. Use the same release, runtime database URLs, Redis database,
+  storage, E2B template and runtime settings as the API. Mount the same
+  volume if you use local storage. Override the image's HTTP health check
+  because the worker does not serve HTTP.
+
+Check **Report updates** under **Workspace status** on Home. **Worker
+available** means a worker could read a ready E2B template build. **Local
+only** means only applications configured for local execution can run.
+If shared updates stay paused, check the worker logs, the API key, the
+template build and the connection to E2B. The [executor check](architecture/applications.md#execution-availability)
+does not start a sandbox. Run an approved report and open the new edition
+as an eligible reader to verify execution and delivery. Saved editions
+remain readable when the worker is offline.
 
 ## Frontend
 
@@ -129,6 +160,9 @@ API_ORIGIN=https://app.example.com   # the frontend origin; exactly one origin
 
 One supported path, with the Dockerfiles in `docker/`. Set the backend variables
 from the sections above in a `backend.env` file (see Database, step 2).
+Export the three database URLs in the operator shell. Keep
+`MIGRATION_DATABASE_URL` out of `backend.env`. For an existing installation,
+follow the [upgrade procedure](operations.md#upgrade) before step 1.
 
 ```bash
 docker build -f docker/backend.Dockerfile -t cogniplane-backend .
@@ -136,8 +170,8 @@ docker build -f docker/frontend.Dockerfile \
   --build-arg NEXT_PUBLIC_API_URL=https://api.example.com -t cogniplane-frontend .
 
 # 1. Migrations: all three database URLs, once per release.
-docker run --rm -e DATABASE_URL=... -e MAINTENANCE_DATABASE_URL=... \
-  -e MIGRATION_DATABASE_URL=... cogniplane-backend node apps/backend/dist/scripts/migrate.js
+docker run --rm -e DATABASE_URL -e MAINTENANCE_DATABASE_URL \
+  -e MIGRATION_DATABASE_URL cogniplane-backend node apps/backend/dist/scripts/migrate.js
 
 # 2. Backend (port 3001). --stop-timeout: see the shutdown note in operations.md.
 #    Local storage: keep the volume and the two roots; with a bucket, drop them.
@@ -150,7 +184,14 @@ curl -fsS https://api.example.com/ready     # {"status":"ok"}
 
 # 3. Frontend (port 3000).
 docker run -d -p 3000:3000 cogniplane-frontend
+
+# 4. Fresh installation only. Issue the setup code in a private terminal.
+docker run --rm -it -e MIGRATION_DATABASE_URL cogniplane-backend node apps/backend/dist/scripts/auth-setup-code.js
 ```
+
+Open `/login` on the HTTPS frontend within 30 minutes and complete
+[first setup](architecture/local-accounts.md#first-setup). For an upgraded
+organization, sign in with the existing owner account.
 
 For MCP Apps, see the image note in [MCP
 Apps](architecture/mcp-apps.md#enable-render_interactive_ui). Put TLS in front
@@ -170,7 +211,8 @@ not all at once at the end. For Cloudflare Workers, build the frontend with
 - [ ] Backend has no `MIGRATION_DATABASE_URL`.
 - [ ] TLS in front of the backend and the frontend.
 - [ ] Private bucket.
-- [ ] `E2B_TEMPLATE_ID` matches the current build.
+- [ ] If enabled, `E2B_TEMPLATE_ID` matches the current build.
+- [ ] If reports refresh, [verify the worker and a new edition](#report-updates).
 - [ ] Backups cover PostgreSQL and object storage ([Backups and
   restore](operations.md#backups-and-restore)).
 - [ ] A scheduled delete for old `audit_events` and `tool_events` ([Audit

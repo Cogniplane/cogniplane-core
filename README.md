@@ -69,9 +69,8 @@ calls in that step run. This includes calls you already approved.
 ## Quickstart
 
 Install Node.js 26, Corepack, Docker with Compose, `lsof` and Poppler.
-Follow [getting started](docs/getting-started.md) to build your E2B template
-and configure a model provider key. Run `make dev` and open
-`http://localhost:3000`.
+Follow [getting started](docs/getting-started.md), run `make dev` and open
+`http://localhost:3000`. You can add a model provider and E2B later.
 
 ## Documentation
 

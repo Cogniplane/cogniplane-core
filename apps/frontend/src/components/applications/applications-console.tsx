@@ -1,8 +1,13 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
-import type { ApplicationRecord, DatasetRecord } from "@cogniplane/shared-types";
+import { useEffect, useState } from "react";
+import { useReportQuery } from "../reports/use-report-query";
+import { useDraftSlot } from "./use-draft-slot";
+import { ReportGovernance } from "./report-governance";
+import { WithdrawResults } from "./withdraw-results";
+import { CreateWork, Maintenance, SourceGrants } from "./work-controls";
+import { permits } from "@cogniplane/shared-types";
 
 import {
   listApplicationActions,
@@ -18,14 +23,22 @@ import { Button } from "../ui/button";
 
 export function ApplicationsConsole() {
   const { user } = useAuth();
+  return <Console key={JSON.stringify([user?.tenantId, user?.userId, user?.role])} />;
+}
+
+function Console() {
+  const { user } = useAuth();
   const isAdminOrOwner = user?.role === "owner" || user?.role === "admin";
 
-  const [applications, setApplications] = useState<ApplicationRecord[]>([]);
-  const [datasets, setDatasets] = useState<DatasetRecord[]>([]);
-  const [loading, setLoading] = useState(true);
+  const {data, error: loadError, refresh, offline, keepDraft} = useReportQuery("/applications", (signal) =>
+    Promise.all([listApplications(signal), listDatasets(signal)])
+  );
+  const [applications, datasets] = data ?? [[], []];
+  const loading = !data && !loadError && !offline;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [csvTargetId, setCsvTargetId] = useState<string | null>(null);
+  const [csvFile, setCsvFile] = useState<File | null>(null);
   const [csvText, setCsvText] = useState("");
   const [csvSourceSnapshotAt, setCsvSourceSnapshotAt] = useState("");
 
@@ -38,40 +51,6 @@ export function ApplicationsConsole() {
       active = false;
     };
   }, [isAdminOrOwner]);
-
-  const refresh = useCallback(async () => {
-    try {
-      const [apps, ds] = await Promise.all([listApplications(), listDatasets()]);
-      setApplications(apps);
-      setDatasets(ds);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load applications.");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    void Promise.all([listApplications(), listDatasets()])
-      .then(([apps, ds]) => {
-        if (!active) return;
-        setApplications(apps);
-        setDatasets(ds);
-        setError(null);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : "Failed to load applications.");
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
 
   async function handleSeedPilot() {
     setBusy(true);
@@ -114,13 +93,14 @@ export function ApplicationsConsole() {
 
   async function handleUploadCsv(event: React.FormEvent) {
     event.preventDefault();
-    if (!csvTargetId || !csvText.trim()) return;
+    if (!csvTargetId || (!csvFile && !csvText.trim())) return;
     setBusy(true);
     setError(null);
     try {
       const sourceSnapshotIso = csvSourceSnapshotAt.trim() ? new Date(csvSourceSnapshotAt).toISOString() : undefined;
-      await uploadDatasetCsvSnapshot(csvTargetId, csvText, sourceSnapshotIso);
+      await uploadDatasetCsvSnapshot(csvTargetId, csvFile ?? csvText, sourceSnapshotIso);
       setCsvTargetId(null);
+      setCsvFile(null);
       setCsvText("");
       setCsvSourceSnapshotAt("");
       await refresh();
@@ -131,7 +111,73 @@ export function ApplicationsConsole() {
     }
   }
 
-  return (
+  const target = datasets.find(ds => ds.datasetId === csvTargetId && permits(ds.access, "upload_csv"));
+  const checking = !data && keepDraft;
+  if (csvTargetId && !checking && !target) {
+    setCsvTargetId(null);
+    setCsvFile(null);
+    setCsvText("");
+    setCsvSourceSnapshotAt("");
+  }
+  const upload = useDraftSlot(checking, target ? (
+    <form key={csvTargetId} onSubmit={handleUploadCsv} className="space-y-3 rounded-xl border border-outline-variant bg-surface-container-low p-4">
+      <label className="block space-y-2 text-sm font-medium">
+        CSV file
+        <input type="file" accept=".csv,text/csv" className="block w-full" disabled={!!csvText.trim()} onChange={e => setCsvFile(e.target.files?.[0] ?? null)} />
+      </label>
+      <label htmlFor="csv-snapshot-input" className="block text-sm font-medium text-on-surface">
+        Paste CSV content for {target.name}
+      </label>
+      <textarea
+        disabled={!!csvFile}
+        id="csv-snapshot-input"
+        rows={6}
+        className="w-full rounded-md border border-input bg-surface-container-lowest p-2.5 font-mono text-xs text-on-surface"
+        placeholder="ticket_id,title,status,assignee,updated_at"
+        value={csvText}
+        onChange={(e) => setCsvText(e.target.value)}
+      />
+      <div className="space-y-1">
+        <label htmlFor="csv-source-snapshot-at" className="block text-xs font-medium text-on-surface-variant">
+          Source extract timestamp (local, defaults to upload time). Refresh uses the latest eligible source time.
+        </label>
+        <input
+          id="csv-source-snapshot-at"
+          type="datetime-local"
+          className="rounded-md border border-input bg-surface-container-lowest px-2.5 py-1.5 text-xs text-on-surface"
+          value={csvSourceSnapshotAt}
+          onChange={(e) => setCsvSourceSnapshotAt(e.target.value)}
+        />
+      </div>
+      <div className="flex justify-end gap-2">
+        <Button type="submit" disabled={busy || (!csvFile && !csvText.trim())}>
+          {busy ? "Uploading…" : "Save snapshot"}
+        </Button>
+      </div>
+    </form>
+  ) : null);
+  function withUpload(page: React.ReactNode) {
+    return <>{upload.draft}{page}</>;
+  }
+
+  // Keep the filters mounted across transient errors but hide all records
+  // until the same user has revalidated access.
+  const governance = (
+    <ReportGovernance key="governance" datasets={datasets} />
+  );
+  if (loadError || offline) {
+    return withUpload(
+      <div className="space-y-8">
+        {governance}
+        <p role="alert">
+          Could not check application and dataset access.{" "}
+          <Button variant="link" onClick={() => void refresh()}>Try again</Button>
+        </p>
+      </div>
+    );
+  }
+
+  return withUpload(
     <div className="space-y-8">
       {error ? (
         <p role="alert" className="rounded-lg border border-danger/40 bg-danger/10 px-4 py-3 text-sm text-danger">
@@ -139,6 +185,7 @@ export function ApplicationsConsole() {
         </p>
       ) : null}
 
+      {governance}
       <section className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -165,7 +212,7 @@ export function ApplicationsConsole() {
           </p>
         ) : applications.length === 0 ? (
           <div className="rounded-xl border border-outline-variant bg-surface-container-low p-6 text-sm text-on-surface-variant">
-            No applications yet. Owners or admins can seed the Phase 1A CSV pilot above.
+            No applications are available to you here. To build one, choose a CSV dataset with Builder access below.
           </div>
         ) : (
           <div className="grid gap-4 md:grid-cols-2">
@@ -187,13 +234,15 @@ export function ApplicationsConsole() {
                   ) : null}
                   <p className="text-xs text-on-surface-variant">
                     {app.activeReleaseId ? "Active release published" : "No active release (awaiting approval)"}
-                    {app.scheduleCron ? ` · Cron: ${app.scheduleCron} (${app.scheduleTimezone})` : ""}
+                    {app.reportState && app.reportState !== "active" ? ` · Delivery ${app.reportState}` : app.scheduleCron ? ` · Cron: ${app.scheduleCron} (${app.scheduleTimezone})` : ""}
                   </p>
                 </div>
-                <div className="flex justify-end">
-                  <Button asChild variant="outline" size="sm">
+                <p className="text-sm">Maintainer · {app.maintainerName ?? "Unassigned"}</p>
+                <div className="flex flex-wrap justify-end gap-2">
+                  <Maintenance key={app.responsibilityVersion} app={app} refresh={refresh} />
+                  {(!app.access || permits(app.access,"open")) && <Button asChild variant="outline" size="sm">
                     <Link href={`/applications/${encodeURIComponent(app.applicationId)}`}>Open report &amp; governance</Link>
-                  </Button>
+                  </Button>}
                 </div>
               </div>
             ))}
@@ -203,7 +252,10 @@ export function ApplicationsConsole() {
 
       <section className="space-y-4">
         <div>
-          <h2 className="text-lg font-semibold text-on-surface">Organization datasets</h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-lg font-semibold text-on-surface">Organization datasets</h2>
+            {isAdminOrOwner && <CreateWork refresh={refresh} />}
+          </div>
           <p className="text-sm text-on-surface-variant">
             Immutable snapshots stored in object storage with versioned schemas and freshness timestamps.
           </p>
@@ -246,10 +298,18 @@ export function ApplicationsConsole() {
                       ? ` · No source changes as of ${new Date(ds.sourceVerifiedAt).toLocaleString()}`
                       : ""}
                   </div>
+                  {ds.continuingReports?.map((report) => (
+                    <Link key={report.applicationId} className="block text-sm text-brand-strong underline [overflow-wrap:anywhere]"
+                      href={`/applications/${encodeURIComponent(report.applicationId)}/publication`}>
+                      Review audience · {report.title}{report.closed ? " (closed to new readers)" : ""}
+                    </Link>
+                  ))}
                 </div>
-                {isAdminOrOwner ? (
-                  <div className="flex flex-wrap items-center gap-2">
-                    {ds.sourceKind === "proxy_mcp" ? (
+                <div className="flex flex-wrap items-center gap-2">
+                    {ds.sourceKind === "csv_upload" && permits(ds.access,"manage_grants") && <SourceGrants dataset={ds} refresh={refresh} />}
+                    {ds.sourceKind === "csv_upload" && ds.access?.decisions.some(d => d.action==="manage_grants" && d.via==="data_owner") && <WithdrawResults dataset={ds} />}
+                    {permits(ds.access,"create_application") && <CreateWork dataset={ds} refresh={refresh} />}
+                    {ds.sourceKind === "proxy_mcp" ? isAdminOrOwner && (
                       <>
                         <Button
                           variant="outline"
@@ -268,54 +328,27 @@ export function ApplicationsConsole() {
                           {ds.syncEnabled ? "Turn off scheduled sync" : "Turn on scheduled sync"}
                         </Button>
                       </>
-                    ) : (
+                    ) : permits(ds.access,"upload_csv") && (
                       <Button
                         variant="outline"
                         size="sm"
-                        onClick={() => setCsvTargetId(csvTargetId === ds.datasetId ? null : ds.datasetId)}
+                        onClick={() => {
+                          setCsvText("");
+                          setCsvFile(null);
+                          setCsvSourceSnapshotAt("");
+                          setCsvTargetId(csvTargetId === ds.datasetId ? null : ds.datasetId);
+                        }}
                       >
                         {csvTargetId === ds.datasetId ? "Cancel" : "Upload new CSV snapshot"}
                       </Button>
                     )}
                   </div>
-                ) : null}
               </div>
             ))}
           </div>
         )}
 
-        {csvTargetId ? (
-          <form onSubmit={handleUploadCsv} className="space-y-3 rounded-xl border border-outline-variant bg-surface-container-low p-4">
-            <label htmlFor="csv-snapshot-input" className="block text-sm font-medium text-on-surface">
-              Paste CSV content for new immutable snapshot
-            </label>
-            <textarea
-              id="csv-snapshot-input"
-              rows={6}
-              className="w-full rounded-md border border-input bg-surface-container-lowest p-2.5 font-mono text-xs text-on-surface"
-              placeholder="ticket_id,title,status,assignee,updated_at"
-              value={csvText}
-              onChange={(e) => setCsvText(e.target.value)}
-            />
-            <div className="space-y-1">
-              <label htmlFor="csv-source-snapshot-at" className="block text-xs font-medium text-on-surface-variant">
-                Source extract timestamp (optional, defaults to upload time)
-              </label>
-              <input
-                id="csv-source-snapshot-at"
-                type="datetime-local"
-                className="rounded-md border border-input bg-surface-container-lowest px-2.5 py-1.5 text-xs text-on-surface"
-                value={csvSourceSnapshotAt}
-                onChange={(e) => setCsvSourceSnapshotAt(e.target.value)}
-              />
-            </div>
-            <div className="flex justify-end gap-2">
-              <Button type="submit" disabled={busy || !csvText.trim()}>
-                {busy ? "Uploading…" : "Save snapshot"}
-              </Button>
-            </div>
-          </form>
-        ) : null}
+        {upload.slot}
       </section>
     </div>
   );
