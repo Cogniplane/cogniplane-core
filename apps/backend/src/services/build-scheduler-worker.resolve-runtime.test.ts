@@ -48,13 +48,13 @@ const lastInput = () => vi.mocked(resolveRuntimeModel).mock.calls.at(-1)![0] as 
 
 describe("schedulerRuntimeResolver", () => {
   test("asks for the tenant's default model with that tenant's settings and catalog", async () => {
-    vi.mocked(resolveRuntimeModel).mockResolvedValue({ kind: "ok", runtimeAdapter, selectedModel: AVAILABLE_MODELS[0]!, selectedEffort: undefined });
+    vi.mocked(resolveRuntimeModel).mockResolvedValue({ kind: "ok", selectedModel: AVAILABLE_MODELS[0]!, selectedEffort: undefined });
     const { resolve, getOrCreateTenantSettings, list, hasKey } = resolver();
 
     await resolve("tenant-b");
 
     const input = lastInput();
-    expect(input).toMatchObject({ tenantId: "tenant-b", requestedModel: undefined, requestedEffort: undefined, runtimeAdapter });
+    expect(input).toMatchObject({ tenantId: "tenant-b", requestedModel: undefined, requestedEffort: undefined });
     // The key check goes to the tenant's credentials, unchanged.
     expect(await input.stores.hasProviderKey!("tenant-b", "openai")).toBe(true);
     expect(hasKey).toHaveBeenLastCalledWith("tenant-b", "openai");
@@ -70,7 +70,7 @@ describe("schedulerRuntimeResolver", () => {
 
   test("returns the adapter, the selected model, and its effort", async () => {
     const model = AVAILABLE_MODELS[0]!;
-    vi.mocked(resolveRuntimeModel).mockResolvedValue({ kind: "ok", runtimeAdapter, selectedModel: model, selectedEffort: "high" });
+    vi.mocked(resolveRuntimeModel).mockResolvedValue({ kind: "ok", selectedModel: model, selectedEffort: "high" });
 
     expect(await resolver().resolve("tenant-a")).toEqual({ kind: "ok", adapter: runtimeAdapter, modelId: model.id, effort: "high" });
   });

@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../api-client", () => ({
   API_URL: "http://api.test",
   createApiHeaders: (init?: HeadersInit) => new Headers(init),
+  fetchUrlWithAuthRetry: (url: string, init?: RequestInit) => fetch(url, init),
   refreshAccessToken: vi.fn(),
   request: vi.fn()
 }));

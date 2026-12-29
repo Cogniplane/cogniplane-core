@@ -208,6 +208,8 @@ export type ActiveTurnExtensionContext = {
   policyProofs: Map<TaskId, PolicyApprovalProof>;
   /** Server-minted card IDs keyed by `${assistantEntryId}:${callId}` (or `${assistantEntryId}:${idx}:${callId}` on duplicates). */
   cardIds: Map<string, string>;
+  /** Per-step memoization for parallel `beforeTool` gate evaluation keyed by `${conversationId}:${assistantEntryId}`. */
+  stepGateCache?: Map<string, Promise<StepApprovalPendingEntry[]>>;
   /** Session-scoped prompt builders. */
   getSystemPrompt: () => string | null;
   getWorkspaceNote: () => string | null;
@@ -504,74 +506,105 @@ export function createApprovalsExtension(
             return { block: conflictReason };
           }
 
-          const idCounts = new Map<string, number>();
-          for (const stepCall of callsToEvaluate) {
-            idCounts.set(stepCall.id, (idCounts.get(stepCall.id) ?? 0) + 1);
+          // Check whether this step's approval decision signal has already arrived
+          // BEFORE re-evaluating policy/approval gates, so a resolved rejection
+          // still governs the step even if policy rules changed mid-approval.
+          const existingSignal = await api.readSignal(StepApprovalSignal, stepKey, context);
+          if (existingSignal?.kind === "value") {
+            if (existingSignal.value.outcome === "approved") {
+              await runGuards();
+              return { arguments: cleanArgs };
+            }
+            const reason = existingSignal.value.reason ?? APPROVAL_DECLINED_SIBLING_REASON;
+            return { block: reason };
+          }
+          if (existingSignal?.kind === "expired") {
+            return { block: "Approval request expired." };
           }
 
-          const pendingEntries: StepApprovalPendingEntry[] = [];
+          const computePendingEntries = async (): Promise<StepApprovalPendingEntry[]> => {
+            const idCounts = new Map<string, number>();
+            for (const stepCall of callsToEvaluate) {
+              idCounts.set(stepCall.id, (idCounts.get(stepCall.id) ?? 0) + 1);
+            }
 
-          for (let idx = 0; idx < callsToEvaluate.length; idx++) {
-            const stepCall = callsToEvaluate[idx]!;
-            if (conflicts.has(`${idx}:${stepCall.id}`)) continue;
-            const stepCleanArgs = canonicalArgsByIndex[idx]!;
-            const isUniqueId = (idCounts.get(stepCall.id) ?? 0) === 1;
-            const cardKey = isUniqueId
-              ? `${assistantEntryId ?? api.taskId}:${stepCall.id}`
-              : `${assistantEntryId ?? api.taskId}:${idx}:${stepCall.id}`;
-            let serverCallId = ctx.cardIds.get(cardKey);
-            if (!serverCallId) {
-              serverCallId = uuidv7();
-              ctx.cardIds.set(cardKey, serverCallId);
-            }
-            const gate = await evaluateToolApprovalGate({
-              tenantId: ctx.tenantId,
-              toolCallId: serverCallId,
-              toolName: stepCall.name,
-              args: stepCleanArgs,
-              approvals: ctx.approvals,
-              mcpToolNames: ctx.mcpToolNames,
-              mcpToolServers: ctx.mcpToolServers,
-              mcpToolFacts: ctx.mcpToolFacts,
-              policyService: ctx.policyService,
-              policyContext: ctx.policyContext
-            });
-            if (gate.needsApproval) {
-              if (assistantEntryId === null) {
-                return { block: "Could not reconstruct the proposing tool step for approval." };
+            const entries: StepApprovalPendingEntry[] = [];
+
+            for (let idx = 0; idx < callsToEvaluate.length; idx++) {
+              const stepCall = callsToEvaluate[idx]!;
+              if (conflicts.has(`${idx}:${stepCall.id}`)) continue;
+              const stepCleanArgs = canonicalArgsByIndex[idx]!;
+              const isUniqueId = (idCounts.get(stepCall.id) ?? 0) === 1;
+              const cardKey = isUniqueId
+                ? `${assistantEntryId ?? api.taskId}:${stepCall.id}`
+                : `${assistantEntryId ?? api.taskId}:${idx}:${stepCall.id}`;
+              let serverCallId = ctx.cardIds.get(cardKey);
+              if (!serverCallId) {
+                serverCallId = uuidv7();
+                ctx.cardIds.set(cardKey, serverCallId);
               }
-              const uniqueRootCall = isRoot && isUniqueId;
-              pendingEntries.push({
-                modelCallId: stepCall.id,
-                serverCallId,
-                callIndex: idx,
-                argsHash: policyArgsHash(gate.cleanArgs),
-                action: {
-                  name: stepCall.name,
-                  args: gate.cleanArgs,
-                  ...(uniqueRootCall ? { modelCallId: stepCall.id, toolCallId: serverCallId } : {}),
-                  ...(gate.policyApproval ? { policyApproval: gate.policyApproval } : {})
-                }
+              const gate = await evaluateToolApprovalGate({
+                tenantId: ctx.tenantId,
+                toolCallId: serverCallId,
+                toolName: stepCall.name,
+                args: stepCleanArgs,
+                approvals: ctx.approvals,
+                mcpToolNames: ctx.mcpToolNames,
+                mcpToolServers: ctx.mcpToolServers,
+                mcpToolFacts: ctx.mcpToolFacts,
+                policyService: ctx.policyService,
+                policyContext: ctx.policyContext
               });
+              if (gate.needsApproval) {
+                if (assistantEntryId === null) {
+                  throw new Error("missing_assistant_entry");
+                }
+                const uniqueRootCall = isRoot && isUniqueId;
+                entries.push({
+                  modelCallId: stepCall.id,
+                  serverCallId,
+                  callIndex: idx,
+                  argsHash: policyArgsHash(gate.cleanArgs),
+                  action: {
+                    name: stepCall.name,
+                    args: gate.cleanArgs,
+                    ...(uniqueRootCall ? { modelCallId: stepCall.id, toolCallId: serverCallId } : {}),
+                    ...(gate.policyApproval ? { policyApproval: gate.policyApproval } : {})
+                  }
+                });
+              }
             }
+            return entries;
+          };
+
+          let pendingEntries: StepApprovalPendingEntry[];
+          try {
+            if (assistantEntryId !== null) {
+              const stepGateCache = (ctx.stepGateCache ??= new Map());
+              const gateCacheKey = `${api.conversationId}:${assistantEntryId}`;
+              let cached = stepGateCache.get(gateCacheKey);
+              if (!cached) {
+                cached = computePendingEntries();
+                stepGateCache.set(gateCacheKey, cached);
+                cached.catch(() => {
+                  if (stepGateCache.get(gateCacheKey) === cached) {
+                    stepGateCache.delete(gateCacheKey);
+                  }
+                });
+              }
+              pendingEntries = await cached;
+            } else {
+              pendingEntries = await computePendingEntries();
+            }
+          } catch (err) {
+            if (err instanceof Error && err.message === "missing_assistant_entry") {
+              return { block: "Could not reconstruct the proposing tool step for approval." };
+            }
+            throw err;
           }
 
           if (pendingEntries.length === 0) {
             return { arguments: cleanArgs };
-          }
-
-          // Check whether this step's approval decision signal has already arrived.
-          const signalState = await api.readSignal(StepApprovalSignal, stepKey, context);
-          if (signalState?.kind === "value") {
-            if (signalState.value.outcome === "approved") {
-              await runGuards();
-              return { arguments: cleanArgs };
-            }
-            const reason = signalState.value.reason ?? APPROVAL_DECLINED_SIBLING_REASON;
-            return { block: reason };
-          }
-          if (signalState?.kind === "expired") {
-            return { block: "Approval request expired." };
           }
 
           // Park this ToolTask until the whole step's approvals resolve or expire.
@@ -652,12 +685,8 @@ export function createWorkspaceExtension(
           return { output: [{ type: "text", text: "Session runtime is not active." }], isError: true };
         }
         // `beforeTool` already verified execution lease and tool-context liveness.
-
+        // `executeWorkspaceTool` runs `validateBuiltinToolArgs` before executing.
         const args = withoutPolicyApprovalMetadata((rawArgs ?? {}) as Record<string, unknown>);
-        const validationError = validateBuiltinToolArgs(def.name, args);
-        if (validationError) {
-          return { output: [{ type: "text", text: validationError }], isError: true };
-        }
 
         try {
           const executed = await executeWorkspaceTool(ctx.workspace, def.name, args);

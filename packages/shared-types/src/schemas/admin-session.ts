@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { RUNTIME_PROVIDERS } from "../primitives.js";
 import { IsoDateSchema } from "./_helpers.js";
 
 export const AdminSessionAlertKindSchema = z.enum([
@@ -16,7 +17,7 @@ export const AdminSessionAlertSchema = z.object({
 export type AdminSessionAlert = z.infer<typeof AdminSessionAlertSchema>;
 
 // Null when the session never started a runtime.
-const RuntimeProviderNullableSchema = z.literal("deep-agents").nullable();
+const RuntimeProviderNullableSchema = z.enum(RUNTIME_PROVIDERS).nullable();
 
 export const AdminSessionRowSchema = z.object({
   sessionId: z.string(),

@@ -40,10 +40,9 @@ const MAX_PAYLOAD_LENGTH = 1024;
 
 /**
  * Compute the `exp` claim for a runtime token. Callers pass `ttlMs` from
- * `config.RUNTIME_TOKEN_TTL_MS`. The token is minted once at workspace
- * bootstrap. Nothing refreshes it for the lifetime of the runtime, so the TTL
- * must outlive the longest realistic session. See the docstring on
- * `RUNTIME_TOKEN_TTL_MS` in config.ts for the trade-off.
+ * `config.RUNTIME_TOKEN_TTL_MS`. `PiDurableRuntimeAdapter` rotates the token
+ * in-place when remaining lifetime nears expiry; see the docstring on
+ * `RUNTIME_TOKEN_TTL_MS` in config.ts for sizing guidance.
  */
 export function runtimeTokenExpiry(ttlMs: number, now: Date = new Date()): string {
   return new Date(now.getTime() + ttlMs).toISOString();

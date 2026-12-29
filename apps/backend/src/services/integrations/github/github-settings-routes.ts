@@ -13,12 +13,8 @@ import { ensureUser } from "../../../lib/db.js";
 import { apiError, notFoundError } from "../../../lib/http-errors.js";
 import { parseRequestInput } from "../../../lib/route-validation.js";
 import { serialize } from "../../../lib/serialize-response.js";
-import {
-  ConnectionConfirmError,
-  connectionConfirmErrorStatus,
-  connectionSaverVersion
-} from "../../auth/security-change.js";
 import type { BuiltinConnectorInput } from "../../connectors/connector-module.js";
+import { createUserOAuthConnectionHandlers } from "../integration-oauth-routes.js";
 import {
   GithubConnectionError,
   GithubConnectionNotConfiguredError,
@@ -66,36 +62,25 @@ function sendGithubRepositoryError(reply: FastifyReply, error: unknown) {
 
 // Member routes. Tenant and user always come from `request.auth`.
 export function registerGithubSettingsRoutes(app: FastifyInstance, deps: GithubSettingsRouteDeps): void {
-  app.get("/me/github-connection", async (request) => {
-    const { userId, tenantId } = request.auth;
-    await ensureUser(app.db, userId);
-    const [status, enablement] = await Promise.all([
-      deps.githubConnections.getConnectionStatus(tenantId, userId),
-      deps.loadIntegrationEnablement(tenantId, "github")
-    ]);
-    return serialize(GithubConnectionStatusSchema, { ...status, ...enablement });
+  const handlers = createUserOAuthConnectionHandlers(app, {
+    integrationId: "github",
+    errorPrefix: "github",
+    statusSchema: GithubConnectionStatusSchema,
+    confirmRequestSchema: GithubConnectionConfirmRequestSchema,
+    userConnectionSchema: GithubUserConnectionSchema,
+    isNotConfiguredError: (error) => error instanceof GithubConnectionNotConfiguredError,
+    loadIntegrationEnablement: deps.loadIntegrationEnablement,
+    getConnectionStatus: (tenantId, userId) => deps.githubConnections.getConnectionStatus(tenantId, userId),
+    getAuthorizationUrl: (input) => deps.githubConnections.getAuthorizationUrl(input),
+    confirm: (tenantId, userId, body, version) =>
+      deps.githubConnections.confirm(tenantId, userId, body.githubUserId, version),
+    disconnect: (tenantId, userId) => deps.githubConnections.disconnect(tenantId, userId)
   });
 
-  app.post("/me/github-connection/authorize", async (request, reply) => {
-    const { userId, tenantId } = request.auth;
-    await ensureUser(app.db, userId);
-
-    try {
-      const { url, browserBinding } = await deps.githubConnections.getAuthorizationUrl({
-        tenantId,
-        userId,
-        ownerSecurityVersion: await connectionSaverVersion(request, app)
-      });
-      reply.setCookie(browserBinding.name, browserBinding.value, browserBinding.options);
-      return { url };
-    } catch (error) {
-      if (error instanceof GithubConnectionNotConfiguredError) {
-        reply.code(503);
-        return notFoundError("github_integration_not_configured");
-      }
-      throw error;
-    }
-  });
+  app.get("/me/github-connection", handlers.status);
+  app.post("/me/github-connection/authorize", handlers.authorize);
+  app.post("/me/github-connection/confirm", handlers.confirm);
+  app.delete("/me/github-connection", handlers.disconnect);
 
   // The choices for the allowed-repository list: what GitHub lets the member
   // reach. The model has no tool that calls this.
@@ -130,42 +115,5 @@ export function registerGithubSettingsRoutes(app: FastifyInstance, deps: GithubS
     } catch (error) {
       return sendGithubRepositoryError(reply, error);
     }
-  });
-
-  // The owner confirms a connection that a security change of the account
-  // suspended. The browser sends the GitHub account that the page shows.
-  app.post("/me/github-connection/confirm", async (request, reply) => {
-    const { userId, tenantId } = request.auth;
-    await ensureUser(app.db, userId);
-    const body = parseRequestInput(reply, GithubConnectionConfirmRequestSchema, request.body);
-    if (!body.ok) return body.response;
-    try {
-      const userConnection = await deps.githubConnections.confirm(
-        tenantId,
-        userId,
-        body.value.githubUserId,
-        await connectionSaverVersion(request, app)
-      );
-      return { userConnection: serialize(GithubUserConnectionSchema, userConnection) };
-    } catch (error) {
-      if (error instanceof ConnectionConfirmError) {
-        reply.code(connectionConfirmErrorStatus(error));
-        return apiError(`github_${error.code}`, error.message);
-      }
-      throw error;
-    }
-  });
-
-  app.delete("/me/github-connection", async (request, reply) => {
-    const { userId, tenantId } = request.auth;
-    await ensureUser(app.db, userId);
-    const removed = await deps.githubConnections.disconnect(tenantId, userId);
-    if (!removed) {
-      reply.code(404);
-      return notFoundError("github_connection_not_found");
-    }
-
-    reply.code(204);
-    return null;
   });
 }

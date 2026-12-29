@@ -12,6 +12,7 @@ import type { FastifyBaseLogger } from "fastify";
 import type { Pool } from "pg";
 
 import { SessionExecutionError, type SessionExecution, type SessionExecutionStore } from "../session-execution-store.js";
+import { TurnExecutionLease } from "../turn-execution.js";
 
 export type DueDurableWake = {
   tenantId: string;
@@ -269,19 +270,29 @@ export class PiDurableWakeWorker {
   }
 
   private async wakeOne(candidate: DueDurableWake): Promise<void> {
-    const acquireStartedAt = Date.now();
-    let lease: SessionExecution;
+    let lease: TurnExecutionLease;
     try {
-      lease = await this.deps.executions.acquire(
-        {
+      lease = await TurnExecutionLease.acquire({
+        executions: this.deps.executions,
+        actor: {
           tenantId: candidate.tenantId,
           sessionId: candidate.sessionId,
           userId: candidate.userId
         },
-        this.deps.leaseMs,
-        this.deps.caps,
-        "scheduled"
-      );
+        settings: {
+          leaseMs: this.deps.leaseMs,
+          heartbeatMs: Math.max(500, this.deps.heartbeatMs),
+          leaseMarginMs: Math.min(250, Math.floor(this.deps.leaseMs / 4)),
+          caps: this.deps.caps
+        },
+        turnContext: "scheduled",
+        onReleaseError: (err) => {
+          this.deps.logger.warn(
+            { err, sessionId: candidate.sessionId, executionId: lease.execution.executionId },
+            "Failed to release execution lease after Pi Durable wake"
+          );
+        }
+      });
     } catch (err) {
       if (err instanceof SessionExecutionError && err.code === "running_turn_limit") {
         this.cappedUsers.set(`${candidate.tenantId}:${candidate.userId}`, Date.now() + CAPPED_USER_SKIP_MS);
@@ -300,71 +311,44 @@ export class PiDurableWakeWorker {
       return;
     }
 
-    const wakeAbort = new AbortController();
-    const onStopAbort = () => wakeAbort.abort(this.stopAbort.signal.reason);
-    if (this.stopAbort.signal.aborted) {
-      wakeAbort.abort(this.stopAbort.signal.reason);
-    } else {
-      this.stopAbort.signal.addEventListener("abort", onStopAbort, { once: true });
+    // If shutdown started while acquiring the lease, release immediately and
+    // skip dispatching the wake so another replica can take over without waiting.
+    if (this.stopped || this.stopAbort.signal.aborted) {
+      await lease.release();
+      return;
     }
 
-    const safetyMarginMs = Math.min(250, Math.floor(this.deps.leaseMs / 4));
-    let heartbeatInFlight = false;
-    let leaseDeadlineTimer: NodeJS.Timeout | null = null;
-    // Anchor the deadline to when the acquire/heartbeat request STARTED (before
-    // DB round-trip latency), never when the response arrived, so a slow
-    // heartbeat cannot extend the local deadline past PostgreSQL's `expires_at`.
-    const armLeaseDeadline = (leaseStartedAt: number) => {
-      if (leaseDeadlineTimer) clearTimeout(leaseDeadlineTimer);
-      const remainingMs = Math.max(1, leaseStartedAt + this.deps.leaseMs - Date.now() - safetyMarginMs);
-      leaseDeadlineTimer = setTimeout(() => {
+    const wakeAbort = new AbortController();
+    const onStopAbort = () => {
+      lease.stopHeartbeat();
+      wakeAbort.abort(this.stopAbort.signal.reason);
+    };
+    this.stopAbort.signal.addEventListener("abort", onStopAbort, { once: true });
+
+    lease.startHeartbeat({
+      onLost: async () => {
         if (!wakeAbort.signal.aborted) {
           this.deps.logger.warn(
-            { tenantId: candidate.tenantId, sessionId: candidate.sessionId, executionId: lease.executionId },
-            "Pi Durable wake execution lease deadline exceeded; aborting in-flight wake"
-          );
-          wakeAbort.abort(new Error("Pi Durable wake execution lease deadline exceeded"));
-        }
-      }, remainingMs);
-      leaseDeadlineTimer.unref?.();
-    };
-    armLeaseDeadline(acquireStartedAt);
-
-    const heartbeatTimer = setInterval(() => {
-      if (wakeAbort.signal.aborted || heartbeatInFlight) return;
-      heartbeatInFlight = true;
-      const attemptStartedAt = Date.now();
-      void this.deps.executions
-        .heartbeat(lease, this.deps.leaseMs)
-        .then((alive) => {
-          if (alive) {
-            if (!wakeAbort.signal.aborted) armLeaseDeadline(attemptStartedAt);
-            return;
-          }
-          this.deps.logger.warn(
-            { tenantId: candidate.tenantId, sessionId: candidate.sessionId, executionId: lease.executionId },
+            { tenantId: candidate.tenantId, sessionId: candidate.sessionId, executionId: lease.execution.executionId },
             "Pi Durable wake execution lease lost; aborting in-flight wake"
           );
           wakeAbort.abort(new Error("Pi Durable wake execution lease lost"));
-        })
-        .catch((err: unknown) => {
-          this.deps.logger.warn(
-            { err, sessionId: candidate.sessionId, executionId: lease.executionId },
-            "Pi Durable wake execution heartbeat failed"
-          );
-        })
-        .finally(() => {
-          heartbeatInFlight = false;
-        });
-    }, Math.max(500, this.deps.heartbeatMs));
-    heartbeatTimer.unref?.();
+        }
+      },
+      onError: (err) => {
+        this.deps.logger.warn(
+          { err, sessionId: candidate.sessionId, executionId: lease.execution.executionId },
+          "Pi Durable wake execution heartbeat failed"
+        );
+      }
+    });
 
     try {
       await this.deps.runtime.wakeDurableSession({
         tenantId: candidate.tenantId,
         sessionId: candidate.sessionId,
         userId: candidate.userId,
-        execution: lease,
+        execution: lease.execution,
         signal: wakeAbort.signal,
         timeoutMs: this.deps.wakeTimeoutMs
       });
@@ -376,15 +360,8 @@ export class PiDurableWakeWorker {
         );
       }
     } finally {
-      clearInterval(heartbeatTimer);
-      if (leaseDeadlineTimer) clearTimeout(leaseDeadlineTimer);
       this.stopAbort.signal.removeEventListener("abort", onStopAbort);
-      await this.deps.executions.release(lease).catch((err: unknown) => {
-        this.deps.logger.warn(
-          { err, sessionId: candidate.sessionId, executionId: lease.executionId },
-          "Failed to release execution lease after Pi Durable wake"
-        );
-      });
+      await lease.release();
     }
   }
 }

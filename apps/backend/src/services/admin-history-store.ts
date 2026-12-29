@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
 import { z } from "zod";
 import { AdminHistoryIdSchema, type AdminHistoryDetailResponse, type AdminHistoryListQuery, type AdminHistoryListResponse } from "@cogniplane/shared-types";
+import { createCursorCodec, cursorFingerprint } from "../lib/cursor.js";
 import { type Pool, withAdminAggregateScope, withTenantScope } from "../lib/db.js";
 import { utcMicrosText } from "../lib/db-mappers.js";
 import { HISTORY_EVENTS, HISTORY_EVENT_TYPES, SETTINGS_EVENT, isHistoryEventType, projectHistoryEvent, type HistoryRow } from "./admin-history-projection.js";
@@ -23,16 +23,16 @@ function eventTypes(query: AdminHistoryListQuery): string[] {
     && (!query.section || (query.section === "agent" ? type === SETTINGS_EVENT
       : type === SETTINGS_EVENT || type.startsWith("admin.policy_rule."))));
 }
+const historyCursorCodec = createCursorCodec(CursorSchema);
 function scopeHash(tenantId: string, types: string[]): string {
-  return createHash("sha256").update(JSON.stringify([tenantId, types])).digest("hex");
+  return cursorFingerprint([tenantId, types]);
 }
 function decodeCursor(text: string, scope: string) {
-  try {
-    if (!/^[A-Za-z0-9_-]+$/.test(text)) throw new Error();
-    const parsed = CursorSchema.parse(JSON.parse(Buffer.from(text, "base64url").toString("utf8")));
-    if (parsed.scope !== scope || !Number.isFinite(Date.parse(parsed.at))) throw new Error();
-    return parsed;
-  } catch { throw new HistoryInputError("This history cursor is invalid for the selected filter."); }
+  const parsed = historyCursorCodec.decode(text);
+  if (!parsed || parsed.scope !== scope || !Number.isFinite(Date.parse(parsed.at))) {
+    throw new HistoryInputError("This history cursor is invalid for the selected filter.");
+  }
+  return parsed;
 }
 
 export class AdminHistoryStore {
@@ -49,7 +49,7 @@ export class AdminHistoryStore {
       [tenantId, types, cursor?.at ?? null, cursor?.id ?? null, query.limit + 1]);
       const rows = result.rows.slice(0, query.limit), last = rows.at(-1);
       return { items: rows.map(projectHistoryEvent), nextCursor: result.rows.length > query.limit && last
-        ? Buffer.from(JSON.stringify({ id: last.id, at: last.created_at, scope })).toString("base64url") : null };
+        ? historyCursorCodec.encode({ id: last.id, at: last.created_at, scope }) : null };
     });
   }
 

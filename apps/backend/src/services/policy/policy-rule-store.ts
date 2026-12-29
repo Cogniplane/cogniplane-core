@@ -336,6 +336,12 @@ export async function lockPolicyRules(client: PoolClient, tenantId: string): Pro
   await client.query("SELECT pg_advisory_xact_lock(hashtextextended('policy_rule:' || $1, 0))", [tenantId]);
 }
 
+// Read-only verification paths take a shared lock so concurrent reads do not
+// serialize each other while still blocking concurrent rule mutations.
+export async function lockPolicyRulesShared(client: PoolClient, tenantId: string): Promise<void> {
+  await client.query("SELECT pg_advisory_xact_lock_shared(hashtextextended('policy_rule:' || $1, 0))", [tenantId]);
+}
+
 async function appendPriority(client: PoolClient, tenantId: string): Promise<number> {
   const result = await client.query(
     `SELECT COALESCE(MAX(priority), -10) + 10 AS next FROM policy_rule WHERE tenant_id = $1`,

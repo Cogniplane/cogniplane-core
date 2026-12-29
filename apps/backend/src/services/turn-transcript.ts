@@ -22,7 +22,7 @@
 // usage read, and session cleanup. This object does not retry runtime or tool
 // actions, and it does not recover a turn after a process stops.
 
-import { EventType, type BaseEvent } from "@ag-ui/client";
+import { EventType, type BaseEvent } from "@ag-ui/core";
 import type { CogniplaneCustomEvent, TurnStopReason } from "@cogniplane/shared-types";
 
 import {

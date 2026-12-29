@@ -45,6 +45,14 @@ export async function lockTenantMembership(client: PoolClient, tenantId: string)
 }
 
 /**
+ * Shared read lock against concurrent membership/account changes in one tenant.
+ * Blocks writers taking `lockTenantMembership` while allowing readers to proceed concurrently.
+ */
+export async function lockTenantMembershipShared(client: PoolClient, tenantId: string): Promise<void> {
+  await client.query(TENANT_MEMBERSHIP_READ_LOCK_SQL, [tenantId]);
+}
+
+/**
  * The caller of a manager change: the user id, and for a local session the
  * security version it carries. A factor or password change of the caller
  * increments that version; an action whose session is older must not finish

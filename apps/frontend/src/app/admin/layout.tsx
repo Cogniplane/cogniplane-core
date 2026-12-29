@@ -29,7 +29,7 @@ const ADMIN_SECTION_TITLES: Record<AdminSectionId, { title: string; subtitle?: s
   "message-feedback": { title: "Message feedback", subtitle: "Ratings and notes from conversations." }
 };
 
-export default function AdminLayout({ children }: { children: ReactNode }) {
+function AdminLayoutShell({ children }: { children: ReactNode }) {
   const content = useRef<HTMLElement>(null);
   const pathname = usePathname();
   const activeSectionId = adminSectionForPath(pathname);
@@ -47,7 +47,7 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
   );
 
   return (
-    <AuthGuard requiredRoles={["admin", "owner"]}>
+    <>
       <a
         href="#admin-content"
         onClick={() => content.current?.focus()}
@@ -79,6 +79,14 @@ export default function AdminLayout({ children }: { children: ReactNode }) {
           {children}
         </main>
       </div>
+    </>
+  );
+}
+
+export default function AdminLayout({ children }: { children: ReactNode }) {
+  return (
+    <AuthGuard requiredRoles={["admin", "owner"]}>
+      <AdminLayoutShell>{children}</AdminLayoutShell>
     </AuthGuard>
   );
 }

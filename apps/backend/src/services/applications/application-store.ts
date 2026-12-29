@@ -32,7 +32,7 @@ import type { ArtifactStorage } from "../artifacts/artifact-storage.js";
 import { AuditEventStore } from "../audit-event-store.js";
 import type { ApplicationMailQueue } from "../mail/mail-outbox.js";
 import type { DataSettingChange } from "../mail/setting-change-notices.js";
-import { currentRole, isManager, lockTenantMembership } from "../member-authority.js";
+import { currentRole, isManager, lockTenantMembership, lockTenantMembershipShared } from "../member-authority.js";
 import { refreshProblems, reportTasks, runFailureAdvice } from "./report-continuity.js";
 import { sharedReports, readerReport } from "./report-reader.js";
 import { reportDeliveries, notWithdrawnSql, deliverResult, projectResult, readResults, withdrawalImpact, withdrawPublication } from "./publication-delivery.js";
@@ -40,12 +40,12 @@ import { deliveryContract, latestApprovalSql, closePublicationAudience, publicat
 import { changeReportLifecycle, lifecyclePreview } from "./report-lifecycle.js";
 import { changeMaintenance } from "./maintenance.js";
 import { applicationAccess, applicationProjection, checkBuilder, checkBuilderManifest, checkSource, liveActor, manager, requireDecision, scopedVisible } from "./work-access.js";
-import { lockPolicyRules } from "../policy/policy-rule-store.js";
+import { lockPolicyRulesShared } from "../policy/policy-rule-store.js";
 import { cancelApplicationActionsInTx, stageRunActionInTx } from "./application-action-store.js";
 import { type applicationCapacity, requireExecutor } from "./execution-capacity.js";
 import { ApplicationDomainError, assertLiveManagerInTx, selfApprovalError } from "./application-errors.js";
 import { discardPendingEventsInTx } from "./application-events.js";
-import { checkRunKillSwitchInTx } from "./application-policy.js";
+import { checkRunKillSwitchInTx, lockTenantSettingsShared } from "./application-policy.js";
 import {
   analyzeApplicationSqlAst,
   APPLICATION_ENGINE_VERSION,
@@ -131,35 +131,48 @@ async function resolveLatestPinnedInputsInTx(
   maxSnapshotAt?: Date,
   reviewedSource = false
 ): Promise<Record<string, PinnedInputSnapshot> | null> {
-  const pinned: Record<string, PinnedInputSnapshot> = {};
-  for (const dsSpec of inputs) {
-    const snapRes = maxSnapshotAt
-      ? await client.query<Record<string, unknown>>(
-          `SELECT s.*, d.source_verified_at
+  if (inputs.length === 0) return {};
+  const datasetIds = [...new Set(inputs.map((dsSpec) => dsSpec.datasetId))];
+  const snapRes = maxSnapshotAt
+    ? await client.query<Record<string, unknown>>(
+        `SELECT s.*, d.source_verified_at
+         FROM unnest($2::text[]) AS ds(dataset_id)
+         CROSS JOIN LATERAL (
+           SELECT s.*
            FROM dataset_snapshots s
-           LEFT JOIN datasets d
-             ON d.tenant_id = s.tenant_id AND d.dataset_id = s.dataset_id AND d.verified_snapshot_id = s.snapshot_id
-           WHERE s.tenant_id = $1 AND s.dataset_id = $2 AND s.source_snapshot_at <= $3
+           WHERE s.tenant_id = $1 AND s.dataset_id = ds.dataset_id AND s.source_snapshot_at <= $3
              AND (NOT $4::boolean OR NOT EXISTS (SELECT FROM application_publication_withdrawals w
                WHERE w.tenant_id=s.tenant_id AND w.dataset_id=s.dataset_id AND w.through_version>=s.version))
            ORDER BY s.source_snapshot_at DESC, s.version DESC
-           LIMIT 1`,
-          [tenantId, dsSpec.datasetId, maxSnapshotAt, reviewedSource]
-        )
-      : await client.query<Record<string, unknown>>(
-          `SELECT s.*, d.source_verified_at
+           LIMIT 1
+         ) s
+         LEFT JOIN datasets d
+           ON d.tenant_id = s.tenant_id AND d.dataset_id = s.dataset_id AND d.verified_snapshot_id = s.snapshot_id`,
+        [tenantId, datasetIds, maxSnapshotAt, reviewedSource]
+      )
+    : await client.query<Record<string, unknown>>(
+        `SELECT s.*, d.source_verified_at
+         FROM unnest($2::text[]) AS ds(dataset_id)
+         CROSS JOIN LATERAL (
+           SELECT s.*
            FROM dataset_snapshots s
-           LEFT JOIN datasets d
-             ON d.tenant_id = s.tenant_id AND d.dataset_id = s.dataset_id AND d.verified_snapshot_id = s.snapshot_id
-           WHERE s.tenant_id = $1 AND s.dataset_id = $2
+           WHERE s.tenant_id = $1 AND s.dataset_id = ds.dataset_id
            ORDER BY s.version DESC
-           LIMIT 1`,
-          [tenantId, dsSpec.datasetId]
-        );
-    if (snapRes.rowCount === 0) {
+           LIMIT 1
+         ) s
+         LEFT JOIN datasets d
+           ON d.tenant_id = s.tenant_id AND d.dataset_id = s.dataset_id AND d.verified_snapshot_id = s.snapshot_id`,
+        [tenantId, datasetIds]
+      );
+  const byDatasetId = new Map<string, Record<string, unknown>>(
+    snapRes.rows.map((row) => [String(row.dataset_id), row])
+  );
+  const pinned: Record<string, PinnedInputSnapshot> = {};
+  for (const dsSpec of inputs) {
+    const row = byDatasetId.get(dsSpec.datasetId);
+    if (!row) {
       return null;
     }
-    const row = snapRes.rows[0]!;
     // Only a run for a past reference time can select a snapshot without its file.
     if (row.storage_released_at) {
       throw new ApplicationDomainError(
@@ -739,27 +752,48 @@ export class ApplicationStore {
               )
             ).rows
           : [];
-      const testCasesRes = await client.query<Record<string, unknown>>(
-        `SELECT tc.*, f.inputs_json, f.erased_at
-         FROM application_test_cases tc
-         LEFT JOIN application_test_fixtures f
-           ON f.tenant_id = tc.tenant_id AND f.application_id = tc.application_id AND f.fixture_id = tc.fixture_id
-         WHERE tc.tenant_id = $1 AND tc.application_id = $2
-         ORDER BY CASE WHEN tc.status = 'active' THEN 0 ELSE 1 END, tc.created_at DESC LIMIT 200`,
-        [tenantId, applicationId]
-      );
-      const testResultsRes = await client.query<Record<string, unknown>>(
-        `SELECT * FROM application_test_results
-         WHERE tenant_id = $1 AND application_id = $2
-         ORDER BY executed_at DESC LIMIT 200`,
-        [tenantId, applicationId]
-      );
-
       const isManagerViewer = !viewer || viewer.role === "owner" || viewer.role === "admin";
-      const allReleases = releasesRes.rows.map((r) => mapRelease(r, isManagerViewer || canDraft));
+      const testCasesRows = isManagerViewer
+        ? (
+            await client.query<Record<string, unknown>>(
+              `SELECT tc.*, f.inputs_json, f.erased_at
+               FROM application_test_cases tc
+               LEFT JOIN application_test_fixtures f
+                 ON f.tenant_id = tc.tenant_id AND f.application_id = tc.application_id AND f.fixture_id = tc.fixture_id
+               WHERE tc.tenant_id = $1 AND tc.application_id = $2
+               ORDER BY CASE WHEN tc.status = 'active' THEN 0 ELSE 1 END, tc.created_at DESC LIMIT 200`,
+              [tenantId, applicationId]
+            )
+          ).rows
+        : [];
+      const testResultsRows = isManagerViewer
+        ? (
+            await client.query<Record<string, unknown>>(
+              `SELECT * FROM application_test_results
+               WHERE tenant_id = $1 AND application_id = $2
+               ORDER BY executed_at DESC LIMIT 200`,
+              [tenantId, applicationId]
+            )
+          ).rows
+        : [];
+
       const currentOutput = outputRes.rowCount ? mapOutput(outputRes.rows[0]!) : null;
+      const visibleReleaseRows = isManagerViewer
+        ? releasesRes.rows
+        : releasesRes.rows.filter((r) => {
+            const relId = String(r.release_id);
+            return (
+              (canDraft && String(r.created_by_user_id) === viewer?.userId) ||
+              relId === application.activeReleaseId ||
+              (currentOutput ? relId === currentOutput.releaseId : false)
+            );
+          });
+      // Only compute SQL AST analysis for releases whose SQL is visible to the caller.
+      const mappedReleases = visibleReleaseRows.map((r) =>
+        mapRelease(r, isManagerViewer || (canDraft && String(r.created_by_user_id) === viewer?.userId))
+      );
       const activeReleaseRaw = application.activeReleaseId
-        ? (allReleases.find((r) => r.releaseId === application.activeReleaseId) ?? null)
+        ? (mappedReleases.find((r) => r.releaseId === application.activeReleaseId) ?? null)
         : null;
 
       // Builders may inspect their own SQL. Approval notes stay private to managers.
@@ -776,21 +810,12 @@ export class ApplicationStore {
                 approvalNote: null,
                 astAnalysis: undefined
               };
-      const releases = isManagerViewer
-        ? allReleases
-        : allReleases
-            .filter(
-              (r) =>
-                (canDraft && r.createdByUserId === viewer?.userId) ||
-                r.releaseId === application.activeReleaseId ||
-                (currentOutput ? r.releaseId === currentOutput.releaseId : false)
-            )
-            .map(sanitizeRelease);
+      const releases = isManagerViewer ? mappedReleases : mappedReleases.map(sanitizeRelease);
       const activeRelease = activeReleaseRaw ? sanitizeRelease(activeReleaseRaw) : null;
 
       // Atomically authorize every dataset referenced by visible releases & outputs in this same transaction (H3).
       if (viewer) {
-        const visibleReleasesForAuth = isManagerViewer ? allReleases : releases;
+        const visibleReleasesForAuth = isManagerViewer ? mappedReleases : releases;
         const outputSnapshotIds = currentOutput ? Object.values(currentOutput.inputSnapshotIds).filter(Boolean) : [];
         let outputDatasetIds: string[] = [];
         if (outputSnapshotIds.length > 0) {
@@ -823,10 +848,10 @@ export class ApplicationStore {
             }
       );
       const testCases = isManagerViewer
-        ? testCasesRes.rows.map(mapTestCase)
+        ? testCasesRows.map(mapTestCase)
         : [];
       const testResults = isManagerViewer
-        ? testResultsRes.rows.map(mapTestResult)
+        ? testResultsRows.map(mapTestResult)
         : [];
       let releaseTestSummaries: Record<string, ReleaseTestSummary> | undefined;
       if (isManagerViewer) {
@@ -2461,9 +2486,11 @@ export class ApplicationStore {
   }): Promise<{ published: boolean; output: ApplicationOutputRecord | null; reason?: string }> {
     return withTenantScope(this.db, input.tenantId, async (client) => {
       // Membership and source changes precede policy and application locks.
-      await lockTenantMembership(client, input.tenantId);
-      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended('tenant_settings:' || $1, 0))`, [input.tenantId]);
-      await lockPolicyRules(client, input.tenantId);
+      // Shared locks let concurrent publications proceed while still blocking
+      // concurrent membership, tenant-setting, or policy-rule mutations.
+      await lockTenantMembershipShared(client, input.tenantId);
+      await lockTenantSettingsShared(client, input.tenantId);
+      await lockPolicyRulesShared(client, input.tenantId);
 
       const runPeek = await client.query<{ application_id: string }>(
         `SELECT application_id FROM application_runs WHERE tenant_id = $1 AND run_id = $2`,

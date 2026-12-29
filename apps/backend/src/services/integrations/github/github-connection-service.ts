@@ -1,5 +1,3 @@
-import { SignJWT, jwtVerify } from "jose";
-
 import type { AppConfig } from "../../../config.js";
 import { decrypt, encrypt } from "../../../lib/crypto-utils.js";
 import type { AuditEventStore } from "../../audit-event-store.js";
@@ -17,7 +15,11 @@ import {
   GithubConnectionNotConfiguredError
 } from "./github-connection-errors.js";
 import { normalizeAllowedRepositories } from "./github-repository-allowlist.js";
-import type { GithubOwnerConnectionRecord, GithubConnectionStore } from "./github-connection-store.js";
+import type {
+  GithubConnectionRecord,
+  GithubOwnerConnectionRecord,
+  GithubConnectionStore
+} from "./github-connection-store.js";
 import {
   isTokenExpired,
   parseScopes,
@@ -26,37 +28,20 @@ import {
 } from "./github-token-lifecycle.js";
 import {
   buildIntegrationRedirectUrl,
-  createOAuthBrowserBinding,
-  getSecretKey,
-  getVerificationKey,
-  oauthBrowserBindingMatches,
+  consumeOAuthState,
+  issueOAuthState,
+  SingleFlightRefresher,
   toIsoFromNow,
   type OAuthBrowserBindingCookie
 } from "../integration-oauth-helpers.js";
 import type { RuntimeInvalidator } from "../contracts.js";
 import { IntegrationOAuthStateStore } from "../integration-oauth-state-store.js";
-import { uuidv7 } from "../../../lib/uuid.js";
 import { assertBoundIntegrationAccount } from "../integration-account-binding.js";
 import { ConnectionConfirmError, OwnerSecurityVersionChangedError } from "../../auth/security-change.js";
 
 export { GithubConnectionError, GithubConnectionNotConfiguredError } from "./github-connection-errors.js";
 
 const GITHUB_USER_STATE_AUDIENCE = "cogniplane-github-user-connect";
-const GITHUB_STATE_ISSUER = "cogniplane";
-const GITHUB_STATE_TTL = "10m";
-const GITHUB_STATE_TTL_SECONDS = 10 * 60;
-
-type GithubUserStatePayload = {
-  tid: string;
-  sub: string;
-  jti: string;
-  // SHA-256 of the browser-binding cookie nonce.
-  bnh: string;
-  // Security version of the session that started the authorization. Absent
-  // when the request had no session. The callback has no session, so the
-  // connection stores this value (see services/auth/security-change.ts).
-  sv?: number;
-};
 
 export type GithubUserConnectionSummary = {
   githubUserId: string;
@@ -118,6 +103,8 @@ function toUserSummary(record: GithubOwnerConnectionRecord): GithubUserConnectio
 }
 
 export class GithubConnectionService {
+  private readonly refresher = new SingleFlightRefresher<GithubConnectionRecord | null>();
+
   constructor(
     private readonly config: AppConfig,
     private readonly store: Pick<
@@ -167,33 +154,23 @@ export class GithubConnectionService {
   }): Promise<{ url: string; browserBinding: OAuthBrowserBindingCookie }> {
     this.assertConfigured();
 
-    const jti = uuidv7();
-    const binding = createOAuthBrowserBinding(
-      "github",
-      this.config.GITHUB_OAUTH_REDIRECT_URI!,
-      GITHUB_STATE_TTL_SECONDS
-    );
-    await this.oauthStates.issue("github", jti, GITHUB_STATE_TTL_SECONDS);
-    const state = await new SignJWT({
-      tid: input.tenantId,
-      sub: input.userId,
-      jti,
-      bnh: binding.nonceHash,
-      ...(input.ownerSecurityVersion === null ? {} : { sv: input.ownerSecurityVersion })
-    } satisfies GithubUserStatePayload)
-      .setProtectedHeader({ alg: "HS256", kid: this.config.JWT_KEY_ID })
-      .setIssuer(GITHUB_STATE_ISSUER)
-      .setAudience(GITHUB_USER_STATE_AUDIENCE)
-      .setIssuedAt()
-      .setExpirationTime(GITHUB_STATE_TTL)
-      .sign(getSecretKey(this.config));
+    const { state, browserBinding } = await issueOAuthState({
+      config: this.config,
+      provider: "github",
+      audience: GITHUB_USER_STATE_AUDIENCE,
+      redirectUri: this.config.GITHUB_OAUTH_REDIRECT_URI!,
+      tenantId: input.tenantId,
+      userId: input.userId,
+      ownerSecurityVersion: input.ownerSecurityVersion,
+      oauthStates: this.oauthStates
+    });
 
     const url = new URL(GITHUB_OAUTH_AUTHORIZE_URL);
     url.searchParams.set("client_id", this.config.GITHUB_OAUTH_CLIENT_ID!);
     url.searchParams.set("redirect_uri", this.config.GITHUB_OAUTH_REDIRECT_URI!);
     url.searchParams.set("scope", "repo read:user user:email");
     url.searchParams.set("state", state);
-    return { url: url.toString(), browserBinding: binding.cookie };
+    return { url: url.toString(), browserBinding };
   }
 
   async completeAuthorization(input: {
@@ -213,44 +190,15 @@ export class GithubConnectionService {
       });
     }
 
-    let state: GithubUserStatePayload;
-    try {
-      const verified = await jwtVerify(
-        input.state,
-        (protectedHeader) => getVerificationKey(this.config, protectedHeader.kid),
-        {
-          issuer: GITHUB_STATE_ISSUER,
-          audience: GITHUB_USER_STATE_AUDIENCE,
-          algorithms: ["HS256"]
-        }
-      );
-      const payload = verified.payload as Partial<GithubUserStatePayload>;
-      if (
-        typeof payload.tid !== "string" ||
-        typeof payload.sub !== "string" ||
-        typeof payload.jti !== "string" ||
-        typeof payload.bnh !== "string"
-      ) {
-        return fallbackUrl;
-      }
-      // Check the browser binding before spending the state, so a callback
-      // from another browser cannot burn it.
-      if (!oauthBrowserBindingMatches(payload.bnh, input.browserNonce)) {
-        return fallbackUrl;
-      }
-      if (!(await this.oauthStates.consume("github", payload.jti))) {
-        return fallbackUrl;
-      }
-      state = {
-        tid: payload.tid,
-        sub: payload.sub,
-        jti: payload.jti,
-        bnh: payload.bnh,
-        ...(typeof payload.sv === "number" && Number.isInteger(payload.sv) ? { sv: payload.sv } : {})
-      };
-    } catch {
-      return fallbackUrl;
-    }
+    const state = await consumeOAuthState({
+      config: this.config,
+      provider: "github",
+      audience: GITHUB_USER_STATE_AUDIENCE,
+      state: input.state,
+      browserNonce: input.browserNonce,
+      oauthStates: this.oauthStates
+    });
+    if (!state) return fallbackUrl;
 
     try {
       const connection = await this.exchangeUserCodeForConnection(input.code);
@@ -369,12 +317,16 @@ export class GithubConnectionService {
     }
     assertBoundIntegrationAccount("GitHub", expectedAccountId, userConnection.githubUserId);
 
+    const refreshKey = `${tenantId}:${userId}:${userConnection.githubUserId}:${userConnection.refreshTokenEncrypted ?? ""}`;
     const refreshed = shouldRefreshToken(userConnection.accessTokenExpiresAt)
-      ? await refreshAndPersistAccessToken(this.config, this.store, userConnection)
+      ? await this.refresher.run(refreshKey, () =>
+          refreshAndPersistAccessToken(this.config, this.store, userConnection)
+        )
       : userConnection;
     if (!refreshed || isTokenExpired(refreshed.accessTokenExpiresAt)) {
       return null;
     }
+    assertBoundIntegrationAccount("GitHub", expectedAccountId, refreshed.githubUserId);
 
     await this.store.markTokenUsed(tenantId, userId);
     return {

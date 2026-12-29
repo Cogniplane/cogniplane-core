@@ -11,13 +11,8 @@ type CoverageThresholds = {
 
 type CoverageThresholdFile = {
   thresholds: CoverageThresholds;
-  importedThresholds: CoverageThresholds;
 };
 
-// Default coverage counts every production module, including modules no test
-// imports. Set COVERAGE_SCOPE=imported to preserve the older imported-module
-// measurement as a secondary trend.
-const coverageScope = process.env.COVERAGE_SCOPE === "imported" ? "imported" : "full";
 const thresholdsPath = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
   "../../.coverage-thresholds.json"
@@ -25,10 +20,7 @@ const thresholdsPath = path.join(
 const thresholdFile = JSON.parse(
   readFileSync(thresholdsPath, "utf-8")
 ) as CoverageThresholdFile;
-const thresholds =
-  coverageScope === "imported"
-    ? thresholdFile.importedThresholds
-    : thresholdFile.thresholds;
+const { thresholds } = thresholdFile;
 
 // Tests import test, expect, and vi from vitest. Globals stay off, so each file
 // shows where its helpers come from.
@@ -47,7 +39,7 @@ export default defineConfig({
     coverage: {
       provider: "v8",
       reporter: ["text", "html", "json-summary"],
-      ...(coverageScope === "full" ? { include: ["src/**/*.ts"] } : {}),
+      include: ["src/**/*.ts"],
       exclude: [
         "src/**/*.test.ts",
         "src/test-helpers/**",
@@ -59,12 +51,7 @@ export default defineConfig({
         // them as uncovered source that no test can ever execute. Verify a file
         // holds no runtime value before adding it here.
         "src/services/integrations/contracts.ts",
-        // Keep the imported trend comparable with its old denominator. The
-        // full-source run counts production entrypoints and omits only the
-        // local dashboard data generator.
-        ...(coverageScope === "imported"
-          ? ["src/scripts/**", "src/server.ts"]
-          : ["src/scripts/seed-dev-data.ts"])
+        "src/scripts/seed-dev-data.ts"
       ],
       thresholds: {
         lines: thresholds.lines,

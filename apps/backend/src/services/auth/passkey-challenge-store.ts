@@ -1,6 +1,7 @@
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 
 import type { StepUpAction } from "./step-up-store.js";
+import { RedisSingleUseTokenStore, type SingleUseTokenRedis } from "./redis-single-use-token-store.js";
 
 // The server half of a passkey ceremony: the challenge it sent, what the
 // ceremony is for, and who or what it is bound to. It lives in Redis under a
@@ -35,46 +36,34 @@ export type PasskeyChallenge = {
   createdAtMs: number;
 };
 
-export type PasskeyChallengeRedis = {
-  set(key: string, value: string, mode: "EX", ttlSeconds: number): Promise<unknown>;
-  getdel(key: string): Promise<string | null>;
-};
+export type PasskeyChallengeRedis = SingleUseTokenRedis;
 
 /** The binding key of a sign-in flow id, as stored in a challenge record. */
 export function flowKeyOf(flowId: string): string {
   return createHash("sha256").update(`passkey-flow:${flowId}`, "utf8").digest("hex");
 }
 
-function keyFor(id: string): string {
-  return `passkey_challenge:${createHash("sha256").update(id, "utf8").digest("hex")}`;
-}
-
-function isChallengeId(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9_-]{43}$/.test(value);
-}
-
 export class PasskeyChallengeStore {
-  constructor(private readonly redis: PasskeyChallengeRedis, private readonly now: () => number = Date.now) {}
+  private readonly tokens: RedisSingleUseTokenStore<PasskeyChallenge>;
+
+  constructor(redis: PasskeyChallengeRedis, private readonly now: () => number = Date.now) {
+    this.tokens = new RedisSingleUseTokenStore<PasskeyChallenge>(
+      redis,
+      "passkey_challenge",
+      PASSKEY_CHALLENGE_TTL_SECONDS
+    );
+  }
 
   async create(record: Omit<PasskeyChallenge, "createdAtMs">): Promise<string> {
-    const id = randomBytes(32).toString("base64url");
-    const stored: PasskeyChallenge = { ...record, createdAtMs: this.now() };
-    await this.redis.set(keyFor(id), JSON.stringify(stored), "EX", PASSKEY_CHALLENGE_TTL_SECONDS);
-    return id;
+    return this.tokens.issue({ ...record, createdAtMs: this.now() });
   }
 
   /** Ends the record and returns it, once, when it has this purpose. */
   async consume(id: unknown, purpose: PasskeyChallengePurpose): Promise<PasskeyChallenge | null> {
-    if (!isChallengeId(id)) return null;
-    const raw = await this.redis.getdel(keyFor(id));
-    if (!raw) return null;
-    try {
-      const record = JSON.parse(raw) as PasskeyChallenge;
-      if (record.purpose !== purpose) return null;
-      if (this.now() - record.createdAtMs > PASSKEY_CHALLENGE_TTL_SECONDS * 1000) return null;
-      return record;
-    } catch {
-      return null;
-    }
+    const record = await this.tokens.consume(id);
+    if (!record) return null;
+    if (record.purpose !== purpose) return null;
+    if (this.now() - record.createdAtMs > PASSKEY_CHALLENGE_TTL_SECONDS * 1000) return null;
+    return record;
   }
 }

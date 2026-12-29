@@ -18,7 +18,7 @@
 // The converter reads only the current history format
 // (`sessions.transcript_format`). The routes never send an older session here.
 
-import { EventType, type BaseEvent, type Message as AguiMessage } from "@ag-ui/client";
+import { EventType, type BaseEvent, type Message as AguiMessage } from "@ag-ui/core";
 import type { CustomEventValue } from "@cogniplane/shared-types";
 
 import { GENERATIVE_UI_RENDER_TOOL, RenderUiTurn } from "./pi-durable/render-ui.js";

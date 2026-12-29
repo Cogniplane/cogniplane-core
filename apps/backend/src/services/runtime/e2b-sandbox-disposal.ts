@@ -89,6 +89,7 @@ export class E2bSandboxDisposal {
         controller.abort();
         reject(new Error(`the provider did not answer the kill within ${timeoutMs} ms`));
       }, timeoutMs);
+      timer.unref?.();
     });
     try {
       const pending = Promise.resolve(Sandbox.kill(sandboxId, {

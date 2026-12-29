@@ -1,8 +1,8 @@
 import type { FastifyBaseLogger } from "fastify";
 import { z } from "zod";
 import { Readable } from "node:stream";
-import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
+import { createCursorCodec, cursorFingerprint } from "../lib/cursor.js";
 import type {
   ProjectFile,
   ProjectFileCreate,
@@ -30,7 +30,12 @@ import {
 import { withTenantScope, withTransaction, type Pool } from "../lib/db.js";
 import { uuidv7 } from "../lib/uuid.js";
 import { requireProjectAccess } from "./project-access.js";
-import { claimArtifactObjectGc, collectArtifactObject } from "./storage/storage-gc.js";
+import {
+  claimArtifactObjectGc,
+  collectArtifactObject,
+  consumePendingProjectFileStorageGc,
+  enqueueProjectFileStorageGc
+} from "./storage/storage-gc.js";
 import { artifactObjectReferencedSql } from "./storage/storage-references.js";
 import { StoredFileCommitUnknownError, withStoredFileTransaction } from "./storage/stored-file-transaction.js";
 import type { AuditEventType } from "./audit-event-types.js";
@@ -110,24 +115,23 @@ const pageCursorSchema = z.object({
   filter: z.string().regex(/^[a-f0-9]{24}$/),
 }).strict();
 type PageCursor = z.infer<typeof pageCursorSchema>;
+const pageCursorCodec = createCursorCodec(pageCursorSchema);
 
 function pageFingerprint(input: unknown): string {
-  return createHash("sha256").update(JSON.stringify(input)).digest("hex").slice(0, 24);
+  return cursorFingerprint(input, 24);
 }
 function readPageCursor(raw: string | undefined, sort: PageCursor["sort"], filter: string): PageCursor | null {
   if (!raw) return null;
-  try {
-    const decoded = Buffer.from(raw, "base64url");
-    if (decoded.toString("base64url") !== raw) throw new Error("Invalid encoding");
-    const result = pageCursorSchema.parse(JSON.parse(decoded.toString("utf8")));
-    if (result.sort !== sort || result.filter !== filter ||
-      (sort === "updated" && !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/.test(result.key))) {
-      throw new Error("Cursor does not match this view");
-    }
-    return result;
-  } catch {
+  const result = pageCursorCodec.decode(raw);
+  if (
+    !result ||
+    result.sort !== sort ||
+    result.filter !== filter ||
+    (sort === "updated" && !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/.test(result.key))
+  ) {
     throw new ProjectFileError("invalid_cursor", "Reload this file list and try again.", 400);
   }
+  return result;
 }
 // A history cursor is client input that goes into `$n::integer`. Accept only
 // the decimal text that `history` writes, in the range of a version number.
@@ -138,7 +142,7 @@ function readHistoryCursor(raw: string): number {
   return value;
 }
 function writePageCursor(cursor: PageCursor): string {
-  return Buffer.from(JSON.stringify(cursor)).toString("base64url");
+  return pageCursorCodec.encode(cursor);
 }
 function pickerEntry(row: Row): ProjectFilePickerEntry {
   return {
@@ -879,7 +883,9 @@ export class ProjectFileStore {
         415,
       );
     }
-    // Reject authorization and mode failures before storage work.
+    const storageKey = `project-files/${actor.projectId}/${uuidv7()}`;
+    // Reject authorization and mode failures before storage work, and pre-enqueue
+    // a leased GC row so a crash or failed rollback delete never leaks the object.
     // The insertion transaction repeats this check because the project mode
     // may change while the storage operation is in flight.
     await this.scoped(actor, true, async (db) => {
@@ -892,9 +898,15 @@ export class ProjectFileStore {
         throw new ProjectFileError("project_agent_read_only", "This project's agent file mode is read-only.");
       if (mode === "create-only" && input.targetFileId)
         throw new ProjectFileError("project_agent_create_only", "Create-only mode cannot update an existing project file.");
+      await enqueueProjectFileStorageGc(db, {
+        tenantId: actor.tenantId,
+        projectId: actor.projectId,
+        storageKey,
+        leased: true
+      });
     });
     const stored = await input.storage.put({
-      storageKey: `project-files/${actor.projectId}/${uuidv7()}`,
+      storageKey,
       stream: Readable.from([Buffer.from(input.content)])
     });
     try {
@@ -908,6 +920,18 @@ export class ProjectFileStore {
           throw new ProjectFileError("project_agent_read_only", "This project's agent file mode is read-only.");
         if (mode === "create-only" && input.targetFileId)
           throw new ProjectFileError("project_agent_create_only", "Create-only mode cannot update an existing project file.");
+        const claimed = await consumePendingProjectFileStorageGc(db, {
+          tenantId: actor.tenantId,
+          projectId: actor.projectId,
+          storageKey
+        });
+        if (!claimed) {
+          throw new ProjectFileError(
+            "project_upload_expired",
+            "The file upload took too long to complete. Try again.",
+            409
+          );
+        }
         await this.destination(db, actor, parsed.folderId);
         const fileId = uuidv7();
         const versionId = uuidv7();
@@ -1267,9 +1291,20 @@ export class ProjectFileStore {
         );
       return artifact;
     };
-    // Authorize before copying, then release the connection during storage I/O.
-    // Recheck the source and project in the insertion transaction below.
-    const original = await this.scoped(actor, true, readSource);
+    // Authorize and enqueue a leased pre-write GC claim before copying, then
+    // release the connection during storage I/O. Recheck the source and project
+    // and consume the claim in the insertion transaction below.
+    const storageKey = `project-files/${actor.projectId}/${uuidv7()}`;
+    const original = await this.scoped(actor, true, async (db) => {
+      const artifact = await readSource(db);
+      await enqueueProjectFileStorageGc(db, {
+        tenantId: actor.tenantId,
+        projectId: actor.projectId,
+        storageKey,
+        leased: true
+      });
+      return artifact;
+    });
     let stored: StoredArtifact | undefined;
     try {
       const handle = await storage.openReadStream(original.storage_key);
@@ -1288,7 +1323,7 @@ export class ProjectFileStore {
         }
       }
       stored = await storage.put({
-        storageKey: `project-files/${actor.projectId}/${uuidv7()}`,
+        storageKey,
         stream: Readable.from(boundedBytes()),
       });
       if (
@@ -1301,6 +1336,18 @@ export class ProjectFileStore {
         );
       const copied = stored;
       return await this.scoped(actor, true, async (db) => {
+        const claimed = await consumePendingProjectFileStorageGc(db, {
+          tenantId: actor.tenantId,
+          projectId: actor.projectId,
+          storageKey: copied.storageKey
+        });
+        if (!claimed) {
+          throw new ProjectFileError(
+            "project_upload_expired",
+            "The file copy took too long to complete. Try again.",
+            409,
+          );
+        }
         await this.destination(db, actor, input.folderId);
         if (input.kind === "published")
           await this.freePath(db, actor, input.name, input.folderId);

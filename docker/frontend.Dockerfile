@@ -29,18 +29,21 @@ WORKDIR /app
 # Node 25 and later do not include Corepack.
 RUN npm install -g corepack@0.36.0 && corepack enable
 
+# Copy workspace manifests before source trees so `.tsx` edits reuse the
+# cached `pnpm install` layer (matching backend.Dockerfile).
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY apps/frontend/package.json apps/frontend/package.json
 # pnpm install builds shared-types through its prepare script.
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json eslint.config.mjs ./
-COPY apps/frontend apps/frontend
 COPY packages/shared-types packages/shared-types
-# Next typechecks the host tests, which import the shared AG-UI history fixtures.
-COPY test-fixtures/agui test-fixtures/agui
 # Include the bundled SharePoint workspace packages.
 COPY private private/
-
 COPY patches patches
 
 RUN pnpm install --frozen-lockfile
+
+COPY apps/frontend apps/frontend
+# Next typechecks the host tests, which import the shared AG-UI history fixtures.
+COPY test-fixtures/agui test-fixtures/agui
 
 RUN pnpm --filter @cogniplane/frontend build
 

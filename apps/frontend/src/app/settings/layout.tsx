@@ -16,7 +16,7 @@ import { useAuth } from "../../lib/auth-context";
 // only — the file's *contents* are what differs between builds.
 import "../../overlays";
 
-export default function SettingsLayout({ children }: { children: ReactNode }) {
+function SettingsLayoutShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const { liveSections, navigationItems: filteredNavigationItems } =
     useEnabledSettingsSections();
@@ -44,26 +44,32 @@ export default function SettingsLayout({ children }: { children: ReactNode }) {
   );
 
   return (
-    <AuthGuard>
-      <main className="grid min-h-screen grid-cols-1 grid-rows-[auto_1fr] bg-background md:grid-rows-1 md:grid-cols-[200px_minmax(0,1fr)] lg:grid-cols-[220px_minmax(0,1fr)]">
-        <ConsoleNavigation
-          sectionLabel="Settings"
-          ariaLabel="Settings sections"
-          activeSectionId={activeSectionId}
-          navigationItems={navigationItems}
-          basePath="/settings"
+    <main className="grid min-h-screen grid-cols-1 grid-rows-[auto_1fr] bg-background md:grid-rows-1 md:grid-cols-[200px_minmax(0,1fr)] lg:grid-cols-[220px_minmax(0,1fr)]">
+      <ConsoleNavigation
+        sectionLabel="Settings"
+        ariaLabel="Settings sections"
+        activeSectionId={activeSectionId}
+        navigationItems={navigationItems}
+        basePath="/settings"
+      />
+
+      <div className="mx-auto w-full min-w-0 max-w-6xl px-4 pb-10 pt-4 md:px-8 md:pt-6">
+        <ConsolePageHeader
+          title={activeSection?.title ?? activeSection?.label ?? "Connected accounts"}
+          subtitle={activeSection?.subtitle}
+          destinations={["home", "artifacts", "admin"]}
         />
 
-        <div className="mx-auto w-full min-w-0 max-w-6xl px-4 pb-10 pt-4 md:px-8 md:pt-6">
-          <ConsolePageHeader
-            title={activeSection?.title ?? activeSection?.label ?? "Connected accounts"}
-            subtitle={activeSection?.subtitle}
-            destinations={["home", "artifacts", "admin"]}
-          />
+        {children}
+      </div>
+    </main>
+  );
+}
 
-          {children}
-        </div>
-      </main>
+export default function SettingsLayout({ children }: { children: ReactNode }) {
+  return (
+    <AuthGuard>
+      <SettingsLayoutShell>{children}</SettingsLayoutShell>
     </AuthGuard>
   );
 }

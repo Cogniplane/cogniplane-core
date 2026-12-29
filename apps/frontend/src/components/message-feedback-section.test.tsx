@@ -82,6 +82,32 @@ it("sorts model names ignoring case and comparing digit runs as numbers", async 
   expect(names()).toEqual(["model 10", "model 2", "Beta", "alpha"]);
 });
 
+it("sorts numeric Up/Down columns descending first and supports Shift-click secondary sort", async () => {
+  const byModel = [
+    { modelName: "TieLow", thumbsUp: 5, thumbsDown: 1, total: 6, ratePercent: 83 },
+    { modelName: "TieHigh", thumbsUp: 5, thumbsDown: 4, total: 9, ratePercent: 56 },
+    { modelName: "Top", thumbsUp: 9, thumbsDown: 0, total: 9, ratePercent: 100 }
+  ];
+  api.fetch.mockResolvedValue({ ...stats, byModel });
+  mount();
+  await screen.findByText("4 rated responses");
+  fireEvent.click(screen.getByRole("button", { name: "By model" }));
+  const table = await screen.findByRole("table");
+  const up = within(table).getByRole("button", { name: "Up, not sorted" });
+  const down = within(table).getByRole("button", { name: "Down, not sorted" });
+  const names = () => within(table).getAllByRole("row").slice(1)
+    .map(row => within(row).getAllByRole("cell")[0].textContent);
+
+  // First click on Up sorts descending (9, 5, 5).
+  fireEvent.click(up);
+  expect(names()[0]).toBe("Top");
+  expect(up.closest("th")?.getAttribute("aria-sort")).toBe("descending");
+
+  // Shift-click on Down sorts tied Up rows by Down descending (4 before 1).
+  fireEvent.click(down, { shiftKey: true });
+  expect(names()).toEqual(["Top", "TieHigh", "TieLow"]);
+});
+
 it("keeps the local reload mounted and focused through a failed-first-read retry and blocks duplicate reads", async () => {
   let resolve!: (value: MessageFeedbackStats) => void;
   api.fetch.mockRejectedValueOnce(new Error("Reporting unavailable"))
@@ -146,4 +172,38 @@ it("explains an unavailable route without showing empty report controls", async 
   await screen.findByText("Message feedback reporting is not available on this deployment yet.");
   expect(screen.queryByRole("button", { name: "7d" })).toBeNull();
   expect(screen.queryByText("No feedback recorded in this period.")).toBeNull();
+});
+
+it("preserves primary sort column priority when shift-toggling an existing column", async () => {
+  api.fetch.mockResolvedValue({
+    ...stats,
+    byModel: [
+      { modelName: "model-low-up-mid-down", thumbsUp: 1, thumbsDown: 3, total: 4, ratePercent: 25 },
+      { modelName: "model-high-up-low-down", thumbsUp: 5, thumbsDown: 1, total: 6, ratePercent: 83 },
+      { modelName: "model-high-up-high-down", thumbsUp: 5, thumbsDown: 8, total: 13, ratePercent: 38 }
+    ]
+  });
+  mount();
+  await screen.findByText("4 rated responses");
+  fireEvent.click(screen.getByRole("button", { name: "By model" }));
+  await screen.findByText("model-low-up-mid-down");
+
+  const byModelTable = screen.getByRole("table");
+  const upHeader = within(byModelTable).getByRole("columnheader", { name: /^Up/ });
+  const downHeader = within(byModelTable).getByRole("columnheader", { name: /^Down/ });
+
+  // Click Up (desc), Shift-click Down (secondary desc), then Shift-click Up (flip Up to asc while keeping Up primary).
+  fireEvent.click(within(upHeader).getByRole("button"));
+  fireEvent.click(within(downHeader).getByRole("button"), { shiftKey: true });
+  fireEvent.click(within(upHeader).getByRole("button"), { shiftKey: true });
+
+  const modelOrder = within(byModelTable)
+    .getAllByRole("row")
+    .slice(1)
+    .map((row) => row.querySelector("td")?.textContent);
+  expect(modelOrder).toEqual([
+    "model-low-up-mid-down",
+    "model-high-up-high-down",
+    "model-high-up-low-down"
+  ]);
 });

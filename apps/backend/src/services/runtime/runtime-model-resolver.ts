@@ -9,7 +9,7 @@ import {
   listEnabledModels
 } from "../../domain/model-availability.js";
 import type { ModelAvailabilitySettings } from "../../domain/model-availability.js";
-import type { RuntimeAdapter, RuntimeReasoningEffort } from "../../runtime-contracts.js";
+import type { RuntimeReasoningEffort } from "../../runtime-contracts.js";
 
 export type ResolverModel = (typeof AVAILABLE_MODELS)[number];
 
@@ -17,7 +17,6 @@ export type RuntimeResolutionInput = {
   tenantId: string;
   requestedModel: string | undefined;
   requestedEffort: string | undefined;
-  runtimeAdapter: RuntimeAdapter;
   stores: {
     /**
      * Presence check for the SELECTED model's provider. Absent means "don't
@@ -42,7 +41,6 @@ export type RuntimeResolutionInput = {
 export type RuntimeResolutionResult =
   | {
       kind: "ok";
-      runtimeAdapter: RuntimeAdapter;
       selectedModel: ResolverModel;
       /**
        * The effort the turn should run with: the validated requested effort,
@@ -110,7 +108,7 @@ async function pickDefaultForConfiguredProvider(
 export async function resolveRuntimeModel(
   input: RuntimeResolutionInput
 ): Promise<RuntimeResolutionResult> {
-  const { stores, tenantId, requestedModel, runtimeAdapter } = input;
+  const { stores, tenantId, requestedModel } = input;
 
   // Tenant catalog (built-ins + admin-added custom models) and availability
   // settings (admin-controlled enablement + default-effort overrides). Absent
@@ -250,5 +248,5 @@ export async function resolveRuntimeModel(
     selectedEffort = effective ?? undefined;
   }
 
-  return { kind: "ok", runtimeAdapter, selectedModel, selectedEffort };
+  return { kind: "ok", selectedModel, selectedEffort };
 }

@@ -59,14 +59,81 @@ function errorText(error: unknown): string {
 /** Queues an artifact object of a session in the caller's transaction. */
 export async function enqueueSessionStorageGc(
   client: Queryable,
-  row: { tenantId: string; sessionId: string; storageKey: string }
+  row: { tenantId: string; sessionId: string; storageKey: string; leased?: boolean }
 ): Promise<void> {
+  if (row.leased) {
+    await client.query(
+      `INSERT INTO session_storage_gc (tenant_id, session_id, storage_key, attempts, next_attempt_at, pending_upload)
+       VALUES ($1, $2, $3, 1, ${LEASE_SQL}, true)
+       ON CONFLICT DO NOTHING`,
+      [row.tenantId, row.sessionId, row.storageKey]
+    );
+    return;
+  }
   await client.query(
     `INSERT INTO session_storage_gc (tenant_id, session_id, storage_key)
      VALUES ($1, $2, $3)
      ON CONFLICT DO NOTHING`,
     [row.tenantId, row.sessionId, row.storageKey]
   );
+}
+
+/**
+ * Consumes a still-valid pre-write upload claim inside the commit transaction
+ * that publishes the live artifact reference. Executes through the narrow
+ * tenant-scoped SECURITY DEFINER function so `app_user` retains INSERT-only
+ * table grants on `session_storage_gc` and cannot consume collector leases or
+ * deletion queue rows.
+ */
+export async function consumePendingSessionStorageGc(
+  client: Queryable,
+  row: { tenantId: string; sessionId: string; storageKey: string }
+): Promise<boolean> {
+  const result = await client.query<{ consumed: boolean }>(
+    `SELECT public.consume_session_storage_gc_claim($1, $2) AS consumed`,
+    [row.sessionId, row.storageKey]
+  );
+  return result.rows[0]?.consumed === true;
+}
+
+/** Queues a project file object in the caller's transaction. */
+export async function enqueueProjectFileStorageGc(
+  client: Queryable,
+  row: { tenantId: string; projectId: string; storageKey: string; leased?: boolean }
+): Promise<void> {
+  if (row.leased) {
+    await client.query(
+      `INSERT INTO project_file_storage_gc (tenant_id, project_id, storage_key, attempts, next_attempt_at, pending_upload)
+       VALUES ($1, $2, $3, 1, ${LEASE_SQL}, true)
+       ON CONFLICT DO NOTHING`,
+      [row.tenantId, row.projectId, row.storageKey]
+    );
+    return;
+  }
+  await client.query(
+    `INSERT INTO project_file_storage_gc (tenant_id, project_id, storage_key)
+     VALUES ($1, $2, $3)
+     ON CONFLICT DO NOTHING`,
+    [row.tenantId, row.projectId, row.storageKey]
+  );
+}
+
+/**
+ * Consumes a still-valid pre-write upload claim inside the commit transaction
+ * that publishes the live project file version. Executes through the narrow
+ * tenant-scoped SECURITY DEFINER function so `app_user` retains INSERT-only
+ * table grants on `project_file_storage_gc` and cannot consume collector leases
+ * or deletion queue rows.
+ */
+export async function consumePendingProjectFileStorageGc(
+  client: Queryable,
+  row: { tenantId: string; projectId: string; storageKey: string }
+): Promise<boolean> {
+  const result = await client.query<{ consumed: boolean }>(
+    `SELECT public.consume_project_file_storage_gc_claim($1, $2) AS consumed`,
+    [row.projectId, row.storageKey]
+  );
+  return result.rows[0]?.consumed === true;
 }
 
 /**
@@ -106,6 +173,7 @@ export async function claimArtifactObjectGc(
   limit: number
 ): Promise<ArtifactObjectGcRow[]> {
   const owner = ARTIFACT_OBJECT_QUEUES[queue];
+  const clearPendingUpload = queue === "application_storage_gc" ? "" : ", pending_upload = false";
   const claimed = await db.query<{ tenant_id: string; owner_id: string; storage_key: string }>(
     `WITH candidates AS (
        SELECT tenant_id, ${owner}, storage_key
@@ -116,7 +184,7 @@ export async function claimArtifactObjectGc(
        FOR UPDATE SKIP LOCKED
      )
      UPDATE ${queue} AS gc
-     SET attempts = gc.attempts + 1, next_attempt_at = ${LEASE_SQL}
+     SET attempts = gc.attempts + 1, next_attempt_at = ${LEASE_SQL}${clearPendingUpload}
      FROM candidates
      WHERE gc.tenant_id = candidates.tenant_id
        AND gc.${owner} = candidates.${owner}

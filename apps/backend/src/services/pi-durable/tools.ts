@@ -12,12 +12,7 @@ export const RESERVED_BUILTIN_TOOL_NAMES: ReadonlySet<string> = new Set([
   ...READ_ONLY_BUILTIN_TOOLS,
   "task",
   "write_todos",
-  GENERATIVE_UI_RENDER_TOOL,
-  "start_async_task",
-  "check_async_task",
-  "update_async_task",
-  "cancel_async_task",
-  "list_async_tasks"
+  GENERATIVE_UI_RENDER_TOOL
 ]);
 
 const LARGE_TOOL_RESULT_CHARS = 80_000;

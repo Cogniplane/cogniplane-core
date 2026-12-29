@@ -17,7 +17,6 @@ import { useElementWidth } from "../hooks/use-element-width";
 import { LiveTurnStore, useLiveTurn } from "../lib/agui/live-turn-store";
 import { useAuth } from "../lib/auth-context";
 import { fetchModels } from "../lib/api-client";
-import { keepTabInside, makeBackgroundInert, tabbableWithin } from "../lib/inert-background";
 import { isApplePlatform, matchesShortcut, SHORTCUTS, useShortcut } from "../lib/keyboard-shortcuts";
 import { queryKeys } from "../lib/query-keys";
 import { takeDraftResolution, type DraftResolution } from "../lib/project-draft-resolution";
@@ -40,7 +39,12 @@ import { useProjectFileSelection } from "../hooks/use-project-library";
 import { MAX_PROJECT_FILE_SELECTIONS, ProjectFileSelection } from "./project-file-selection";
 import { Button } from "./ui/button";
 import { ChatRenderBoundary, WorkspaceLoading, WorkspaceNoSession } from "./workspace-main-state";
-import { WORKSPACE_DRAWER_BACKDROP, WORKSPACE_DRAWER_SURFACE, WorkspaceDrawerHeader } from "./workspace-drawer";
+import {
+  WORKSPACE_DRAWER_SURFACE,
+  WorkspaceDrawerBackdrop,
+  WorkspaceDrawerHeader,
+  useModalDrawer
+} from "./workspace-drawer";
 
 // CopilotKit + @ag-ui/client are large and browser-only (the chat host drives a
 // live HttpAgent in the browser — it never needs to server-render). Loading it
@@ -353,6 +357,7 @@ export function ChatShell() {
 
   const fileSources = useFileSources({
     selectedSessionId: sessionList.selectedSessionId,
+    isOpen: activeFileSourceId !== null,
     onError: setSessionListError,
     onRefreshArtifacts: async () => {
       if (!sessionList.selectedSessionId) return;
@@ -514,61 +519,21 @@ export function ChatShell() {
   const paneRef = useRef<HTMLElement | null>(null);
   const paneBackdropRef = useRef<HTMLButtonElement | null>(null);
   const paneCloseRef = useRef<HTMLButtonElement | null>(null);
-  const paneOpenerRef = useRef<HTMLElement | null>(null);
   const artifactToggleRef = useRef<HTMLButtonElement | null>(null);
-  useEffect(() => {
-    if (!isPaneModal) return;
-    const pane = paneRef.current;
-    const active = document.activeElement;
-    paneOpenerRef.current = active instanceof HTMLElement && active !== document.body && !pane?.contains(active)
-      ? active : artifactToggleRef.current;
-    const undo = makeBackgroundInert([pane, paneBackdropRef.current]);
-    if (!pane?.contains(document.activeElement)) paneCloseRef.current?.focus();
-    // Escape closes the modal pane. It is marked as handled, and the open
-    // dialog role makes the Stop shortcut stand aside in either listener order.
-    // A nested dialog or menu takes Escape first and marks it, so this
-    // listener leaves that Escape alone.
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
+  const { onKeyDown: onPaneKeyDown } = useModalDrawer({
+    modal: isPaneModal,
+    open: showArtifactPane,
+    containerRef: paneRef,
+    backdropRef: paneBackdropRef,
+    closeRef: paneCloseRef,
+    fallbackFocusRef: artifactToggleRef,
+    onClose: () => setIsArtifactPaneOpen(false),
+    windowEscape: true,
+    matchesExtraCloseKey: (event, container) => {
       const toggle = matchesShortcut(event, SHORTCUTS.toggleArtifacts, isApplePlatform());
-      // A nested portal owns its shortcuts, including the panel toggle.
-      if (toggle && !pane?.contains(event.target as Node)) return;
-      if (event.key !== "Escape" && !toggle) return;
-      event.preventDefault();
-      setIsArtifactPaneOpen(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      undo();
-    };
-  }, [isPaneModal]);
-  const wasPaneModal = useRef(isPaneModal);
-  useEffect(() => {
-    if (wasPaneModal.current && !isPaneModal && showArtifactPane && document.activeElement === document.body) {
-      // The modal Close disappears when the drawer becomes an inline panel.
-      const control = paneRef.current ? tabbableWithin(paneRef.current)[0] : null;
-      (control ?? artifactToggleRef.current)?.focus();
+      return toggle && Boolean(container?.contains(event.target as Node));
     }
-    wasPaneModal.current = isPaneModal;
-  }, [isPaneModal, showArtifactPane]);
-  const wasPaneShown = useRef(showArtifactPane);
-  useEffect(() => {
-    if (wasPaneShown.current && !showArtifactPane) {
-      const opener = paneOpenerRef.current;
-      paneOpenerRef.current = null;
-      const active = document.activeElement;
-      const focusLost = Boolean(paneRef.current?.contains(active))
-        || Boolean(opener && (active === null || active === document.body));
-      if (focusLost) (opener?.isConnected ? opener : artifactToggleRef.current)?.focus();
-    }
-    wasPaneShown.current = showArtifactPane;
-  }, [showArtifactPane]);
-  const onPaneKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
-    // Keys from a portal of a nested menu bubble here through React. They are not the pane's.
-    if (!isPaneModal || event.key !== "Tab" || !event.currentTarget.contains(event.target as Node)) return;
-    keepTabInside(event, event.currentTarget);
-  };
+  });
 
   return (
     <div className={`relative grid h-dvh grid-cols-1 overflow-hidden transition-[grid-template-columns] duration-200 ease-[var(--ease-standard)] motion-reduce:transition-none ${sidebarColClass}`}>
@@ -834,17 +799,7 @@ export function ChatShell() {
           {hasSession ? (
             <>
               {isPaneModal ? (
-                // A tap outside the drawer closes it. Close in the drawer is
-                // the named control, so this one stays out of Tab and the
-                // accessibility tree.
-                <button
-                  ref={paneBackdropRef}
-                  type="button"
-                  aria-hidden="true"
-                  tabIndex={-1}
-                  className={WORKSPACE_DRAWER_BACKDROP}
-                  onClick={() => setIsArtifactPaneOpen(false)}
-                />
+                <WorkspaceDrawerBackdrop backdropRef={paneBackdropRef} onClose={() => setIsArtifactPaneOpen(false)} />
               ) : null}
               {/* The handle is 4px in the grid. Its hit area reaches 6px to
                   each side, and the line in the middle shows hover, drag

@@ -57,9 +57,9 @@ const MAX_CONCURRENT_SYNCS = 4;
 export class ApplicationRunWorker {
   readonly workerOwnerId = `app-worker-${uuidv7()}`;
   private timer: NodeJS.Timeout | null = null;
-  private running = false;
+  private activeTick: Promise<unknown> | null = null;
   private closed = false;
-  private startingSyncs = false;
+  private activeSyncDiscovery: Promise<unknown> | null = null;
   private lastPayloadCleanupMs = 0;
   private readonly syncsByTenant = new Map<string, Promise<boolean>>();
   private readonly syncAbort = new AbortController();
@@ -93,31 +93,32 @@ export class ApplicationRunWorker {
       this.timer = null;
     }
     this.syncAbort.abort();
-    while (this.running || this.startingSyncs) {
-      await new Promise((r) => setTimeout(r, 25));
-    }
+    await Promise.all([this.activeTick, this.activeSyncDiscovery]);
     await Promise.all(this.syncsByTenant.values());
   }
 
   async tick(): Promise<{ enqueued: number; reclaimed: number; processed: number }> {
-    if (this.running || this.closed) return { enqueued: 0, reclaimed: 0, processed: 0 };
-    this.running = true;
-    try {
-      const reclaimed = await this.reclaimExpiredLeases();
-      if (this.deps.executors.includes("e2b_duckdb")) await this.drainSandboxCleanup();
-      await this.expireDueActions();
-      await this.clearOldEventPayloads();
-      const runtimes = await this.healthyRuntimes();
-      if (this.closed) return { enqueued: 0, reclaimed, processed: 0 };
-      const enqueued = (await this.enqueueDueScheduledApps(runtimes)) + (await this.processDueEvents(runtimes));
-      const processed = await this.processQueuedRuns(runtimes);
-      return { enqueued, reclaimed, processed };
-    } catch (error) {
-      this.deps.logger.error({ err: error }, "application run worker tick failed");
-      return { enqueued: 0, reclaimed: 0, processed: 0 };
-    } finally {
-      this.running = false;
-    }
+    if (this.activeTick || this.closed) return { enqueued: 0, reclaimed: 0, processed: 0 };
+    const run = (async () => {
+      try {
+        const reclaimed = await this.reclaimExpiredLeases();
+        if (this.deps.executors.includes("e2b_duckdb")) await this.drainSandboxCleanup();
+        await this.expireDueActions();
+        await this.clearOldEventPayloads();
+        const runtimes = await this.healthyRuntimes();
+        if (this.closed) return { enqueued: 0, reclaimed, processed: 0 };
+        const enqueued = (await this.enqueueDueScheduledApps(runtimes)) + (await this.processDueEvents(runtimes));
+        const processed = await this.processQueuedRuns(runtimes);
+        return { enqueued, reclaimed, processed };
+      } catch (error) {
+        this.deps.logger.error({ err: error }, "application run worker tick failed");
+        return { enqueued: 0, reclaimed: 0, processed: 0 };
+      }
+    })();
+    this.activeTick = run.finally(() => {
+      this.activeTick = null;
+    });
+    return run;
   }
 
   private async reclaimExpiredLeases(): Promise<number> {
@@ -225,16 +226,20 @@ export class ApplicationRunWorker {
    * slot.
    */
   async syncTick(): Promise<number> {
-    if (!this.deps.ingestion || this.closed || this.startingSyncs) return 0;
-    this.startingSyncs = true;
-    let started: Array<Promise<boolean>> = [];
-    try {
-      started = await this.startDueDatasetSyncs(this.deps.ingestion);
-    } catch (error) {
-      this.deps.logger.error({ err: error }, "application dataset sync tick failed");
-    } finally {
-      this.startingSyncs = false;
-    }
+    if (!this.deps.ingestion || this.closed || this.activeSyncDiscovery) return 0;
+    const ingestion = this.deps.ingestion;
+    const discovery = (async (): Promise<Array<Promise<boolean>>> => {
+      try {
+        return await this.startDueDatasetSyncs(ingestion);
+      } catch (error) {
+        this.deps.logger.error({ err: error }, "application dataset sync tick failed");
+        return [];
+      }
+    })();
+    this.activeSyncDiscovery = discovery.finally(() => {
+      this.activeSyncDiscovery = null;
+    });
+    const started = await discovery;
     const results = await Promise.all(started);
     return results.filter(Boolean).length;
   }
@@ -456,14 +461,45 @@ export class ApplicationRunWorker {
   ): Promise<void> {
     const { run, attempt, release, application, pinnedInputs: existingPinnedInputs } = claimed;
     let heartbeat: NodeJS.Timeout | null = null;
+    let leaseLost = false;
+    let leaseExpiresAtMs = Date.now() + leaseDurationMs;
+    const isLeaseExpired = (): boolean => leaseLost || Date.now() >= leaseExpiresAtMs;
     const renewMs = Math.max(2_000, Math.floor(leaseDurationMs / 3));
     let execStartTime = 0;
 
     try {
       heartbeat = setInterval(() => {
+        const renewStartedAtMs = Date.now();
         void this.deps.applications
           .renewRunLease(run.tenantId, run.runId, attempt.attemptId, attempt.fencingToken, leaseDurationMs)
-          .catch(() => undefined);
+          .then((renewed) => {
+            if (renewed === true) {
+              leaseExpiresAtMs = Math.max(leaseExpiresAtMs, renewStartedAtMs + leaseDurationMs);
+            } else if (renewed === false) {
+              leaseLost = true;
+              if (heartbeat) {
+                clearInterval(heartbeat);
+                heartbeat = null;
+              }
+              this.deps.logger.warn(
+                { tenantId: run.tenantId, runId: run.runId, attemptId: attempt.attemptId },
+                "Application run attempt lease was lost during execution"
+              );
+            }
+          })
+          .catch((err: unknown) => {
+            this.deps.logger.warn(
+              { err, tenantId: run.tenantId, runId: run.runId, attemptId: attempt.attemptId },
+              "Application run attempt lease renewal failed"
+            );
+            if (Date.now() >= leaseExpiresAtMs) {
+              leaseLost = true;
+              if (heartbeat) {
+                clearInterval(heartbeat);
+                heartbeat = null;
+              }
+            }
+          });
       }, renewMs);
       heartbeat.unref?.();
 
@@ -652,6 +688,7 @@ export class ApplicationRunWorker {
           return;
         }
 
+        if (isLeaseExpired()) return;
         const bytes = await this.deps.datasets.readSnapshotBytes(snapshot);
         if (snapshot.sourceFormat === "csv") {
           try {
@@ -714,6 +751,7 @@ export class ApplicationRunWorker {
         }
       }
 
+      if (isLeaseExpired()) return;
       // The condition is part of the approved release. Other triggers ask for a
       // report whatever the data says, so it applies only to a data event.
       const conditionSql = run.triggerKind === "data_event" ? release.manifest.eventCondition?.sqlQuery : undefined;
@@ -788,6 +826,24 @@ export class ApplicationRunWorker {
         }),
         "utf8"
       );
+      // Never publish without the full export artifact if the local lease
+      // expired. Settling via failAttempt is a fenced no-op if another worker
+      // already took over, and avoids publishing an incomplete result (D20) if
+      // a delayed renewal kept the database lease alive.
+      if (isLeaseExpired()) {
+        await this.deps.applications.failAttempt({
+          tenantId: run.tenantId,
+          runId: run.runId,
+          attemptId: attempt.attemptId,
+          fencingToken: attempt.fencingToken,
+          status: "failed",
+          errorCode: "lease_expired",
+          errorMessage: "Execution lease expired before output publication.",
+          executorDurationMs: result.executorDurationMs
+        });
+        return;
+      }
+
       const outputArtifact =
         typeof this.deps.datasets.putOutputArtifact === "function"
           ? await this.deps.datasets.putOutputArtifact(

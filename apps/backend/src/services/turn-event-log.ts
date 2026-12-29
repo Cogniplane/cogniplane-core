@@ -1,4 +1,4 @@
-import { EventType, type BaseEvent } from "@ag-ui/client";
+import { EventType, type BaseEvent } from "@ag-ui/core";
 import { redactSecrets, secretSafeTextCutoff } from "../lib/redact-secrets.js";
 
 const MAX_EVENTS = 1_000;

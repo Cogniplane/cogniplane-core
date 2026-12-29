@@ -94,27 +94,33 @@ export function InvitationList({ actor, search }: { actor: Actor; search: string
       </ul>
       {offset > 0 && <Button variant="ghost" size="sm" onClick={() => setPage({...current, offset: offset-25})}>Previous invitations</Button>}
       {data && data.length > 25 && <Button variant="ghost" size="sm" onClick={() => setPage({...current, offset: offset+25})}>More invitations</Button>}
-      <StepUpDialog open={!!returning} onOpenChange={open => { if (!open) setReturning(undefined); }}
-        title="Invite this person back?" action="member.create" confirmLabel="Request return"
-        description={`An operator must verify the original person before sending a new link to ${returning?.email}. They return as a member with no previous grants. Any previous return link will expire.`}
-        run={async token => {
-          if (!returning) return;
-          const { userId, email, previous } = returning;
-          // Retain the previous profile without resubmitting a legacy name as a new one.
-          await createLocalMember({ email, returnUserId: userId, role: "member",
-            replace: previous && { invitationId: previous.invitationId, revision: previous.revision } }, token);
-          await Promise.all([client.invalidateQueries({ queryKey: queryKeys.admin.invitations() }),
-            client.invalidateQueries({ queryKey: queryKeys.admin.archives() })]);
-        }} />
-      <StepUpDialog open={!!selected} onOpenChange={open => { if (!open) setSelected(null); }}
-        title="Revoke invitation?" action="member.create" confirmLabel="Revoke invitation" destructive
-        description={"The link for " + selected?.email + " will stop working immediately."}
-        run={async token => {
-          if (!selected) return;
-          await revokeInvitation({ invitationId: selected.invitationId, revision: selected.revision }, token);
-          await Promise.all([client.invalidateQueries({ queryKey: queryKeys.admin.invitations() }),
-            client.invalidateQueries({ queryKey: queryKeys.admin.archives() })]);
-        }} />
+      {(returning || selected) ? (
+        <StepUpDialog
+          open
+          onOpenChange={(open) => { if (!open) { setReturning(undefined); setSelected(null); } }}
+          action="member.create"
+          title={returning ? "Invite this person back?" : "Revoke invitation?"}
+          confirmLabel={returning ? "Request return" : "Revoke invitation"}
+          destructive={!returning}
+          description={returning
+            ? `An operator must verify the original person before sending a new link to ${returning.email}. They return as a member with no previous grants. Any previous return link will expire.`
+            : "The link for " + selected?.email + " will stop working immediately."}
+          run={async (token) => {
+            if (returning) {
+              const { userId, email, previous } = returning;
+              // Retain the previous profile without resubmitting a legacy name as a new one.
+              await createLocalMember({ email, returnUserId: userId, role: "member",
+                replace: previous && { invitationId: previous.invitationId, revision: previous.revision } }, token);
+            } else if (selected) {
+              await revokeInvitation({ invitationId: selected.invitationId, revision: selected.revision }, token);
+            } else {
+              return;
+            }
+            await Promise.all([client.invalidateQueries({ queryKey: queryKeys.admin.invitations() }),
+              client.invalidateQueries({ queryKey: queryKeys.admin.archives() })]);
+          }}
+        />
+      ) : null}
     </section>
   );
 }

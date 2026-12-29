@@ -16,7 +16,9 @@ export const STATIC_SECURITY_HEADERS: ReadonlyArray<readonly [string, string]> =
 export async function registerSecurityHeaders(app: FastifyInstance): Promise<void> {
   app.addHook("onSend", (request, reply, _payload, done) => {
     for (const [name, value] of STATIC_SECURITY_HEADERS) {
-      reply.header(name, value);
+      if (!reply.hasHeader(name)) {
+        reply.header(name, value);
+      }
     }
     reply.header("X-Request-Id", request.id);
     done();

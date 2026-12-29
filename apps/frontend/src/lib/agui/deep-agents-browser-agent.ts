@@ -55,8 +55,7 @@ import {
   MAX_RENDER_UI_ARGS_CHARS, MAX_RENDER_UI_OPERATIONS, type EffortLevel
 } from "@cogniplane/shared-types";
 
-import { API_URL, createApiHeaders, refreshAccessToken } from "../api-client";
-import { DEV_USER_ID } from "../dev-mode";
+import { API_URL, fetchUrlWithAuthRetry } from "../api-client";
 import { canonicalTarget } from "./generative-ui-targets";
 
 const SUPPORTED_TARGETS: ReadonlySet<string> = new Set(GENERATIVE_UI_TARGETS);
@@ -169,24 +168,6 @@ export function buildRenderUiGuide(manifest: GenerativeUIManifest): string {
     + `Use at most ${MAX_RENDER_UI_OPERATIONS} operations and ${MAX_RENDER_UI_ARGS_CHARS} characters per call.`;
   const budget = Math.min(MAX_EARLIER_RECORDS_CHARS, MAX_GENERATIVE_UI_CONTEXT_LENGTH - guide.length - rules.length);
   return guide + earlierRecords(manifest.surfaces, budget).text + rules;
-}
-
-/** Auth-aware fetch for an ABSOLUTE url (HttpAgent calls fetch(this.url, init)),
- *  mirroring `fetchWithAuthRetry` which only accepts relative paths. */
-async function authedAgentFetch(url: string, init: RequestInit): Promise<Response> {
-  const doFetch = () =>
-    fetch(url, {
-      ...init,
-      headers: createApiHeaders(init.headers, init.body as BodyInit | null | undefined),
-      credentials: "include",
-      cache: "no-store"
-    });
-  let response = await doFetch();
-  if (response.status === 401 && !DEV_USER_ID) {
-    const token = await refreshAccessToken();
-    if (token) response = await doFetch();
-  }
-  return response;
 }
 
 /** The latest user-authored text in the AG-UI message list (what the user just
@@ -382,7 +363,7 @@ export class DeepAgentsBrowserAgent extends HttpAgent {
     this.getEffort = config.getEffort;
     this.getArtifactIds = config.getArtifactIds;
     this.getProjectFileIds = config.getProjectFileIds;
-    this.fetch = authedAgentFetch;
+    this.fetch = fetchUrlWithAuthRetry;
     this.subscribe(TRANSCRIPT_SUBSCRIBER);
   }
 

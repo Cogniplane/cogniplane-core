@@ -35,6 +35,7 @@ import {
 } from "../../session-execution-store.js";
 import {
   formatLineRange,
+  matchGlob,
   type DeleteResult,
   type EditResult,
   type ExecuteResult,
@@ -524,6 +525,7 @@ export class E2bWorkspace implements Workspace {
         controller.abort();
         reject(new Error(`the provider did not answer a request within ${timeoutMs} ms`));
       }, timeoutMs);
+      timer.unref?.();
     });
     try {
       const pending = Promise.resolve(send({ requestTimeoutMs: timeoutMs, signal: controller.signal }));
@@ -845,14 +847,45 @@ export class E2bWorkspace implements Workspace {
     const turn = this.currentTurn();
     const base = dirPath === undefined ? this.options.workspacePath : this.tryRemap(dirPath);
     if (base === null) return { error: OUTSIDE_WORKSPACE_ERROR };
-    const cleanPattern = pattern.replace(/^\*\*\/?/, "");
-    const cmd = `find ${shellQuote(base)} -type f -name ${shellQuote(cleanPattern.includes("/") ? "*" : cleanPattern)} 2>/dev/null | LC_ALL=C sort`;
+    const normalizedPattern = pattern.startsWith("/") ? pattern.slice(1) : pattern;
+    // Strip only a literal `**/` prefix for the `-name` fast path; bare `**` or
+    // `**.ts` must go through `matchGlob`.
+    const cleanPattern = normalizedPattern.startsWith("**/") ? normalizedPattern.slice(3) : normalizedPattern;
+    const useFindName = cleanPattern.length > 0 && !cleanPattern.includes("/") && !cleanPattern.includes("**");
+    // Scope `find` to any literal leading directory segments (e.g. `src` for
+    // `src/**/*.ts`) and prune `node_modules` / `.git` so large workspaces do
+    // not hit the 64 KB command output cap before reaching matching files.
+    const segments = normalizedPattern.split("/");
+    const literalPrefixSegments: string[] = [];
+    for (let i = 0; i < segments.length - 1; i += 1) {
+      const seg = segments[i]!;
+      if (!seg || seg === "." || seg === ".." || /[*?[\]]/.test(seg)) break;
+      literalPrefixSegments.push(seg);
+    }
+    const searchRoot = literalPrefixSegments.length > 0
+      ? path.posix.join(base, ...literalPrefixSegments)
+      : base;
+    const pruneClause = `-mindepth 1 \\( -name node_modules -o -name .git \\) -prune -o`;
+    const cmd = useFindName
+      ? `find ${shellQuote(searchRoot)} ${pruneClause} -type f -name ${shellQuote(cleanPattern)} -print 2>/dev/null | LC_ALL=C sort`
+      : `find ${shellQuote(searchRoot)} ${pruneClause} -type f -print 2>/dev/null | LC_ALL=C sort`;
     const res = await this.executeIn(turn, cmd, true);
-    const paths = res.output
+    if (res.truncated) {
+      return {
+        error: "Glob search output was truncated before listing all files. Narrow the directory or pattern."
+      };
+    }
+    const rawPaths = res.output
       .split("\n")
       .map((l) => l.trim())
-      .filter(Boolean)
-      .map((p) => this.toWorkspaceRelative(p));
+      .filter(Boolean);
+    const matched = useFindName
+      ? rawPaths
+      : rawPaths.filter((p) => {
+          const rel = path.posix.relative(base, p);
+          return matchGlob(normalizedPattern, rel);
+        });
+    const paths = matched.map((p) => this.toWorkspaceRelative(p));
     return { paths };
   }
 

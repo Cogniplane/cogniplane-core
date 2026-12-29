@@ -207,6 +207,15 @@ export type SyncDatasetResult = {
   snapshot: DatasetSnapshotRecord | null;
 };
 
+export function proxyDatasetMetadataScope(
+  server: { version: number; configHash: string },
+  ttlMs = DEFAULT_METADATA_TTL_MS,
+  nowMs = Date.now()
+): string {
+  const safeTtlMs = Math.max(1_000, ttlMs);
+  return `org:${server.version}:${server.configHash}:${Math.floor(nowMs / safeTtlMs)}`;
+}
+
 /**
  * Trusted organization-owned ingestion service (Principle 13, Phase 2).
  * Verifies live proxy MCP server eligibility, read-only tool annotations, and
@@ -229,8 +238,7 @@ export class DatasetIngestionService {
     if (!cache) {
       throw new DatasetIngestionError("source_revoked", "Proxy tool metadata verifier is not configured.");
     }
-    const ttlMs = Math.max(1_000, this.deps.metadataTtlMs ?? DEFAULT_METADATA_TTL_MS);
-    const scope = `org:${server.version}:${server.configHash}:${Math.floor(Date.now() / ttlMs)}`;
+    const scope = proxyDatasetMetadataScope(server, this.deps.metadataTtlMs ?? DEFAULT_METADATA_TTL_MS);
     if (cache.isReadOnly(tenantId, server.serverId, toolName, scope) === undefined) {
       let loadedListing = false;
       await cache.refreshMissing(

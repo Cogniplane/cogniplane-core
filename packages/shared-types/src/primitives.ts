@@ -17,9 +17,10 @@ export type ApprovalPolicy = "never" | "on-request" | GranularApprovalPolicy;
 export type ApprovalReviewer = "user" | "guardian_subagent";
 
 // The runtime provider value stored on each runtime session row. Pi Durable is
-// the only runtime (docs/decisions.md, D9). The stored value keeps its legacy
-// name "deep-agents": the column default and existing rows use it.
-export type RuntimeProvider = "deep-agents";
+// the only active runtime (docs/decisions.md, D9) and writes "pi-durable";
+// historical rows and the column default keep the legacy "deep-agents" value.
+export const RUNTIME_PROVIDERS = ["pi-durable", "deep-agents"] as const;
+export type RuntimeProvider = (typeof RUNTIME_PROVIDERS)[number];
 
 // The LLM provider that a model id resolves through in the runtime. It differs
 // from RuntimeProvider: one runtime can use many model providers. This is the

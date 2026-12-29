@@ -1,5 +1,3 @@
-import { SignJWT, jwtVerify } from "jose";
-
 import type { AppConfig } from "../../../config.js";
 import { decrypt, encrypt } from "../../../lib/crypto-utils.js";
 import type { AuditEventStore } from "../../audit-event-store.js";
@@ -12,41 +10,24 @@ import { ConnectionConfirmError, OwnerSecurityVersionChangedError } from "../../
 import type { RuntimeInvalidator } from "../contracts.js";
 import {
   buildIntegrationRedirectUrl,
-  createOAuthBrowserBinding,
-  getSecretKey,
-  getVerificationKey,
-  oauthBrowserBindingMatches,
+  consumeOAuthState,
+  isOAuthTokenExpired,
+  issueOAuthState,
   toIsoFromNow,
   type OAuthBrowserBindingCookie
 } from "../integration-oauth-helpers.js";
 import { IntegrationOAuthStateStore } from "../integration-oauth-state-store.js";
-import { uuidv7 } from "../../../lib/uuid.js";
 import { assertBoundIntegrationAccount } from "../integration-account-binding.js";
 
 const NOTION_AUTHORIZE_URL = "https://api.notion.com/v1/oauth/authorize";
 const NOTION_TOKEN_URL = "https://api.notion.com/v1/oauth/token";
 const NOTION_TOKEN_TIMEOUT_MS = 15_000;
 const NOTION_STATE_AUDIENCE = "cogniplane-notion-user-connect";
-const NOTION_STATE_ISSUER = "cogniplane";
-const NOTION_STATE_TTL = "10m";
-const NOTION_STATE_TTL_SECONDS = 10 * 60;
 
 export type NotionOAuthConfig = {
   clientId: string;
   clientSecret: string;
   redirectUri: string;
-};
-
-type NotionStatePayload = {
-  tid: string;
-  sub: string;
-  jti: string;
-  // SHA-256 of the browser-binding cookie nonce.
-  bnh: string;
-  // Security version of the session that started the authorization. Absent
-  // when the request had no session. The callback has no session, so the
-  // connection stores this value (see services/auth/security-change.ts).
-  sv?: number;
 };
 
 type NotionOwner = {
@@ -114,11 +95,7 @@ export class NotionConnectionNotConfiguredError extends Error {
   }
 }
 
-function isExpired(value: string | null): boolean {
-  if (!value) return false;
-  const expiresAt = new Date(value).getTime();
-  return Number.isFinite(expiresAt) && expiresAt <= Date.now();
-}
+const isExpired = isOAuthTokenExpired;
 
 function toUserSummary(record: NotionOwnerConnectionRecord): NotionUserConnectionSummary {
   return {
@@ -199,22 +176,16 @@ export class NotionConnectionService {
     const oauth = readNotionConfig(this.config);
     if (!oauth) throw new NotionConnectionNotConfiguredError();
 
-    const jti = uuidv7();
-    const binding = createOAuthBrowserBinding("notion", oauth.redirectUri, NOTION_STATE_TTL_SECONDS);
-    await this.oauthStates.issue("notion", jti, NOTION_STATE_TTL_SECONDS);
-    const state = await new SignJWT({
-      tid: input.tenantId,
-      sub: input.userId,
-      jti,
-      bnh: binding.nonceHash,
-      ...(input.ownerSecurityVersion === null ? {} : { sv: input.ownerSecurityVersion })
-    } satisfies NotionStatePayload)
-      .setProtectedHeader({ alg: "HS256", kid: this.config.JWT_KEY_ID })
-      .setIssuer(NOTION_STATE_ISSUER)
-      .setAudience(NOTION_STATE_AUDIENCE)
-      .setIssuedAt()
-      .setExpirationTime(NOTION_STATE_TTL)
-      .sign(getSecretKey(this.config));
+    const { state, browserBinding } = await issueOAuthState({
+      config: this.config,
+      provider: "notion",
+      audience: NOTION_STATE_AUDIENCE,
+      redirectUri: oauth.redirectUri,
+      tenantId: input.tenantId,
+      userId: input.userId,
+      ownerSecurityVersion: input.ownerSecurityVersion,
+      oauthStates: this.oauthStates
+    });
 
     const url = new URL(NOTION_AUTHORIZE_URL);
     url.searchParams.set("client_id", oauth.clientId);
@@ -222,7 +193,7 @@ export class NotionConnectionService {
     url.searchParams.set("owner", "user");
     url.searchParams.set("redirect_uri", oauth.redirectUri);
     url.searchParams.set("state", state);
-    return { url: url.toString(), browserBinding: binding.cookie };
+    return { url: url.toString(), browserBinding };
   }
 
   async completeAuthorization(input: {
@@ -242,44 +213,15 @@ export class NotionConnectionService {
       });
     }
 
-    let state: NotionStatePayload;
-    try {
-      const verified = await jwtVerify(
-        input.state,
-        (protectedHeader) => getVerificationKey(this.config, protectedHeader.kid),
-        {
-          issuer: NOTION_STATE_ISSUER,
-          audience: NOTION_STATE_AUDIENCE,
-          algorithms: ["HS256"]
-        }
-      );
-      const payload = verified.payload as Partial<NotionStatePayload>;
-      if (
-        typeof payload.tid !== "string" ||
-        typeof payload.sub !== "string" ||
-        typeof payload.jti !== "string" ||
-        typeof payload.bnh !== "string"
-      ) {
-        return fallbackUrl;
-      }
-      // Check the browser binding before spending the state, so a callback
-      // from another browser cannot burn it.
-      if (!oauthBrowserBindingMatches(payload.bnh, input.browserNonce)) {
-        return fallbackUrl;
-      }
-      if (!(await this.oauthStates.consume("notion", payload.jti))) {
-        return fallbackUrl;
-      }
-      state = {
-        tid: payload.tid,
-        sub: payload.sub,
-        jti: payload.jti,
-        bnh: payload.bnh,
-        ...(typeof payload.sv === "number" && Number.isInteger(payload.sv) ? { sv: payload.sv } : {})
-      };
-    } catch {
-      return fallbackUrl;
-    }
+    const state = await consumeOAuthState({
+      config: this.config,
+      provider: "notion",
+      audience: NOTION_STATE_AUDIENCE,
+      state: input.state,
+      browserNonce: input.browserNonce,
+      oauthStates: this.oauthStates
+    });
+    if (!state) return fallbackUrl;
 
     try {
       const oauth = readNotionConfig(this.config);

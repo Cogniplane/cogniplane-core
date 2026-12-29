@@ -1,7 +1,7 @@
 import type { PoolClient } from "pg";
 
 import { withTenantScope, type Pool } from "../../../lib/db.js";
-import { isoTimestamp } from "../../../lib/db-mappers.js";
+import { isoTimestamp, nullableString } from "../../../lib/db-mappers.js";
 import { ownerSecurityVersionSql } from "../../auth/security-change.js";
 import { AuditEventStore, type AuditEventInput } from "../../audit-event-store.js";
 
@@ -73,10 +73,6 @@ function mapRow(row: Record<string, unknown>): JiraConnectionRecord {
     createdAt: isoTimestamp(row.created_at),
     updatedAt: isoTimestamp(row.updated_at)
   };
-}
-
-function nullableString(value: unknown): string | null {
-  return value === null || value === undefined ? null : String(value);
 }
 
 function mapCleanup(row: Record<string, unknown>): JiraCleanupRecord {

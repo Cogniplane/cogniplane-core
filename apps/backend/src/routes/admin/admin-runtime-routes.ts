@@ -22,7 +22,7 @@ import type { AppDependencies } from "../../app-dependencies.js";
 export type AdminRuntimeRouteStores = {
   auditEvents: Pick<AuditEventStore, "create">;
   runtimeSessions: Pick<RuntimeSessionStore, "listRecent">;
-  deepAgentsAdapter: Pick<
+  runtimeAdapter: Pick<
     PiDurableRuntimeAdapter,
     "getRuntimeHealthDetail" | "invalidateTenantRuntimes"
   >;
@@ -30,12 +30,12 @@ export type AdminRuntimeRouteStores = {
 
 /** The runtime routes' dependencies, taken from the app dependencies they use. */
 export function buildAdminRuntimeRouteStores(
-  deps: Pick<AppDependencies, "auditEvents" | "runtimeSessions" | "deepAgentsAdapter">
+  deps: Pick<AppDependencies, "auditEvents" | "runtimeSessions" | "runtimeAdapter">
 ): AdminRuntimeRouteStores {
   return {
     auditEvents: deps.auditEvents,
     runtimeSessions: deps.runtimeSessions,
-    deepAgentsAdapter: deps.deepAgentsAdapter
+    runtimeAdapter: deps.runtimeAdapter
   };
 }
 
@@ -60,7 +60,7 @@ export async function registerAdminRuntimeRoutes(
   // The counts cover the caller's tenant only: the in-memory maps also hold
   // other tenants' sessions, which a tenant admin must not see even as totals.
   app.get("/admin/diagnostics", withAdmin(app, async (request) => {
-    const runtimes = stores.deepAgentsAdapter.getRuntimeHealthDetail(request.auth.tenantId);
+    const runtimes = stores.runtimeAdapter.getRuntimeHealthDetail(request.auth.tenantId);
     return {
       status: "ok",
       uptimeSeconds: Math.round(process.uptime()),
@@ -80,7 +80,7 @@ export async function registerAdminRuntimeRoutes(
   // not expose it.
   app.get("/admin/runtime-health", withAdmin(app, async (request) => {
     return serialize(AdminRuntimeHealthResponseSchema, {
-      runtimes: stores.deepAgentsAdapter.getRuntimeHealthDetail(request.auth.tenantId)
+      runtimes: stores.runtimeAdapter.getRuntimeHealthDetail(request.auth.tenantId)
     });
   }));
 
@@ -112,7 +112,7 @@ export async function registerAdminRuntimeRoutes(
     // fresh config. The operation skips sessions with an active turn. The actions
     // are labeled "idle" and must not interrupt running conversations. Turns hold
     // no long-lived process, so there is no separate drain step.
-    const affectedSessionIds = await stores.deepAgentsAdapter.invalidateTenantRuntimes(
+    const affectedSessionIds = await stores.runtimeAdapter.invalidateTenantRuntimes(
       request.auth.tenantId,
       {
         idleOnly: true,

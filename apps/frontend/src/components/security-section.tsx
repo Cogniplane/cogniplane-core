@@ -389,39 +389,51 @@ function TwoStepVerification({ security }: { security: SecurityRead }) {
         </div>
       ) : null}
 
-      <StepUpDialog
-        open={dialog === "totp_start"}
-        onOpenChange={(open) => { if (!open) setDialog(null); }}
-        action="self.totp_replace"
-        title={data.totpEnabled ? "Use a new phone" : "Set up an authenticator app"}
-        description="Confirm it is you. You then scan a new QR code. Running agent work stops."
-        confirmLabel="Continue"
-        run={async (token) => { setMode({ kind: "enroll", stepUpToken: token }); }}
-      />
-      <StepUpDialog
-        open={dialog === "codes"}
-        onOpenChange={(open) => { if (!open) setDialog(null); }}
-        action="self.recovery_codes"
-        title="Make new recovery codes"
-        description="Your old recovery codes stop working."
-        confirmLabel="Make new codes"
-        run={async (token) => { showCodes(await regenerateMyRecoveryCodes(token), "Your new recovery codes are ready."); }}
-      />
-      <StepUpDialog
-        open={dialog === "totp_remove"}
-        onOpenChange={(open) => { if (!open) setDialog(null); }}
-        action="self.totp_remove"
-        title="Turn off the authenticator app?"
-        description="Its codes stop working, and you are signed out on every other device. Without another second step, your recovery codes stop working too. Running agent work stops."
-        confirmLabel="Turn off"
-        destructive
-        run={async (token) => {
-          const session = await removeMyTotp(token);
-          await completeLogin(session.accessToken);
-          setStatus({ message: "The authenticator app is turned off.", tone: "success" });
-          void security.refetch();
-        }}
-      />
+      {dialog ? (() => {
+        const spec = dialog === "totp_start"
+          ? {
+              action: "self.totp_replace" as const,
+              title: data.totpEnabled ? "Use a new phone" : "Set up an authenticator app",
+              description: "Confirm it is you. You then scan a new QR code. Running agent work stops.",
+              confirmLabel: "Continue",
+              destructive: false,
+              run: async (token: string) => { setMode({ kind: "enroll", stepUpToken: token }); }
+            }
+          : dialog === "codes"
+            ? {
+                action: "self.recovery_codes" as const,
+                title: "Make new recovery codes",
+                description: "Your old recovery codes stop working.",
+                confirmLabel: "Make new codes",
+                destructive: false,
+                run: async (token: string) => { showCodes(await regenerateMyRecoveryCodes(token), "Your new recovery codes are ready."); }
+              }
+            : {
+                action: "self.totp_remove" as const,
+                title: "Turn off the authenticator app?",
+                description: "Its codes stop working, and you are signed out on every other device. Without another second step, your recovery codes stop working too. Running agent work stops.",
+                confirmLabel: "Turn off",
+                destructive: true,
+                run: async (token: string) => {
+                  const session = await removeMyTotp(token);
+                  await completeLogin(session.accessToken);
+                  setStatus({ message: "The authenticator app is turned off.", tone: "success" });
+                  void security.refetch();
+                }
+              };
+        return (
+          <StepUpDialog
+            open
+            onOpenChange={(open) => { if (!open) setDialog(null); }}
+            action={spec.action}
+            title={spec.title}
+            description={spec.description}
+            confirmLabel={spec.confirmLabel}
+            destructive={spec.destructive}
+            run={spec.run}
+          />
+        );
+      })() : null}
     </TwoStepSection>
   );
 }
@@ -600,32 +612,28 @@ function PasskeyList({ security, canChange, onStatus, onFirstFactor, onChanged }
       )}
       {error ? <p role="alert" className="text-sm text-danger">{error}</p> : null}
 
-      <StepUpDialog
-        open={dialog?.kind === "add"}
-        onOpenChange={(open) => { if (!open) setDialog(null); }}
-        action="self.passkey_add"
-        title="Add a passkey"
-        description={`Confirm it is you. Your browser then asks you to create the passkey.${security.totpEnabled || security.passkeyCount > 0 ? "" : " Running agent work stops."}`}
-        confirmLabel="Continue"
-        run={(token) => add(token)}
-      />
-      <StepUpDialog
-        open={dialog?.kind === "remove"}
-        onOpenChange={(open) => { if (!open) setDialog(null); }}
-        action="self.passkey_remove"
-        title={dialog?.kind === "remove" ? `Remove "${dialog.passkey.name}"?` : "Remove the passkey?"}
-        description="It stops working, and you are signed out on every other device. Without another second step, your recovery codes stop working too. Also delete it from the device or password manager that holds it. Running agent work stops."
-        confirmLabel="Remove"
-        destructive
-        run={async (token) => {
-          if (dialog?.kind !== "remove") return;
-          const session = await removeMyPasskey(dialog.passkey.id, token);
-          await completeLogin(session.accessToken);
-          onStatus("The passkey is removed.");
-          void passkeys.refetch();
-          onChanged();
-        }}
-      />
+      {dialog ? (
+        <StepUpDialog
+          open
+          onOpenChange={(open) => { if (!open) setDialog(null); }}
+          action={dialog.kind === "add" ? "self.passkey_add" : "self.passkey_remove"}
+          title={dialog.kind === "add" ? "Add a passkey" : `Remove "${dialog.passkey.name}"?`}
+          description={dialog.kind === "add"
+            ? `Confirm it is you. Your browser then asks you to create the passkey.${security.totpEnabled || security.passkeyCount > 0 ? "" : " Running agent work stops."}`
+            : "It stops working, and you are signed out on every other device. Without another second step, your recovery codes stop working too. Also delete it from the device or password manager that holds it. Running agent work stops."}
+          confirmLabel={dialog.kind === "add" ? "Continue" : "Remove"}
+          destructive={dialog.kind === "remove"}
+          run={dialog.kind === "add"
+            ? (token) => add(token)
+            : async (token) => {
+                const session = await removeMyPasskey(dialog.passkey.id, token);
+                await completeLogin(session.accessToken);
+                onStatus("The passkey is removed.");
+                void passkeys.refetch();
+                onChanged();
+              }}
+        />
+      ) : null}
     </div>
   );
 }

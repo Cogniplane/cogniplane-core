@@ -23,6 +23,7 @@ import {
   describeSkillUsage
 } from "./admin-skill-card-utils";
 import type { SkillReadState } from "../../../hooks/use-admin-skills-data";
+import { useConfirmLeave } from "../../../hooks/use-confirm-leave";
 import { useSkillImports } from "../../../hooks/use-skill-imports";
 import { useSkillRevisions } from "../../../hooks/use-skill-revisions";
 import type {
@@ -117,12 +118,7 @@ export function AdminSkillCard(props: {
   const discardReturnSkill = useRef<string | null>(null);
   const [discardKey, setDiscardKey] = useState<string | null>(null);
   const hasUnsentNotes = Object.keys(noteDrafts).length > 0;
-  useEffect(() => {
-    if (!hasUnsentNotes) return;
-    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [hasUnsentNotes]);
+  useConfirmLeave(hasUnsentNotes);
 
   function clearNotes(key: string, expectedValue?: string): void {
     setNoteDrafts(current => {

@@ -1,18 +1,12 @@
 import { test, expect } from "vitest";
 
-import type { RuntimeAdapter } from "../../runtime-contracts.js";
 import { resolveRuntimeModel, type RuntimeResolutionInput } from "./runtime-model-resolver.js";
-
-const stubAdapter = {
-  hasActiveTurn: () => false
-} as unknown as RuntimeAdapter;
 
 function makeInput(overrides: Partial<RuntimeResolutionInput> = {}): RuntimeResolutionInput {
   return {
     tenantId: "t",
     requestedModel: undefined,
     requestedEffort: undefined,
-    runtimeAdapter: stubAdapter,
     stores: {
       hasProviderKey: async () => true
     },
@@ -69,11 +63,10 @@ test("resolveRuntimeModel: Gemini 4 Argon rejects none effort before dispatch", 
   expect(result).toMatchObject({ kind: "error", statusCode: 400 });
 });
 
-test("resolveRuntimeModel: resolves ok with the adapter and default model", async () => {
+test("resolveRuntimeModel: resolves ok with the default model", async () => {
   const result = await resolveRuntimeModel(makeInput());
   expect(result.kind).toBe("ok");
   if (result.kind !== "ok") return;
-  expect(result.runtimeAdapter).toBe(stubAdapter);
   // `deepagents/claude-haiku-5-5` is the isDefault=true model
   expect(result.selectedModel?.id).toBe("deepagents/claude-haiku-5-5");
 });
@@ -115,7 +108,6 @@ test("resolveRuntimeModel: missing key checker skips the key gate (caller wires 
     tenantId: "t",
     requestedModel: undefined,
     requestedEffort: undefined,
-    runtimeAdapter: stubAdapter,
     stores: {}
   });
   expect(result.kind).toBe("ok");

@@ -286,23 +286,23 @@ const NO_MESSAGES: AGUIMessage[] = [];
 
 function ChatMessageList(props: CopilotChatMessageViewProps) {
   const statuses = useContext(ToolStatusContext);
-  const composer = useContext(ComposerContext);
+  const status = useContext(ChatStatusContext);
   const messages = props.messages ?? NO_MESSAGES;
   const outcomes = useMemo(() => toolOutcomes(messages, statuses), [messages, statuses]);
   // The history is shown and no turn runs here or on the server, so a tool
   // call without a result did not return.
-  const settled = composer !== null && composer.ready && !composer.running && !composer.remoteRunning;
+  const settled = status !== null && status.ready && !status.running && !status.remoteRunning;
   return (
     <ToolOutcomeContext.Provider value={outcomes}>
       <ToolTurnSettledContext.Provider value={settled}>
-        {composer?.ready && messages.length === 0 ? (
-          composer.onStarter ? <ChatStarters onPick={composer.onStarter} /> : (
+        {status?.ready && messages.length === 0 ? (
+          status.onStarter ? <ChatStarters onPick={status.onStarter} /> : (
             <p className="py-6 text-center text-sm text-on-surface-variant">
-              {composer.canEdit ? "Ask me anything." : "No messages in this chat yet."}
+              {status.canEdit ? "Ask me anything." : "No messages in this chat yet."}
             </p>
           )
         ) : null}
-        <CopilotChatMessageView {...props} isRunning={composer?.running ?? props.isRunning} transformMessages={transcriptRows} assistantMessage={ASSISTANT_MESSAGE_SLOT} reasoningMessage={REASONING_MESSAGE_SLOT} />
+        <CopilotChatMessageView {...props} isRunning={status?.running ?? props.isRunning} transformMessages={transcriptRows} assistantMessage={ASSISTANT_MESSAGE_SLOT} reasoningMessage={REASONING_MESSAGE_SLOT} />
         <div className="mt-3 empty:hidden">
           <AgentPlan agentId={AGENT_ID} />
         </div>
@@ -311,7 +311,20 @@ function ChatMessageList(props: CopilotChatMessageViewProps) {
   );
 }
 
+type ChatStatus = {
+  canEdit: boolean;
+  ready: boolean;
+  running: boolean;
+  remoteRunning: boolean;
+  /** Puts a starter in the message box. Null when the empty chat offers none. */
+  onStarter: ((starter: ChatStarter) => void) | null;
+};
+
+const ChatStatusContext = createContext<ChatStatus | null>(null);
+
 type ComposerControls = {
+  agent: DeepAgentsBrowserAgent;
+  draftScope: DraftScope | undefined;
   canEdit: boolean;
   /** The latest session connection delivered its history, and the host
    *  plans no other one. */
@@ -327,11 +340,8 @@ type ComposerControls = {
   onStop: () => void;
   /** The message box and the draft that a tool view wrote in it. */
   widgetDraft: WidgetDraftComposer;
-  composerDraft: ReturnType<typeof useComposerDraft>;
   /** The generated-view values that the next message sends. */
   inputContext: InputContext;
-  /** Puts a starter in the message box. Null when the empty chat offers none. */
-  onStarter: ((starter: ChatStarter) => void) | null;
 };
 
 // CopilotChat takes the composer as a component type, not an element. A
@@ -556,33 +566,41 @@ function useKeyboardOverlap(element: HTMLElement | null, keyboardHeight: number 
  *  nothing, so a stray Enter cannot stop the agent. */
 function ChatComposer(props: CopilotChatInputProps) {
   const controls = useContext(ComposerContext);
-  const { keyboardHeight } = props;
-  const value = controls?.composerDraft.value ?? "";
-  const onChange = controls?.composerDraft.change;
+  if (!controls) return null;
+  return <ChatComposerInner controls={controls} inputProps={props} />;
+}
+
+/** Owns `useComposerDraft` locally so typing never re-renders `ChatSession`,
+ *  the transcript, or sibling panels. */
+function ChatComposerInner({ controls, inputProps }: { controls: ComposerControls; inputProps: CopilotChatInputProps }) {
+  const composerDraft = useComposerDraft(controls.agent, controls.draftScope, controls.widgetDraft);
+  const { keyboardHeight } = inputProps;
+  const value = composerDraft.value;
+  const onChange = composerDraft.change;
   const sdkClearing = useRef(false);
   const submitting = useRef(false);
   const composerRef = useRef<HTMLDivElement>(null);
   const [region, setRegion] = useState<HTMLDivElement | null>(null);
   const lift = useKeyboardOverlap(region, keyboardHeight);
   const { moreBelow, content: regionContent } = useRegionMetrics(region);
-  const draft = controls?.widgetDraft;
-  const shown = controls !== null && controls.canEdit && !controls.refused && !controls.remoteRunning;
-  const bindDraft = draft?.bind;
-  const endDraft = draft?.end;
+  const draft = controls.widgetDraft;
+  const shown = controls.canEdit && !controls.refused && !controls.remoteRunning;
+  const bindDraft = draft.bind;
+  const endDraft = draft.end;
   // The host owns the text of the box. Binding its value and setter
   // lets a tool view put a draft in the box. The notice below reads the text.
   // A layout effect binds in the commit that shows the text. So the starters
   // of an empty chat go away before the browser paints the text, and a click
   // never meets an older text.
   useLayoutEffect(() => {
-    if (!shown || !bindDraft || !onChange) return;
+    if (!shown) return;
     bindDraft({ value, setValue: onChange });
     return () => bindDraft(null);
   }, [shown, bindDraft, onChange, value]);
   // An empty edit deliberately discards the draft and its explanation.
   const changeValue = useCallback((next: string) => {
-    if (next.trim() === "") endDraft?.();
-    onChange?.(next);
+    if (next.trim() === "") endDraft();
+    onChange(next);
   }, [endDraft, onChange]);
   // CopilotChatInput 1.85.0 calls onChange("") synchronously after submit.
   // Keep the draft until the server confirms it, including refused sends.
@@ -590,13 +608,13 @@ function ChatComposer(props: CopilotChatInputProps) {
     sdkClearing.current = true;
     if (submitting.current) return;
     submitting.current = true;
-    controls?.composerDraft.beginSend();
+    composerDraft.beginSend();
     const release = () => {
       submitting.current = false;
-      controls?.composerDraft.cancelUnstartedSend();
+      composerDraft.cancelUnstartedSend();
     };
     try {
-      void Promise.resolve(props.onSubmitMessage?.(text)).finally(release);
+      void Promise.resolve(inputProps.onSubmitMessage?.(text)).finally(release);
     } catch (error) {
       release();
       throw error;
@@ -611,7 +629,6 @@ function ChatComposer(props: CopilotChatInputProps) {
     composerRef.current?.querySelector("textarea")?.focus();
   }, [changeValue]);
 
-  if (!controls) return null;
   if (controls.refused) return null;
   if (controls.remoteRunning) return <RemoteRunningNote controls={controls} />;
   if (!controls.canEdit) return <ReadOnlyNote />;
@@ -643,14 +660,14 @@ function ChatComposer(props: CopilotChatInputProps) {
         <GenerativeUiInputContext context={controls.inputContext} />
       </div>
       {moreBelow ? <p aria-hidden="true" data-testid="composer-scroll-cue" className="pointer-events-none mx-auto w-[calc(100%-2rem)] max-w-3xl shrink-0 border-t border-outline-variant bg-surface-container-low px-2 text-center text-xs leading-5 text-on-surface-variant">Scroll for more</p> : null}
-      {controls.composerDraft.persistence !== "ok" ? (
+      {composerDraft.persistence !== "ok" ? (
         <p role="status" className="px-6 text-center text-xs text-on-surface-variant">This tab could not save your message draft. It will reset if you reload.</p>
       ) : null}
-      {controls.composerDraft.uncertain ? (
+      {composerDraft.uncertain ? (
         <p role="status" className="px-6 text-center text-xs text-on-surface-variant">This draft may already have been sent. Check the conversation before sending it again.</p>
       ) : null}
       <CopilotChatInput
-        {...props}
+        {...inputProps}
         value={value}
         // The margin of the box above holds the keyboard. The SDK would move the
         // message box by the same height again, and only the message box.
@@ -659,7 +676,7 @@ function ChatComposer(props: CopilotChatInputProps) {
         textArea={MESSAGE_TEXT_AREA_SLOT}
         onChange={inputChange}
         isRunning={controls.running}
-        onSubmitMessage={canSend && props.onSubmitMessage ? submit : undefined}
+        onSubmitMessage={canSend && inputProps.onSubmitMessage ? submit : undefined}
         onStop={undefined}
         sendButton={controls.running ? StopButton : SendButton}
         addMenuButton={NO_ADD_MENU_SLOT}
@@ -886,7 +903,12 @@ function ScopedChatHost(props: ChatHostProps) {
 function ChatSession({ session, modelSelection, usage, events, agent, draftScope, liveTurns }: ChatHostProps & { agent: DeepAgentsBrowserAgent }) {
   const { id: sessionId, saved, initialPrompt, isRunning: serverRunning = false, latestTurnSequence: serverSequence, canEdit = true } = session;
   const { model, effort, models, showEffortSelector, onModelChange, onEffortChange } = modelSelection;
-  const { onInitialPromptSent, onTurnSettled, onArtifactsChanged } = events;
+  // Store caller event callbacks in a ref so parent shell re-renders (e.g. pane
+  // resize frames or sidebar polls) never churn `agent.subscribe` or effects.
+  const eventsRef = useRef(events);
+  useLayoutEffect(() => {
+    eventsRef.current = events;
+  });
   const { copilotkit } = useCopilotKit();
 
   const [isStopping, setIsStopping] = useState(false);
@@ -912,8 +934,8 @@ function ChatSession({ session, modelSelection, usage, events, agent, draftScope
   const connect = useCallback(() => copilotkit.connectAgent({ agent }), [agent, copilotkit]);
   const settleTurn = useCallback(() => {
     setStopError(null);
-    return onTurnSettled?.();
-  }, [onTurnSettled]);
+    return eventsRef.current.onTurnSettled?.();
+  }, []);
   const connection = useSessionConnection(agent, {
     sessionId,
     serverRunning,
@@ -947,11 +969,11 @@ function ChatSession({ session, modelSelection, usage, events, agent, draftScope
       onToolCallResultEvent({ event, messages }) {
         const call = messages.flatMap((message) => message.role === "assistant" ? message.toolCalls ?? [] : [])
           .find((tool) => tool.id === event.toolCallId);
-        if (call?.function.name === "write_artifact") onArtifactsChanged?.();
+        if (call?.function.name === "write_artifact") eventsRef.current.onArtifactsChanged?.();
       }
     });
     return () => subscription.unsubscribe();
-  }, [agent, onArtifactsChanged]);
+  }, [agent]);
 
   // Stop ends the turn on the server, so it also works for a turn that another
   // tab started. Then this tab's stream closes, and a poll confirms the end
@@ -1011,7 +1033,6 @@ function ChatSession({ session, modelSelection, usage, events, agent, draftScope
   // A tool view can put a draft in the message box only while this tab can
   // send: it can edit, the history is shown, and no turn runs.
   const widgetDraft = useWidgetDraft(canEdit && !busy);
-  const composerDraft = useComposerDraft(agent, draftScope, widgetDraft.composer);
   const mcpAppView = useMemo<McpAppViewContext>(() => ({
     apps: mcpApps, sessionId, draft: widgetDraft.seam, canEdit, busy
   }), [mcpApps, sessionId, widgetDraft.seam, canEdit, busy]);
@@ -1024,7 +1045,16 @@ function ChatSession({ session, modelSelection, usage, events, agent, draftScope
     if (placement === "placed") focusComposer();
   }, [focusComposer, widgetDraft.seam]);
   const startersOpen = canEdit && ready && !running && !remoteRunning && !initialPrompt && !widgetDraft.composer.occupied;
+  const chatStatus = useMemo<ChatStatus>(() => ({
+    canEdit,
+    ready,
+    running,
+    remoteRunning,
+    onStarter: startersOpen ? pickStarter : null
+  }), [canEdit, ready, running, remoteRunning, startersOpen, pickStarter]);
   const composerControls = useMemo<ComposerControls>(() => ({
+    agent,
+    draftScope,
     canEdit,
     ready,
     refused: connection.refusal !== null,
@@ -1035,10 +1065,8 @@ function ChatSession({ session, modelSelection, usage, events, agent, draftScope
     stopError,
     onStop,
     widgetDraft: widgetDraft.composer,
-    composerDraft,
-    inputContext,
-    onStarter: startersOpen ? pickStarter : null
-  }), [canEdit, ready, running, remoteRunning, connection.refusal, connection.busyRefused, isStopping, stopError, onStop, widgetDraft.composer, composerDraft, inputContext, startersOpen, pickStarter]);
+    inputContext
+  }), [agent, draftScope, canEdit, ready, running, remoteRunning, connection.refusal, connection.busyRefused, isStopping, stopError, onStop, widgetDraft.composer, inputContext]);
   // The "Use in reply" button of a Checklist, in the chat or the panel. The
   // seam refuses too, so a click in the same frame as a state change places nothing.
   const checklistReplyState: ChecklistReplyState = !canEdit ? "read-only" : running || remoteRunning ? "busy" : busy ? "loading" : "ready";
@@ -1069,7 +1097,7 @@ function ChatSession({ session, modelSelection, usage, events, agent, draftScope
     const attempt = { runId };
     projectAction.current = attempt;
     // Claim the prompt before dispatch so a remount cannot send it again.
-    if (!action) onInitialPromptSent?.();
+    if (!action) eventsRef.current.onInitialPromptSent?.();
     agent.addMessage({ id: randomUUID(), role: "user", content: prompt });
     // CopilotKit resolves runAgent even when the server refuses the send.
     const subscription = agent.subscribe({
@@ -1086,7 +1114,7 @@ function ChatSession({ session, modelSelection, usage, events, agent, draftScope
         message: "Check the session history before trying again.", createdAt: new Date().toISOString()
       }));
     }).finally(() => subscription.unsubscribe());
-  }, [addNotice, agent, busy, canEdit, clearBusyRefusal, copilotkit, initialPrompt, onInitialPromptSent]);
+  }, [addNotice, agent, busy, canEdit, clearBusyRefusal, copilotkit, initialPrompt]);
 
   // The live turn state of this session, for the header and the sidebar of
   // the shell. The record leaves the store with the host: after a session
@@ -1178,20 +1206,22 @@ function ChatSession({ session, modelSelection, usage, events, agent, draftScope
             <McpAppContext.Provider value={mcpAppView}>
               <ToolStatusContext.Provider value={toolStatuses}>
                 <ToolApprovalContext.Provider value={toolApprovals}>
-                  <ComposerContext.Provider value={composerControls}>
-                    <CopilotChat
-                      agentId={AGENT_ID}
-                      threadId={sessionId}
-                      // chat-surface maps CopilotKit's theme variables to our tokens.
-                      // chat-markdown styles the tables, quotes, and code of replies.
-                      className="chat-surface chat-markdown min-h-0 flex-1"
-                      welcomeScreen={false}
-                      messageView={MESSAGE_VIEW_SLOT}
-                      input={COMPOSER_SLOT}
-                      scrollView={ChatScrollView}
-                      onStop={onStop}
-                    />
-                  </ComposerContext.Provider>
+                  <ChatStatusContext.Provider value={chatStatus}>
+                    <ComposerContext.Provider value={composerControls}>
+                      <CopilotChat
+                        agentId={AGENT_ID}
+                        threadId={sessionId}
+                        // chat-surface maps CopilotKit's theme variables to our tokens.
+                        // chat-markdown styles the tables, quotes, and code of replies.
+                        className="chat-surface chat-markdown min-h-0 flex-1"
+                        welcomeScreen={false}
+                        messageView={MESSAGE_VIEW_SLOT}
+                        input={COMPOSER_SLOT}
+                        scrollView={ChatScrollView}
+                        onStop={onStop}
+                      />
+                    </ComposerContext.Provider>
+                  </ChatStatusContext.Provider>
                 </ToolApprovalContext.Provider>
               </ToolStatusContext.Provider>
             </McpAppContext.Provider>

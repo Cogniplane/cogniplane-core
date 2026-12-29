@@ -1,4 +1,4 @@
-import { EventType, type BaseEvent } from "@ag-ui/client";
+import { EventType, type BaseEvent } from "@ag-ui/core";
 import { A2UI_VERSION, RenderUIArgsStream } from "@copilotkit/shared";
 import { MAX_RENDER_UI_ARGS_CHARS } from "@cogniplane/shared-types";
 import {

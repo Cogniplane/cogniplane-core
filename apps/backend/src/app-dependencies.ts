@@ -88,7 +88,7 @@ export function buildAppDependencies(input: {
       : undefined
   });
 
-  const { deepAgentsAdapter } = buildRuntimeAdapter({
+  const { runtimeAdapter } = buildRuntimeAdapter({
     config,
     logger,
     db,
@@ -187,16 +187,17 @@ export function buildAppDependencies(input: {
     getTenantAnthropicApiKey: bootstrap.getTenantAnthropicApiKey
   });
 
+  const uploadAdmission = new UploadAdmission({
+    sessions: stores.sessions,
+    artifacts: stores.artifacts,
+    storage: bootstrap.artifactStorage,
+    logger
+  });
   // Built-in connector modules and optional overlays get the same input. Only
   // the config differs: connectors get the full config, overlays a narrow one.
   const extensionInput: Omit<AttachOverlaysInput, "config"> = {
     db,
-    uploadAdmission: new UploadAdmission({
-      sessions: stores.sessions,
-      artifacts: stores.artifacts,
-      storage: bootstrap.artifactStorage,
-      logger
-    }),
+    uploadAdmission,
     stores: {
       auditEvents: stores.auditEvents,
       integrationStates: stores.integrationStates
@@ -205,7 +206,7 @@ export function buildAppDependencies(input: {
     loadIntegrationEnablement: (tenantId, integrationId) =>
       loadIntegrationEnablement(integrations.integrationDescriptors, stores.integrationStates, config, tenantId, integrationId),
     oauthStates: integrations.oauthStates,
-    runtimeInvalidator: deepAgentsAdapter,
+    runtimeInvalidator: runtimeAdapter,
     managedToolCatalog,
     managedToolFactoryRegistry,
     limits: bootstrap.limits
@@ -277,16 +278,13 @@ export function buildAppDependencies(input: {
     managedToolFactoryRegistry,
     limits: bootstrap.limits,
     artifactStorage: bootstrap.artifactStorage,
+    uploadAdmission,
+    mailOutbox: applicationMail,
     storageGc: bootstrap.storageGc,
     artifactProcessor: bootstrap.artifactProcessor,
     pdfPagePreviewer: bootstrap.pdfPagePreviewer,
     officePreviewer: bootstrap.officePreviewer,
-    runtimeAdapter: deepAgentsAdapter,
-    // The same adapter exposed concretely for the admin/health routes that
-    // call methods not on the RuntimeAdapter interface (getHealthSnapshot,
-    // getRuntimeHealthDetail, invalidateTenantRuntimes). Generic routing goes
-    // through `runtimeAdapter` above.
-    deepAgentsAdapter,
+    runtimeAdapter,
     tenantOrgSettings: bootstrap.tenantOrgSettings,
     getTenantAnthropicApiKey: bootstrap.getTenantAnthropicApiKey,
     getTenantProviderKey: bootstrap.getTenantProviderKey,

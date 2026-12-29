@@ -3,12 +3,17 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "sideEffects": false,
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./auth-destination": {
+      "types": "./dist/auth-destination.d.ts",
+      "default": "./dist/auth-destination.js"
     },
     "./csp-sources": {
       "types": "./dist/csp-sources.d.ts",

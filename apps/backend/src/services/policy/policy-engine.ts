@@ -123,23 +123,30 @@ export function compareRuleEvaluationOrder(
   return a.priority !== b.priority ? a.priority - b.priority : a.ruleId.localeCompare(b.ruleId);
 }
 
+/** Filters to enabled rules and sorts into canonical evaluation order. */
+export function prepareEvaluatedRules(rules: readonly EvaluableRule[]): readonly EvaluableRule[] {
+  return rules
+    .filter((rule) => rule.enabled)
+    .slice()
+    .sort(compareRuleEvaluationOrder);
+}
+
 /**
  * The first enabled rule (ascending priority, then ruleId for ties) whose
  * conditions all match decides the outcome. No match means default allow. An
  * enabled rule with unreadable conditions matches every action and blocks it
  * (hasUnreadableConditions).
  *
- * Pure. The engine sorts its input, so a mis-ordered list cannot change the decision.
+ * Pure. The engine sorts its input unless `options.presorted` is true (used by
+ * `PolicyService` after `prepareEvaluatedRules` on cache load).
  * The caller uses tenant enforcement mode to decide whether to enforce a gating outcome.
  */
 export function evaluatePolicy(
   rules: readonly EvaluableRule[],
-  action: PolicyActionContext
+  action: PolicyActionContext,
+  options?: { presorted?: boolean }
 ): PolicyEvaluation {
-  const candidates = rules
-    .filter((rule) => rule.enabled)
-    .slice()
-    .sort(compareRuleEvaluationOrder);
+  const candidates = options?.presorted ? rules : prepareEvaluatedRules(rules);
 
   for (const rule of candidates) {
     if (hasUnreadableConditions(rule)) {

@@ -14,14 +14,9 @@ type CoverageThresholds = {
   functions: number;
 };
 
-const coverageThresholds = JSON.parse(readFileSync(thresholdsPath, "utf-8")) as {
+const { frontendThresholds: thresholds } = JSON.parse(readFileSync(thresholdsPath, "utf-8")) as {
   frontendThresholds: CoverageThresholds;
-  frontendImportedThresholds: CoverageThresholds;
 };
-const importedCoverage = process.env.COVERAGE_SCOPE === "imported";
-const thresholds = importedCoverage
-  ? coverageThresholds.frontendImportedThresholds
-  : coverageThresholds.frontendThresholds;
 
 // The project default environment is `node`; test files that render hooks or
 // components select jsdom per file via a docblock pragma.
@@ -51,9 +46,7 @@ export default defineConfig({
     coverage: {
       provider: "v8",
       reporter: ["text", "html", "json-summary"],
-      // The default gate counts every production module. Imported mode keeps
-      // the old tested-module measurement available as a secondary trend.
-      ...(importedCoverage ? {} : { include: ["src/**/*.{ts,tsx}"] }),
+      include: ["src/**/*.{ts,tsx}"],
       exclude: [
         "src/**/*.test.ts",
         "src/**/*.test.tsx",

@@ -25,7 +25,7 @@ function isUniqueViolation(error: unknown): error is { code: string; constraint?
 export function respondAdminMutationError(reply: FastifyReply, error: unknown, fallback: string) {
   if (isUniqueViolation(error)) {
     reply.code(409);
-    return conflictError(error.constraint ? `${fallback} (${error.constraint}).` : fallback);
+    return conflictError(fallback);
   }
 
   if (error instanceof AdminConfigError) {

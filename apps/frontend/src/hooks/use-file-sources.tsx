@@ -17,6 +17,10 @@ import { queryKeys } from "../lib/query-keys";
 
 export type FileSourceFactoryInput = {
   selectedSessionId: string | null;
+  /** True when this integration is enabled for the tenant (cheap local connection status). */
+  enabled?: boolean;
+  /** True only when the file-source picker modal is open (gates upstream provider browse/search queries). */
+  isOpen?: boolean;
   onError: (message: string) => void;
   onRefreshArtifacts: () => Promise<void>;
   onImportedArtifact: (artifactId: string) => void;
@@ -58,23 +62,28 @@ export function selectEnabledFileSources(
     .map(({ entry }) => entry);
 }
 
-export function useFileSources(input: FileSourceFactoryInput) {
+export function useFileSources(input: Omit<FileSourceFactoryInput, "enabled"> & { isOpen?: boolean }) {
   const availabilityQuery = useQuery({
     queryKey: queryKeys.settings.integrationsAvailability(),
     queryFn: fetchIntegrationsAvailability
   });
 
-  // Call every registered factory unconditionally to keep hook order
-  // stable. Filter the results afterwards based on integration enablement.
+  const enabledIntegrationIds = (availabilityQuery.data ?? []).map((view) => view.id);
+  const enabledIdSet = new Set(enabledIntegrationIds);
+
+  // Call every registered factory unconditionally to keep hook order stable.
+  // Pass `enabled` for lightweight connection status and `isOpen` so closed
+  // pickers skip upstream Graph/provider browsing queries.
   const entries = factories.map((factory) => ({
     factory,
-    entry: factory.useEntry(input)
+    entry: factory.useEntry({
+      ...input,
+      enabled: enabledIdSet.has(factory.integrationId),
+      isOpen: Boolean(input.isOpen)
+    })
   }));
 
-  const sources = selectEnabledFileSources(
-    entries,
-    (availabilityQuery.data ?? []).map((view) => view.id)
-  );
+  const sources = selectEnabledFileSources(entries, enabledIntegrationIds);
 
   return {
     sources,

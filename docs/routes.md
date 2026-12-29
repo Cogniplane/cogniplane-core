@@ -480,10 +480,10 @@ Other auth rules are in the subsystem documents.
 
 - GET `/me/github-connection`
 - POST `/me/github-connection/authorize`
-- GET `/me/github-connection/repositories`
-- PUT `/me/github-connection/repositories`
 - POST `/me/github-connection/confirm`
 - DELETE `/me/github-connection`
+- GET `/me/github-connection/repositories`
+- PUT `/me/github-connection/repositories`
 
 ## [services/integrations/notion/notion-oauth-routes.ts](../apps/backend/src/services/integrations/notion/notion-oauth-routes.ts)
 

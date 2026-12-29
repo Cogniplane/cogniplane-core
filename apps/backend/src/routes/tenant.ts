@@ -7,6 +7,7 @@ import {
   TenantProviderKeyUpdateRequestSchema
 } from "@cogniplane/shared-types";
 
+import { adminAuditEvent } from "../lib/admin-guard.js";
 import type { Pool } from "../lib/db.js";
 import { withTenantScope } from "../lib/db.js";
 import { apiError } from "../lib/http-errors.js";
@@ -14,8 +15,7 @@ import { requireRole } from "../lib/rbac.js";
 import { parseRequestInput } from "../lib/route-validation.js";
 import { serialize } from "../lib/serialize-response.js";
 import { httpsUrlSchema } from "../lib/url-validation.js";
-import { AuditEventStore, type AuditEventInput } from "../services/audit-event-store.js";
-import type { AuditEventType } from "../services/audit-event-types.js";
+import { AuditEventStore } from "../services/audit-event-store.js";
 import {
   cancelOpenLinks,
   lockLocalIdentityForMembershipChange
@@ -56,23 +56,6 @@ const memberRoleSchema = z.object({
 const memberParamsSchema = z.object({
   userId: z.string().trim().min(1).max(80).regex(/^[a-z0-9][a-z0-9-_]*$/)
 });
-
-// Tenant-level audit event for an admin action on this request.
-function tenantAudit(
-  request: FastifyRequest,
-  type: AuditEventType,
-  payload: Record<string, unknown>
-): AuditEventInput {
-  return {
-    tenantId: request.auth.tenantId,
-    sessionId: null,
-    userId: request.auth.userId,
-    type,
-    payload,
-    ipAddress: request.ip,
-    userAgent: request.headers["user-agent"] ?? null
-  };
-}
 
 export async function registerTenantRoutes(
   app: FastifyInstance,
@@ -197,7 +180,7 @@ export async function registerTenantRoutes(
       const previousName = before.rows[0]?.tenant_name;
       if (updated.rows[0] && previousName !== undefined && previousName !== tenantName) {
         await AuditEventStore.createInTransaction(client, {
-          ...tenantAudit(request, "tenant.renamed", { previousName, tenantName }),
+          ...adminAuditEvent(request, "tenant.renamed", { previousName, tenantName }),
           alsoInTransaction: dataRoutes.ownerNotice(request, { setting: "organization_name", previousName })
         });
       }
@@ -222,7 +205,7 @@ export async function registerTenantRoutes(
     // The audit event and the owner notice commit with the change. Neither
     // carries the key.
     await tenantOrgSettings.setApiKey(tenantId, provider, trimmedKey, {
-      ...tenantAudit(request, "tenant.provider_key.updated", { provider, keySet: trimmedKey !== null }),
+      ...adminAuditEvent(request, "tenant.provider_key.updated", { provider, keySet: trimmedKey !== null }),
       alsoInTransaction: dataRoutes.ownerNotice(request, { setting: "provider_key", provider, removed: trimmedKey === null })
     });
     const refreshed = await tenantOrgSettings.get(tenantId);
@@ -261,7 +244,7 @@ export async function registerTenantRoutes(
     // owner notice. Removing it imports from nowhere, so it needs neither.
     if (value !== null && !(await dataRoutes.requireStepUp(request, reply, "PUT /tenant/settings/marketplace"))) return reply;
     await tenantOrgSettings.setMarketplaceUrl(tenantId, value, {
-      ...tenantAudit(request, "tenant.marketplace_url.updated", { skillMarketplaceManifestUrl: value }),
+      ...adminAuditEvent(request, "tenant.marketplace_url.updated", { skillMarketplaceManifestUrl: value }),
       alsoInTransaction: value === null ? undefined : dataRoutes.ownerNotice(request, { setting: "skill_marketplace" })
     });
 
@@ -387,7 +370,7 @@ export async function registerTenantRoutes(
         const review = await reviewOwnership(client, tenantId, request.auth.userId, targetUserId, !!stepDown);
         if (review === "requested") {
           await AuditEventStore.createInTransaction(client, {
-            ...tenantAudit(request, "tenant.ownership_requested", { targetUserId, role }),
+            ...adminAuditEvent(request, "tenant.ownership_requested", { targetUserId, role }),
             alsoInTransaction: dataRoutes.ownerNotice(request, {
               setting: "ownership_request", targetUserId, role
             })
@@ -432,7 +415,7 @@ export async function registerTenantRoutes(
       const isPromotionToPrivileged =
         target.rows[0].role !== role && (role === "owner" || role === "admin");
       await AuditEventStore.createInTransaction(client, {
-        ...tenantAudit(request, "tenant.member.role_changed", {
+        ...adminAuditEvent(request, "tenant.member.role_changed", {
           targetUserId,
           previousRole: target.rows[0].role,
           role
@@ -576,7 +559,7 @@ export async function registerTenantRoutes(
       }
       await cancelPendingReviews(client, tenantId, targetUserId);
       const { projectRolesRemoved } = await removeTenantMember(change, targetUserId);
-      await AuditEventStore.createInTransaction(client, tenantAudit(request, "tenant.member.removed", {
+      await AuditEventStore.createInTransaction(client, adminAuditEvent(request, "tenant.member.removed", {
         targetUserId,
         previousRole: target.rows[0].role,
         projectRolesRemoved, revision: inventory.revision,

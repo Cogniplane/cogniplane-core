@@ -366,7 +366,7 @@ export async function publicationReview(
 ) {
   const taskOnly = mode === "task";
   const actor = await liveActor(client, tenantId, viewer.userId, viewer.securityVersion, mode !== "commit");
-  const [app] = await reviewApplications(client, tenantId, [applicationId], !taskOnly);
+  const [app] = await reviewApplications(client, tenantId, [applicationId], mode === "commit");
   if (!app) throw unavailable();
   const members = await participants(
     client,

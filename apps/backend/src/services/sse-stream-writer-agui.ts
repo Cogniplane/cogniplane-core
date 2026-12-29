@@ -24,7 +24,7 @@ import { customEvent, runtimeNoticeEvent } from "./pi-durable/agui-events.js";
 // (run at boot) flips whatever the crash left behind to `interrupted`.
 
 import type { FastifyBaseLogger, FastifyReply } from "fastify";
-import { EventType, type BaseEvent } from "@ag-ui/client";
+import { EventType, type BaseEvent } from "@ag-ui/core";
 import type { PolicyTurnContext } from "@cogniplane/shared-types";
 
 import type { RuntimeReasoningEffort, RuntimeSessionRef, RuntimeUserInput } from "../runtime-contracts.js";
@@ -110,11 +110,6 @@ export type StreamAssistantReplyAGUIInput = {
       filePath: string,
       data: Uint8Array | ArrayBuffer | string
     ) => Promise<string>;
-    interruptTurn?: (input: {
-      tenantId: string;
-      sessionId: string;
-      userId: string;
-    }) => Promise<"interrupted" | "no_active_turn">;
   };
   tenantId: string;
   sessionId: string;

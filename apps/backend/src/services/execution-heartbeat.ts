@@ -8,12 +8,15 @@ export function startExecutionHeartbeat(input: {
   /** Monotonic deadline derived from the database-issued expires_at value. */
   leaseExpiresAt?: number;
   leaseMs: number;
+  /** Optional safety margin subtracted from each local deadline so abort starts before expiry. */
+  leaseMarginMs?: number;
   intervalMs: number;
   renew: () => Promise<boolean>;
   onLost: () => Promise<void>;
   onError: (error: unknown) => void;
 }): () => void {
-  let deadline = input.leaseExpiresAt ?? input.leaseStartedAt + input.leaseMs;
+  const marginMs = Math.max(0, input.leaseMarginMs ?? 0);
+  let deadline = (input.leaseExpiresAt ?? input.leaseStartedAt + input.leaseMs) - marginMs;
   let stopped = false;
   let pending = false;
   const stop = () => {
@@ -35,7 +38,7 @@ export function startExecutionHeartbeat(input: {
       if (stopped) return;
       if (!current || performance.now() >= deadline) { lose(); return; }
       // Use request start, so query latency cannot lengthen confirmed authority.
-      deadline = startedAt + input.leaseMs;
+      deadline = startedAt + input.leaseMs - marginMs;
       clearTimeout(expiryTimer);
       expiryTimer = setTimeout(lose, Math.max(0, deadline - performance.now()));
       expiryTimer.unref?.();

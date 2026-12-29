@@ -5,7 +5,7 @@
 // turn runs on another replica, which mirrors its events to the Redis turn bus.
 // Both streams check session access again while they run.
 
-import { EventType } from "@ag-ui/client";
+import { EventType } from "@ag-ui/core";
 import { CogniplaneCustomEventSchema } from "@cogniplane/shared-types";
 import type { FastifyBaseLogger } from "fastify";
 

@@ -77,10 +77,6 @@ export const APPLICATION_PRINCIPAL_TYPES = ["member", "application"] as const;
 export const ApplicationPrincipalTypeSchema = z.enum(APPLICATION_PRINCIPAL_TYPES);
 export type ApplicationPrincipalType = (typeof APPLICATION_PRINCIPAL_TYPES)[number];
 
-export const EXECUTION_CONTEXT_TYPES = ["session", "run"] as const;
-export const ExecutionContextTypeSchema = z.enum(EXECUTION_CONTEXT_TYPES);
-export type ExecutionContextType = (typeof EXECUTION_CONTEXT_TYPES)[number];
-
 export const DatasetColumnSchema = z.object({
   name: z.string().min(1),
   type: z.enum(["text", "integer", "number", "boolean", "timestamp", "unknown"])

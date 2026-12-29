@@ -9,8 +9,10 @@ type AuditInput = { tenantId: string; sessionId: string | null; userId: string; 
 function makeAdmission(opts: {
   createUploadThrows?: Error;
   auditThrows?: Error;
+  enqueueGcThrows?: Error;
 } = {}) {
   const calls = {
+    gc: [] as string[],
     put: [] as string[],
     delete: [] as string[],
     createUpload: [] as string[],
@@ -31,6 +33,11 @@ function makeAdmission(opts: {
   const admission = new UploadAdmission({
     sessions: { async requireUploadAccess() { return null; } },
     artifacts: {
+      async enqueuePendingUploadGc(row: { storageKey: string }) {
+        calls.gc.push(row.storageKey);
+        calls.order.push("enqueueGc");
+        if (opts.enqueueGcThrows) throw opts.enqueueGcThrows;
+      },
       // The store writes the event in the transaction of the row: when the
       // event fails, the row does not commit and createUpload rejects.
       async createUpload(
@@ -150,7 +157,8 @@ describe("UploadAdmission.admit audit event", () => {
         driveId: "drive-1"
       }
     }]);
-    expect(calls.order).toEqual(["put", "createUpload", "audit"]);
+    expect(calls.order).toEqual(["enqueueGc", "put", "createUpload", "audit"]);
+    expect(calls.gc).toEqual(calls.put);
     expect(calls.delete).toEqual([]);
   });
 

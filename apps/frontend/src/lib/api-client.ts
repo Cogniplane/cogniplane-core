@@ -260,13 +260,30 @@ export function fetchWithAuthRetry(path: string, init?: RequestInit): Promise<Re
   return fetchWithRefresh(path, init, refreshAccessToken);
 }
 
-async function fetchWithRefresh(
+/**
+ * Auth-aware fetch for an absolute URL (used by AG-UI HttpAgent which already
+ * holds a full endpoint URL), sharing the same sessionEpoch-guarded 401 refresh
+ * logic as `fetchWithAuthRetry`.
+ */
+export function fetchUrlWithAuthRetry(url: string, init?: RequestInit): Promise<Response> {
+  return fetchUrlWithRefresh(url, init, refreshAccessToken);
+}
+
+function fetchWithRefresh(
   path: string,
   init: RequestInit | undefined,
   refresh: () => Promise<string | null>
 ): Promise<Response> {
+  return fetchUrlWithRefresh(buildApiUrl(path), init, refresh);
+}
+
+async function fetchUrlWithRefresh(
+  url: string,
+  init: RequestInit | undefined,
+  refresh: () => Promise<string | null>
+): Promise<Response> {
   const doFetch = () =>
-    fetch(buildApiUrl(path), {
+    fetch(url, {
       ...init,
       headers: createApiHeaders(init?.headers, init?.body),
       credentials: "include",

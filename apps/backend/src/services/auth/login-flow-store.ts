@@ -1,6 +1,9 @@
-import { createHash, randomBytes } from "node:crypto";
-
 import type { AuthMethod } from "../../lib/jwt.js";
+import {
+  hashOpaqueToken,
+  RedisSingleUseTokenStore,
+  type ReadableSingleUseTokenRedis
+} from "./redis-single-use-token-store.js";
 
 // The state of a local sign-in between its steps: after the password and
 // before the second factor, or before a forced enrolment. It lives in Redis
@@ -39,10 +42,7 @@ export type LoginFlow = {
   createdAtMs: number;
 };
 
-export type LoginFlowRedis = {
-  set(key: string, value: string, mode: "EX", ttlSeconds: number): Promise<unknown>;
-  get(key: string): Promise<string | null>;
-  getdel(key: string): Promise<string | null>;
+export type LoginFlowRedis = ReadableSingleUseTokenRedis & {
   eval(script: string, numberOfKeys: number, ...args: string[]): Promise<unknown>;
 };
 
@@ -64,24 +64,20 @@ redis.call("SET", KEYS[1], ARGV[1], "EX", tonumber(ARGV[2]))
 return 1
 `;
 
-function hashId(flowId: string): string {
-  return createHash("sha256").update(flowId, "utf8").digest("hex");
-}
-
-function keyFor(flowId: string): string {
-  return `login_flow:${hashId(flowId)}`;
-}
-
 function failureKeyFor(flowId: string): string {
-  return `login_flow_failures:${hashId(flowId)}`;
-}
-
-function isFlowId(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9_-]{43}$/.test(value);
+  return `login_flow_failures:${hashOpaqueToken(flowId)}`;
 }
 
 export class LoginFlowStore {
-  constructor(private readonly redis: LoginFlowRedis, private readonly now: () => number = Date.now) {}
+  private readonly tokens: RedisSingleUseTokenStore<LoginFlow, LoginFlowRedis>;
+
+  constructor(private readonly redis: LoginFlowRedis, private readonly now: () => number = Date.now) {
+    this.tokens = new RedisSingleUseTokenStore<LoginFlow, LoginFlowRedis>(
+      redis,
+      "login_flow",
+      LOGIN_FLOW_TTL_SECONDS
+    );
+  }
 
   private remainingSeconds(createdAtMs: number): number {
     return Math.ceil((createdAtMs + LOGIN_FLOW_TTL_SECONDS * 1000 - this.now()) / 1000);
@@ -95,32 +91,22 @@ export class LoginFlowStore {
   async create(flow: Omit<LoginFlow, "createdAtMs">, createdAtMs = this.now()): Promise<string | null> {
     const remaining = this.remainingSeconds(createdAtMs);
     if (remaining <= 0) return null;
-    const id = randomBytes(32).toString("base64url");
-    const stored: LoginFlow = { ...flow, createdAtMs };
-    await this.redis.set(keyFor(id), JSON.stringify(stored), "EX", remaining);
-    return id;
+    return this.tokens.issue({ ...flow, createdAtMs }, remaining);
   }
 
-  private parse(value: string | null): LoginFlow | null {
-    if (!value) return null;
-    try {
-      const flow = JSON.parse(value) as LoginFlow;
-      // The Redis TTL ends it; this also bounds a flow carried over.
-      return this.now() - flow.createdAtMs > LOGIN_FLOW_TTL_SECONDS * 1000 ? null : flow;
-    } catch {
-      return null;
-    }
+  private checkDeadline(flow: LoginFlow | null): LoginFlow | null {
+    if (!flow) return null;
+    // The Redis TTL ends it; this also bounds a flow carried over.
+    return this.now() - flow.createdAtMs > LOGIN_FLOW_TTL_SECONDS * 1000 ? null : flow;
   }
 
   async read(flowId: unknown): Promise<LoginFlow | null> {
-    if (!isFlowId(flowId)) return null;
-    return this.parse(await this.redis.get(keyFor(flowId)));
+    return this.checkDeadline(await this.tokens.peek(flowId));
   }
 
   /** Ends the flow and returns it, once. */
   async consume(flowId: unknown): Promise<LoginFlow | null> {
-    if (!isFlowId(flowId)) return null;
-    return this.parse(await this.redis.getdel(keyFor(flowId)));
+    return this.checkDeadline(await this.tokens.consume(flowId));
   }
 
   /**
@@ -135,7 +121,7 @@ export class LoginFlowStore {
     const remaining = this.remainingSeconds(flow.createdAtMs);
     if (remaining <= 0) return;
     await this.redis.eval(
-      PUT_BACK_SCRIPT, 2, keyFor(flowId), failureKeyFor(flowId),
+      PUT_BACK_SCRIPT, 2, this.tokens.keyFor(flowId), failureKeyFor(flowId),
       JSON.stringify(flow), String(remaining), options.failure ? "1" : "0", String(LOGIN_FLOW_MAX_FAILURES)
     );
   }

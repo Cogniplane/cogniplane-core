@@ -26,7 +26,7 @@ export function buildRuntimeAdapter(input: {
   providerCredentials: ProviderCredentials;
   /** Gates the workspace memory-injection read like a memory_search call. */
   policyService: Pick<PolicyService, "evaluate">;
-}): { deepAgentsAdapter: PiDurableRuntimeAdapter } {
+}): { runtimeAdapter: PiDurableRuntimeAdapter } {
   const {
     config,
     logger,
@@ -69,7 +69,6 @@ export function buildRuntimeAdapter(input: {
           tenantId,
           requestedModel,
           requestedEffort: undefined,
-          runtimeAdapter: piDurableAdapter,
           stores: {
             hasProviderKey,
             getModelAvailability:
@@ -103,5 +102,5 @@ export function buildRuntimeAdapter(input: {
     managedToolCatalog
   );
 
-  return { deepAgentsAdapter: piDurableAdapter };
+  return { runtimeAdapter: piDurableAdapter };
 }

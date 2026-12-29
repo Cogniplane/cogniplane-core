@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { MODEL_PROVIDERS } from "../primitives.js";
+import { MODEL_PROVIDERS, RUNTIME_PROVIDERS } from "../primitives.js";
 import { IsoDateSchema } from "./_helpers.js";
 
 export const RuntimeSessionConfigSummarySchema = z.object({
@@ -33,7 +33,7 @@ export const RuntimeSessionSummarySchema = z.object({
   lastActiveAt: IsoDateSchema.nullable(),
   updatedAt: IsoDateSchema,
   configSummary: RuntimeSessionConfigSummarySchema,
-  runtimeProvider: z.literal("deep-agents").nullable()
+  runtimeProvider: z.enum(RUNTIME_PROVIDERS).nullable()
 }).passthrough();
 export type RuntimeSessionSummary = z.infer<typeof RuntimeSessionSummarySchema>;
 

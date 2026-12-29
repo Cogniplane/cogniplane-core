@@ -29,11 +29,13 @@ const ONEDRIVE_ROOT: BrowseLocation = {
 
 export function useMicrosoftFileSelector(input: {
   selectedSessionId: string | null;
+  enabled?: boolean;
+  isOpen?: boolean;
   onError: (message: string) => void;
   onRefreshArtifacts: () => Promise<void>;
   onImportedArtifact: (artifactId: string) => void;
 }) {
-  const { selectedSessionId, onError, onRefreshArtifacts, onImportedArtifact } = input;
+  const { selectedSessionId, enabled = true, isOpen = true, onError, onRefreshArtifacts, onImportedArtifact } = input;
 
   const [siteSearch, setSiteSearch] = useState("");
   const [activeSiteSearch, setActiveSiteSearch] = useState("");
@@ -58,15 +60,17 @@ export function useMicrosoftFileSelector(input: {
 
   const connectionStatusQuery = useQuery({
     queryKey: microsoftQueryKeys.connectionStatus(),
-    queryFn: getMicrosoftConnectionStatus
+    queryFn: getMicrosoftConnectionStatus,
+    enabled
   });
 
-  const hasUserConnection = Boolean(connectionStatusQuery.data?.userConnection);
+  const hasUserConnection = enabled && Boolean(connectionStatusQuery.data?.userConnection);
+  const canBrowseGraph = hasUserConnection && isOpen;
 
   const sitesQuery = useQuery({
     queryKey: microsoftQueryKeys.sites(activeSiteSearch),
     queryFn: () => listMicrosoftSites(activeSiteSearch || undefined),
-    enabled: hasUserConnection
+    enabled: canBrowseGraph
   });
 
   const browseQuery = useQuery({
@@ -81,13 +85,13 @@ export function useMicrosoftFileSelector(input: {
         driveId: currentLocation.driveId,
         folderId: currentLocation.folderId
       }),
-    enabled: hasUserConnection
+    enabled: canBrowseGraph
   });
 
   const searchResultsQuery = useQuery({
     queryKey: microsoftQueryKeys.search(activeSearchQuery),
     queryFn: () => searchMicrosoftFiles(activeSearchQuery),
-    enabled: hasUserConnection && activeSearchQuery.length > 0
+    enabled: canBrowseGraph && activeSearchQuery.length > 0
   });
 
   const importMutation = useMutation({
@@ -199,6 +203,7 @@ export function useMicrosoftFileSelector(input: {
 
   return {
     connectionStatus: connectionStatusQuery.data ?? null,
+    isLoadingConnectionStatus: enabled && connectionStatusQuery.isPending,
     sites: sitesQuery.data ?? [],
     siteSearch,
     setSiteSearch,

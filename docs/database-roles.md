@@ -52,6 +52,12 @@ New tables and sequences receive no automatic grant.
   live in `public` under `FORCE ROW LEVEL SECURITY` on the shared `app_user` pool.
 - The application can enqueue storage cleanup work. Only the maintenance role
   reads and drains the queues. Retention DELETE operations stay on that role.
+  For pre-write upload reservations (`pending_upload = true`), `app_user` calls
+  the narrow tenant-scoped `SECURITY DEFINER` functions
+  `consume_session_storage_gc_claim` and `consume_project_file_storage_gc_claim`
+  (migration `145`) inside the upload commit transaction to release its own
+  unexpired claim without receiving direct `SELECT`, `UPDATE` or `DELETE` grants
+  on the queue tables.
 - For permanent deletion from project Trash, `app_user` can delete a trashed
   file or draft under RLS. Its versions cascade with the file.
 - Sequence USAGE permits generated ids without permission to reset a sequence.

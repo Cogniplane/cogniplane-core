@@ -260,6 +260,15 @@ Rules:
   cleanup (`SkillRevisionStore.deleteSkillRevision`). The object delete runs
   after the commit. A storage error or a process stop keeps the row, with
   backoff up to one hour.
+- Session uploads (`UploadAdmission`), agent project drafts and project-file
+  copies (`ProjectFileStore`) enqueue a one-hour leased `pending_upload = true`
+  row before writing bytes to object storage, then atomically consume that claim
+  inside the commit transaction via `consumePendingSessionStorageGc` or
+  `consumePendingProjectFileStorageGc` (`SECURITY DEFINER` functions restricted
+  to `pending_upload = true` and `next_attempt_at > NOW()`). If a process stops
+  before commit, the collector clears `pending_upload` when the lease expires
+  and deletes the unreferenced object; a slow writer whose claim expired cannot
+  publish a reference to an object under collection.
 - Before a delete, the collector (`services/storage/storage-gc.ts`) checks the
   live columns of every tenant on the maintenance pool: one object can have
   references in more than one tenant. A referenced object stays and its queue
@@ -591,9 +600,11 @@ Scheduled turns count only through the lease.
   and before the turn slot and the lease, so a slow limit store holds no slot.
   A request that then gets `session_busy`, `running_turn_limit` or an artifact
   error also counts.
-- Admin requests (`/admin/*`, the `onRequest` hooks in `app.ts`): the
-  `admin_query` rate limit, then an in-memory cap on the requests of each
-  tenant that run at the same time in each process (`ADMIN_IN_FLIGHT_LIMITS`:
+- Admin requests (`/admin/*` from admin actors, the `onRequest` hooks in
+  `app.ts`; non-admins are rejected by `requireAdmin` / `withAdmin` without
+  consuming tenant-wide admin capacity): the `admin_query` rate limit, then an
+  in-memory cap on the requests of each tenant that run at the same time in each
+  process (`ADMIN_IN_FLIGHT_LIMITS`:
   three; up to 32 more wait for at most 15 seconds, in arrival order). A
   request over it gets 429 `admin_queries_busy`. The cap works without Redis,
   and each tenant has its own count. A request gives back its slot when its

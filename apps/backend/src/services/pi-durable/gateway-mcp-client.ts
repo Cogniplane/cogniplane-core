@@ -19,6 +19,8 @@ export type GatewayMcpServer = {
   id: string;
   url: string;
   authorization: string;
+  /** Optional dynamic bearer-header supplier for rotating short-lived runtime tokens in-flight. */
+  getAuthorization?: () => string;
 };
 
 export type GatewayMcpToolDescriptor = {
@@ -228,7 +230,7 @@ export class GatewayMcpClient {
       headers: {
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
-        authorization: server.authorization
+        authorization: server.getAuthorization ? server.getAuthorization() : server.authorization
       },
       body: JSON.stringify({ jsonrpc: "2.0", method, params }),
       redirect: "error",
@@ -250,7 +252,7 @@ export class GatewayMcpClient {
       headers: {
         "content-type": "application/json",
         accept: "application/json, text/event-stream",
-        authorization: server.authorization
+        authorization: server.getAuthorization ? server.getAuthorization() : server.authorization
       },
       body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
       redirect: "error",

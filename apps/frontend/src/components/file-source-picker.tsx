@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 
 export type FileSourceConnectionState =
   | { kind: "connected"; label: string }
+  | { kind: "loading"; label: string }
   | { kind: "disconnected"; label: string; settingsHref: string };
 
 export type FileSourceSummary = {
@@ -28,6 +29,15 @@ export type FileSourceDefinition = FileSourceSummary & {
 
 function NotConnected(props: { source: FileSourceDefinition }) {
   if (props.source.connection.kind === "connected") return null;
+  if (props.source.connection.kind === "loading") {
+    return (
+      <div className="flex flex-col items-center gap-3 rounded-md bg-surface-container-low px-6 py-12 text-center">
+        <p role="status" className="text-sm text-on-surface-variant">
+          {props.source.connection.label}
+        </p>
+      </div>
+    );
+  }
   return (
     <div className="flex flex-col items-center gap-3 rounded-md bg-surface-container-low px-6 py-12 text-center">
       <p className="text-sm font-semibold text-on-surface">{props.source.label} not connected</p>
@@ -94,7 +104,9 @@ export function FileSourcePicker(props: {
                   <small className="text-xs text-muted-foreground">
                     {source.connection.kind === "connected"
                       ? source.connection.label
-                      : "Not connected"}
+                      : source.connection.kind === "loading"
+                        ? "Checking…"
+                        : "Not connected"}
                   </small>
                 </TabsTrigger>
               ))}

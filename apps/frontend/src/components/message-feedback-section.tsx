@@ -1,24 +1,12 @@
 "use client";
 
 import { useId, useMemo, useState } from "react";
-import {
-  type ColumnDef,
-  type SortingState,
-  createSortedRowModel,
-  flexRender,
-  rowSortingFeature,
-  sortFn_alphanumeric,
-  sortFn_text,
-  tableFeatures,
-  useTable
-} from "@tanstack/react-table";
 import { ChevronDown, ChevronUp, ChevronsUpDown, Loader2 } from "lucide-react";
 
 import { fetchMessageFeedback } from "../lib/message-feedback-api";
 import { isRouteNotFoundError, toRouteUnavailableMessage } from "../lib/error-utils";
 import { queryKeys } from "../lib/query-keys";
-import { DayRangePicker, ViewToggle } from "./token-usage-chart-primitives";
-import { ReportStatCard } from "./token-usage-chart-primitives";
+import { DayRangePicker, ReportStatCard, ViewToggle } from "./report-primitives";
 import { HINT } from "../lib/ui-tokens";
 import { Button } from "./ui/button";
 import { useUsageReport } from "./use-usage-report";
@@ -133,102 +121,121 @@ type FeedbackRow = {
   rate: number | null;
 };
 
-// The label column uses the default "auto" sort. In v9 "auto" picks only registered
-// functions: alphanumeric for dates and names with digits, text for other strings.
-// Number columns use the built-in basic comparator, which needs no registration.
-const feedbackTableFeatures = tableFeatures({
-  rowSortingFeature,
-  sortedRowModel: createSortedRowModel(),
-  sortFns: { alphanumeric: sortFn_alphanumeric, text: sortFn_text }
-});
+type FeedbackSortColumn = "label" | "thumbsUp" | "thumbsDown" | "rate";
+type FeedbackSortCriterion = { column: FeedbackSortColumn; dir: "asc" | "desc" };
+
+const naturalCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+function toggleSortCriterion(
+  current: readonly FeedbackSortCriterion[],
+  column: FeedbackSortColumn,
+  descFirst: boolean,
+  multi: boolean
+): FeedbackSortCriterion[] {
+  const first: "asc" | "desc" = descFirst ? "desc" : "asc";
+  const second: "asc" | "desc" = descFirst ? "asc" : "desc";
+  const existing = current.find((entry) => entry.column === column);
+  const nextEntry: FeedbackSortCriterion | null = !existing
+    ? { column, dir: first }
+    : existing.dir === first
+      ? { column, dir: second }
+      : null;
+  if (!multi) return nextEntry ? [nextEntry] : [];
+  if (!existing) return [...current, { column, dir: first }];
+  if (!nextEntry) return current.filter((entry) => entry.column !== column);
+  return current.map((entry) => (entry.column === column ? nextEntry : entry));
+}
+
+function compareFeedbackColumn(a: FeedbackRow, b: FeedbackRow, criterion: FeedbackSortCriterion): number {
+  const factor = criterion.dir === "asc" ? 1 : -1;
+  switch (criterion.column) {
+    case "label":
+      return naturalCollator.compare(a.label, b.label) * factor;
+    case "thumbsUp":
+      return (a.thumbsUp - b.thumbsUp) * factor;
+    case "thumbsDown":
+      return (a.thumbsDown - b.thumbsDown) * factor;
+    case "rate": {
+      // null rates always sort last regardless of direction.
+      if (a.rate === null && b.rate === null) return 0;
+      if (a.rate === null) return 1;
+      if (b.rate === null) return -1;
+      return (a.rate - b.rate) * factor;
+    }
+  }
+}
 
 function FeedbackTable(props: { rows: FeedbackRow[]; firstColLabel: string }) {
-  const [sorting, setSorting] = useState<SortingState>([]);
+  const [sorting, setSorting] = useState<FeedbackSortCriterion[]>([]);
 
-  const columns = useMemo<ColumnDef<typeof feedbackTableFeatures, FeedbackRow>[]>(
+  const columns = useMemo(
     () => [
-      {
-        accessorKey: "label",
-        header: props.firstColLabel,
-        cell: (ctx) => ctx.getValue<string>()
-      },
-      {
-        accessorKey: "thumbsUp",
-        header: "Up",
-        cell: (ctx) => <span className="text-success">{ctx.getValue<number>()}</span>
-      },
-      {
-        accessorKey: "thumbsDown",
-        header: "Down",
-        cell: (ctx) => <span className="text-danger">{ctx.getValue<number>()}</span>
-      },
-      {
-        id: "rate",
-        accessorFn: (row) => row.rate ?? undefined,
-        header: "Rate",
-        // null rates sort last regardless of direction.
-        sortUndefined: "last",
-        sortDescFirst: true,
-        cell: (ctx) => {
-          const v = ctx.getValue<number | undefined>();
-          return v != null ? `${v}%` : "—";
-        }
-      }
+      { id: "label" as const, header: props.firstColLabel, descFirst: false },
+      { id: "thumbsUp" as const, header: "Up", descFirst: true },
+      { id: "thumbsDown" as const, header: "Down", descFirst: true },
+      { id: "rate" as const, header: "Rate", descFirst: true }
     ],
     [props.firstColLabel]
   );
 
-  const table = useTable({
-    features: feedbackTableFeatures,
-    data: props.rows,
-    columns,
-    state: { sorting },
-    onSortingChange: setSorting,
-    getRowId: (row) => row.key
-  });
+  const sortedRows = useMemo(() => {
+    if (sorting.length === 0) return props.rows;
+    return [...props.rows].sort((a, b) => {
+      for (const criterion of sorting) {
+        const diff = compareFeedbackColumn(a, b, criterion);
+        if (diff !== 0) return diff;
+      }
+      return 0;
+    });
+  }, [props.rows, sorting]);
 
   return (
     <table className="w-full table-fixed border-collapse text-sm tabular-nums">
       <caption className="sr-only">Feedback by {props.firstColLabel.toLowerCase()}. Rate is the percentage of rated responses that are positive.</caption>
       <colgroup><col className="w-[34%]" /><col className="w-[22%]" /><col className="w-[22%]" /><col className="w-[22%]" /></colgroup>
       <thead>
-        {table.getHeaderGroups().map((hg) => (
-          <tr key={hg.id} className="text-left text-on-surface-faint">
-            {hg.headers.map((header) => {
-              const sorted = header.column.getIsSorted();
-              return (
-                <th key={header.id} scope="col" aria-sort={sorted === "asc" ? "ascending" : sorted === "desc" ? "descending" : "none"} className="p-1 text-left font-medium">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    aria-label={`${String(header.column.columnDef.header)}${sorted ? `, sorted ${sorted === "asc" ? "ascending" : "descending"}` : ", not sorted"}`}
-                    onClick={header.column.getToggleSortingHandler()}
-                    className="max-w-full gap-0.5 px-0 text-on-surface-variant has-[>svg]:px-0"
-                  >
-                    {flexRender(header.column.columnDef.header, header.getContext())}
-                    {sorted === "asc" ? (
-                      <ChevronUp className="size-2.5" aria-hidden="true" />
-                    ) : sorted === "desc" ? (
-                      <ChevronDown className="size-2.5" aria-hidden="true" />
-                    ) : (
-                      <ChevronsUpDown className="size-2.5 opacity-40" aria-hidden="true" />
-                    )}
-                  </Button>
-                </th>
-              );
-            })}
-          </tr>
-        ))}
+        <tr className="text-left text-on-surface-faint">
+          {columns.map((column) => {
+            const sorted = sorting.find((entry) => entry.column === column.id)?.dir ?? false;
+            return (
+              <th key={column.id} scope="col" aria-sort={sorted === "asc" ? "ascending" : sorted === "desc" ? "descending" : "none"} className="p-1 text-left font-medium">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  aria-label={`${column.header}${sorted ? `, sorted ${sorted === "asc" ? "ascending" : "descending"}` : ", not sorted"}`}
+                  onClick={(event) =>
+                    setSorting((current) => toggleSortCriterion(current, column.id, column.descFirst, event.shiftKey))
+                  }
+                  className="max-w-full gap-0.5 px-0 text-on-surface-variant has-[>svg]:px-0"
+                >
+                  {column.header}
+                  {sorted === "asc" ? (
+                    <ChevronUp className="size-2.5" aria-hidden="true" />
+                  ) : sorted === "desc" ? (
+                    <ChevronDown className="size-2.5" aria-hidden="true" />
+                  ) : (
+                    <ChevronsUpDown className="size-2.5 opacity-40" aria-hidden="true" />
+                  )}
+                </Button>
+              </th>
+            );
+          })}
+        </tr>
       </thead>
       <tbody>
-        {table.getRowModel().rows.map((row) => (
-          <tr key={row.id} className="border-t border-outline-variant">
-            {row.getAllCells().map((cell) => (
-              <td key={cell.id} className="p-1 py-2 align-top [overflow-wrap:anywhere]">
-                {flexRender(cell.column.columnDef.cell, cell.getContext())}
-              </td>
-            ))}
+        {sortedRows.map((row) => (
+          <tr key={row.key} className="border-t border-outline-variant">
+            <td className="p-1 py-2 align-top [overflow-wrap:anywhere]">{row.label}</td>
+            <td className="p-1 py-2 align-top [overflow-wrap:anywhere]">
+              <span className="text-success">{row.thumbsUp}</span>
+            </td>
+            <td className="p-1 py-2 align-top [overflow-wrap:anywhere]">
+              <span className="text-danger">{row.thumbsDown}</span>
+            </td>
+            <td className="p-1 py-2 align-top [overflow-wrap:anywhere]">
+              {row.rate != null ? `${row.rate}%` : "—"}
+            </td>
           </tr>
         ))}
       </tbody>

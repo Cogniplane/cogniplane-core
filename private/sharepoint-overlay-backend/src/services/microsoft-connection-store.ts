@@ -2,8 +2,12 @@ import {
   assertOwnerSecurityVersion,
   type AuditEventInput,
   AuditEventStore,
-  ownerSecurityVersionSql,
+  isoTimestamp,
+  isoTimestampOrNull,
+  OAuthConnectionStoreBase,
+  type OwnerConnectionRecord,
   type Pool,
+  toStringArray,
   withTenantScope
 } from "../../../../apps/backend/src/overlay-sdk.js";
 import type {} from "../audit-event-types.js";
@@ -26,10 +30,6 @@ export type MicrosoftConnectionRecord = {
   updatedAt: string;
 };
 
-function toStringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
-}
-
 function mapMicrosoftConnection(row: Record<string, unknown>): MicrosoftConnectionRecord {
   return {
     tenantId: String(row.tenant_id),
@@ -40,65 +40,22 @@ function mapMicrosoftConnection(row: Record<string, unknown>): MicrosoftConnecti
     tokenType: String(row.token_type ?? "bearer"),
     grantedScopes: toStringArray(row.granted_scopes),
     accessTokenEncrypted: String(row.access_token_encrypted),
-    accessTokenExpiresAt: row.access_token_expires_at
-      ? new Date(String(row.access_token_expires_at)).toISOString()
-      : null,
+    accessTokenExpiresAt: isoTimestampOrNull(row.access_token_expires_at),
     refreshTokenEncrypted: row.refresh_token_encrypted ? String(row.refresh_token_encrypted) : null,
-    refreshTokenExpiresAt: row.refresh_token_expires_at
-      ? new Date(String(row.refresh_token_expires_at)).toISOString()
-      : null,
-    tokenLastRefreshedAt: row.microsoft_token_last_refreshed_at
-      ? new Date(String(row.microsoft_token_last_refreshed_at)).toISOString()
-      : null,
-    tokenLastUsedAt: row.microsoft_token_last_used_at
-      ? new Date(String(row.microsoft_token_last_used_at)).toISOString()
-      : null,
-    createdAt: new Date(String(row.created_at)).toISOString(),
-    updatedAt: new Date(String(row.updated_at)).toISOString()
+    refreshTokenExpiresAt: isoTimestampOrNull(row.refresh_token_expires_at),
+    tokenLastRefreshedAt: isoTimestampOrNull(row.microsoft_token_last_refreshed_at),
+    tokenLastUsedAt: isoTimestampOrNull(row.microsoft_token_last_used_at),
+    createdAt: isoTimestamp(row.created_at),
+    updatedAt: isoTimestamp(row.updated_at)
   };
 }
 
 /** A connection as its owner sees it: also when a security change suspended it. */
-export type MicrosoftOwnerConnectionRecord = MicrosoftConnectionRecord & { suspended: boolean };
+export type MicrosoftOwnerConnectionRecord = OwnerConnectionRecord<MicrosoftConnectionRecord>;
 
-// The owner's account still has the stored version.
-const CURRENT_VERSION_SQL = ownerSecurityVersionSql("user_microsoft_connections");
-const SUSPENDED_SQL = `NOT (${CURRENT_VERSION_SQL})`;
-
-function mapOwnerConnection(row: Record<string, unknown> | undefined): MicrosoftOwnerConnectionRecord | null {
-  return row ? { ...mapMicrosoftConnection(row), suspended: row.suspended === true } : null;
-}
-
-export class MicrosoftConnectionStore {
-  constructor(private readonly db: Pool) {}
-
-  /**
-   * The connection for use: tools, files, and session start. A connection
-   * that a security change of the owner suspended is not returned (see
-   * services/auth/security-change.ts in the backend).
-   */
-  async get(tenantId: string, userId: string): Promise<MicrosoftConnectionRecord | null> {
-    return withTenantScope(this.db, tenantId, async (client) => {
-      const result = await client.query(
-        `SELECT * FROM user_microsoft_connections
-         WHERE tenant_id = $1 AND user_id = $2 AND ${CURRENT_VERSION_SQL}
-         LIMIT 1`,
-        [tenantId, userId]
-      );
-      return result.rows[0] ? mapMicrosoftConnection(result.rows[0]) : null;
-    });
-  }
-
-  /** The connection for its owner's settings page and disconnect, suspended or not. Not for use. */
-  async getForOwner(tenantId: string, userId: string): Promise<MicrosoftOwnerConnectionRecord | null> {
-    return withTenantScope(this.db, tenantId, async (client) => {
-      const result = await client.query(
-        `SELECT *, ${SUSPENDED_SQL} AS suspended FROM user_microsoft_connections
-         WHERE tenant_id = $1 AND user_id = $2`,
-        [tenantId, userId]
-      );
-      return mapOwnerConnection(result.rows[0]);
-    });
+export class MicrosoftConnectionStore extends OAuthConnectionStoreBase<MicrosoftConnectionRecord> {
+  constructor(db: Pool) {
+    super(db, "user_microsoft_connections", "microsoft_token_last_used_at", mapMicrosoftConnection);
   }
 
   /**
@@ -122,10 +79,10 @@ export class MicrosoftConnectionStore {
         `UPDATE user_microsoft_connections SET owner_security_version = $4
          WHERE tenant_id = $1 AND user_id = $2 AND microsoft_user_id = $3
            AND microsoft_email IS NOT NULL
-         RETURNING *, ${SUSPENDED_SQL} AS suspended`,
+         RETURNING *, ${this.suspendedSql} AS suspended`,
         [tenantId, userId, expectedMicrosoftUserId, ownerSecurityVersion]
       );
-      const confirmed = mapOwnerConnection(result.rows[0]);
+      const confirmed = this.mapOwnerRow(result.rows[0]);
       if (confirmed && !confirmed.suspended) {
         await AuditEventStore.createInTransaction(client, {
           tenantId, userId, sessionId: null, type: "user.microsoft.confirmed",
@@ -226,7 +183,7 @@ export class MicrosoftConnectionStore {
              updated_at = NOW()
          WHERE tenant_id = $1 AND user_id = $2
            AND microsoft_user_id = $3 AND refresh_token_encrypted = $4
-           AND ${CURRENT_VERSION_SQL}
+           AND ${this.currentVersionSql}
          RETURNING *`,
         [
           input.tenantId, input.userId, input.expectedMicrosoftUserId, input.expectedRefreshTokenEncrypted,
@@ -235,31 +192,6 @@ export class MicrosoftConnectionStore {
         ]
       );
       return result.rows[0] ? mapMicrosoftConnection(result.rows[0]) : null;
-    });
-  }
-
-  /** `audit` builds the disconnect's audit event from the removed row. It commits in the delete's transaction. */
-  async delete(tenantId: string, userId: string,
-    audit?: (removed: MicrosoftConnectionRecord) => AuditEventInput): Promise<boolean> {
-    return withTenantScope(this.db, tenantId, async (client) => {
-      const result = await client.query(
-        `DELETE FROM user_microsoft_connections WHERE tenant_id = $1 AND user_id = $2 RETURNING *`,
-        [tenantId, userId]
-      );
-      if (!result.rows[0]) return false;
-      if (audit) await AuditEventStore.createInTransaction(client, audit(mapMicrosoftConnection(result.rows[0])));
-      return true;
-    });
-  }
-
-  async markTokenUsed(tenantId: string, userId: string): Promise<void> {
-    await withTenantScope(this.db, tenantId, async (client) => {
-      await client.query(
-        `UPDATE user_microsoft_connections
-         SET microsoft_token_last_used_at = NOW(), updated_at = NOW()
-         WHERE tenant_id = $1 AND user_id = $2`,
-        [tenantId, userId]
-      );
     });
   }
 }

@@ -59,7 +59,8 @@ export function buildMessageRouteStores(
     auditEvents: deps.auditEvents,
     activeTurns: deps.activeTurns,
     turnBus: deps.turnBus,
-    projectFiles: deps.projectFiles
+    projectFiles: deps.projectFiles,
+    utilityClient: deps.applicationUtilityClient
   };
 }
 
@@ -84,6 +85,7 @@ export type MessageRouteStores = {
   activeTurns: AppDependencies["activeTurns"];
   turnBus?: AppDependencies["turnBus"];
   projectFiles?: Pick<AppDependencies["projectFiles"], "captureRuntimeSnapshot">;
+  utilityClient?: AppDependencies["applicationUtilityClient"];
 };
 
 const DEFAULT_SESSION_NAME = "New session";
@@ -125,7 +127,6 @@ export async function registerMessageRoutes(
       tenantId,
       requestedModel: input.model,
       requestedEffort: input.effort,
-      runtimeAdapter: stores.runtimeAdapter,
       stores: {
         hasProviderKey: stores.hasProviderKey,
         // Admin-controlled provider/model enablement + default-effort
@@ -148,7 +149,8 @@ export async function registerMessageRoutes(
       return resolution.body;
     }
 
-    const { runtimeAdapter, selectedModel, selectedEffort } = resolution;
+    const runtimeAdapter = stores.runtimeAdapter;
+    const { selectedModel, selectedEffort } = resolution;
 
     // The rate limit comes before the local turn slot and the lease. A Redis
     // command waits at most REDIS_COMMAND_TIMEOUT_MS (lib/redis.ts), and its
@@ -477,16 +479,18 @@ async function titleSessionAsync(input: {
     // Anthropic API. This is best-effort: a tenant with no Anthropic key skips
     // titling, because titles are not critical.
     const utilityClient =
-      app.config.UTILITY_LLM_ENABLED && app.config.UTILITY_LLM_BASE_URL && app.config.UTILITY_LLM_MODEL
-        ? new UtilityLlmClient({
-            baseUrl: app.config.UTILITY_LLM_BASE_URL,
-            apiKey: app.config.UTILITY_LLM_API_KEY,
-            model: app.config.UTILITY_LLM_MODEL,
-            timeoutMs: app.config.UTILITY_LLM_TIMEOUT_MS,
-            wireFormat: app.config.UTILITY_LLM_WIRE_FORMAT,
-            disableThinking: app.config.UTILITY_LLM_DISABLE_THINKING
-          })
-        : undefined;
+      stores.utilityClient !== undefined
+        ? (stores.utilityClient ?? undefined)
+        : app.config.UTILITY_LLM_ENABLED && app.config.UTILITY_LLM_BASE_URL && app.config.UTILITY_LLM_MODEL
+          ? new UtilityLlmClient({
+              baseUrl: app.config.UTILITY_LLM_BASE_URL,
+              apiKey: app.config.UTILITY_LLM_API_KEY,
+              model: app.config.UTILITY_LLM_MODEL,
+              timeoutMs: app.config.UTILITY_LLM_TIMEOUT_MS,
+              wireFormat: app.config.UTILITY_LLM_WIRE_FORMAT,
+              disableThinking: app.config.UTILITY_LLM_DISABLE_THINKING
+            })
+          : undefined;
     if (limited && !utilityClient) return;
 
     const result = await generateSessionTitle({

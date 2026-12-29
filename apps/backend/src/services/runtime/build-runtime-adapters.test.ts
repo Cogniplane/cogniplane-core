@@ -48,9 +48,9 @@ function makeStubInputs() {
 
 describe("buildRuntimeAdapter", () => {
   test("builds PiDurableRuntimeAdapter as the runtime adapter", async () => {
-    const { deepAgentsAdapter } = buildRuntimeAdapter(makeStubInputs());
-    expect(deepAgentsAdapter).toBeInstanceOf(PiDurableRuntimeAdapter);
-    expect(deepAgentsAdapter.id).toBe("pi-durable");
-    await deepAgentsAdapter.close();
+    const { runtimeAdapter } = buildRuntimeAdapter(makeStubInputs());
+    expect(runtimeAdapter).toBeInstanceOf(PiDurableRuntimeAdapter);
+    expect(runtimeAdapter.id).toBe("pi-durable");
+    await runtimeAdapter.close();
   });
 });

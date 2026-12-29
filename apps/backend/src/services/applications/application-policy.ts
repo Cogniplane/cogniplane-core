@@ -3,7 +3,7 @@ import type { PoolClient } from "pg";
 
 import { evaluateApplicationKillSwitch } from "../policy/policy-engine.js";
 import type { PolicyDecisionStore } from "../policy/policy-decision-store.js";
-import { lockPolicyRules, mapPolicyRuleRow, type PolicyRuleStore } from "../policy/policy-rule-store.js";
+import { lockPolicyRulesShared, mapPolicyRuleRow, type PolicyRuleStore } from "../policy/policy-rule-store.js";
 import type { TenantSettingsStore } from "../tenant-settings-store.js";
 
 export type ApplicationPolicyCheckResult =
@@ -207,6 +207,10 @@ export class ApplicationPolicyGuard {
 /** A rule on this category stops the external actions of applications, and their reports continue. */
 const APPLICATION_ACTION_POLICY = { category: "application_actions", severity: "file_change" } as const;
 
+export async function lockTenantSettingsShared(client: PoolClient, tenantId: string): Promise<void> {
+  await client.query(`SELECT pg_advisory_xact_lock_shared(hashtextextended('tenant_settings:' || $1, 0))`, [tenantId]);
+}
+
 /**
  * In-transaction Policy Center kill-switch check used inside publication (C2).
  * Acquires the tenant-settings and policy-rule locks in canonical order before
@@ -223,8 +227,8 @@ export async function checkRunKillSwitchInTx(
     externalAction?: boolean;
   }
 ): Promise<ApplicationPolicyCheckResult> {
-  await client.query(`SELECT pg_advisory_xact_lock(hashtextextended('tenant_settings:' || $1, 0))`, [input.tenantId]);
-  await lockPolicyRules(client, input.tenantId);
+  await lockTenantSettingsShared(client, input.tenantId);
+  await lockPolicyRulesShared(client, input.tenantId);
   const rulesRes = await client.query<Record<string, unknown>>(
     `SELECT * FROM policy_rule WHERE tenant_id = $1 ORDER BY priority ASC, rule_id ASC`,
     [input.tenantId]

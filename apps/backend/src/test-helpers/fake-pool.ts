@@ -68,7 +68,8 @@ export class FakePool {
       trimmed.startsWith("SELECT set_config(") ||
       // Advisory locks serialize writers; with a single fake connection there
       // is nothing to serialize against, so acquiring one always succeeds.
-      trimmed.startsWith("SELECT pg_advisory_xact_lock(")
+      trimmed.startsWith("SELECT pg_advisory_xact_lock(") ||
+      trimmed.startsWith("SELECT pg_advisory_xact_lock_shared(")
     ) {
       return { rows: [], rowCount: 0 };
     }

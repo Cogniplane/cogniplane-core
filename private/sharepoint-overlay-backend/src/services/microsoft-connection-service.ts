@@ -1,23 +1,23 @@
-import { SignJWT, jwtVerify } from "jose";
-
 import type { OverlayConfig } from "../../../../apps/backend/src/overlay-contracts.js";
 import {
   assertBoundIntegrationAccount,
   type AuditEventInput,
   type AuditEventStore,
   ConnectionConfirmError,
-  createOAuthBrowserBinding,
+  consumeOAuthState,
   decrypt,
   encrypt,
-  getSecretKey,
-  getVerificationKey,
   IntegrationOAuthStateStore,
   type IntegrationStateStore,
+  isOAuthTokenExpired,
+  issueOAuthState,
   type OAuthBrowserBindingCookie,
-  oauthBrowserBindingMatches,
   OwnerSecurityVersionChangedError,
+  parseOAuthScopes,
   type RuntimeInvalidator,
-  uuidv7
+  shouldRefreshOAuthToken,
+  SingleFlightRefresher,
+  toIsoFromNow
 } from "../../../../apps/backend/src/overlay-sdk.js";
 // Adds the Microsoft audit event types that this service emits.
 import type {} from "../audit-event-types.js";
@@ -31,10 +31,6 @@ import { MICROSOFT_REQUEST_TIMEOUT_MS } from "./graph-http.js";
 
 const GRAPH_API_URL = "https://graph.microsoft.com/v1.0";
 const MICROSOFT_STATE_AUDIENCE = "cogniplane-microsoft-user-connect";
-const MICROSOFT_STATE_ISSUER = "cogniplane";
-const MICROSOFT_STATE_TTL = "10m";
-const MICROSOFT_STATE_TTL_SECONDS = 10 * 60;
-const TOKEN_REFRESH_SKEW_MS = 5 * 60 * 1000;
 // Read scopes always; write scopes only when the tenant turned on Microsoft 365
 // writes, so a read-only tenant never asks users for write consent. A user who
 // connected before writes were turned on reconnects to grant them.
@@ -86,18 +82,6 @@ export function assertValidEntraTenantId(value: string): void {
     throw new MicrosoftInvalidEntraTenantError();
   }
 }
-
-type MicrosoftStatePayload = {
-  tid: string;
-  sub: string;
-  jti: string;
-  // SHA-256 of the browser-binding cookie nonce.
-  bnh: string;
-  // Security version of the session that started the authorization. Absent
-  // when the request had no session. The callback has no session, so the
-  // connection stores this value (see services/auth/security-change.ts in the backend).
-  sv?: number;
-};
 
 type MicrosoftTokenResponse = {
   access_token?: string;
@@ -151,38 +135,9 @@ export class MicrosoftConnectionNotConfiguredError extends Error {
   }
 }
 
-function parseScopes(scope: string | undefined): string[] {
-  return scope
-    ? scope
-        .split(" ")
-        .map((s) => s.trim())
-        .filter(Boolean)
-    : [];
-}
-
-function toIsoFromNow(seconds: number | undefined): string | null {
-  return typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0
-    ? new Date(Date.now() + seconds * 1000).toISOString()
-    : null;
-}
-
-function isExpiringSoon(value: string | null): boolean {
-  if (!value) {
-    return false;
-  }
-
-  const expiresAt = new Date(value).getTime();
-  return Number.isFinite(expiresAt) && expiresAt - Date.now() <= TOKEN_REFRESH_SKEW_MS;
-}
-
-function isExpired(value: string | null): boolean {
-  if (!value) {
-    return false;
-  }
-
-  const expiresAt = new Date(value).getTime();
-  return Number.isFinite(expiresAt) && expiresAt <= Date.now();
-}
+const parseScopes = (scope: string | undefined) => parseOAuthScopes(scope, " ");
+const isExpiringSoon = shouldRefreshOAuthToken;
+const isExpired = isOAuthTokenExpired;
 
 function toUserSummary(record: MicrosoftOwnerConnectionRecord): MicrosoftUserConnectionSummary {
   return {
@@ -209,7 +164,7 @@ export class MicrosoftConnectionService {
   // refresh token. Collapsing concurrent refreshes for the same (tenant, user) onto
   // one in-flight promise guarantees the refresh token is redeemed exactly once.
   // Note: this is per-process. It does not coordinate across backend instances.
-  private readonly inFlightRefreshes = new Map<string, Promise<MicrosoftConnectionRecord | null>>();
+  private readonly refresher = new SingleFlightRefresher<MicrosoftConnectionRecord | null>();
 
   constructor(
     private readonly config: OverlayConfig,
@@ -330,26 +285,16 @@ export class MicrosoftConnectionService {
     if (!tenantConfig) throw new MicrosoftConnectionNotConfiguredError();
     assertValidEntraTenantId(tenantConfig.entraTenantId);
 
-    const jti = uuidv7();
-    const binding = createOAuthBrowserBinding(
-      "microsoft",
-      this.getRedirectUri(),
-      MICROSOFT_STATE_TTL_SECONDS
-    );
-    await this.oauthStates.issue("microsoft", jti, MICROSOFT_STATE_TTL_SECONDS);
-    const state = await new SignJWT({
-      tid: input.tenantId,
-      sub: input.userId,
-      jti,
-      bnh: binding.nonceHash,
-      ...(input.ownerSecurityVersion === null ? {} : { sv: input.ownerSecurityVersion })
-    } satisfies MicrosoftStatePayload)
-      .setProtectedHeader({ alg: "HS256", kid: this.config.JWT_KEY_ID })
-      .setIssuer(MICROSOFT_STATE_ISSUER)
-      .setAudience(MICROSOFT_STATE_AUDIENCE)
-      .setIssuedAt()
-      .setExpirationTime(MICROSOFT_STATE_TTL)
-      .sign(getSecretKey(this.config));
+    const { state, browserBinding } = await issueOAuthState({
+      config: this.config,
+      provider: "microsoft",
+      audience: MICROSOFT_STATE_AUDIENCE,
+      redirectUri: this.getRedirectUri(),
+      tenantId: input.tenantId,
+      userId: input.userId,
+      ownerSecurityVersion: input.ownerSecurityVersion,
+      oauthStates: this.oauthStates
+    });
 
     const url = new URL(`https://login.microsoftonline.com/${tenantConfig.entraTenantId}/oauth2/v2.0/authorize`);
     url.searchParams.set("client_id", tenantConfig.clientId);
@@ -359,7 +304,7 @@ export class MicrosoftConnectionService {
     url.searchParams.set("scope", integrationState?.writesEnabled ? MICROSOFT_WRITE_SCOPES : MICROSOFT_READ_SCOPES);
     url.searchParams.set("state", state);
     url.searchParams.set("response_mode", "query");
-    return { url: url.toString(), browserBinding: binding.cookie };
+    return { url: url.toString(), browserBinding };
   }
 
   async completeAuthorization(input: {
@@ -379,44 +324,15 @@ export class MicrosoftConnectionService {
       });
     }
 
-    let state: MicrosoftStatePayload;
-    try {
-      const verified = await jwtVerify(
-        input.state,
-        (protectedHeader) => getVerificationKey(this.config, protectedHeader.kid),
-        {
-          issuer: MICROSOFT_STATE_ISSUER,
-          audience: MICROSOFT_STATE_AUDIENCE,
-          algorithms: ["HS256"]
-        }
-      );
-      const payload = verified.payload as Partial<MicrosoftStatePayload>;
-      if (
-        typeof payload.tid !== "string" ||
-        typeof payload.sub !== "string" ||
-        typeof payload.jti !== "string" ||
-        typeof payload.bnh !== "string"
-      ) {
-        return fallbackUrl;
-      }
-      // Check the browser binding before spending the state, so a callback
-      // from another browser cannot burn it.
-      if (!oauthBrowserBindingMatches(payload.bnh, input.browserNonce)) {
-        return fallbackUrl;
-      }
-      if (!(await this.oauthStates.consume("microsoft", payload.jti))) {
-        return fallbackUrl;
-      }
-      state = {
-        tid: payload.tid,
-        sub: payload.sub,
-        jti: payload.jti,
-        bnh: payload.bnh,
-        ...(typeof payload.sv === "number" && Number.isInteger(payload.sv) ? { sv: payload.sv } : {})
-      };
-    } catch {
-      return fallbackUrl;
-    }
+    const state = await consumeOAuthState({
+      config: this.config,
+      provider: "microsoft",
+      audience: MICROSOFT_STATE_AUDIENCE,
+      state: input.state,
+      browserNonce: input.browserNonce,
+      oauthStates: this.oauthStates
+    });
+    if (!state) return fallbackUrl;
 
     try {
       const tenantConfig = await this.getTenantMicrosoftConfig(state.tid);
@@ -581,14 +497,16 @@ export class MicrosoftConnectionService {
     }
     assertBoundIntegrationAccount("Microsoft 365", expectedAccountId, record.microsoftUserId);
 
+    const refreshKey = `${tenantId} ${userId} ${record.microsoftUserId} ${record.refreshTokenEncrypted ?? ""}`;
     const refreshed = isExpiringSoon(record.accessTokenExpiresAt)
-      ? await this.refreshAccessTokenSingleFlight(tenantId, userId, record, tenantConfig)
+      ? await this.refresher.run(refreshKey, () => this.refreshAccessToken(record, tenantConfig))
       : record;
 
     // Null: the connection changed or went away during the refresh.
     if (!refreshed || isExpired(refreshed.accessTokenExpiresAt)) {
       return null;
     }
+    assertBoundIntegrationAccount("Microsoft 365", expectedAccountId, refreshed.microsoftUserId);
 
     await this.store.markTokenUsed(tenantId, userId);
 
@@ -599,28 +517,6 @@ export class MicrosoftConnectionService {
       token: decrypt(refreshed.accessTokenEncrypted, this.config.DATA_ENCRYPTION_SECRET),
       scopes: refreshed.grantedScopes
     };
-  }
-
-  // Collapses concurrent refreshes for the same (tenant, user) onto a single
-  // in-flight redemption of the (single-use) refresh token. Late callers await
-  // the same promise and observe the freshly persisted record.
-  private async refreshAccessTokenSingleFlight(
-    tenantId: string,
-    userId: string,
-    record: MicrosoftConnectionRecord,
-    tenantConfig: MicrosoftTenantConfig
-  ): Promise<MicrosoftConnectionRecord | null> {
-    const key = `${tenantId} ${userId}`;
-    const existing = this.inFlightRefreshes.get(key);
-    if (existing) {
-      return existing;
-    }
-
-    const refreshPromise = this.refreshAccessToken(record, tenantConfig).finally(() => {
-      this.inFlightRefreshes.delete(key);
-    });
-    this.inFlightRefreshes.set(key, refreshPromise);
-    return refreshPromise;
   }
 
   // Returns null when the stored connection is no longer the one the refresh

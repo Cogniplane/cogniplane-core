@@ -7,7 +7,7 @@ import type {
   ApprovalReviewer,
   TenantMemberRecord
 } from "./admin-config-records.js";
-import { isoTimestamp, isoTimestampOrNull } from "../lib/db-mappers.js";
+import { isoTimestamp, isoTimestampOrNull, nullableString as toNullableString, toStringArray } from "../lib/db-mappers.js";
 import { ApprovalReviewerSchema, StoredApprovalPolicySchema } from "@cogniplane/shared-types";
 import type { ZodType } from "zod";
 
@@ -31,12 +31,6 @@ export function skillReferencesFromManifest(sessionId: string, manifestMetadata:
     }));
 }
 
-function toStringArray(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((entry): entry is string => typeof entry === "string")
-    : [];
-}
-
 function toObjectRecord(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -49,10 +43,6 @@ function toObjectArray(value: unknown): Array<Record<string, unknown>> {
         (entry): entry is Record<string, unknown> => typeof entry === "object" && entry !== null
       )
     : [];
-}
-
-function toNullableString(value: unknown): string | null {
-  return value === null || value === undefined ? null : String(value);
 }
 
 /**

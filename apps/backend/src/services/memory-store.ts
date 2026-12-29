@@ -11,6 +11,7 @@
 // Rows written before that migration read back as "unverified".
 
 import { createHash } from "node:crypto";
+import { z } from "zod";
 
 import {
   MEMORY_CONTENT_MAX_LENGTH,
@@ -18,6 +19,7 @@ import {
   type MemoryProvenance
 } from "@cogniplane/shared-types";
 
+import { createCursorCodec } from "../lib/cursor.js";
 import { escapeLikePattern, type Pool, withTenantScope } from "../lib/db.js";
 import { isoTimestamp, isoTimestampOrNull, isUtcMicrosText, utcMicrosText } from "../lib/db-mappers.js";
 import { uuidv7 } from "../lib/uuid.js";
@@ -57,12 +59,15 @@ export type MemoryListCursor = {
 
 // The length limits of MemoryIdSchema. PostgreSQL text cannot hold U+0000, so
 // a cursor with it would fail the query with a 500.
-function isCursorMemoryId(value: unknown): value is string {
-  return typeof value === "string" && value.length >= 1 && value.length <= 64 && !value.includes("\u0000");
-}
+const memoryListCursorCodec = createCursorCodec(
+  z.object({
+    updatedAt: z.string().refine(isUtcMicrosText),
+    memoryId: z.string().min(1).max(64).refine((value) => !value.includes("\u0000"))
+  })
+);
 
 export function encodeMemoryListCursor(cursor: MemoryListCursor): string {
-  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+  return memoryListCursorCodec.encode(cursor);
 }
 
 /**
@@ -71,20 +76,7 @@ export function encodeMemoryListCursor(cursor: MemoryListCursor): string {
  * writes, so a crafted cursor gives a 400, not a database error.
  */
 export function decodeMemoryListCursor(raw: string): MemoryListCursor | null {
-  try {
-    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Partial<MemoryListCursor> | null;
-    if (
-      !parsed ||
-      typeof parsed !== "object" ||
-      !isUtcMicrosText(parsed.updatedAt) ||
-      !isCursorMemoryId(parsed.memoryId)
-    ) {
-      return null;
-    }
-    return { updatedAt: parsed.updatedAt, memoryId: parsed.memoryId };
-  } catch {
-    return null;
-  }
+  return memoryListCursorCodec.decode(raw);
 }
 
 /** The text that a stored memory holds, as the approval compared it. */

@@ -6,16 +6,7 @@ import {
   MicrosoftUserConnectionSchema
 } from "../../../sharepoint-overlay-contracts/src/index.js";
 
-import {
-  apiError,
-  ConnectionConfirmError,
-  connectionConfirmErrorStatus,
-  connectionSaverVersion,
-  ensureUser,
-  notFoundError,
-  parseRequestInput,
-  serialize
-} from "../../../../apps/backend/src/overlay-sdk.js";
+import { createUserOAuthConnectionHandlers } from "../../../../apps/backend/src/overlay-sdk.js";
 import type { AttachOverlaysInput } from "../../../../apps/backend/src/overlay-contracts.js";
 import {
   MicrosoftConnectionNotConfiguredError,
@@ -31,70 +22,23 @@ export function registerMicrosoftSettingsRoutes(
   app: FastifyInstance,
   deps: MicrosoftSettingsRoutesDeps
 ): void {
-  app.get("/me/microsoft-connection", async (request) => {
-    const { userId, tenantId } = request.auth;
-    await ensureUser(app.db, userId);
-    const [status, enablement] = await Promise.all([
-      deps.microsoftConnections.getConnectionStatus(tenantId, userId),
-      deps.loadIntegrationEnablement(tenantId, "microsoft")
-    ]);
-    return serialize(MicrosoftConnectionStatusSchema, { ...status, ...enablement });
+  const handlers = createUserOAuthConnectionHandlers(app, {
+    integrationId: "microsoft",
+    errorPrefix: "microsoft",
+    statusSchema: MicrosoftConnectionStatusSchema,
+    confirmRequestSchema: MicrosoftConnectionConfirmRequestSchema,
+    userConnectionSchema: MicrosoftUserConnectionSchema,
+    isNotConfiguredError: (error) => error instanceof MicrosoftConnectionNotConfiguredError,
+    loadIntegrationEnablement: deps.loadIntegrationEnablement,
+    getConnectionStatus: (tenantId, userId) => deps.microsoftConnections.getConnectionStatus(tenantId, userId),
+    getAuthorizationUrl: (input) => deps.microsoftConnections.getAuthorizationUrl(input),
+    confirm: (tenantId, userId, body, version) =>
+      deps.microsoftConnections.confirm(tenantId, userId, body.microsoftUserId, version),
+    disconnect: (tenantId, userId) => deps.microsoftConnections.disconnect(tenantId, userId)
   });
 
-  app.post("/me/microsoft-connection/authorize", async (request, reply) => {
-    const { userId, tenantId } = request.auth;
-    await ensureUser(app.db, userId);
-
-    try {
-      const { url, browserBinding } = await deps.microsoftConnections.getAuthorizationUrl({
-        tenantId,
-        userId,
-        ownerSecurityVersion: await connectionSaverVersion(request, app)
-      });
-      reply.setCookie(browserBinding.name, browserBinding.value, browserBinding.options);
-      return { url };
-    } catch (error) {
-      if (error instanceof MicrosoftConnectionNotConfiguredError) {
-        reply.code(503);
-        return notFoundError("microsoft_integration_not_configured");
-      }
-      throw error;
-    }
-  });
-
-  // The owner confirms a connection that a security change of the account
-  // suspended. The browser sends the Microsoft account that the page shows.
-  app.post("/me/microsoft-connection/confirm", async (request, reply) => {
-    const { userId, tenantId } = request.auth;
-    await ensureUser(app.db, userId);
-    const body = parseRequestInput(reply, MicrosoftConnectionConfirmRequestSchema, request.body);
-    if (!body.ok) return body.response;
-    try {
-      const userConnection = await deps.microsoftConnections.confirm(
-        tenantId,
-        userId,
-        body.value.microsoftUserId,
-        await connectionSaverVersion(request, app)
-      );
-      return { userConnection: serialize(MicrosoftUserConnectionSchema, userConnection) };
-    } catch (error) {
-      if (error instanceof ConnectionConfirmError) {
-        reply.code(connectionConfirmErrorStatus(error));
-        return apiError(`microsoft_${error.code}`, error.message);
-      }
-      throw error;
-    }
-  });
-
-  app.delete("/me/microsoft-connection", async (request, reply) => {
-    const { userId, tenantId } = request.auth;
-    await ensureUser(app.db, userId);
-    const removed = await deps.microsoftConnections.disconnect(tenantId, userId);
-    if (!removed) {
-      reply.code(404);
-      return notFoundError("microsoft_connection_not_found");
-    }
-    reply.code(204);
-    return null;
-  });
+  app.get("/me/microsoft-connection", handlers.status);
+  app.post("/me/microsoft-connection/authorize", handlers.authorize);
+  app.post("/me/microsoft-connection/confirm", handlers.confirm);
+  app.delete("/me/microsoft-connection", handlers.disconnect);
 }

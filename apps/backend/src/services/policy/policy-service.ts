@@ -8,6 +8,7 @@ import { redactSecrets } from "../../lib/redact-secrets.js";
 
 import {
   evaluatePolicy,
+  prepareEvaluatedRules,
   type EvaluableRule,
   type PolicyActionContext,
   type PolicyEvaluation
@@ -75,7 +76,7 @@ export class PolicyService {
   // tool-call hot path, so without a cache every action would query `policy_rule`.
   // The TTL bounds staleness. invalidate() clears an entry on this replica. The
   // invalidation bus, when set, clears it on the other replicas.
-  private readonly ruleCache = new Map<string, { rules: EvaluableRule[]; expiresAt: number }>();
+  private readonly ruleCache = new Map<string, { rules: readonly EvaluableRule[]; expiresAt: number }>();
 
   private readonly rules: PolicyRuleStore;
   private readonly decisions: Pick<PolicyDecisionStore, "record">;
@@ -119,12 +120,12 @@ export class PolicyService {
     }
   }
 
-  private async loadRules(tenantId: string): Promise<EvaluableRule[]> {
+  private async loadRules(tenantId: string): Promise<readonly EvaluableRule[]> {
     const cached = this.ruleCache.get(tenantId);
     if (cached && cached.expiresAt > Date.now()) {
       return cached.rules;
     }
-    const rules = (await this.rules.list(tenantId)).map(toEvaluable);
+    const rules = prepareEvaluatedRules((await this.rules.list(tenantId)).map(toEvaluable));
     this.ruleCache.set(tenantId, { rules, expiresAt: Date.now() + this.ruleCacheTtlMs });
     return rules;
   }
@@ -154,7 +155,7 @@ export class PolicyService {
 
   /** Pure evaluation against the tenant's active rules (used by the simulator). */
   async evaluate(tenantId: string, action: PolicyActionContext): Promise<PolicyEvaluation> {
-    return evaluatePolicy(await this.loadRules(tenantId), action);
+    return evaluatePolicy(await this.loadRules(tenantId), action, { presorted: true });
   }
 
   /**

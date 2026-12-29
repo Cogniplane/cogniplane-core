@@ -34,7 +34,7 @@ async function buildApp(opts: { isAdmin?: boolean; tenants?: Record<string, Runt
   await registerAdminRuntimeRoutes(app, {
     auditEvents: { async create() {} } as never,
     runtimeSessions: { async listRecent() { return []; } },
-    deepAgentsAdapter: {
+    runtimeAdapter: {
       getRuntimeHealthDetail(tenantId: string) {
         askedTenants.push(tenantId);
         return opts.tenants?.[tenantId] ?? [];

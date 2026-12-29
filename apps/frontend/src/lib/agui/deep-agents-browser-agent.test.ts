@@ -2,19 +2,22 @@
 
 import { A2UI_VERSION } from "@copilotkit/shared";
 import { EventType, type RunAgentInput } from "@ag-ui/client";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const refreshAccessToken = vi.hoisted(() => vi.fn());
-const auth = vi.hoisted(() => ({ token: "tok-1" }));
-vi.mock("../api-client", () => ({
-  API_URL: "http://api.test",
-  createApiHeaders: (init?: HeadersInit) => {
-    const headers = new Headers(init);
-    headers.set("Authorization", `Bearer ${auth.token}`);
-    return headers;
-  },
-  refreshAccessToken
-}));
+vi.mock("../api-client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api-client")>();
+  return {
+    ...actual,
+    API_URL: "http://api.test"
+  };
+});
+
+import {
+  __resetSessionGateForTests,
+  setAccessToken,
+  setTokenRefresher
+} from "../api-client";
 
 import { GENERATIVE_UI_CATALOG_ID, GENERATIVE_UI_PANEL_TARGET, MAX_GENERATIVE_UI_CONTEXT_LENGTH } from "@cogniplane/shared-types";
 
@@ -64,7 +67,7 @@ function bodyOf(init: RequestInit): Record<string, unknown> {
 afterEach(() => {
   vi.unstubAllGlobals();
   refreshAccessToken.mockReset();
-  auth.token = "tok-1";
+  __resetSessionGateForTests();
 });
 
 describe("DeepAgentsBrowserAgent.requestInit", () => {
@@ -136,16 +139,19 @@ describe("DeepAgentsBrowserAgent.requestInit", () => {
 });
 
 describe("DeepAgentsBrowserAgent auth retry", () => {
+  beforeEach(() => {
+    __resetSessionGateForTests();
+    setAccessToken("tok-1");
+    setTokenRefresher(refreshAccessToken);
+  });
+
   it("retries once with a refreshed token after a 401", async () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(new Response(null, { status: 401 }))
       .mockResolvedValueOnce(new Response("ok", { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
-    refreshAccessToken.mockImplementation(async () => {
-      auth.token = "tok-2";
-      return auth.token;
-    });
+    refreshAccessToken.mockResolvedValue("tok-2");
 
     const agent = new DeepAgentsBrowserAgent({ sessionId: "s-1" });
     const response = await agent.fetch("http://api.test/messages?format=agui", { method: "POST" });

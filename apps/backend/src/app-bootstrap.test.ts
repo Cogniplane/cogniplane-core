@@ -338,11 +338,6 @@ async function createRouteTestApp(options: FastifyServerOptions = {}) {
     artifactProcessor: {},
     runtimeAdapter: {
       hasActiveTurn: () => false,
-      async invalidateTenantRuntimes() {
-        return [];
-      }
-    },
-    deepAgentsAdapter: {
       getHealthSnapshot() {
         return { activeRuntimeCount: 0, activeTurnCount: 0 };
       },

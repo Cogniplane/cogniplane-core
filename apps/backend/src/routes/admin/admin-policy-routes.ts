@@ -34,7 +34,7 @@ import {
 } from "../../services/policy/policy-rule-store.js";
 import type { PolicyService } from "../../services/policy/policy-service.js";
 
-import { respondAdminNotFound, withAdmin } from "../../lib/admin-guard.js";
+import { adminAuditEvent, respondAdminNotFound, withAdmin } from "../../lib/admin-guard.js";
 import { configError, respondAdminMutationError } from "./admin-route-helpers.js";
 import type { AppDependencies } from "../../app-dependencies.js";
 
@@ -158,16 +158,13 @@ export async function registerAdminPolicyRoutes(
    */
   const ruleAudit = <T>(request: FastifyRequest, type: AuditEventType, change: (saved: T) => PolicyRuleChange,
     payload: (saved: T) => Record<string, unknown>) =>
-    (saved: T, weaker: boolean): AuditEventInput => ({
-      tenantId: request.auth.tenantId,
-      sessionId: null,
-      userId: request.auth.userId,
-      type,
-      payload: { ...payload(saved), weaker },
-      ipAddress: request.ip,
-      userAgent: request.headers["user-agent"] ?? null,
-      alsoInTransaction: weaker ? stores.dataRoutes.ownerNotice(request, change(saved)) : undefined
-    });
+    (saved: T, weaker: boolean): AuditEventInput =>
+      adminAuditEvent(
+        request,
+        type,
+        { ...payload(saved), weaker },
+        weaker ? { alsoInTransaction: stores.dataRoutes.ownerNotice(request, change(saved)) } : undefined
+      );
   const ruleChange = (change: PolicyRuleChange["change"]) => (rule: PolicyRule): PolicyRuleChange =>
     ({ setting: "policy_rules", change, ruleId: rule.ruleId, ruleName: rule.name });
 

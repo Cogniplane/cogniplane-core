@@ -2,12 +2,15 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 
 import type {} from "@fastify/cookie";
 import type { FastifyReply, FastifyRequest } from "fastify";
+import { SignJWT, jwtVerify } from "jose";
 
 import type { AppConfig } from "../../config.js";
 import { getJwtSigningKey, resolveJwtVerificationKey } from "../../lib/jwt.js";
+import { uuidv7 } from "../../lib/uuid.js";
 import {
   assertIntegrationOAuthProvider,
-  type IntegrationOAuthProvider
+  type IntegrationOAuthProvider,
+  type IntegrationOAuthStateStore
 } from "./integration-oauth-state-store.js";
 
 /**
@@ -145,4 +148,149 @@ export function takeOAuthBrowserNonce(
   const nonce = request.cookies?.[name];
   reply.clearCookie(name, { path: request.url.split("?")[0] });
   return nonce || null;
+}
+
+export const OAUTH_STATE_ISSUER = "cogniplane";
+export const OAUTH_STATE_TTL_SECONDS = 10 * 60;
+export const DEFAULT_TOKEN_REFRESH_SKEW_MS = 5 * 60 * 1000;
+
+export type OAuthStatePayload = {
+  tid: string;
+  sub: string;
+  jti: string;
+  /** SHA-256 of the browser-binding cookie nonce. */
+  bnh: string;
+  /** Security version of the session that started authorization. */
+  sv?: number;
+};
+
+/**
+ * Issues a single-use OAuth state JWT and matching browser-binding cookie.
+ */
+export async function issueOAuthState(input: {
+  config: IntegrationJwtConfig;
+  provider: IntegrationOAuthProvider;
+  audience: string;
+  redirectUri: string;
+  tenantId: string;
+  userId: string;
+  ownerSecurityVersion: number | null;
+  oauthStates: Pick<IntegrationOAuthStateStore, "issue">;
+  ttlSeconds?: number;
+}): Promise<{ state: string; browserBinding: OAuthBrowserBindingCookie }> {
+  const ttlSeconds = input.ttlSeconds ?? OAUTH_STATE_TTL_SECONDS;
+  const jti = uuidv7();
+  const binding = createOAuthBrowserBinding(input.provider, input.redirectUri, ttlSeconds);
+  await input.oauthStates.issue(input.provider, jti, ttlSeconds);
+  const state = await new SignJWT({
+    tid: input.tenantId,
+    sub: input.userId,
+    jti,
+    bnh: binding.nonceHash,
+    ...(input.ownerSecurityVersion === null ? {} : { sv: input.ownerSecurityVersion })
+  } satisfies OAuthStatePayload)
+    .setProtectedHeader({ alg: "HS256", kid: input.config.JWT_KEY_ID })
+    .setIssuer(OAUTH_STATE_ISSUER)
+    .setAudience(input.audience)
+    .setIssuedAt()
+    .setExpirationTime(`${ttlSeconds}s`)
+    .sign(getSecretKey(input.config));
+  return { state, browserBinding: binding.cookie };
+}
+
+/**
+ * Verifies an OAuth state JWT, checks browser binding before consuming the
+ * single-use JTI, and returns the validated claims or null.
+ */
+export async function consumeOAuthState(input: {
+  config: IntegrationJwtConfig;
+  provider: IntegrationOAuthProvider;
+  audience: string;
+  state: string;
+  browserNonce?: string | null;
+  oauthStates: Pick<IntegrationOAuthStateStore, "consume">;
+}): Promise<OAuthStatePayload | null> {
+  try {
+    const verified = await jwtVerify(
+      input.state,
+      (protectedHeader) => getVerificationKey(input.config, protectedHeader.kid),
+      {
+        issuer: OAUTH_STATE_ISSUER,
+        audience: input.audience,
+        algorithms: ["HS256"]
+      }
+    );
+    const payload = verified.payload as Partial<OAuthStatePayload>;
+    if (
+      typeof payload.tid !== "string" ||
+      typeof payload.sub !== "string" ||
+      typeof payload.jti !== "string" ||
+      typeof payload.bnh !== "string"
+    ) {
+      return null;
+    }
+    // Check browser binding before spending the state so a callback from
+    // another browser cannot burn it.
+    if (!oauthBrowserBindingMatches(payload.bnh, input.browserNonce)) {
+      return null;
+    }
+    if (!(await input.oauthStates.consume(input.provider, payload.jti))) {
+      return null;
+    }
+    return {
+      tid: payload.tid,
+      sub: payload.sub,
+      jti: payload.jti,
+      bnh: payload.bnh,
+      ...(typeof payload.sv === "number" && Number.isInteger(payload.sv) ? { sv: payload.sv } : {})
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Splits an OAuth scope header into trimmed non-empty scope names. */
+export function parseOAuthScopes(scope: string | undefined, separator: string | RegExp = " "): string[] {
+  return scope
+    ? scope
+        .split(separator)
+        .map((entry) => entry.trim())
+        .filter(Boolean)
+    : [];
+}
+
+/** True only when the expiry is in the past; null expiry is treated as non-expiring. */
+export function isOAuthTokenExpired(value: string | null): boolean {
+  if (!value) return false;
+  const expiresAt = new Date(value).getTime();
+  return Number.isFinite(expiresAt) && expiresAt <= Date.now();
+}
+
+/** True when the expiry is within the refresh skew window; null expiry skips refresh. */
+export function shouldRefreshOAuthToken(
+  value: string | null,
+  skewMs: number = DEFAULT_TOKEN_REFRESH_SKEW_MS
+): boolean {
+  if (!value) return false;
+  const expiresAt = new Date(value).getTime();
+  return Number.isFinite(expiresAt) && expiresAt - Date.now() <= skewMs;
+}
+
+/**
+ * Coalesces concurrent OAuth token refreshes for the same key onto one
+ * in-flight promise so single-use refresh tokens are redeemed at most once
+ * per process.
+ */
+export class SingleFlightRefresher<T> {
+  private readonly inFlight = new Map<string, Promise<T>>();
+
+  run(key: string, fn: () => Promise<T>): Promise<T> {
+    const existing = this.inFlight.get(key);
+    if (existing) return existing;
+    const promise = fn().finally(() => {
+      this.inFlight.delete(key);
+    });
+    this.inFlight.set(key, promise);
+    return promise;
+  }
 }

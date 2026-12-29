@@ -8,7 +8,7 @@ import {
 } from "@cogniplane/shared-types";
 import { describeCspSourceError, parseCspSource } from "@cogniplane/shared-types/csp-sources";
 
-import { respondAdminNotFound, withAdmin } from "../../lib/admin-guard.js";
+import { adminAuditEvent, respondAdminNotFound, withAdmin } from "../../lib/admin-guard.js";
 import { adminIdSchema, configError, respondAdminMutationError } from "./admin-route-helpers.js";
 import {
   createMcpCreateBodySchema,
@@ -127,17 +127,13 @@ export async function registerAdminMcpServerRoutes(
     payload: Record<string, unknown>,
     notice?: DataSettingChange
   ): AuditEventInput {
-    return {
-      tenantId: request.auth.tenantId,
-      sessionId: null,
-      userId: request.auth.userId,
+    // A data route's owner notice commits with the change and its event.
+    return adminAuditEvent(
+      request,
       type,
       payload,
-      ipAddress: request.ip,
-      userAgent: request.headers["user-agent"],
-      // A data route's owner notice commits with the change and its event.
-      ...(notice ? { alsoInTransaction: stores.dataRoutes.ownerNotice(request, notice) } : {})
-    };
+      notice ? { alsoInTransaction: stores.dataRoutes.ownerNotice(request, notice) } : undefined
+    );
   }
 
   // Builds the audit event that commits in the same transaction as the change.

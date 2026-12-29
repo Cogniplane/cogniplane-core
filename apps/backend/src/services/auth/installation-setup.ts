@@ -164,6 +164,8 @@ export class InstallationSetup {
           AND NOT EXISTS (SELECT FROM user_github_connections WHERE tenant_id=$1 AND user_id=$2)
           AND NOT EXISTS (SELECT FROM user_microsoft_connections WHERE tenant_id=$1 AND user_id=$2)
           AND NOT EXISTS (SELECT FROM user_notion_connections WHERE tenant_id=$1 AND user_id=$2)
+          AND NOT EXISTS (SELECT FROM user_jira_connections WHERE tenant_id=$1 AND user_id=$2)
+          AND NOT EXISTS (SELECT FROM user_jira_cleanups WHERE tenant_id=$1 AND user_id=$2)
           AND NOT public.has_platform_assignment($2)`, [tenantId,userId,securityVersion]);
         if (!restored.rowCount) throw new LocalAccountError("account_state_conflict");
       } else {

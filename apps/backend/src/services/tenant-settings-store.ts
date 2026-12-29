@@ -18,7 +18,7 @@ import {
   readStoredControl,
   UnreadableControlValueError
 } from "./admin-config-store-mappers.js";
-import { isoTimestamp } from "../lib/db-mappers.js";
+import { isoTimestamp, toStringArray } from "../lib/db-mappers.js";
 
 export class TenantSettingsConflictError extends Error {
   constructor() {
@@ -105,12 +105,6 @@ export type TenantSettingsRecord = {
 
 // The source name in an UnreadableControlValueError of this store.
 const SOURCE = "tenant_settings";
-
-function toStringArray(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((entry): entry is string => typeof entry === "string")
-    : [];
-}
 
 // A provider name that this version does not know is left out (the list gets
 // shorter, not longer). A value that is not a list is unreadable: reading it as

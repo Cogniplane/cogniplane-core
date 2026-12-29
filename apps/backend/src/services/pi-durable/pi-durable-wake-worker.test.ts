@@ -517,5 +517,53 @@ describe("PiDurableWakeWorker", () => {
 
     expect(warn).toHaveBeenCalledWith(expect.objectContaining({ err: new Error("harness crashed") }), "Pi Durable wake execution failed");
   });
+
+  it("stops renewing execution leases immediately when stop() is called during a pending wake", async () => {
+    vi.useFakeTimers();
+    try {
+      const query = vi.fn().mockResolvedValue({
+        rows: [{ tenant_id: "t-1", session_id: "s-stop-hb", user_id: "u-1", wake_at: null }]
+      });
+      const lease = makeExecution("s-stop-hb", "t-1", "u-1");
+      const executions = {
+        acquire: vi.fn().mockResolvedValue(lease),
+        heartbeat: vi.fn().mockResolvedValue(true),
+        release: vi.fn().mockResolvedValue(undefined)
+      };
+      let releaseWake!: () => void;
+      let markWakeStarted!: () => void;
+      const wakeStarted = new Promise<void>((resolve) => {
+        markWakeStarted = resolve;
+      });
+      const runtime: PiDurableWakeRunner = {
+        wakeDurableSession: vi.fn(
+          () =>
+            new Promise<{ wake: { active: boolean } }>((resolve) => {
+              markWakeStarted();
+              releaseWake = () => resolve({ wake: { active: false } });
+            })
+        )
+      };
+      const worker = new PiDurableWakeWorker({
+        privilegedDb: { query },
+        executions,
+        runtime,
+        logger: createSilentLogger(),
+        leaseMs: 30_000,
+        heartbeatMs: 500
+      });
+
+      expect(await worker.tick()).toBe(1);
+      await wakeStarted;
+      const stopPromise = worker.stop();
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(executions.heartbeat).not.toHaveBeenCalled();
+      releaseWake();
+      await stopPromise;
+      expect(executions.release).toHaveBeenCalledWith(lease);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 

@@ -13,9 +13,9 @@ import { type Pool, withTenantScope } from "../../lib/db.js";
 import { uuidv7 } from "../../lib/uuid.js";
 import { AuditEventStore } from "../audit-event-store.js";
 import type { ApplicationMailQueue } from "../mail/mail-outbox.js";
-import { lockPolicyRules } from "../policy/policy-rule-store.js";
+import { lockPolicyRulesShared } from "../policy/policy-rule-store.js";
 import { ApplicationDomainError, assertLiveManagerInTx, selfApprovalError } from "./application-errors.js";
-import { checkRunKillSwitchInTx } from "./application-policy.js";
+import { checkRunKillSwitchInTx, lockTenantSettingsShared } from "./application-policy.js";
 import { recordRunEventInTx } from "./application-run-events.js";
 import { computeReleaseHash } from "./application-sql.js";
 import { assertReadableDatasetsInTx, readsAllDatasets } from "./dataset-store.js";
@@ -390,8 +390,8 @@ export class ApplicationActionStore {
       tenantId,
       async (client): Promise<ApplicationActionRecord | ApplicationDomainError> => {
         await assertLiveManagerInTx(client, tenantId, actor);
-        await client.query(`SELECT pg_advisory_xact_lock(hashtextextended('tenant_settings:' || $1, 0))`, [tenantId]);
-        await lockPolicyRules(client, tenantId);
+        await lockTenantSettingsShared(client, tenantId);
+        await lockPolicyRulesShared(client, tenantId);
 
         const peek = await client.query<{ application_id: string }>(
           `SELECT application_id FROM application_run_actions WHERE tenant_id = $1 AND action_id = $2`,

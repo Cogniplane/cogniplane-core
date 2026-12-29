@@ -1,7 +1,7 @@
 import {reviewExpirySql} from "../../services/session-review.js";
 import type { FastifyInstance } from "fastify";
 
-import { AdminSessionDetailResponseSchema } from "@cogniplane/shared-types";
+import { AdminSessionDetailResponseSchema, type RuntimeProvider } from "@cogniplane/shared-types";
 
 import { withAdminAggregateScope } from "../../lib/db.js";
 import { notFoundError } from "../../lib/http-errors.js";
@@ -45,7 +45,7 @@ export type AdminSessionDetailOverview = {
   /** The project of the session. Null for a personal chat. */
   projectId: string | null;
   projectName: string | null;
-  runtimeProvider: "deep-agents" | null;
+  runtimeProvider: RuntimeProvider | null;
   createdAt: string;
   lastActivityAt: string;
   messageCount: number;

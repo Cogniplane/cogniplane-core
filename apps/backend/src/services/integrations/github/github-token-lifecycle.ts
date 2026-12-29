@@ -2,48 +2,19 @@ import type { AppConfig } from "../../../config.js";
 import { decrypt, encrypt } from "../../../lib/crypto-utils.js";
 import { refreshUserAccessToken } from "./github-api-client.js";
 import type { GithubConnectionRecord, GithubConnectionStore } from "./github-connection-store.js";
-import { toIsoFromNow } from "../integration-oauth-helpers.js";
-
-const TOKEN_REFRESH_SKEW_MS = 5 * 60 * 1000;
+import {
+  isOAuthTokenExpired,
+  parseOAuthScopes,
+  shouldRefreshOAuthToken,
+  toIsoFromNow
+} from "../integration-oauth-helpers.js";
 
 export function parseScopes(scope: string | undefined): string[] {
-  return scope
-    ? scope
-        .split(",")
-        .map((entry) => entry.trim())
-        .filter(Boolean)
-    : [];
+  return parseOAuthScopes(scope, ",");
 }
 
-/**
- * Returns true when the stored expiry is within the refresh skew window.
- * A null expiry is treated as "no refresh needed" (false) — callers that
- * store tokens without a recorded expiry should skip the refresh flow
- * rather than forcing one.
- */
-export function shouldRefreshToken(value: string | null): boolean {
-  if (!value) {
-    return false;
-  }
-
-  const expiresAt = new Date(value).getTime();
-  return Number.isFinite(expiresAt) && expiresAt - Date.now() <= TOKEN_REFRESH_SKEW_MS;
-}
-
-/**
- * Returns true only when the expiry is in the past. A null expiry is
- * treated as "not expired" (false); this matches the semantics used by
- * the refresh path, which writes a null expiry when the provider omits
- * one and we still want the token to be considered valid.
- */
-export function isTokenExpired(value: string | null): boolean {
-  if (!value) {
-    return false;
-  }
-
-  const expiresAt = new Date(value).getTime();
-  return Number.isFinite(expiresAt) && expiresAt <= Date.now();
-}
+export const shouldRefreshToken = shouldRefreshOAuthToken;
+export const isTokenExpired = isOAuthTokenExpired;
 
 /**
  * Refreshes a user's GitHub access token using the stored refresh token,
@@ -54,7 +25,7 @@ export function isTokenExpired(value: string | null): boolean {
  */
 export async function refreshAndPersistAccessToken(
   config: AppConfig,
-  store: Pick<GithubConnectionStore, "updateRefreshedToken">,
+  store: Pick<GithubConnectionStore, "get" | "updateRefreshedToken">,
   record: GithubConnectionRecord
 ): Promise<GithubConnectionRecord | null> {
   if (!record.refreshTokenEncrypted) {
@@ -64,7 +35,13 @@ export async function refreshAndPersistAccessToken(
   const refreshToken = decrypt(record.refreshTokenEncrypted, config.DATA_ENCRYPTION_SECRET);
   const payload = await refreshUserAccessToken(config, refreshToken);
   if (!payload || !payload.access_token) {
-    return record;
+    // Re-read the current connection so a failed refresh never serves stale
+    // credentials or a stale repository allowlist after a reconnect/update.
+    const current = await store.get(record.tenantId, record.userId);
+    if (!current || current.githubUserId !== record.githubUserId) {
+      return null;
+    }
+    return current;
   }
 
   const refreshedScopes = parseScopes(payload.scope);

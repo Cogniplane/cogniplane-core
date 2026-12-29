@@ -39,3 +39,13 @@ export function isoTimestamp(value: unknown): string {
 export function isoTimestampOrNull(value: unknown): string | null {
   return value == null ? null : isoTimestamp(value);
 }
+
+export function toStringArray(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === "string")
+    : [];
+}
+
+export function nullableString(value: unknown): string | null {
+  return value === null || value === undefined ? null : String(value);
+}

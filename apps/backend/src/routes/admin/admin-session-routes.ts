@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 
-import { AdminSessionsListResponseSchema } from "@cogniplane/shared-types";
+import { AdminSessionsListResponseSchema, type RuntimeProvider } from "@cogniplane/shared-types";
 
 import { withAdminAggregateScope } from "../../lib/db.js";
 import { isUtcMicrosText, utcMicrosText } from "../../lib/db-mappers.js";
@@ -24,7 +24,7 @@ export type AdminSessionRow = {
   createdAt: string;
   lastActivityAt: string;
   messageCount: number;
-  runtimeProvider: "deep-agents" | null;
+  runtimeProvider: RuntimeProvider | null;
   modelName: string | null;
   status: "active" | "completed" | "errored";
   alerts: AdminSessionAlert[];

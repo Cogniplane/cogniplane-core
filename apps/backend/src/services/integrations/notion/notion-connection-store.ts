@@ -1,7 +1,8 @@
 import { withTenantScope, type Pool } from "../../../lib/db.js";
-import { isoTimestamp, isoTimestampOrNull } from "../../../lib/db-mappers.js";
+import { isoTimestamp, isoTimestampOrNull, nullableString, toStringArray } from "../../../lib/db-mappers.js";
 import { AuditEventStore, type AuditEventInput } from "../../audit-event-store.js";
-import { assertOwnerSecurityVersion, ownerSecurityVersionSql } from "../../auth/security-change.js";
+import { assertOwnerSecurityVersion } from "../../auth/security-change.js";
+import { OAuthConnectionStoreBase, type OwnerConnectionRecord } from "../oauth-connection-store-base.js";
 
 export type NotionConnectionRecord = {
   tenantId: string;
@@ -24,14 +25,6 @@ export type NotionConnectionRecord = {
   createdAt: string;
   updatedAt: string;
 };
-
-function toStringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
-}
-
-function nullableString(value: unknown): string | null {
-  return value === null || value === undefined ? null : String(value);
-}
 
 function mapNotionConnection(row: Record<string, unknown>): NotionConnectionRecord {
   return {
@@ -58,46 +51,11 @@ function mapNotionConnection(row: Record<string, unknown>): NotionConnectionReco
 }
 
 /** A connection as its owner sees it: also when a security change suspended it. */
-export type NotionOwnerConnectionRecord = NotionConnectionRecord & { suspended: boolean };
+export type NotionOwnerConnectionRecord = OwnerConnectionRecord<NotionConnectionRecord>;
 
-// The owner's account still has the stored version.
-const CURRENT_VERSION_SQL = ownerSecurityVersionSql("user_notion_connections");
-const SUSPENDED_SQL = `NOT (${CURRENT_VERSION_SQL})`;
-
-function mapOwnerConnection(row: Record<string, unknown> | undefined): NotionOwnerConnectionRecord | null {
-  return row ? { ...mapNotionConnection(row), suspended: row.suspended === true } : null;
-}
-
-export class NotionConnectionStore {
-  constructor(private readonly db: Pool) {}
-
-  /**
-   * The connection for use: tools and session start. A connection that a
-   * security change of the owner suspended is not returned (see
-   * security-change.ts).
-   */
-  async get(tenantId: string, userId: string): Promise<NotionConnectionRecord | null> {
-    return withTenantScope(this.db, tenantId, async (client) => {
-      const result = await client.query(
-        `SELECT * FROM user_notion_connections
-         WHERE tenant_id = $1 AND user_id = $2 AND ${CURRENT_VERSION_SQL}
-         LIMIT 1`,
-        [tenantId, userId]
-      );
-      return result.rows[0] ? mapNotionConnection(result.rows[0]) : null;
-    });
-  }
-
-  /** The connection for its owner's settings page and disconnect, suspended or not. Not for use. */
-  async getForOwner(tenantId: string, userId: string): Promise<NotionOwnerConnectionRecord | null> {
-    return withTenantScope(this.db, tenantId, async (client) => {
-      const result = await client.query(
-        `SELECT *, ${SUSPENDED_SQL} AS suspended FROM user_notion_connections
-         WHERE tenant_id = $1 AND user_id = $2`,
-        [tenantId, userId]
-      );
-      return mapOwnerConnection(result.rows[0]);
-    });
+export class NotionConnectionStore extends OAuthConnectionStoreBase<NotionConnectionRecord> {
+  constructor(db: Pool) {
+    super(db, "user_notion_connections", "notion_token_last_used_at", mapNotionConnection);
   }
 
   /**
@@ -123,10 +81,10 @@ export class NotionConnectionStore {
          WHERE tenant_id = $1 AND user_id = $2
            AND notion_user_id = $3 AND notion_workspace_id IS NOT DISTINCT FROM $4
            AND notion_owner_email IS NOT NULL
-         RETURNING *, ${SUSPENDED_SQL} AS suspended`,
+         RETURNING *, ${this.suspendedSql} AS suspended`,
         [tenantId, userId, expected.notionUserId, expected.notionWorkspaceId, ownerSecurityVersion]
       );
-      const confirmed = mapOwnerConnection(result.rows[0]);
+      const confirmed = this.mapOwnerRow(result.rows[0]);
       if (confirmed && !confirmed.suspended) {
         await AuditEventStore.createInTransaction(client, {
           tenantId, userId, sessionId: null, type: "user.notion.confirmed",
@@ -217,31 +175,6 @@ export class NotionConnectionStore {
       const connection = mapNotionConnection(result.rows[0]);
       if (audit) await AuditEventStore.createInTransaction(client, audit(connection));
       return connection;
-    });
-  }
-
-  /** `audit` builds the disconnect's audit event from the removed row. It commits in the delete's transaction. */
-  async delete(tenantId: string, userId: string,
-    audit?: (removed: NotionConnectionRecord) => AuditEventInput): Promise<boolean> {
-    return withTenantScope(this.db, tenantId, async (client) => {
-      const result = await client.query(
-        `DELETE FROM user_notion_connections WHERE tenant_id = $1 AND user_id = $2 RETURNING *`,
-        [tenantId, userId]
-      );
-      if (!result.rows[0]) return false;
-      if (audit) await AuditEventStore.createInTransaction(client, audit(mapNotionConnection(result.rows[0])));
-      return true;
-    });
-  }
-
-  async markTokenUsed(tenantId: string, userId: string): Promise<void> {
-    await withTenantScope(this.db, tenantId, async (client) => {
-      await client.query(
-        `UPDATE user_notion_connections
-         SET notion_token_last_used_at = NOW(), updated_at = NOW()
-         WHERE tenant_id = $1 AND user_id = $2`,
-        [tenantId, userId]
-      );
     });
   }
 }

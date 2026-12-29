@@ -343,12 +343,10 @@ export function registerAppLifecycle(input: {
   app.addHook("preClose", async () => {
     activeTurns?.beginDrain();
     schedulerWorker?.stop();
-    if (applicationRunWorker) {
-      await waitWithinBudget(applicationRunWorker.close(), stageMs.schedulerDrain);
-    }
-    if (piDurableWakeWorker) {
-      await waitWithinBudget(piDurableWakeWorker.stop(), stageMs.schedulerDrain);
-    }
+    // Begin draining background workers immediately so they finish in parallel
+    // with interactive turns, then enforce the shared schedulerDrain budget below.
+    const appWorkerClose = applicationRunWorker?.close();
+    const wakeWorkerStop = piDurableWakeWorker?.stop();
     mailWorker?.stop();
     passwordResets?.close();
     clearInterval(sweepInterval);
@@ -392,11 +390,22 @@ export function registerAppLifecycle(input: {
     // of this process have ended or are interrupted now, so end every stream.
     // A stream opened after this point closes at once.
     await sseConnections.close(stageMs.streamClose);
-    // Scheduled turns are not in activeTurns. Let them finish within their
-    // limit, then abort the rest with the runtimes and wait again, so their
-    // outcome writes finish before onClose closes the database pools.
-    if (schedulerWorker && !(await schedulerWorker.drain(stageMs.schedulerDrain))) {
-      app.log.warn("Scheduled jobs still running at shutdown; aborting them with the runtimes");
+    // Scheduled turns and background workers are not in activeTurns. Let them
+    // finish within the shared schedulerDrain budget, then abort the rest with
+    // the runtimes so outcome writes finish before onClose closes the DB pools.
+    const backgroundDrains: Array<Promise<unknown>> = [];
+    if (appWorkerClose) backgroundDrains.push(appWorkerClose);
+    if (wakeWorkerStop) backgroundDrains.push(wakeWorkerStop);
+    const schedulerDrainPromise = schedulerWorker
+      ? schedulerWorker.drain(stageMs.schedulerDrain).then((settled) => {
+          if (!settled) {
+            app.log.warn("Scheduled jobs still running at shutdown; aborting them with the runtimes");
+          }
+        })
+      : null;
+    if (schedulerDrainPromise) backgroundDrains.push(schedulerDrainPromise);
+    if (backgroundDrains.length > 0 && !(await waitWithinBudget(Promise.all(backgroundDrains), stageMs.schedulerDrain))) {
+      app.log.warn("Background workers still running at shutdown; continuing teardown");
     }
     schedulerWorker?.refuseNewTurns();
     if (!(await waitWithinBudget(runtimeAdapter.close(), stageMs.runtimeClose))) {

@@ -97,7 +97,8 @@ export function buildArtifactRouteStores(deps: AppDependencies) {
     processor: deps.artifactProcessor,
     pdfPages: deps.pdfPagePreviewer,
     office: deps.officePreviewer,
-    limits: deps.limits
+    limits: deps.limits,
+    uploadAdmission: deps.uploadAdmission
   };
 }
 
@@ -120,13 +121,14 @@ export type ArtifactRouteStores = {
   pdfPages: Pick<PdfPagePreviewer, "getInfo" | "renderPage">;
   office: Pick<OfficePreviewer, "preview">;
   limits: Pick<RequestLimitsInterface, "consumeRateLimit">;
+  uploadAdmission?: UploadAdmission;
 };
 
 export async function registerArtifactRoutes(
   app: FastifyInstance,
   stores: ArtifactRouteStores
 ): Promise<void> {
-  const admission = new UploadAdmission({ ...stores, logger: app.log });
+  const admission = stores.uploadAdmission ?? new UploadAdmission({ ...stores, logger: app.log });
 
   // Cross-session artifact browser for the authenticated user. Read-only,
   // no role gate (own artifacts only); user isolation lives in the store's

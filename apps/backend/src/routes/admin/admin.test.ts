@@ -83,7 +83,7 @@ type RequiredAdminTestRouteStore =
   | "skillBundleStorage"
   | "auditEvents"
   | "runtimeSessions"
-  | "deepAgentsAdapter"
+  | "runtimeAdapter"
   | "tenantMembers";
 
 type AdminTestRouteStores = Pick<AdminRouteStores, RequiredAdminTestRouteStore> &
@@ -99,11 +99,6 @@ async function registerTestAdminRoutes(
     config: createTestConfig({}),
     managedToolCatalog: {
       listTenantConfigurable() {
-        return [];
-      }
-    },
-    runtimeAdapter: {
-      async invalidateTenantRuntimes() {
         return [];
       }
     },
@@ -869,7 +864,7 @@ test("admin routes list, disable skills, and show runtime rollout state", async 
         ];
       }
     },
-    deepAgentsAdapter: {
+    runtimeAdapter: {
       getRuntimeHealthDetail() {
         return [];
       },
@@ -968,7 +963,7 @@ test("admin routes reject non-admin callers", async () => {
         return [];
       }
     },
-    deepAgentsAdapter: {
+    runtimeAdapter: {
       getRuntimeHealthDetail() {
         return [];
       },
@@ -1023,11 +1018,10 @@ test("GET /admin/tenant-settings prunes model ids the catalog dropped, so the fo
     skillBundleStorage: createSkillBundleStorage(),
     auditEvents: new InMemoryAuditEventStore(),
     runtimeSessions: { async listRecent() { return []; } },
-    deepAgentsAdapter: {
+    runtimeAdapter: {
       getRuntimeHealthDetail() { return []; },
       async invalidateTenantRuntimes() { return []; }
     },
-    runtimeAdapter: { async invalidateTenantRuntimes() { return []; } },
     tenantMembers: {
       async listTenantMembers() { return []; },
       async setUserBetaTester() { return null; }
@@ -1076,15 +1070,10 @@ test("admin tenant settings updates are audited", async () => {
         return [];
       }
     },
-    deepAgentsAdapter: {
+    runtimeAdapter: {
       getRuntimeHealthDetail() {
         return [];
       },
-      async invalidateTenantRuntimes() {
-        return [];
-      }
-    },
-    runtimeAdapter: {
       async invalidateTenantRuntimes() {
         return [];
       }
@@ -1220,15 +1209,10 @@ test("admin tenant settings preserve runtime workspaces and refresh in place nex
         return [];
       }
     },
-    deepAgentsAdapter: {
+    runtimeAdapter: {
       getRuntimeHealthDetail() {
         return [];
       },
-      async invalidateTenantRuntimes() {
-        return [];
-      }
-    },
-    runtimeAdapter: {
       async invalidateTenantRuntimes(tenantId: string) {
         invalidatedTenants.push(tenantId);
         return ["session-a"];
@@ -1283,15 +1267,10 @@ test("admin tenant settings do not depend on destructive runtime invalidation", 
         return [];
       }
     },
-    deepAgentsAdapter: {
+    runtimeAdapter: {
       getRuntimeHealthDetail() {
         return [];
       },
-      async invalidateTenantRuntimes() {
-        return [];
-      }
-    },
-    runtimeAdapter: {
       async invalidateTenantRuntimes() {
         throw new Error("runtime refresh failed");
       }
@@ -1344,7 +1323,7 @@ test("MCP updates validate body IDs and pass defaulted fields to the store", asy
         return [];
       }
     },
-    deepAgentsAdapter: {
+    runtimeAdapter: {
       getRuntimeHealthDetail() {
         return [];
       },
@@ -1423,7 +1402,7 @@ test("MCP creates validate required IDs and pass defaulted fields to the store",
         return [];
       }
     },
-    deepAgentsAdapter: {
+    runtimeAdapter: {
       getRuntimeHealthDetail() {
         return [];
       },
@@ -1708,7 +1687,7 @@ test("admin routes return structured errors for referenced MCP disables", async 
         return [];
       }
     },
-    deepAgentsAdapter: {
+    runtimeAdapter: {
       getRuntimeHealthDetail() {
         return [];
       },
@@ -1765,7 +1744,7 @@ test("admin mutations surface AdminConfigError messages but keep internal errors
         return [];
       }
     },
-    deepAgentsAdapter: {
+    runtimeAdapter: {
       getRuntimeHealthDetail() {
         return [];
       },
@@ -1829,7 +1808,7 @@ test("admin routes import a skill bundle zip", async () => {
         return [];
       }
     },
-    deepAgentsAdapter: {
+    runtimeAdapter: {
       getRuntimeHealthDetail() {
         return [];
       },
@@ -1906,7 +1885,7 @@ test("admin zip import returns 413 with a fixed message when the upload exceeds 
         return [];
       }
     },
-    deepAgentsAdapter: {
+    runtimeAdapter: {
       getRuntimeHealthDetail() {
         return [];
       },
@@ -1983,7 +1962,7 @@ test("admin zip import returns 400 (not 500) for a malformed zip upload", async 
         return [];
       }
     },
-    deepAgentsAdapter: {
+    runtimeAdapter: {
       getRuntimeHealthDetail() {
         return [];
       },
@@ -2051,7 +2030,7 @@ test("admin routes import a skill bundle from GitHub", async () => {
         return [];
       }
     },
-    deepAgentsAdapter: {
+    runtimeAdapter: {
       getRuntimeHealthDetail() {
         return [];
       },
@@ -2107,7 +2086,7 @@ test("admin routes list and activate skill revisions", async () => {
         return [];
       }
     },
-    deepAgentsAdapter: {
+    runtimeAdapter: {
       getRuntimeHealthDetail() {
         return [];
       },
@@ -2172,7 +2151,7 @@ test("admin routes run skill revision cleanup and audit the result", async () =>
         return [];
       }
     },
-    deepAgentsAdapter: {
+    runtimeAdapter: {
       getRuntimeHealthDetail() {
         return [];
       },

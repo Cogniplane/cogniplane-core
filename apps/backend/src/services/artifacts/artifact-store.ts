@@ -11,6 +11,8 @@ import {
   escapeLikePattern, type Pool, withAdminAggregateScope, withTenantScope, withTransaction
 } from "../../lib/db.js";
 import { withStoredFileTransaction } from "../storage/stored-file-transaction.js";
+import { consumePendingSessionStorageGc, enqueueSessionStorageGc } from "../storage/storage-gc.js";
+import { decodeBase64UrlJson, encodeBase64UrlJson } from "../../lib/cursor.js";
 import { isoTimestamp, isUtcMicrosText, utcMicrosText } from "../../lib/db-mappers.js";
 import { AuditEventStore, type AuditEventInput } from "../audit-event-store.js";
 
@@ -298,7 +300,7 @@ function cursorKeyForRow(sort: ArtifactSortKey, row: ArtifactRecord, cursorCreat
 }
 
 function encodeArtifactCursor(cursor: ArtifactCursor): string {
-  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+  return encodeBase64UrlJson(cursor);
 }
 
 // Before the cursor held `utcMicrosText`, it held `created_at::text`: the time
@@ -353,29 +355,25 @@ function isCursorInteger(value: unknown): value is number {
 }
 
 function decodeArtifactCursor(raw: string): ArtifactCursor | null {
-  try {
-    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as unknown;
-    if (!parsed || typeof parsed !== "object") {
-      return null;
-    }
-    const c = parsed as Record<string, unknown>;
-    if (
-      !isCursorInteger(c.id) ||
-      typeof c.sort !== "string" ||
-      typeof c.fv !== "string" ||
-      !Object.hasOwn(ARTIFACT_SORT_ORDER, c.sort)
-    ) {
-      return null;
-    }
-    const sort = c.sort as ArtifactSortKey;
-    const k = cursorKeyForSort(sort, c.k);
-    if (k === null) {
-      return null;
-    }
-    return { k, id: c.id, sort, fv: c.fv };
-  } catch {
+  const parsed = decodeBase64UrlJson(raw);
+  if (!parsed || typeof parsed !== "object") {
     return null;
   }
+  const c = parsed as Record<string, unknown>;
+  if (
+    !isCursorInteger(c.id) ||
+    typeof c.sort !== "string" ||
+    typeof c.fv !== "string" ||
+    !Object.hasOwn(ARTIFACT_SORT_ORDER, c.sort)
+  ) {
+    return null;
+  }
+  const sort = c.sort as ArtifactSortKey;
+  const k = cursorKeyForSort(sort, c.k);
+  if (k === null) {
+    return null;
+  }
+  return { k, id: c.id, sort, fv: c.fv };
 }
 
 // Stable fingerprint of the FILTER set (not sort/limit/cursor). A cursor is
@@ -391,7 +389,7 @@ function computeFilterFingerprint(opts: ArtifactListOptions, scope: Record<strin
     mimeClass: opts.mimeClass ? [...opts.mimeClass].sort() : null,
     ...scope
   };
-  return Buffer.from(JSON.stringify(norm), "utf8").toString("base64url");
+  return encodeBase64UrlJson(norm);
 }
 
 // SQL clauses for one mime class. MUST mirror classifyMimeClass() in
@@ -581,6 +579,20 @@ export class ArtifactStore {
   }
 
   /**
+   * Pre-enqueues a leased storage GC row before writing bytes to object storage,
+   * so a process crash or failed rollback delete never leaks an orphaned object.
+   */
+  async enqueuePendingUploadGc(row: {
+    tenantId: string;
+    sessionId: string;
+    storageKey: string;
+  }): Promise<void> {
+    await withTenantScope(this.db, row.tenantId, async (client) => {
+      await enqueueSessionStorageGc(client, { ...row, leased: true });
+    });
+  }
+
+  /**
    * Create an upload and write its audit event in one transaction, under the
    * session/project lock of the access check. When the event cannot be
    * written, no row commits, so the caller can delete the stored bytes.
@@ -589,12 +601,21 @@ export class ArtifactStore {
     input: Omit<Parameters<ArtifactStore["create"]>[0], "artifactType" | "createdByType" | "status"> & {
       expectedProjectId: string | null;
       createdByType?: ArtifactRecord["createdByType"];
+      requirePendingGcClaim?: boolean;
     },
     audit: (artifact: ArtifactRecord) => AuditEventInput,
   ): Promise<ArtifactRecord> {
     return withStoredFileTransaction(this.db, input.tenantId, async client => {
       const projectId = await requireSessionUploadAccess(client, input, true);
       if (projectId !== input.expectedProjectId) throw new SessionUploadAccessError("session_changed", 409);
+      const claimed = await consumePendingSessionStorageGc(client, {
+        tenantId: input.tenantId,
+        sessionId: input.sessionId,
+        storageKey: input.storageKey
+      });
+      if (input.requirePendingGcClaim && !claimed) {
+        throw new SessionUploadAccessError("session_changed", 409);
+      }
       const artifact = await this.insert(client, {
         ...input, artifactType: "upload", createdByType: input.createdByType ?? "user", status: "ready",
       }, true);
@@ -869,7 +890,8 @@ export class ArtifactStore {
            RETURNING tenant_id, session_id, storage_key
          )
          INSERT INTO session_storage_gc (tenant_id, session_id, storage_key)
-         SELECT tenant_id, session_id, storage_key FROM removed ON CONFLICT DO NOTHING`,
+         SELECT tenant_id, session_id, storage_key FROM removed
+         ON CONFLICT DO NOTHING`,
         [tenantId, artifactId, sessionId]);
       await AuditEventStore.createInTransaction(client, {
         tenantId, sessionId, userId, type: "artifact.deleted", payload: { artifactId }

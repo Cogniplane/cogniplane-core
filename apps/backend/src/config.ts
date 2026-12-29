@@ -121,20 +121,12 @@ export const envSchema = z.object({
   // session. If it leaks (workspace tarball, log line, snapshot), an attacker
   // can call MCP tools for the bound session until it expires.
   //
-  // The TTL must outlive the longest realistic session because the token is
-  // minted once at session bootstrap and not refreshed for the lifetime of
-  // the runtime — the MCP client pins its Authorization header at session
-  // start, so an in-place refresh would require tearing down and rebuilding
-  // the runtime mid-session.
-  // The idle timeout (RUNTIME_IDLE_TIMEOUT_MS) tears the runtime down when it
-  // is inactive. A session with a turn every few minutes can still stay alive
-  // indefinitely.
-  // E2B_SANDBOX_TIMEOUT_MS limits the sandbox lifetime.
-  //
-  // 24 hours is the floor that comfortably exceeds long debugging sessions.
-  // Reduce this value to 1 hour (3600000) only if you accept this limit. A
-  // session that runs continuously for longer fails with `runtime_token_expired`
-  // until it restarts.
+  // `PiDurableRuntimeAdapter` rotates the token in-place before turns, across
+  // approval rounds, and dynamically via `GatewayMcpServer.getAuthorization`
+  // when remaining lifetime nears expiry, so warm sessions can outlive a single
+  // token TTL without losing MCP gateway access. Keep the TTL comfortably above
+  // an individual RPC / approval window (default 24 hours; can be lowered to
+  // 1 hour / 3600000 for tighter leak exposure).
   RUNTIME_TOKEN_TTL_MS: z.coerce.number().int().positive().default(24 * 60 * 60 * 1000),
   // Lifetime of the per-turn tool-execution context that the MCP gateway
   // resolves on every managed/proxy tool call. The gateway filters out expired

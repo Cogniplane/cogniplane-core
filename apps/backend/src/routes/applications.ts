@@ -70,7 +70,10 @@ import {
 } from "../services/applications/application-sql.js";
 import type { RuntimeMcpServerRecord } from "../services/admin-config-records.js";
 import type { ApplicationTestRunner } from "../services/applications/application-test-runner.js";
-import type { DatasetIngestionService } from "../services/applications/dataset-ingestion.js";
+import {
+  proxyDatasetMetadataScope,
+  type DatasetIngestionService
+} from "../services/applications/dataset-ingestion.js";
 import type { DatasetStore } from "../services/applications/dataset-store.js";
 import type { ApplicationActionStore } from "../services/applications/application-action-store.js";
 import type { ApplicationTriggerStore } from "../services/applications/application-trigger-store.js";
@@ -261,7 +264,7 @@ export async function registerApplicationRoutes(
               request.auth.tenantId,
               server.serverId,
               cfg.toolName,
-              `org:${server.version}:${server.configHash}`
+              proxyDatasetMetadataScope(server)
             );
             if (cached === false) {
               return reply.code(403).send(

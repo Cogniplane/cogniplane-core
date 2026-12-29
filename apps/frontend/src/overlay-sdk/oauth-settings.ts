@@ -11,4 +11,4 @@ export {
   type OAuthConnectionReadState
 } from "../components/oauth-connection-presentation";
 export { buildOAuthFlashMessage } from "../components/oauth-settings-page";
-export type { OAuthConnectionBusyKey } from "../hooks/use-oauth-connection";
+export { useOAuthConnection, type OAuthConnectionBusyKey } from "../hooks/use-oauth-connection";

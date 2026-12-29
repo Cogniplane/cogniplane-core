@@ -433,23 +433,27 @@ export class MicrosoftFilesService {
       throw new MicrosoftImportTooLargeError(this.deps.maxImportBytes);
     }
 
-    const response = await this.downloadContent(
-      `https://graph.microsoft.com/v1.0/drives/${input.driveId}/items/${input.itemId}/content`,
-      creds.token
-    );
-
-    if (!response.ok || !response.body) {
-      throw new MicrosoftGraphRequestError(
-        `Failed to download Microsoft file content: ${response.status}`,
-        response.status
-      );
-    }
-
+    // Open the Graph download inside `openStream` so `UploadAdmission` writes
+    // the pre-upload GC claim before the live response stream is created.
     // Both storage backends discard partial bytes when the stream fails.
     return this.deps.uploadAdmission.admit(ticket, {
       artifactName: name,
       mimeType,
-      stream: Readable.from(limitBytes(Readable.fromWeb(response.body as never), this.deps.maxImportBytes)),
+      openStream: async () => {
+        const response = await this.downloadContent(
+          `https://graph.microsoft.com/v1.0/drives/${input.driveId}/items/${input.itemId}/content`,
+          creds.token
+        );
+
+        if (!response.ok || !response.body) {
+          throw new MicrosoftGraphRequestError(
+            `Failed to download Microsoft file content: ${response.status}`,
+            response.status
+          );
+        }
+
+        return Readable.from(limitBytes(Readable.fromWeb(response.body as never), this.deps.maxImportBytes));
+      },
       createdByType: input.createdByType,
       createdByRef: input.createdByRef ?? null,
       detail: {

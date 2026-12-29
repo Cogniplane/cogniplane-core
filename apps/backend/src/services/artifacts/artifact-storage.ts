@@ -1,4 +1,5 @@
-import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { DeleteObjectCommand, GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { Upload } from "@aws-sdk/lib-storage";
 import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, rm, stat } from "node:fs/promises";
@@ -82,15 +83,6 @@ function toNodeReadableStream(body: unknown): NodeJS.ReadableStream {
   throw new Error("Unsupported bucket object body stream.");
 }
 
-async function readStreamAsBuffer(stream: Readable): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of stream) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-
-  return Buffer.concat(chunks);
-}
-
 export class LocalArtifactStorage implements ArtifactStorage {
   readonly backend = "local" as const;
 
@@ -140,37 +132,76 @@ export class LocalArtifactStorage implements ArtifactStorage {
   }
 }
 
+export type BucketArtifactUploader = (input: {
+  bucketName: string;
+  key: string;
+  body: Readable;
+}) => Promise<void>;
+
+// Stream uploads via `@aws-sdk/lib-storage` so Node heap stays bounded by
+// multipart part size rather than buffering the entire artifact in memory.
+// `queueSize: 1` avoids `@aws-sdk/lib-storage`'s multi-worker hang where idle
+// sibling workers remain blocked reading from a stalled stream after a
+// CreateMultipartUpload / UploadPart failure.
+function defaultBucketArtifactUploader(client: BucketClient): BucketArtifactUploader {
+  return async ({ bucketName, key, body }) => {
+    const upload = new Upload({
+      client: client as unknown as S3Client,
+      queueSize: 1,
+      params: {
+        Bucket: bucketName,
+        Key: key,
+        Body: body
+      }
+    });
+    await upload.done();
+  };
+}
+
 export class BucketArtifactStorage implements ArtifactStorage {
   readonly backend = "bucket" as const;
+  private readonly uploader: BucketArtifactUploader;
 
   constructor(
     private readonly deps: {
       client: BucketClient;
       bucketName: string;
       keyPrefix?: string;
+      uploader?: BucketArtifactUploader;
     }
-  ) {}
+  ) {
+    this.uploader = deps.uploader ?? defaultBucketArtifactUploader(deps.client);
+  }
 
   async put(input: { storageKey: string; stream: Readable }): Promise<StoredArtifact> {
     const key = resolveBucketKey(this.deps.keyPrefix ?? "", input.storageKey);
-    const body = await readStreamAsBuffer(input.stream);
-    const fileSizeBytes = body.length;
-    const checksumSha256 = createHash("sha256").update(body).digest("hex");
-
-    await this.deps.client.send(
-      new PutObjectCommand({
-        Bucket: this.deps.bucketName,
-        Key: key,
-        Body: body,
-        ContentLength: fileSizeBytes
-      })
-    );
+    const hash = createHash("sha256");
+    let fileSizeBytes = 0;
+    const digestStream = createDigestTransform((size, chunk) => {
+      fileSizeBytes += size;
+      hash.update(chunk);
+    });
+    const pipelinePromise = pipeline(input.stream, digestStream);
+    const uploadPromise = this.uploader({
+      bucketName: this.deps.bucketName,
+      key,
+      body: digestStream
+    }).catch((error: unknown) => {
+      const err = error instanceof Error ? error : new Error(String(error));
+      if (!digestStream.destroyed) digestStream.destroy(err);
+      if (!input.stream.destroyed) input.stream.destroy(err);
+      throw error;
+    });
+    // Await both together so premature source close aborts the upload and an
+    // early upload rejection destroys the source stream without hanging or
+    // leaking unhandled rejections.
+    await Promise.all([pipelinePromise, uploadPromise]);
 
     return {
       storageBackend: this.backend,
       storageKey: input.storageKey,
       fileSizeBytes,
-      checksumSha256
+      checksumSha256: hash.digest("hex")
     };
   }
 

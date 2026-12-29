@@ -4,7 +4,7 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 
 import type { AppConfig } from "../config.js";
 import { tryAuthenticateRuntimeToken } from "./auth-runtime-token.js";
-import { isPublicAuthPath, isPublicDownloadRequest, isPublicWebhookRequest } from "./auth-public-paths.js";
+import { isPublicRequest } from "./auth-public-paths.js";
 import { sanitizeUrl } from "./sanitize-url.js";
 
 /** The tenant of `AUTH_MODE=dev-headers` requests without `X-Tenant-Id`. Migration 002 creates it. */
@@ -32,23 +32,10 @@ export function localDevAuth(config: AppConfig, oauthCallbackPaths: readonly str
     : undefined;
 
   return async function authenticate(request: FastifyRequest, reply: FastifyReply) {
-    // Compare the path only — request.url includes any query string, so an
-    // exact match would send a probe like /health?probe=1 through full auth.
-    const pathname = request.url.split("?", 1)[0];
-    if (pathname === "/health" || pathname === "/ready") {
-      return;
-    }
-
     if (
-      isPublicAuthPath(request.url, publicAuthPaths) ||
-      isPublicDownloadRequest(request.method, request.url) ||
-      isPublicWebhookRequest(request.method, request.url)
+      isPublicRequest(request.method, request.url, publicAuthPaths) ||
+      tryAuthenticateRuntimeToken(request, config)
     ) {
-      return;
-    }
-
-    // Runtime token authentication for MCP routes (sandbox → backend gateway)
-    if (tryAuthenticateRuntimeToken(request, config)) {
       return;
     }
 

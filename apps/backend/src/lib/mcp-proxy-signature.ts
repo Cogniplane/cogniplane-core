@@ -378,6 +378,48 @@ function safeEqual(expected: string, provided: string): boolean {
   return expectedBuf.length === providedBuf.length && timingSafeEqual(expectedBuf, providedBuf);
 }
 
+function verifyEnvelope(
+  present: { serverId: string; timestamp: string; bodySha256: string },
+  body: string | Uint8Array,
+  canonical: string,
+  signature: string,
+  serverKey: string,
+  options: VerifyProxyHeadersOptions,
+  maxFutureSkewMs: number
+): { ok: true; timestamp: number } | Extract<VerifyProxyHeadersResult, { ok: false }> {
+  if (present.serverId !== options.serverId) {
+    return { ok: false, reason: "wrong_server" };
+  }
+
+  // The signer writes String(Date.now()). Refuse other forms ("1e12", " 1",
+  // "0x…") so that verifiers in other languages parse the same values.
+  const ts = TIMESTAMP_PATTERN.test(present.timestamp) ? Number(present.timestamp) : Number.NaN;
+  if (!Number.isSafeInteger(ts) || !Number.isSafeInteger(ts + options.maxAgeMs)) {
+    return { ok: false, reason: "missing_header" };
+  }
+  const now = (options.now ?? Date.now)();
+  // A NaN `now` makes both comparisons false and accepts any timestamp.
+  if (!Number.isFinite(now)) {
+    throw new Error("verifyProxyHeaders: now() must return a finite number.");
+  }
+  if (ts < now - options.maxAgeMs) {
+    return { ok: false, reason: "stale_timestamp" };
+  }
+  if (ts > now + maxFutureSkewMs) {
+    return { ok: false, reason: "future_timestamp" };
+  }
+
+  if (!safeEqual(bodySha256(body), present.bodySha256)) {
+    return { ok: false, reason: "body_mismatch" };
+  }
+
+  if (!safeEqual(hmac(canonical, serverKey), signature)) {
+    return { ok: false, reason: "bad_signature" };
+  }
+
+  return { ok: true, timestamp: ts };
+}
+
 /**
  * Verify v2 signed identity headers on the upstream side.
  *
@@ -473,36 +515,10 @@ export function verifyProxyHeaders(
       }
     }
     const present = parts as CanonicalParts;
-
-    if (present.serverId !== options.serverId) {
-      return { ok: false, reason: "wrong_server" };
-    }
-
-    // The signer writes String(Date.now()). Refuse other forms ("1e12", " 1",
-    // "0x…") so that verifiers in other languages parse the same values.
-    const ts = TIMESTAMP_PATTERN.test(present.timestamp) ? Number(present.timestamp) : Number.NaN;
-    if (!Number.isSafeInteger(ts) || !Number.isSafeInteger(ts + options.maxAgeMs)) {
-      return { ok: false, reason: "missing_header" };
-    }
-    const now = (options.now ?? Date.now)();
-    // A NaN `now` makes both comparisons false and accepts any timestamp.
-    if (!Number.isFinite(now)) {
-      throw new Error("verifyProxyHeaders: now() must return a finite number.");
-    }
-    if (ts < now - options.maxAgeMs) {
-      return { ok: false, reason: "stale_timestamp" };
-    }
-    if (ts > now + maxFutureSkewMs) {
-      return { ok: false, reason: "future_timestamp" };
-    }
-
-    if (!safeEqual(bodySha256(body), present.bodySha256)) {
-      return { ok: false, reason: "body_mismatch" };
-    }
-
-    if (!safeEqual(hmac(canonicalString(present), serverKey), signature)) {
-      return { ok: false, reason: "bad_signature" };
-    }
+    const verified = verifyEnvelope(
+      present, body, canonicalString(present), signature, serverKey, options, maxFutureSkewMs
+    );
+    if (!verified.ok) return verified;
 
     return {
       ok: true,
@@ -512,8 +528,8 @@ export function verifyProxyHeaders(
       sessionId: present.sessionId,
       runtimeId: present.runtimeId,
       nonce: present.nonce,
-      timestamp: ts,
-      keepNonceUntil: ts + options.maxAgeMs
+      timestamp: verified.timestamp,
+      keepNonceUntil: verified.timestamp + options.maxAgeMs
     };
   }
 
@@ -544,32 +560,10 @@ export function verifyProxyHeaders(
     return { ok: false, reason: "missing_header" };
   }
 
-  if (presentV3.serverId !== options.serverId) {
-    return { ok: false, reason: "wrong_server" };
-  }
-
-  const ts = TIMESTAMP_PATTERN.test(presentV3.timestamp) ? Number(presentV3.timestamp) : Number.NaN;
-  if (!Number.isSafeInteger(ts) || !Number.isSafeInteger(ts + options.maxAgeMs)) {
-    return { ok: false, reason: "missing_header" };
-  }
-  const now = (options.now ?? Date.now)();
-  if (!Number.isFinite(now)) {
-    throw new Error("verifyProxyHeaders: now() must return a finite number.");
-  }
-  if (ts < now - options.maxAgeMs) {
-    return { ok: false, reason: "stale_timestamp" };
-  }
-  if (ts > now + maxFutureSkewMs) {
-    return { ok: false, reason: "future_timestamp" };
-  }
-
-  if (!safeEqual(bodySha256(body), presentV3.bodySha256)) {
-    return { ok: false, reason: "body_mismatch" };
-  }
-
-  if (!safeEqual(hmac(canonicalStringV3(presentV3), serverKey), signature)) {
-    return { ok: false, reason: "bad_signature" };
-  }
+  const verified = verifyEnvelope(
+    presentV3, body, canonicalStringV3(presentV3), signature, serverKey, options, maxFutureSkewMs
+  );
+  if (!verified.ok) return verified;
 
   if (
     presentV3.principalType === "member" &&
@@ -597,7 +591,7 @@ export function verifyProxyHeaders(
     releaseId: presentV3.releaseId,
     runId: presentV3.runId,
     nonce: presentV3.nonce,
-    timestamp: ts,
-    keepNonceUntil: ts + options.maxAgeMs
+    timestamp: verified.timestamp,
+    keepNonceUntil: verified.timestamp + options.maxAgeMs
   };
 }

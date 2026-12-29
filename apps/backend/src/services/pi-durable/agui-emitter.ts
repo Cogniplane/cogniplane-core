@@ -1,6 +1,6 @@
 // Direct AG-UI BaseEvent emitter driven natively by the agent loop.
 
-import { EventType, type BaseEvent } from "@ag-ui/client";
+import { EventType, type BaseEvent } from "@ag-ui/core";
 import type { McpAppCall } from "@cogniplane/shared-types";
 
 import { redactAppData, redactSecrets } from "../../lib/redact-secrets.js";

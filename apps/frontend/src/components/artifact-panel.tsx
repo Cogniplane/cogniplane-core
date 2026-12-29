@@ -133,6 +133,7 @@ function AddSourceMenu(props: {
           {props.fileSources.length > 0 ? <DropdownMenuSeparator /> : null}
           {props.fileSources.map((source) => {
             const connected = source.connection.kind === "connected";
+            const loading = source.connection.kind === "loading";
             return (
               <DropdownMenuItem
                 key={source.id}
@@ -141,7 +142,7 @@ function AddSourceMenu(props: {
               >
                 <span className="flex items-center gap-1.5 font-medium">
                   {source.label}
-                  {connected ? null : (
+                  {connected || loading ? null : (
                     <span className="rounded bg-warning-surface px-1.5 py-0.5 text-label font-semibold text-warning">
                       Not connected
                     </span>
@@ -150,7 +151,9 @@ function AddSourceMenu(props: {
                 <span className="text-xs text-muted-foreground">
                   {connected
                     ? `${source.description} — ${source.connection.label}`
-                    : source.description}
+                    : loading
+                      ? `${source.description} — Checking…`
+                      : source.description}
                 </span>
               </DropdownMenuItem>
             );

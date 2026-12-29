@@ -1,5 +1,7 @@
 import type { PoolClient } from "pg";
+import { z } from "zod";
 
+import { createCursorCodec } from "../lib/cursor.js";
 import { type Pool, withTenantScope, withTransaction } from "../lib/db.js";
 import { isoTimestamp, isoTimestampOrNull, isUtcMicrosText, utcMicrosText } from "../lib/db-mappers.js";
 import { computeNextCronRunAt } from "../lib/cron.js";
@@ -20,26 +22,22 @@ export type ScheduledJobListCursor = {
 export const SCHEDULED_JOB_LIST_DEFAULT_LIMIT = 100;
 export const SCHEDULED_JOB_LIST_MAX_LIMIT = 200;
 const JOB_ID_PATTERN = /^[A-Za-z0-9_-]{1,200}$/;
+const scheduledJobListCursorCodec = createCursorCodec(
+  z.object({
+    createdAt: z.string().refine(isUtcMicrosText),
+    jobId: z.string().regex(JOB_ID_PATTERN)
+  })
+);
 
 export function encodeScheduledJobListCursor(cursor: ScheduledJobListCursor): string {
-  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+  return scheduledJobListCursorCodec.encode(cursor);
 }
 
 // A cursor is client input that goes into `$n::timestamptz`. A value that
 // JavaScript accepts and PostgreSQL refuses would fail the query with a 500,
 // so the check accepts only the text that this file writes.
 export function decodeScheduledJobListCursor(raw: string): ScheduledJobListCursor | null {
-  try {
-    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Partial<ScheduledJobListCursor> | null;
-    if (
-      !parsed || typeof parsed !== "object" ||
-      !isUtcMicrosText(parsed.createdAt) ||
-      typeof parsed.jobId !== "string" || !JOB_ID_PATTERN.test(parsed.jobId)
-    ) return null;
-    return { createdAt: parsed.createdAt, jobId: parsed.jobId };
-  } catch {
-    return null;
-  }
+  return scheduledJobListCursorCodec.decode(raw);
 }
 
 export type UserSettingsSectionRecord = {

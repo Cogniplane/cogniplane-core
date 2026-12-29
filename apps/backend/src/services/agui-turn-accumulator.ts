@@ -27,7 +27,7 @@
 // build until it is classified. See CUSTOM_EVENT_STORAGE.
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { EventType, type BaseEvent } from "@ag-ui/client";
+import { EventType, type BaseEvent } from "@ag-ui/core";
 
 import type { ToolResultRecord } from "./message-store.js";
 import {

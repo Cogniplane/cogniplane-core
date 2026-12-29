@@ -1,8 +1,7 @@
-import { createHash, randomBytes } from "node:crypto";
-
 import { StepUpActionSchema, type StepUpAction as StepUpActionType } from "@cogniplane/shared-types";
 
 import type { AuthMethod } from "../../lib/jwt.js";
+import { RedisSingleUseTokenStore, type SingleUseTokenRedis } from "./redis-single-use-token-store.js";
 
 // Fresh proof for one sensitive action (docs/architecture/sensitive-changes.md).
 // POST /auth/step-up checks a proof and returns a token; the
@@ -37,22 +36,17 @@ export type StepUpBinding = {
 
 type StoredStepUp = StepUpBinding & { amr: AuthMethod[] };
 
-export type StepUpRedis = {
-  set(key: string, value: string, mode: "EX", ttlSeconds: number): Promise<unknown>;
-  getdel(key: string): Promise<string | null>;
-};
-
-function keyFor(rawToken: string): string {
-  return `step_up:${createHash("sha256").update(rawToken, "utf8").digest("hex")}`;
-}
+export type StepUpRedis = SingleUseTokenRedis;
 
 export class StepUpStore {
-  constructor(private readonly redis: StepUpRedis) {}
+  private readonly tokens: RedisSingleUseTokenStore<StoredStepUp>;
+
+  constructor(redis: StepUpRedis) {
+    this.tokens = new RedisSingleUseTokenStore<StoredStepUp>(redis, "step_up", STEP_UP_TTL_SECONDS);
+  }
 
   async create(binding: StepUpBinding, amr: AuthMethod[]): Promise<{ token: string; expiresInSeconds: number }> {
-    const token = randomBytes(32).toString("base64url");
-    const stored: StoredStepUp = { ...binding, amr };
-    await this.redis.set(keyFor(token), JSON.stringify(stored), "EX", STEP_UP_TTL_SECONDS);
+    const token = await this.tokens.issue({ ...binding, amr });
     return { token, expiresInSeconds: STEP_UP_TTL_SECONDS };
   }
 
@@ -61,15 +55,8 @@ export class StepUpStore {
    * Returns the proof's methods when every binding matches, else null.
    */
   async consume(rawToken: unknown, expected: StepUpBinding): Promise<AuthMethod[] | null> {
-    if (typeof rawToken !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(rawToken)) return null;
-    const value = await this.redis.getdel(keyFor(rawToken));
-    if (!value) return null;
-    let stored: StoredStepUp;
-    try {
-      stored = JSON.parse(value) as StoredStepUp;
-    } catch {
-      return null;
-    }
+    const stored = await this.tokens.consume(rawToken);
+    if (!stored) return null;
     const matches =
       stored.userId === expected.userId &&
       stored.tenantId === expected.tenantId &&

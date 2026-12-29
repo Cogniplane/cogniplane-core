@@ -25,8 +25,10 @@ export type TurnLeaseSettings = {
   leaseMs: number;
   /** SESSION_EXECUTION_HEARTBEAT_MS */
   heartbeatMs: number;
+  /** Optional safety margin subtracted from the local deadline. */
+  leaseMarginMs?: number;
   /** MAX_RUNNING_TURNS_PER_USER and MAX_RUNNING_TURNS_PER_TENANT */
-  caps: { perUser: number; perTenant: number };
+  caps?: { perUser: number; perTenant: number };
 };
 
 /**
@@ -83,9 +85,13 @@ export class TurnExecutionLease {
     const { execution } = this;
     this.#stopHeartbeat = startExecutionHeartbeat({
       leaseStartedAt: this.leaseStartedAt,
-      // A monotonic deadline from the expiry that the database issued.
-      leaseExpiresAt: performance.now() + Math.max(0, new Date(execution.expiresAt).getTime() - Date.now()),
+      // A monotonic deadline bounded by both the database-issued expiry and leaseMs.
+      leaseExpiresAt: Math.min(
+        this.leaseStartedAt + settings.leaseMs,
+        performance.now() + Math.max(0, new Date(execution.expiresAt).getTime() - Date.now())
+      ),
       leaseMs: settings.leaseMs,
+      leaseMarginMs: settings.leaseMarginMs,
       intervalMs: settings.heartbeatMs,
       renew: () => executions.heartbeat(execution, settings.leaseMs),
       onError: handlers.onError,

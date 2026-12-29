@@ -1,5 +1,5 @@
 import type { ProjectInstructionsSnapshot } from "@cogniplane/shared-types";
-import type { BaseEvent } from "@ag-ui/client";
+import type { BaseEvent } from "@ag-ui/core";
 
 import type { EffortLevel, PolicyTurnContext, ProjectApprovalMode, TurnStopReason } from "@cogniplane/shared-types";
 import type { ResolvedRuntimePolicy } from "./services/admin-config-records.js";

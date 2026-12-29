@@ -11,8 +11,11 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 // The provider reads this at load. Dev-headers mode would invent an owner.
 vi.hoisted(() => { delete process.env.NEXT_PUBLIC_DEV_USER_ID; });
 const router = vi.hoisted(() => ({ replace: vi.fn(), push: vi.fn() }));
+const useAdminOverviewDataSpy = vi.hoisted(() =>
+  vi.fn(() => ({ skillsCount: 2, mcpServersCount: 1 }))
+);
 vi.mock("next/navigation", () => ({ usePathname: () => "/admin/overview", useRouter: () => router }));
-vi.mock("../../hooks/use-admin-overview-data", () => ({ useAdminOverviewData: () => ({ skillsCount: 2, mcpServersCount: 1 }) }));
+vi.mock("../../hooks/use-admin-overview-data", () => ({ useAdminOverviewData: useAdminOverviewDataSpy }));
 
 import { setAccessToken } from "../../lib/api-client";
 import { AuthProvider } from "../../lib/auth-context";
@@ -48,6 +51,7 @@ beforeEach(() => {
   window.history.replaceState(null, "", "/admin/overview");
   setAccessToken(null);
   router.replace.mockClear();
+  useAdminOverviewDataSpy.mockClear();
   document.cookie = `${HINT}=1; Path=/`;
   document.cookie = "role=admin; Path=/";
   localStorage.setItem("role", "admin");
@@ -61,6 +65,7 @@ afterEach(() => {
 });
 
 function expectNoAdminUi(denied = false) {
+  expect(useAdminOverviewDataSpy).not.toHaveBeenCalled();
   expect(adminShell()).toBeNull();
   expect(screen.queryByRole("link", { name: "Skip to content" })).toBeNull();
   expect(document.getElementById("admin-content")).toBeNull();

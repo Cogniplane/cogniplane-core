@@ -8,13 +8,12 @@ import { FASTIFY_SHUTDOWN_OPTIONS, registerAppLifecycle, registerAppRoutes } fro
 import { buildAppDependencies, buildSchedulerWorker } from "./app-dependencies.js";
 import { SessionExecutionStore } from "./services/session-execution-store.js";
 import { RuntimeSessionStore } from "./services/runtime/runtime-session-store.js";
-import { type AppConfig, isMailEnabled, loadConfig } from "./config.js";
+import { type AppConfig, loadConfig } from "./config.js";
 import { localDevAuth } from "./lib/auth.js";
 import { jwtAuth } from "./lib/auth-jwt.js";
 import { buildLocalAuth } from "./services/auth/local-auth.js";
 import { stopActiveWork } from "./services/auth/security-change.js";
 import { buildMailWorker } from "./services/mail/build-mail.js";
-import { MailOutbox } from "./services/mail/mail-outbox.js";
 import { DataRouteControl } from "./services/data-route-control.js";
 import { createRefreshTokenRotationService } from "./routes/auth-session.js";
 import { CORS_ALLOWED_METHODS, isCorsOriginAllowed } from "./lib/cors.js";
@@ -302,11 +301,10 @@ export async function buildApp() {
 
   // Data routes (tenant settings that change where data goes): step-up, a
   // notice to every owner when email is on, and the admin rate limit.
-  const ownerNotices = isMailEnabled(config) ? new MailOutbox({ secret: config.DATA_ENCRYPTION_SECRET }) : null;
   const dataRoutes = new DataRouteControl({
     authMode: config.AUTH_MODE,
     localAuth,
-    ownerNotices,
+    ownerNotices: deps.mailOutbox,
     limits: deps.limits,
     logger: app.log
   });
@@ -350,7 +348,7 @@ export async function buildApp() {
   if (deps.limits) {
     const limits = deps.limits;
     app.addHook("onRequest", async (request, reply) => {
-      if (!request.url.startsWith("/admin/") || !request.auth) return;
+      if (!request.url.startsWith("/admin/") || !request.auth?.isAdmin) return;
       const limitError = await limits.consumeRateLimit({
         resource: "admin_query",
         userId: request.auth.userId,
@@ -367,7 +365,7 @@ export async function buildApp() {
   // also without Redis, and one tenant cannot use the slots of another.
   registerTenantInFlightLimit(app, {
     limiter: new TenantInFlightLimiter(ADMIN_IN_FLIGHT_LIMITS),
-    matches: (request) => request.url.startsWith("/admin/"),
+    matches: (request) => request.url.startsWith("/admin/") && Boolean(request.auth?.isAdmin),
     abandonedGraceMs: ADMIN_ABANDONED_REQUEST_GRACE_MS,
     busy: (reply) => reply.code(429).header("retry-after", "2").send(
       apiError("admin_queries_busy", "Too many admin requests of this organization are running. Try again in a moment.")
@@ -418,7 +416,7 @@ export async function buildApp() {
     ? new PiDurableWakeWorker({
         privilegedDb,
         executions: deps.executions,
-        runtime: deps.deepAgentsAdapter,
+        runtime: deps.runtimeAdapter,
         logger: app.log,
         leaseMs: config.SESSION_EXECUTION_LEASE_MS,
         heartbeatMs: config.SESSION_EXECUTION_HEARTBEAT_MS,

@@ -53,14 +53,14 @@ describe("configError", () => {
 });
 
 describe("respondAdminMutationError", () => {
-  test("maps PostgreSQL 23505 to 409 conflict including the constraint name", () => {
+  test("maps PostgreSQL 23505 to 409 conflict without leaking the internal constraint name", () => {
     const reply = fakeReply();
     const err = { code: "23505", constraint: "uniq_skill_id" };
     const body = respondAdminMutationError(reply, err, "Already exists.");
     expect(reply._status).toBe(409);
     expect(body).toEqual({
       error: "conflict",
-      message: "Already exists. (uniq_skill_id)."
+      message: "Already exists."
     });
   });
 

@@ -22,9 +22,17 @@ import {
   registerSettingsSection
 } from "../../../../apps/frontend/src/overlay-sdk/registration";
 
-import { MicrosoftFileSourceBody } from "../components/microsoft-file-source";
 import { MicrosoftConnectedAccountRow } from "../components/microsoft-connected-account-row";
 import { useMicrosoftFileSelector } from "../hooks/use-microsoft-file-selector";
+
+// Lazy-load the file picker UI so routes outside the open picker do not pay its
+// client bundle cost.
+const MicrosoftFileSourceBody = dynamic(
+  () => import("../components/microsoft-file-source").then((module) => ({ default: module.MicrosoftFileSourceBody })),
+  {
+    loading: () => <p role="status" className="text-sm text-on-surface-variant">Loading Microsoft 365 files…</p>
+  }
+);
 
 // The settings page loads on demand. This file loads on every page, and only
 // /settings/microsoft needs the page code.
@@ -49,20 +57,25 @@ registerFileSource({
   useEntry: (input: FileSourceFactoryInput): FileSourceDefinition => {
     const microsoft = useMicrosoftFileSelector(input);
     const userConnection = microsoft.connectionStatus?.userConnection ?? null;
-    const connection: FileSourceConnectionState = userConnection
+    const connection: FileSourceConnectionState = microsoft.isLoadingConnectionStatus
       ? {
-          kind: "connected",
-          label:
-            userConnection.microsoftDisplayName ??
-            userConnection.microsoftEmail ??
-            "Microsoft user"
+          kind: "loading",
+          label: "Checking Microsoft 365 connection…"
         }
-      : {
-          kind: "disconnected",
-          label:
-            "Connect Microsoft in settings to import deterministic context from OneDrive and SharePoint.",
-          settingsHref: "/settings/microsoft"
-        };
+      : userConnection
+        ? {
+            kind: "connected",
+            label:
+              userConnection.microsoftDisplayName ??
+              userConnection.microsoftEmail ??
+              "Microsoft user"
+          }
+        : {
+            kind: "disconnected",
+            label:
+              "Connect Microsoft in settings to import deterministic context from OneDrive and SharePoint.",
+            settingsHref: "/settings/microsoft"
+          };
 
     const renderBody = ({
       selectedSessionId

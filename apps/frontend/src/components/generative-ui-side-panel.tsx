@@ -59,16 +59,20 @@ import { GENERATIVE_UI_ACTIVITY_TYPE, GENERATIVE_UI_ROOT_ID, type GenerativeUISu
 import { PanelRightIcon } from "lucide-react";
 import {
   useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
-  type KeyboardEvent, type RefObject
+  type RefObject
 } from "react";
 
 import { useElementWidth } from "../hooks/use-element-width";
 
 import { PARKED_PANEL_TARGET, REMOVED_PANEL_TARGET } from "../lib/agui/generative-ui-targets";
-import { keepTabInside, makeBackgroundInert } from "../lib/inert-background";
 import { generatedViewFitsBeside } from "./artifact-pane-geometry";
 import { RenderBoundary } from "./render-boundary";
-import { WORKSPACE_DRAWER_BACKDROP, WORKSPACE_DRAWER_SURFACE, WorkspaceDrawerHeader } from "./workspace-drawer";
+import {
+  WORKSPACE_DRAWER_SURFACE,
+  WorkspaceDrawerBackdrop,
+  WorkspaceDrawerHeader,
+  useModalDrawer
+} from "./workspace-drawer";
 import { COGNIPLANE_GENERATIVE_UI } from "./generative-ui-catalog";
 import {
   DEFAULT_VIEW_TITLE, effectivePin, panelActivities, panelContent, viewLabels, viewTitle,
@@ -575,54 +579,23 @@ export function GenerativeUiSidePanel({
     closeRef.current?.focus();
   }, [focusRequest]);
 
-  // A close puts the focus back on the toggle, unless the user has moved it
-  // somewhere else, such as the message box.
-  const wasOpen = useRef(open);
-  useEffect(() => {
-    if (!open && wasOpen.current) {
-      const active = document.activeElement;
-      if (active === null || active === document.body || asideRef.current?.contains(active)) toggleRef.current?.focus();
-    }
-    wasOpen.current = open;
-  }, [open, toggleRef]);
-
-  // A modal panel leaves nothing behind it reachable by Tab, click or screen
-  // reader. The panel stays mounted when it closes, so the page is inert
-  // only while the modal is open.
-  useEffect(() => {
-    if (!modal) return;
-    const undo = makeBackgroundInert([asideRef.current, backdropRef.current]);
-    if (!asideRef.current?.contains(document.activeElement)) closeRef.current?.focus();
-    return undo;
-  }, [modal]);
-
-  // A Modal of generated UI draws in a portal and closes itself on Escape.
-  // Its keys bubble here through the React tree, but their target is outside
-  // the panel, so they are not the panel's.
-  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (!modal || event.defaultPrevented || !event.currentTarget.contains(event.target as Node)) return;
-    if (event.key === "Escape") {
-      // Prevented, so the host's Stop shortcut leaves this key alone.
-      event.preventDefault();
-      onClose();
-    } else if (event.key === "Tab") {
-      keepTabInside(event, event.currentTarget);
-    }
-  };
+  const { onKeyDown } = useModalDrawer({
+    modal,
+    open,
+    containerRef: asideRef,
+    backdropRef,
+    closeRef,
+    fallbackFocusRef: toggleRef,
+    onClose,
+    restoreOnBodyWhenInline: true
+  });
 
   return (
     <>
       {/* On a narrow host the panel covers the chat, as the artifacts panel
           does. A tap outside it closes it. */}
       {modal ? (
-        <button
-          ref={backdropRef}
-          type="button"
-          aria-hidden="true"
-          tabIndex={-1}
-          className={WORKSPACE_DRAWER_BACKDROP}
-          onClick={onClose}
-        />
+        <WorkspaceDrawerBackdrop backdropRef={backdropRef} onClose={onClose} />
       ) : null}
       <aside
         ref={asideRef}

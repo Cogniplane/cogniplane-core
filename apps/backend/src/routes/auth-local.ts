@@ -686,6 +686,7 @@ export async function registerLocalAuthRoutes(
     const actor={tenantId,userId,familyId:session.familyId,securityVersion:session.securityVersion};
     try{
       if(request.method==="POST"){
+        if(!requireBrowserAuthOrigin(request,reply,config.API_ORIGIN,{requireJson:true}))return reply;
         const body=parseRequestInput(reply,DeviceChangeSchema,request.body);
         if(!body.ok)return body.response;
         if(!await requireStepUp(request,reply,localAuth,"POST /me/security/devices"))return reply;

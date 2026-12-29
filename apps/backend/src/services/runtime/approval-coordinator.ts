@@ -253,12 +253,13 @@ export class ApprovalCoordinator {
 
     const approvalId = action.policyApproval?.approvalId ?? `daapr_${uuidv7()}`;
     const redactedArgs = redactSecrets(action.args);
-    let approval = action.policyApproval
-      ? await this.deps.approvals.get(identity.tenantId, approvalId, identity.userId)
-      : null;
-    const replayed = approval && STORED_OUTCOME[approval.status];
-    if (replayed) return replayed;
+    let approval: Awaited<ReturnType<ApprovalStore["get"]>> = null;
     try {
+      approval = action.policyApproval
+        ? await this.deps.approvals.get(identity.tenantId, approvalId, identity.userId)
+        : null;
+      const replayed = approval && STORED_OUTCOME[approval.status];
+      if (replayed) return replayed;
       if (!approval) {
         const { title, summary } = action.durableWrite ?? approvalPresentation(action, turn.projectId);
         approval = await this.deps.approvals.create({
@@ -276,7 +277,11 @@ export class ApprovalCoordinator {
       }
     } catch (err) {
       if (action.policyApproval) {
-        approval = await this.deps.approvals.get(identity.tenantId, approvalId, identity.userId);
+        try {
+          approval = await this.deps.approvals.get(identity.tenantId, approvalId, identity.userId);
+        } catch {
+          approval = null;
+        }
         const winner = approval && STORED_OUTCOME[approval.status];
         if (winner) return winner;
       }

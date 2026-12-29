@@ -17,7 +17,6 @@
     "typecheck:test": "tsc -p tsconfig.test.json --noEmit"
   },
   "dependencies": {
-    "@cogniplane/backend": "workspace:*",
     "@cogniplane/shared-types": "workspace:*",
     "fastify": "5.12.10",
     "jose": "6.3.1",

@@ -1,7 +1,8 @@
 import { withTenantScope, type Pool } from "../../../lib/db.js";
-import { isoTimestamp, isoTimestampOrNull } from "../../../lib/db-mappers.js";
+import { isoTimestamp, isoTimestampOrNull, toStringArray } from "../../../lib/db-mappers.js";
 import { AuditEventStore, type AuditEventInput } from "../../audit-event-store.js";
-import { assertOwnerSecurityVersion, ownerSecurityVersionSql } from "../../auth/security-change.js";
+import { assertOwnerSecurityVersion } from "../../auth/security-change.js";
+import { OAuthConnectionStoreBase, type OwnerConnectionRecord } from "../oauth-connection-store-base.js";
 
 export type GithubConnectionRecord = {
   tenantId: string;
@@ -24,10 +25,6 @@ export type GithubConnectionRecord = {
   createdAt: string;
   updatedAt: string;
 };
-
-function toStringArray(value: unknown): string[] {
-  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
-}
 
 function mapGithubConnection(row: Record<string, unknown>): GithubConnectionRecord {
   return {
@@ -53,56 +50,16 @@ function mapGithubConnection(row: Record<string, unknown>): GithubConnectionReco
 }
 
 /** A connection as its owner sees it: also when a security change suspended it. */
-export type GithubOwnerConnectionRecord = GithubConnectionRecord & { suspended: boolean };
-
-// The owner's account still has the stored version.
-const CURRENT_VERSION_SQL = ownerSecurityVersionSql("user_github_connections");
-const SUSPENDED_SQL = `NOT (${CURRENT_VERSION_SQL})`;
+export type GithubOwnerConnectionRecord = OwnerConnectionRecord<GithubConnectionRecord>;
 
 export type SetAllowedRepositoriesResult =
   | { status: "not_connected" }
   | { status: "account_changed" }
   | { status: "updated"; previous: string[]; record: GithubConnectionRecord };
 
-export class GithubConnectionStore {
-  constructor(private readonly db: Pool) {}
-
-  /**
-   * The connection for use: tools, session start, and repository listing.
-   * A connection that a security change of the owner suspended is not
-   * returned (see services/auth/security-change.ts).
-   */
-  async get(tenantId: string, userId: string): Promise<GithubConnectionRecord | null> {
-    return withTenantScope(this.db, tenantId, async (client) => {
-      const result = await client.query(
-        `
-          SELECT *
-          FROM user_github_connections
-          WHERE tenant_id = $1 AND user_id = $2
-            AND ${CURRENT_VERSION_SQL}
-          LIMIT 1
-        `,
-        [tenantId, userId]
-      );
-
-      return result.rows[0] ? mapGithubConnection(result.rows[0]) : null;
-    });
-  }
-
-  /** The connection for its owner's settings page and disconnect, suspended or not. Not for use. */
-  async getForOwner(tenantId: string, userId: string): Promise<GithubOwnerConnectionRecord | null> {
-    return withTenantScope(this.db, tenantId, async (client) => {
-      const result = await client.query(
-        `
-          SELECT *, ${SUSPENDED_SQL} AS suspended
-          FROM user_github_connections
-          WHERE tenant_id = $1 AND user_id = $2
-        `,
-        [tenantId, userId]
-      );
-      const row = result.rows[0];
-      return row ? { ...mapGithubConnection(row), suspended: row.suspended === true } : null;
-    });
+export class GithubConnectionStore extends OAuthConnectionStoreBase<GithubConnectionRecord> {
+  constructor(db: Pool) {
+    super(db, "user_github_connections", "github_token_last_used_at", mapGithubConnection);
   }
 
   /**
@@ -125,13 +82,12 @@ export class GithubConnectionStore {
           UPDATE user_github_connections
           SET owner_security_version = $4
           WHERE tenant_id = $1 AND user_id = $2 AND github_user_id = $3
-          RETURNING *, ${SUSPENDED_SQL} AS suspended
+          RETURNING *, ${this.suspendedSql} AS suspended
         `,
         [tenantId, userId, expectedGithubUserId, ownerSecurityVersion]
       );
-      const row = result.rows[0];
-      if (!row) return null;
-      const confirmed = { ...mapGithubConnection(row), suspended: row.suspended === true };
+      const confirmed = this.mapOwnerRow(result.rows[0]);
+      if (!confirmed) return null;
       if (!confirmed.suspended) {
         await AuditEventStore.createInTransaction(client, {
           tenantId, userId, sessionId: null, type: "user.github.confirmed",
@@ -270,7 +226,7 @@ export class GithubConnectionStore {
           WHERE tenant_id = $1 AND user_id = $2
             AND github_user_id = $3 AND refresh_token_encrypted = $4
             -- A security change during the refresh suspended the connection.
-            AND ${CURRENT_VERSION_SQL}
+            AND ${this.currentVersionSql}
           RETURNING *
         `,
         [
@@ -337,38 +293,6 @@ export class GithubConnectionStore {
       const event = audit?.(updated);
       if (event) await AuditEventStore.createInTransaction(client, event);
       return updated;
-    });
-  }
-
-  /** `audit` builds the disconnect's audit event from the removed row. It commits in the delete's transaction. */
-  async delete(tenantId: string, userId: string,
-    audit?: (removed: GithubConnectionRecord) => AuditEventInput): Promise<boolean> {
-    return withTenantScope(this.db, tenantId, async (client) => {
-      const result = await client.query(
-        `
-          DELETE FROM user_github_connections
-          WHERE tenant_id = $1 AND user_id = $2
-          RETURNING *
-        `,
-        [tenantId, userId]
-      );
-
-      if (!result.rows[0]) return false;
-      if (audit) await AuditEventStore.createInTransaction(client, audit(mapGithubConnection(result.rows[0])));
-      return true;
-    });
-  }
-
-  async markTokenUsed(tenantId: string, userId: string): Promise<void> {
-    await withTenantScope(this.db, tenantId, async (client) => {
-      await client.query(
-        `
-          UPDATE user_github_connections
-          SET github_token_last_used_at = NOW(), updated_at = NOW()
-          WHERE tenant_id = $1 AND user_id = $2
-        `,
-        [tenantId, userId]
-      );
     });
   }
 }

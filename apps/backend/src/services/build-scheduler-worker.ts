@@ -44,7 +44,6 @@ export function schedulerRuntimeResolver(input: {
       // that model's provider (not Anthropic specifically).
       requestedModel: undefined,
       requestedEffort: undefined,
-      runtimeAdapter: input.runtimeAdapter,
       stores: {
         hasProviderKey,
         // Scheduled turns honor the same admin-controlled model availability
@@ -70,7 +69,7 @@ export function schedulerRuntimeResolver(input: {
 
     return {
       kind: "ok",
-      adapter: resolution.runtimeAdapter,
+      adapter: input.runtimeAdapter,
       modelId: resolution.selectedModel.id,
       effort: resolution.selectedEffort
     };

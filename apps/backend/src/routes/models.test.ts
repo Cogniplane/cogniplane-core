@@ -6,7 +6,6 @@ import { MODEL_PROVIDERS } from "@cogniplane/shared-types";
 
 import { createTestConfig } from "../test-helpers/test-config.js";
 import type { TenantSettingsRecord } from "../services/tenant-settings-store.js";
-import type { RuntimeAdapter } from "../runtime-contracts.js";
 import { resolveRuntimeModel } from "../services/runtime/runtime-model-resolver.js";
 
 import { registerModelRoutes, type ModelRouteStores } from "./models.js";
@@ -116,7 +115,6 @@ test("/models marks the configured fallback when the saved default has no key", 
       tenantId: "t",
       requestedModel: undefined,
       requestedEffort: undefined,
-      runtimeAdapter: {} as RuntimeAdapter,
       stores: {
         getModelAvailability: async () => settings,
         hasProviderKey: async (_tenantId, provider) => provider === "anthropic"

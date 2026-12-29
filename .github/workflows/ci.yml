@@ -209,25 +209,21 @@ jobs:
       #
       # The Redis suite skips without INTEGRATION_REDIS_URL for the same reason.
       # INTEGRATION_REQUIRE_REDIS makes a missing URL fail here instead.
-      - run: pnpm test:integration
+      - name: Integration tests (with coverage)
+        run: >-
+          pnpm test:coverage:integration
+          && pnpm --filter @cogniplane-private/sharepoint-overlay-backend exec node ../../scripts/run-vitest.mjs run
+          src/services/microsoft-connection-store.integration.test.ts
+          src/routes/microsoft-tenant-routes.integration.test.ts
         env:
           INTEGRATION_DATABASE_URL: postgres://postgres:postgres@localhost:${{ job.services.postgres.ports['5432'] }}/postgres
           INTEGRATION_REDIS_URL: redis://localhost:${{ job.services.redis.ports['6379'] }}
           INTEGRATION_REQUIRE_REDIS: '1'
-      # Advisory trend, never a gate. The blocking floor in the `test` job
-      # measures the unit suite alone, so a store whose only tests need Postgres
-      # reports near zero there: project-store.ts reads 4.1% while this suite
-      # covers every line. This step prints both numbers so the real figure is
-      # visible without making the threshold depend on a database.
-      #
-      # It runs the unit coverage pass too, because the merge needs both
-      # reports and jobs do not share a filesystem.
+      # Advisory trend, never a gate. Reuses the integration coverage summary
+      # produced above instead of re-running the full integration suite twice.
       - name: Unit + integration coverage trend
         continue-on-error: true
-        run: pnpm test:coverage && pnpm test:coverage:merged
-        env:
-          INTEGRATION_DATABASE_URL: postgres://postgres:postgres@localhost:${{ job.services.postgres.ports['5432'] }}/postgres
-          INTEGRATION_REDIS_URL: redis://localhost:${{ job.services.redis.ports['6379'] }}
+        run: pnpm test:coverage && pnpm exec tsx scripts/merge-coverage.ts
 
   license-check:
     name: License check

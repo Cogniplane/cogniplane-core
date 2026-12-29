@@ -10,11 +10,11 @@ export async function requireAdmin(
   request: FastifyRequest,
   reply: FastifyReply
 ): Promise<boolean> {
-  await ensureUser(app.db, request.auth.userId);
   if (!request.auth.isAdmin) {
     reply.code(403).send(apiError("admin_required"));
     return false;
   }
+  await ensureUser(app.db, request.auth.userId);
 
   return true;
 }
@@ -45,7 +45,8 @@ export function respondAdminNotFound(reply: FastifyReply, errorCode: string) {
 export function adminAuditEvent(
   request: FastifyRequest,
   type: AuditEventType,
-  payload: Record<string, unknown>
+  payload: Record<string, unknown>,
+  extra?: Pick<AuditEventInput, "alsoInTransaction">
 ): AuditEventInput {
   return {
     tenantId: request.auth.tenantId,
@@ -54,7 +55,8 @@ export function adminAuditEvent(
     type,
     payload,
     ipAddress: request.ip,
-    userAgent: request.headers["user-agent"] ?? null
+    userAgent: request.headers["user-agent"] ?? null,
+    ...(extra?.alsoInTransaction ? { alsoInTransaction: extra.alsoInTransaction } : {})
   };
 }
 

@@ -14,6 +14,7 @@
 
 // Database and tenant scope.
 export { ensureUser, withTenantScope, type Pool } from "./lib/db.js";
+export { isoTimestamp, isoTimestampOrNull, nullableString, toStringArray } from "./lib/db-mappers.js";
 export { uuidv7 } from "./lib/uuid.js";
 
 // Routes: validation, responses, public errors, roles and audit events.
@@ -52,14 +53,30 @@ export type { IntegrationStateStore } from "./services/integrations/integration-
 // OAuth flow.
 export {
   buildIntegrationRedirectUrl,
+  consumeOAuthState,
   createOAuthBrowserBinding,
   getSecretKey,
   getVerificationKey,
+  isOAuthTokenExpired,
+  issueOAuthState,
   mapOAuthProviderError,
   oauthBrowserBindingMatches,
+  parseOAuthScopes,
+  shouldRefreshOAuthToken,
+  SingleFlightRefresher,
   takeOAuthBrowserNonce,
-  type OAuthBrowserBindingCookie
+  toIsoFromNow,
+  type OAuthBrowserBindingCookie,
+  type OAuthStatePayload
 } from "./services/integrations/integration-oauth-helpers.js";
+export {
+  createIntegrationOAuthCallbackHandler,
+  createUserOAuthConnectionHandlers
+} from "./services/integrations/integration-oauth-routes.js";
+export {
+  OAuthConnectionStoreBase,
+  type OwnerConnectionRecord
+} from "./services/integrations/oauth-connection-store-base.js";
 export { IntegrationOAuthStateStore } from "./services/integrations/integration-oauth-state-store.js";
 export { enforceOAuthCallbackRateLimit } from "./services/integrations/oauth-callback-rate-limit.js";
 

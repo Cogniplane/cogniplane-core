@@ -834,3 +834,60 @@ test.each([
   expect(store.ownerSecurityVersion).toBe(4);
   expect(auditEvents.events.map((event) => event.type)).not.toContain("user.github.connected");
 });
+
+test("failed GitHub refresh after a concurrent reconnect never returns the previous account's credentials", async () => {
+  const config = createOAuthConfig();
+  const store = new InMemoryGithubConnectionStore();
+  const service = new GithubConnectionService(config, store, undefined, undefined, undefined, { warn() {} });
+  const soon = new Date(Date.now() + 60_000).toISOString();
+  store.record = {
+    ...githubRecord(config, "account-a"),
+    githubLogin: "alice-a",
+    allowedRepositories: ["org/secret-a"],
+    accessTokenEncrypted: encrypt("ghu_account_a", config.DATA_ENCRYPTION_SECRET),
+    accessTokenExpiresAt: soon,
+    refreshTokenEncrypted: encrypt("ghr_a", config.DATA_ENCRYPTION_SECRET)
+  };
+
+  let releaseRefreshA!: () => void;
+  let markRefreshAStarted!: () => void;
+  const refreshAStarted = new Promise<void>((resolve) => {
+    markRefreshAStarted = resolve;
+  });
+  const fake = createFakeFetch(async (requestUrl) => {
+    if (requestUrl === "https://github.com/login/oauth/access_token") {
+      markRefreshAStarted();
+      await new Promise<void>((done) => {
+        releaseRefreshA = done;
+      });
+      return new Response("unauthorized", { status: 401 });
+    }
+    throw new Error(`Unexpected fetch URL: ${requestUrl}`);
+  });
+
+  try {
+    const first = service.getRuntimeCredentials("tenant-1", "user-1", "account-a");
+    await refreshAStarted;
+
+    // Reconnect to account B while account A's refresh is still in flight.
+    store.record = {
+      ...githubRecord(config, "account-b"),
+      githubLogin: "bob-b",
+      allowedRepositories: ["org/only-b"],
+      accessTokenEncrypted: encrypt("ghu_account_b", config.DATA_ENCRYPTION_SECRET),
+      accessTokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      refreshTokenEncrypted: encrypt("ghr_b", config.DATA_ENCRYPTION_SECRET)
+    };
+
+    const second = service.getRuntimeCredentials("tenant-1", "user-1", "account-b");
+    releaseRefreshA();
+
+    const [credsA, credsB] = await Promise.all([first, second]);
+    expect(credsA).toBeNull();
+    expect(credsB?.login).toBe("bob-b");
+    expect(credsB?.token).toBe("ghu_account_b");
+    expect(credsB?.allowedRepositories).toEqual(["org/only-b"]);
+  } finally {
+    fake.restore();
+  }
+});

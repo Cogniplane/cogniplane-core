@@ -4,7 +4,7 @@ import { type AppConfig, arePasskeysEnabled, isMailEnabled } from "../config.js"
 import { type AccessTokenPayload, verifyAccessToken, isTokenExpiredError } from "./jwt.js";
 import { tryAuthenticateRuntimeToken } from "./auth-runtime-token.js";
 import { checkAuthAdmission } from "./auth-admission.js";
-import { isPublicAuthPath, isPublicDownloadRequest, isPublicWebhookRequest } from "./auth-public-paths.js";
+import { isPublicRequest } from "./auth-public-paths.js";
 import { apiError } from "./http-errors.js";
 import { sanitizeUrl } from "./sanitize-url.js";
 import type { PrivilegedAuthStateLookup, TenantAuthState } from "../services/tenant-member-store.js";
@@ -76,23 +76,10 @@ export function jwtAuth(
   const publicAuthPaths = jwtPublicAuthPaths(config, oauthCallbackPaths);
 
   return async function authenticate(request: FastifyRequest, reply: FastifyReply) {
-    // Compare the path only — request.url includes any query string, so an
-    // exact match would send a probe like /health?probe=1 through full auth.
-    const pathname = request.url.split("?", 1)[0];
-    if (pathname === "/health" || pathname === "/ready") {
-      return;
-    }
-
     if (
-      isPublicAuthPath(request.url, publicAuthPaths) ||
-      isPublicDownloadRequest(request.method, request.url) ||
-      isPublicWebhookRequest(request.method, request.url)
+      isPublicRequest(request.method, request.url, publicAuthPaths) ||
+      tryAuthenticateRuntimeToken(request, config)
     ) {
-      return;
-    }
-
-    // Runtime token authentication for MCP routes (sandbox → backend gateway)
-    if (tryAuthenticateRuntimeToken(request, config)) {
       return;
     }
 

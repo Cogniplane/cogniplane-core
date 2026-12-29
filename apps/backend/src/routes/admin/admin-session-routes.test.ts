@@ -137,6 +137,32 @@ test("admin sessions list — maps row fields to camelCase response shape", asyn
   await app.close();
 });
 
+test("admin sessions list — serializes pi-durable runtimeProvider without error", async () => {
+  const created = new Date("2026-04-20T10:00:00Z");
+  const lastActivity = new Date("2026-04-22T15:30:00Z");
+  const { app } = await buildApp({
+    isAdmin: true,
+    rows: [
+      {
+        session_id: "sess-pi-1",
+        user_id: "user-1",
+        user_email: "alice@example.com",
+        created_at: created,
+        admin_status: "active",
+        last_activity_at: lastActivity,
+        message_count: 3,
+        runtime_provider: "pi-durable",
+        last_model_name: "claude-sonnet-4-6"
+      }
+    ]
+  });
+
+  const res = await app.inject({ method: "GET", url: "/admin/sessions" });
+  expect(res.statusCode).toBe(200);
+  expect(res.json().items[0].runtimeProvider).toBe("pi-durable");
+  await app.close();
+});
+
 test("admin sessions list — populates skillsUsedCount and mcpServersUsedCount from resource_activations", async () => {
   const created = new Date("2026-04-20T10:00:00Z");
   const lastActivity = new Date("2026-04-22T15:30:00Z");

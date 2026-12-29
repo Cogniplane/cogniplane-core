@@ -1,5 +1,7 @@
 import { lockTenantMembership } from "./member-authority.js";
 import { createHash } from "node:crypto";
+import { z } from "zod";
+import { createCursorCodec, cursorFingerprint } from "../lib/cursor.js";
 import { escapeLikePattern, type Pool, withTenantScope } from "../lib/db.js";
 import { AuditEventStore } from "./audit-event-store.js";
 import { uuidv7 } from "../lib/uuid.js";
@@ -59,35 +61,35 @@ export type ProjectListOptions = {
 export const PROJECT_LIST_DEFAULT_LIMIT = 100;
 export const PROJECT_LIST_MAX_LIMIT = 200;
 
+const PROJECT_ID_PATTERN = /^[A-Za-z0-9_-]{1,200}$/;
+const projectListCursorCodec = createCursorCodec(
+  z.object({
+    at: z.string().refine(isUtcMicrosText),
+    projectId: z.string().regex(PROJECT_ID_PATTERN),
+    filter: z.string().regex(/^[a-f0-9]{24}$/)
+  })
+);
+
 export function projectListFilter(options: { archived?: boolean; q?: string; editable?: boolean }): string {
-  return createHash("sha256")
-    // `editable` is in the text only when it is set, so the cursors of the
-    // lists without it stay valid.
-    .update(JSON.stringify({
-      archived: options.archived ?? false, q: options.q?.trim() ?? "", ...(options.editable ? { editable: true } : {})
-    }))
-    .digest("hex").slice(0, 24);
+  // `editable` is in the text only when it is set, so the cursors of the
+  // lists without it stay valid.
+  return cursorFingerprint(
+    {
+      archived: options.archived ?? false,
+      q: options.q?.trim() ?? "",
+      ...(options.editable ? { editable: true } : {})
+    },
+    24
+  );
 }
 export function encodeProjectListCursor(cursor: ProjectListCursor): string {
-  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+  return projectListCursorCodec.encode(cursor);
 }
-const PROJECT_ID_PATTERN = /^[A-Za-z0-9_-]{1,200}$/;
 // A cursor is client input that goes into `$n::timestamptz`. A value that
 // JavaScript accepts and PostgreSQL refuses would fail the query with a 500,
 // so the check accepts only the text that this file writes.
 export function decodeProjectListCursor(raw: string): ProjectListCursor | null {
-  try {
-    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as Partial<ProjectListCursor> | null;
-    if (
-      !parsed || typeof parsed !== "object" ||
-      !isUtcMicrosText(parsed.at) ||
-      typeof parsed.projectId !== "string" || !PROJECT_ID_PATTERN.test(parsed.projectId) ||
-      typeof parsed.filter !== "string" || !/^[a-f0-9]{24}$/.test(parsed.filter)
-    ) return null;
-    return { at: parsed.at, projectId: parsed.projectId, filter: parsed.filter };
-  } catch {
-    return null;
-  }
+  return projectListCursorCodec.decode(raw);
 }
 
 export class ProjectStore {

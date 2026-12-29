@@ -3,9 +3,19 @@ import { mkdtemp, rm, readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test, expect, onTestFinished, vi } from "vitest";
-import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
+import { DeleteObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
 
-import { BucketArtifactStorage, LocalArtifactStorage } from "./artifact-storage.js";
+import { BucketArtifactStorage, LocalArtifactStorage, type BucketArtifactUploader } from "./artifact-storage.js";
+
+function makeMemoryUploader(objects: Map<string, Buffer>): BucketArtifactUploader {
+  return async ({ bucketName, key, body }) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of body) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    objects.set(`${bucketName}/${key}`, Buffer.concat(chunks));
+  };
+}
 
 test("local artifact storage writes and reads back file content", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "cogniplane-artifact-storage-test-"));
@@ -35,20 +45,8 @@ test("local artifact storage writes and reads back file content", async () => {
 
 test("bucket artifact storage uploads and downloads through the configured key prefix", async () => {
   const objects = new Map<string, Buffer>();
-  const contentLengths: Array<number | undefined> = [];
   const client = {
     async send(command: unknown) {
-      if (command instanceof PutObjectCommand) {
-        const input = command.input;
-        const body = input.Body;
-        const buffer = Buffer.isBuffer(body)
-          ? body
-          : Buffer.from(String(body ?? ""));
-        contentLengths.push(input.ContentLength);
-        objects.set(`${input.Bucket}/${input.Key}`, buffer);
-        return {};
-      }
-
       if (command instanceof GetObjectCommand) {
         const input = command.input;
         const stored = objects.get(`${input.Bucket}/${input.Key}`);
@@ -69,7 +67,8 @@ test("bucket artifact storage uploads and downloads through the configured key p
   const storage = new BucketArtifactStorage({
     client,
     bucketName: "artifact-bucket",
-    keyPrefix: "tenant-a"
+    keyPrefix: "tenant-a",
+    uploader: makeMemoryUploader(objects)
   });
 
   const stored = await storage.put({
@@ -80,7 +79,6 @@ test("bucket artifact storage uploads and downloads through the configured key p
   expect(stored.storageBackend).toBe("bucket");
   expect(stored.fileSizeBytes).toBe("hello bucket".length);
   expect(stored.checksumSha256).toMatch(/^[a-f0-9]{64}$/);
-  expect(contentLengths[0]).toBe("hello bucket".length);
   expect(objects.get("artifact-bucket/tenant-a/user/session/file.txt")?.toString("utf8")).toBe("hello bucket");
 
   const handle = await storage.openReadStream("user/session/file.txt");
@@ -128,18 +126,14 @@ test("local storage cleans up partial file on stream error during put", async ()
 test("bucket storage uploads under bucketName when no key prefix is set", async () => {
   const objects = new Map<string, Buffer>();
   const client = {
-    async send(command: unknown) {
-      if (command instanceof PutObjectCommand) {
-        const input = command.input;
-        objects.set(`${input.Bucket}/${input.Key}`, Buffer.from(String(input.Body ?? "")));
-        return {};
-      }
+    async send() {
       throw new Error("unexpected command");
     }
   };
   const storage = new BucketArtifactStorage({
     client,
-    bucketName: "bkt"
+    bucketName: "bkt",
+    uploader: makeMemoryUploader(objects)
   });
 
   await storage.put({
@@ -152,27 +146,26 @@ test("bucket storage uploads under bucketName when no key prefix is set", async 
 });
 
 test("bucket storage strips leading slashes and surrounding whitespace from prefix", async () => {
-  const objects = new Map<string, Buffer>();
+  const uploadedKeys: string[] = [];
   const client = {
-    async send(command: unknown) {
-      if (command instanceof PutObjectCommand) {
-        const input = command.input;
-        objects.set(input.Key as string, Buffer.alloc(0));
-        return {};
-      }
+    async send() {
       throw new Error("unexpected command");
     }
   };
   const storage = new BucketArtifactStorage({
     client,
     bucketName: "bkt",
-    keyPrefix: "  /tenant-a/"
+    keyPrefix: "  /tenant-a/",
+    uploader: async ({ key, body }) => {
+      for await (const _chunk of body) { /* drain */ }
+      uploadedKeys.push(key);
+    }
   });
   await storage.put({
     storageKey: "/u/s/file.txt", // leading slash should also be stripped
     stream: Readable.from(["x"])
   });
-  expect(objects.has("tenant-a/u/s/file.txt")).toBeTruthy();
+  expect(uploadedKeys).toContain("tenant-a/u/s/file.txt");
 });
 
 test("bucket storage GetObject body that uses transformToWebStream is supported", async () => {
@@ -183,9 +176,9 @@ test("bucket storage GetObject body that uses transformToWebStream is supported"
       ctrl.close();
     }
   });
+  const objects = new Map<string, Buffer>();
   const client = {
     async send(command: unknown) {
-      if (command instanceof PutObjectCommand) return {};
       if (command instanceof GetObjectCommand) {
         return {
           Body: { transformToWebStream: () => webReadable },
@@ -195,7 +188,7 @@ test("bucket storage GetObject body that uses transformToWebStream is supported"
       throw new Error("unexpected");
     }
   };
-  const storage = new BucketArtifactStorage({ client, bucketName: "bkt" });
+  const storage = new BucketArtifactStorage({ client, bucketName: "bkt", uploader: makeMemoryUploader(objects) });
   await storage.put({ storageKey: "k", stream: Readable.from(["seed"]) });
 
   const handle = await storage.openReadStream("k");
@@ -207,16 +200,16 @@ test("bucket storage GetObject body that uses transformToWebStream is supported"
 });
 
 test("bucket storage throws when GetObject body cannot be turned into a Node stream", async () => {
+  const objects = new Map<string, Buffer>();
   const client = {
     async send(command: unknown) {
-      if (command instanceof PutObjectCommand) return {};
       if (command instanceof GetObjectCommand) {
         return { Body: { weirdShape: true }, ContentLength: 0 };
       }
       throw new Error("unexpected");
     }
   };
-  const storage = new BucketArtifactStorage({ client, bucketName: "bkt" });
+  const storage = new BucketArtifactStorage({ client, bucketName: "bkt", uploader: makeMemoryUploader(objects) });
   await storage.put({ storageKey: "k2", stream: Readable.from(["x"]) });
   await expect(() => storage.openReadStream("k2")).rejects.toThrow(/Unsupported bucket object body stream/);
 });
@@ -261,4 +254,68 @@ test("bucket storage delete issues DeleteObjectCommand with the prefixed key", a
   expect(deletedKeys).toEqual([
     { Bucket: "artifact-bucket", Key: "tenant-a/user/session/file.txt" }
   ]);
+});
+
+test("bucket storage put rejects cleanly when the source stream closes prematurely without an error", async () => {
+  const source = new Readable({
+    read() {
+      this.push(Buffer.from("abc"));
+      this.destroy();
+    }
+  });
+  const storage = new BucketArtifactStorage({
+    client: { async send() { return {}; } },
+    bucketName: "bkt",
+    uploader: async ({ body }) => {
+      for await (const chunk of body) {
+        void chunk;
+      }
+    }
+  });
+
+  await expect(storage.put({ storageKey: "premature.bin", stream: source })).rejects.toThrow();
+});
+
+test("bucket storage put destroys the source stream when the uploader rejects immediately", async () => {
+  const source = new Readable({
+    read() {
+      this.push(Buffer.from("chunk"));
+    }
+  });
+  const storage = new BucketArtifactStorage({
+    client: { async send() { return {}; } },
+    bucketName: "bkt",
+    uploader: async () => {
+      throw new Error("s3 rejected upload");
+    }
+  });
+
+  await expect(storage.put({ storageKey: "reject.bin", stream: source })).rejects.toThrow("s3 rejected upload");
+  expect(source.destroyed).toBe(true);
+});
+
+test("bucket storage default multipart uploader fails promptly and destroys a stalled 6 MiB source on S3 error", async () => {
+  let pushed = false;
+  const source = new Readable({
+    read() {
+      if (pushed) return;
+      pushed = true;
+      // Push > 5 MiB so `@aws-sdk/lib-storage` enters multipart mode, then stall without EOF.
+      this.push(Buffer.alloc(6 * 1024 * 1024, 0x61));
+    }
+  });
+  const storage = new BucketArtifactStorage({
+    client: {
+      config: { requestChecksumCalculation: async () => "WHEN_REQUIRED" },
+      async send() {
+        throw new Error("CreateMultipartUpload denied");
+      }
+    } as never,
+    bucketName: "bkt"
+  });
+
+  await expect(storage.put({ storageKey: "stalled-mpu.bin", stream: source })).rejects.toThrow(
+    "CreateMultipartUpload denied"
+  );
+  expect(source.destroyed).toBe(true);
 });

@@ -6,7 +6,7 @@ import Page from "./page";
 let query = "connection=first";
 vi.mock("next/navigation", () => ({ useSearchParams: () => new URLSearchParams(query) }));
 vi.mock("../../../components/admin/mcp/admin-mcp-content", () => ({ AdminMcpContent: ({ targetServerId }: { targetServerId: string | null }) => <p>Connection {targetServerId}</p> }));
-vi.mock("../integrations/page", () => ({ default: () => <p>Integrations</p> }));
+vi.mock("../../../components/admin/integrations/admin-integrations-section", () => ({ AdminIntegrationsSection: () => <p>Integrations</p> }));
 
 afterEach(cleanup);
 

@@ -28,7 +28,7 @@ export class UploadAdmission {
   constructor(
     private readonly deps: {
       sessions: Pick<SessionStore, "requireUploadAccess">;
-      artifacts: Pick<ArtifactStore, "createUpload">;
+      artifacts: Pick<ArtifactStore, "createUpload"> & Partial<Pick<ArtifactStore, "enqueuePendingUploadGc">>;
       storage: Pick<ArtifactStorage, "put" | "delete">;
       logger?: Pick<FastifyBaseLogger, "error">;
     }
@@ -45,12 +45,11 @@ export class UploadAdmission {
     input: {
       artifactName: string;
       mimeType: string;
-      stream: Readable;
       createdByType?: ArtifactRecord["createdByType"];
       createdByRef?: string | null;
       detail?: ArtifactDetail;
       auditPayload?: Record<string, unknown>;
-    }
+    } & ({ stream: Readable; openStream?: never } | { openStream: () => Promise<Readable>; stream?: never })
   ): Promise<ArtifactRecord> {
     const { tenantId, sessionId, userId } = ticket;
     // Last line of defence for every entry point: refuse a bad name before any
@@ -60,12 +59,40 @@ export class UploadAdmission {
     try {
       assertValidArtifactFilename(input.artifactName);
     } catch (error) {
-      input.stream.destroy();
+      input.stream?.destroy();
       throw error;
     }
+    const storageKey = buildArtifactStorageKey({ tenantId, userId, sessionId, artifactName: input.artifactName });
+    // Guard an already-open stream with an early error listener before awaiting
+    // the database so a connection reset during enqueue never triggers an
+    // unhandled 'error' event.
+    let earlyStreamError: unknown = null;
+    const onEarlyStreamError = (err: unknown) => {
+      earlyStreamError = err;
+    };
+    if (input.stream) {
+      input.stream.pause();
+      input.stream.once("error", onEarlyStreamError);
+    }
+    const hasPendingGc = typeof this.deps.artifacts.enqueuePendingUploadGc === "function";
+    try {
+      await this.deps.artifacts.enqueuePendingUploadGc?.({ tenantId, sessionId, storageKey });
+    } catch (error) {
+      input.stream?.off("error", onEarlyStreamError);
+      input.stream?.destroy();
+      throw error;
+    }
+    if (input.stream) {
+      input.stream.off("error", onEarlyStreamError);
+      if (earlyStreamError) {
+        input.stream.destroy();
+        throw earlyStreamError;
+      }
+    }
+    const stream = input.stream ?? (await input.openStream());
     const stored = await this.deps.storage.put({
-      storageKey: buildArtifactStorageKey({ tenantId, userId, sessionId, artifactName: input.artifactName }),
-      stream: input.stream
+      storageKey,
+      stream
     });
 
     try {
@@ -84,7 +111,8 @@ export class UploadAdmission {
         checksumSha256: stored.checksumSha256,
         createdByType: input.createdByType,
         createdByRef: input.createdByRef ?? null,
-        detail: input.detail
+        detail: input.detail,
+        ...(hasPendingGc ? { requirePendingGcClaim: true } : {})
       }, (created) => ({
         tenantId,
         sessionId,

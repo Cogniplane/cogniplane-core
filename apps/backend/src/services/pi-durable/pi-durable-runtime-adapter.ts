@@ -8,7 +8,7 @@
 
 import path from "node:path";
 
-import { EventType, type BaseEvent } from "@ag-ui/client";
+import { EventType, type BaseEvent } from "@ag-ui/core";
 import {
   type ModelProvider,
   type PolicyTurnContext,
@@ -221,7 +221,6 @@ type PiSessionState = {
   // Session-scoped workspace and MCP resources (kept warm across personal turns).
   allowCommandExecution: boolean;
   workspacePath: string;
-  workspaceLifetime: "session" | "turn";
   e2bWorkspace: E2bWorkspace | null;
   stateWorkspace: StateWorkspace | null;
   stateWorkspaceHydrated: boolean;
@@ -229,6 +228,8 @@ type PiSessionState = {
   skillsPromptSection: string | null;
   workspace: CompositeWorkspace;
   mcpServerConfigs: Array<GatewayMcpServer & { mode: "managed" | "proxy" }>;
+  runtimeAuthorization: string;
+  runtimeTokenExpiresAtMs: number;
   mcpLoaded: boolean;
   mcpClient: GatewayMcpClient | null;
   mcpTools: GatewayMcpToolDescriptor[];
@@ -387,7 +388,6 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
     string,
     { noticeId: string; message: string; expiryTimer: NodeJS.Timeout }
   >();
-  private readonly spending = new Map<string, SpendingMeter>();
   private readonly approvalCoordinator: ApprovalCoordinator;
   private readonly sandboxDisposal: Pick<E2bSandboxDisposal, "destroy"> | null;
 
@@ -525,9 +525,19 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         sessionId,
         userId: input.userId
       });
+      // Rotate the MCP runtime token whenever its remaining lifetime cannot
+      // cover a full turn plus the configured approval window (capped to 75%
+      // of TTL). In-flight requests also rotate dynamically via getAuthorization.
+      const turnCoverageMs = Math.max(
+        5 * 60_000,
+        this.config.RUNTIME_TURN_TIMEOUT_MS + this.config.APPROVAL_REQUEST_TTL_MS
+      );
+      const tokenRefreshSkewMs = Math.min(turnCoverageMs, Math.floor(this.config.RUNTIME_TOKEN_TTL_MS * 0.75));
       if (bundle.hash !== existing.configBundle.hash) {
         await this.refreshSessionCapabilities(existing, bundle);
         existing.configBundle = bundle;
+      } else {
+        this.ensureFreshRuntimeToken(existing, tokenRefreshSkewMs);
       }
       if (input.execution && this.stores.executions) {
         await this.stores.executions.bindRuntime(input.execution, existing.runtimeId);
@@ -603,6 +613,16 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
           }
         : undefined;
 
+    const requireOwnership =
+      execution && this.stores.executions
+        ? async () => {
+            const current = this.sessions.get(sessionId)?.execution;
+            if (!current || !(await this.stores.executions!.isCurrent(current))) {
+              throw new SessionExecutionError("execution_stopped", 403);
+            }
+          }
+        : undefined;
+
     return {
       sessionId,
       runtimeId,
@@ -616,6 +636,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       networkRequestTimeoutMs: this.config.E2B_NETWORK_REQUEST_TIMEOUT_MS,
       maxFileReadBytes: this.config.ARTIFACT_MAX_UPLOAD_BYTES,
       sandboxBinding,
+      requireOwnership,
       onSandboxRecreated: ({ previousSandboxId, reason }) => {
         const sessionState = this.sessions.get(sessionId);
         if (!sessionState) return;
@@ -758,6 +779,87 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
     state.mcpLoaded = true;
   }
 
+  private ensureFreshRuntimeToken(state: PiSessionState, minRemainingMs?: number): string {
+    const now = this.options.now ? this.options.now() : Date.now();
+    const defaultSkewMs = Math.min(5 * 60_000, Math.floor(this.config.RUNTIME_TOKEN_TTL_MS * 0.5));
+    const skewMs =
+      minRemainingMs !== undefined
+        ? Math.min(minRemainingMs, Math.floor(this.config.RUNTIME_TOKEN_TTL_MS * 0.75))
+        : defaultSkewMs;
+    if (now < state.runtimeTokenExpiresAtMs - skewMs) {
+      return state.runtimeAuthorization;
+    }
+    const tokenExp = runtimeTokenExpiry(this.config.RUNTIME_TOKEN_TTL_MS);
+    const token = generateRuntimeToken(
+      {
+        sid: state.sessionId,
+        tid: state.tenantId,
+        uid: state.userId,
+        rid: state.runtimeId,
+        exp: tokenExp
+      },
+      runtimeTokenSecret(this.config.DATA_ENCRYPTION_SECRET)
+    );
+    const authorization = `Bearer ${token}`;
+    state.runtimeAuthorization = authorization;
+    state.runtimeTokenExpiresAtMs = Date.parse(tokenExp);
+    for (const server of state.mcpServerConfigs) {
+      server.authorization = authorization;
+    }
+    return authorization;
+  }
+
+  private async deliverStepApprovalSignal(
+    activeHarness: Harness,
+    sessionId: string,
+    taskId: TaskId,
+    stepKey: string,
+    value: StepApprovalSignalValue,
+    abortSignal?: AbortSignal
+  ): Promise<boolean> {
+    const retryDelaysMs = [100, 300];
+    for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+      try {
+        const result = await activeHarness.signal(taskId, StepApprovalSignal, stepKey, value, BACKGROUND_CONTEXT);
+        if (result === "delivered" || result === "duplicate") {
+          return true;
+        }
+        if (result === "closed" || result === "not_found") {
+          this.log.debug(
+            { sessionId, taskId, stepKey, result },
+            "Skipped step approval signal for exited task"
+          );
+          return true;
+        }
+        // `invalid` means the payload failed signal schema validation; retrying will not help.
+        this.log.error(
+          { sessionId, taskId, stepKey, result },
+          "Step approval signal payload was rejected as invalid"
+        );
+        return false;
+      } catch (err) {
+        const delayMs = retryDelaysMs[attempt];
+        if (delayMs !== undefined && !abortSignal?.aborted) {
+          this.log.warn(
+            { err, sessionId, taskId, stepKey, attempt: attempt + 1, retryDelayMs: delayMs },
+            "Transient failure signaling parked approval task; retrying"
+          );
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, delayMs);
+            timer.unref?.();
+          });
+          continue;
+        }
+        this.log.error(
+          { err, sessionId, taskId, stepKey, attempts: attempt + 1 },
+          "Failed to signal parked approval task"
+        );
+        return false;
+      }
+    }
+    return false;
+  }
+
   private async refreshSessionCapabilities(
     state: PiSessionState,
     bundle: CompiledConfigBundle
@@ -768,22 +870,25 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       logger: this.log
     });
     const allowCommandExecution = bundle.runtimePolicy.allowCommandExecution && Boolean(this.config.E2B_API_KEY);
+    const tokenExp = runtimeTokenExpiry(this.config.RUNTIME_TOKEN_TTL_MS);
     const token = generateRuntimeToken(
       {
         sid: state.sessionId,
         tid: state.tenantId,
         uid: state.userId,
         rid: state.runtimeId,
-        exp: runtimeTokenExpiry(this.config.RUNTIME_TOKEN_TTL_MS)
+        exp: tokenExp
       },
       runtimeTokenSecret(this.config.DATA_ENCRYPTION_SECRET)
     );
+    const authorization = `Bearer ${token}`;
     const gatewayBase = this.config.RUNTIME_GATEWAY_BASE_URL.replace(/\/$/, "");
-    const mcpServers = bundle.mcpServers.map((server) => ({
+    const mcpServers: Array<GatewayMcpServer & { mode: "managed" | "proxy" }> = bundle.mcpServers.map((server) => ({
       id: server.id,
       mode: server.mode,
       url: new URL(server.routePath, `${gatewayBase}/`).toString(),
-      authorization: `Bearer ${token}`
+      authorization,
+      getAuthorization: () => this.ensureFreshRuntimeToken(state)
     }));
 
     await this.closeWarmHarness(state);
@@ -795,6 +900,8 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
     state.mcpToolServers = new Map();
     state.mcpToolFacts = new Map();
     state.mcpServerConfigs = mcpServers;
+    state.runtimeAuthorization = authorization;
+    state.runtimeTokenExpiresAtMs = Date.parse(tokenExp);
     state.mcpLoaded = false;
 
     if (allowCommandExecution !== state.allowCommandExecution) {
@@ -847,7 +954,6 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
 
     const { runtimePolicy } = configBundle;
     const workspacePath = path.posix.join(E2B_WORKSPACE_BASE, sessionId);
-    const workspaceLifetime: "session" | "turn" = input.execution?.projectId ? "turn" : "session";
     const allowCommandExecution = runtimePolicy.allowCommandExecution && Boolean(this.config.E2B_API_KEY);
 
     const skillsLibraryFiles = await startupTimer.time("materialize_skills_ms", () =>
@@ -858,22 +964,24 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       })
     );
 
+    const tokenExp = runtimeTokenExpiry(this.config.RUNTIME_TOKEN_TTL_MS);
     const token = generateRuntimeToken(
       {
         sid: sessionId,
         tid: tenantId,
         uid: userId,
         rid: runtimeId,
-        exp: runtimeTokenExpiry(this.config.RUNTIME_TOKEN_TTL_MS)
+        exp: tokenExp
       },
       runtimeTokenSecret(this.config.DATA_ENCRYPTION_SECRET)
     );
+    const authorization = `Bearer ${token}`;
     const gatewayBase = this.config.RUNTIME_GATEWAY_BASE_URL.replace(/\/$/, "");
-    const mcpServers = configBundle.mcpServers.map((server) => ({
+    const mcpServers: Array<GatewayMcpServer & { mode: "managed" | "proxy" }> = configBundle.mcpServers.map((server) => ({
       id: server.id,
       mode: server.mode,
       url: new URL(server.routePath, `${gatewayBase}/`).toString(),
-      authorization: `Bearer ${token}`
+      authorization
     }));
 
     const e2bOptions = allowCommandExecution
@@ -908,7 +1016,6 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       policyContextRef: { current: null },
       allowCommandExecution,
       workspacePath,
-      workspaceLifetime,
       e2bWorkspace,
       stateWorkspace,
       stateWorkspaceHydrated: false,
@@ -916,6 +1023,8 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       skillsPromptSection,
       workspace,
       mcpServerConfigs: mcpServers,
+      runtimeAuthorization: authorization,
+      runtimeTokenExpiresAtMs: Date.parse(tokenExp),
       mcpLoaded: false,
       mcpClient: null,
       mcpTools: [],
@@ -930,6 +1039,9 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       fallbackMemoryStorage: !this.stores.pool && !input.execution?.projectId ? new ReusableMemoryStorage() : null,
       warmHarness: null
     };
+    for (const server of state.mcpServerConfigs) {
+      server.getAuthorization = () => this.ensureFreshRuntimeToken(state);
+    }
     this.sessions.set(sessionId, state);
 
     if (this.stores.runtimeSessions) {
@@ -1120,6 +1232,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       else input.cancelSignal?.addEventListener("abort", onAdmissionAbort, { once: true });
 
       let abortActiveHarness: (() => Promise<void>) | null = null;
+      let onTurnAbort: (() => void) | null = null;
       state.activeTurnInterrupt.current = async (reason) => {
         turnAbort.abort(reason);
         await abortActiveHarness?.().catch(() => {});
@@ -1134,7 +1247,6 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         turnContext: input.turnContext ?? "interactive",
         modelName: vendorModel
       });
-      this.spending.delete(state.runtimeId);
       if (reservation) {
         spendingMeter = new SpendingMeter(
           this.stores.modelSpending,
@@ -1143,7 +1255,6 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
           turnAbort.signal,
           state.execution || input.toolContextId ? checkModelStart : undefined
         );
-        this.spending.set(state.runtimeId, spendingMeter);
       }
 
       // A turn-start check can report a workspace reset before the event stream opens.
@@ -1383,13 +1494,15 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
             taskId: TaskId,
             stepKey: string,
             value: StepApprovalSignalValue
-          ): Promise<void> => {
-            try {
-              await activeHarness.signal(taskId, StepApprovalSignal, stepKey, value, BACKGROUND_CONTEXT);
-            } catch (err) {
-              this.log.debug({ err, sessionId: state.sessionId, taskId, stepKey }, "Skipped step approval signal");
-            }
-          };
+          ): Promise<boolean> =>
+            this.deliverStepApprovalSignal(
+              activeHarness,
+              state.sessionId,
+              taskId,
+              stepKey,
+              value,
+              turnAbort.signal
+            );
 
           const claimProofForTask = (
             step: StepApprovalState,
@@ -1517,114 +1630,123 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
                 // Start the single step-atomic approval round asynchronously so this hook can return `{ sleep }`.
                 const capturedStep = stepState;
                 void (async () => {
-                  let decisions: ApprovalDecision[];
-                  if (turnAbort.signal.aborted) {
-                    decisions = reg.pendingEntries.map(() => ({
-                      type: "reject" as const,
-                      message: "Turn aborted."
-                    }));
-                  } else if (input.turnContext === "scheduled") {
-                    this.log.info(
-                      { sessionId: state.sessionId, toolNames: reg.pendingEntries.map((e) => e.action.name) },
-                      "Rejected approval-gated tool calls in a scheduled turn"
-                    );
-                    decisions = reg.pendingEntries.map(() => ({
-                      type: "reject" as const,
-                      message:
-                        "This action needs approval. A scheduled job cannot ask for approval, so the action was not run."
-                    }));
-                  } else {
-                    watchdog.pause();
-                    try {
-                      decisions = await this.collectApprovalDecisions({
-                        state,
-                        approvalTurn: openedApprovalTurn,
-                        actions: reg.pendingEntries.map((e) => e.action),
-                        emit: emitEvent
-                      });
-                    } finally {
-                      watchdog.resume();
-                    }
-                  }
-
-                  if (!turnAbort.signal.aborted && state.execution) {
-                    try {
-                      await requireExecutionGuard();
-                    } catch {
+                  try {
+                    let decisions: ApprovalDecision[];
+                    if (turnAbort.signal.aborted) {
                       decisions = reg.pendingEntries.map(() => ({
                         type: "reject" as const,
-                        message: "Turn stopped."
+                        message: "Turn aborted."
                       }));
-                    }
-                  }
-
-                  const allApproved =
-                    !turnAbort.signal.aborted &&
-                    decisions.length === reg.pendingEntries.length &&
-                    decisions.every((d) => d.type === "approve");
-
-                  if (allApproved) {
-                    // Store single-use Policy Center proofs strictly in memory, matched per TaskId.
-                    for (const entry of reg.pendingEntries) {
-                      if (entry.action.policyApproval) {
-                        capturedStep.unclaimedProofs.push({
-                          modelCallId: entry.modelCallId,
-                          argsHash: entry.argsHash,
-                          proof: entry.action.policyApproval
+                    } else if (input.turnContext === "scheduled") {
+                      this.log.info(
+                        { sessionId: state.sessionId, toolNames: reg.pendingEntries.map((e) => e.action.name) },
+                        "Rejected approval-gated tool calls in a scheduled turn"
+                      );
+                      decisions = reg.pendingEntries.map(() => ({
+                        type: "reject" as const,
+                        message:
+                          "This action needs approval. A scheduled job cannot ask for approval, so the action was not run."
+                      }));
+                    } else {
+                      watchdog.pause();
+                      try {
+                        decisions = await this.collectApprovalDecisions({
+                          state,
+                          approvalTurn: openedApprovalTurn,
+                          actions: reg.pendingEntries.map((e) => e.action),
+                          emit: emitEvent
                         });
+                      } finally {
+                        watchdog.resume();
                       }
                     }
 
-                    // Extend active turn and tool context leases across approval rounds.
-                    await this.extendAcrossApprovalRound(state, input.toolContextId, turnAbort);
-
-                    capturedStep.resolved = true;
-                    capturedStep.approved = !turnAbort.signal.aborted;
-                    if (!capturedStep.approved) {
-                      capturedStep.defaultRejectionReason = "Turn aborted.";
+                    if (!turnAbort.signal.aborted && state.execution) {
+                      try {
+                        await requireExecutionGuard();
+                      } catch {
+                        decisions = reg.pendingEntries.map(() => ({
+                          type: "reject" as const,
+                          message: "Turn stopped."
+                        }));
+                      }
                     }
-                  } else {
+
+                    const allApproved =
+                      !turnAbort.signal.aborted &&
+                      decisions.length === reg.pendingEntries.length &&
+                      decisions.every((d) => d.type === "approve");
+
+                    if (allApproved) {
+                      // Store single-use Policy Center proofs strictly in memory, matched per TaskId.
+                      for (const entry of reg.pendingEntries) {
+                        if (entry.action.policyApproval) {
+                          capturedStep.unclaimedProofs.push({
+                            modelCallId: entry.modelCallId,
+                            argsHash: entry.argsHash,
+                            proof: entry.action.policyApproval
+                          });
+                        }
+                      }
+
+                      // Extend active turn and tool context leases across approval rounds.
+                      await this.extendAcrossApprovalRound(state, input.toolContextId, turnAbort);
+
+                      capturedStep.resolved = true;
+                      capturedStep.approved = !turnAbort.signal.aborted;
+                      if (!capturedStep.approved) {
+                        capturedStep.defaultRejectionReason = "Turn aborted.";
+                      }
+                    } else {
+                      capturedStep.resolved = true;
+                      capturedStep.approved = false;
+
+                      // Record specific rejection reasons per call and mark EVERY root call in this step as declined.
+                      let firstReason: string | undefined;
+                      reg.pendingEntries.forEach((entry, idx) => {
+                        const decision = decisions[idx];
+                        if (decision?.type === "reject") {
+                          const msg = decision.message ?? "User denied permission.";
+                          capturedStep.unclaimedRejections.push({
+                            modelCallId: entry.modelCallId,
+                            argsHash: entry.argsHash,
+                            reason: msg
+                          });
+                          firstReason ??= msg;
+                        }
+                      });
+                      if (reg.isRoot) {
+                        const allStepCallIds =
+                          stepCallIdsByStepKey.get(reg.stepKey) ??
+                          reg.pendingEntries.map((e) => e.modelCallId);
+                        allStepCallIds.forEach((callId, idx) => {
+                          const direct = cardIds.get(`${reg.assistantEntryId}:${callId}`);
+                          if (direct) declinedServerCallIds.add(direct);
+                          const positional = cardIds.get(`${reg.assistantEntryId}:${idx}:${callId}`);
+                          if (positional) declinedServerCallIds.add(positional);
+                        });
+                        for (const entry of reg.pendingEntries) {
+                          declinedServerCallIds.add(entry.serverCallId);
+                        }
+                      }
+                      capturedStep.defaultRejectionReason =
+                        firstReason && reg.pendingEntries.length === 1
+                          ? firstReason
+                          : APPROVAL_SIBLING_DECLINED_MESSAGE;
+                    }
+                  } catch (err) {
+                    this.log.error(
+                      { err, sessionId: state.sessionId, stepKey: capturedStep.stepKey },
+                      "Step approval round failed unexpectedly; rejecting step"
+                    );
                     capturedStep.resolved = true;
                     capturedStep.approved = false;
-
-                    // Record specific rejection reasons per call and mark EVERY root call in this step as declined.
-                    let firstReason: string | undefined;
-                    reg.pendingEntries.forEach((entry, idx) => {
-                      const decision = decisions[idx];
-                      if (decision?.type === "reject") {
-                        const msg = decision.message ?? "User denied permission.";
-                        capturedStep.unclaimedRejections.push({
-                          modelCallId: entry.modelCallId,
-                          argsHash: entry.argsHash,
-                          reason: msg
-                        });
-                        firstReason ??= msg;
-                      }
-                    });
-                    if (reg.isRoot) {
-                      const allStepCallIds =
-                        stepCallIdsByStepKey.get(reg.stepKey) ??
-                        reg.pendingEntries.map((e) => e.modelCallId);
-                      allStepCallIds.forEach((callId, idx) => {
-                        const direct = cardIds.get(`${reg.assistantEntryId}:${callId}`);
-                        if (direct) declinedServerCallIds.add(direct);
-                        const positional = cardIds.get(`${reg.assistantEntryId}:${idx}:${callId}`);
-                        if (positional) declinedServerCallIds.add(positional);
-                      });
-                      for (const entry of reg.pendingEntries) {
-                        declinedServerCallIds.add(entry.serverCallId);
-                      }
-                    }
-                    capturedStep.defaultRejectionReason =
-                      firstReason && reg.pendingEntries.length === 1
-                        ? firstReason
-                        : APPROVAL_SIBLING_DECLINED_MESSAGE;
+                    capturedStep.defaultRejectionReason = "Approval request could not be completed.";
                   }
 
                   if (!harness) return;
                   for (const [taskId, taskMeta] of capturedStep.tasks) {
                     if (capturedStep.signaledTasks.has(taskId)) continue;
-                    capturedStep.signaledTasks.add(taskId);
                     if (capturedStep.approved) {
                       claimProofForTask(capturedStep, taskId, taskMeta.callId, taskMeta.argsHash);
                     }
@@ -1634,7 +1756,9 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
                           outcome: "rejected",
                           reason: claimRejectionReason(capturedStep, taskMeta.callId, taskMeta.argsHash)
                         };
-                    await signalTask(harness, taskId, capturedStep.stepKey, value);
+                    if (await signalTask(harness, taskId, capturedStep.stepKey, value)) {
+                      capturedStep.signaledTasks.add(taskId);
+                    }
                   }
                 })();
               }
@@ -1643,7 +1767,6 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
 
               // If the approval round already resolved before this sibling parked, signal it right away.
               if (stepState.resolved && harness && !stepState.signaledTasks.has(reg.taskId)) {
-                stepState.signaledTasks.add(reg.taskId);
                 if (stepState.approved) {
                   claimProofForTask(stepState, reg.taskId, reg.callId, reg.argsHash);
                 }
@@ -1653,7 +1776,9 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
                       outcome: "rejected",
                       reason: claimRejectionReason(stepState, reg.callId, reg.argsHash)
                     };
-                void signalTask(harness, reg.taskId, stepState.stepKey, value);
+                void signalTask(harness, reg.taskId, stepState.stepKey, value).then((delivered) => {
+                  if (delivered) stepState.signaledTasks.add(reg.taskId);
+                });
               }
 
               return { expiresAtMs: stepState.expiresAtMs };
@@ -1936,7 +2061,10 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
           if (turnAbort.signal.aborted) {
             void triggerRootAbort();
           } else {
-            turnAbort.signal.addEventListener("abort", () => void triggerRootAbort(), { once: true });
+            onTurnAbort = () => {
+              void triggerRootAbort();
+            };
+            turnAbort.signal.addEventListener("abort", onTurnAbort, { once: true });
           }
 
           // Personal sessions record usage and shown output in the publication
@@ -2078,6 +2206,10 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
           } as BaseEvent);
           queue.end();
         } finally {
+          if (onTurnAbort) {
+            turnAbort.signal.removeEventListener("abort", onTurnAbort);
+            onTurnAbort = null;
+          }
           abortActiveHarness = null;
           observation?.detach();
           // Allow Pi Durable's post-run reconcile pass to finish decrementing
@@ -2180,9 +2312,6 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       state.toolContextRef.current = null;
       state.policyContextRef.current = null;
       await flushUsage();
-      if (this.spending.get(state.runtimeId) === spendingMeter) {
-        this.spending.delete(state.runtimeId);
-      }
       this.activeTurns.delete(session.sessionId);
       if (this.sessions.get(session.sessionId) === state && !state.abortController.signal.aborted) {
         if (state.execution?.projectId) {
@@ -2345,6 +2474,10 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
   ): Promise<void> {
     if (turnAbort.signal.aborted) return;
     this.stores.activeTurns.keepAlive(state.sessionId);
+    this.ensureFreshRuntimeToken(
+      state,
+      Math.max(5 * 60_000, this.config.APPROVAL_REQUEST_TTL_MS)
+    );
     if (!toolContextId || turnAbort.signal.aborted) return;
     try {
       const extended = await this.stores.toolContexts.extend(
@@ -2827,7 +2960,6 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
 
     if (this.sessions.get(input.sessionId) === state) {
       this.sessions.delete(input.sessionId);
-      this.spending.delete(state.runtimeId);
     }
   }
 
@@ -3143,19 +3275,18 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
         },
         registerStepApprovalTask: async (reg) => {
           if (harness) {
-            void harness
-              .signal(
-                reg.taskId,
-                StepApprovalSignal,
-                reg.stepKey,
-                {
-                  outcome: "rejected",
-                  reason:
-                    "This action needs approval. A background recovery run cannot ask for approval, so the action was not run."
-                },
-                BACKGROUND_CONTEXT
-              )
-              .catch(() => {});
+            void this.deliverStepApprovalSignal(
+              harness,
+              sessionState.sessionId,
+              reg.taskId,
+              reg.stepKey,
+              {
+                outcome: "rejected",
+                reason:
+                  "This action needs approval. A background recovery run cannot ask for approval, so the action was not run."
+              },
+              wakeAbort.signal
+            );
           }
           return {
             expiresAtMs: (this.options.now ? this.options.now() : Date.now()) + this.config.APPROVAL_REQUEST_TTL_MS

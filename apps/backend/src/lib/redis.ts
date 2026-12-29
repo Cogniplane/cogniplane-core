@@ -47,7 +47,8 @@ export function getRedis(config: AppConfig, logger: RedisLogger = defaultRedisLo
 
 export async function closeRedis(): Promise<void> {
   if (instance) {
-    await instance.quit();
+    const client = instance;
     instance = null;
+    await client.quit();
   }
 }
