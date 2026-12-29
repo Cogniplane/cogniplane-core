@@ -13,6 +13,7 @@ import { SessionExecutionError, type SessionExecution, type SessionExecutionStor
 import { bindTurnToolContext, TurnExecutionLease } from "./turn-execution.js";
 import type { AuditEventInput, AuditEventStore } from "./audit-event-store.js";
 import { computeNextCronRunAt } from "../lib/cron.js";
+import { MaintenanceSweeper } from "./maintenance-sweeper.js";
 import type { MessageStore } from "./message-store.js";
 import type { ArtifactStorage } from "./artifacts/artifact-storage.js";
 import type { DatasetSnapshotRetention } from "./applications/dataset-snapshot-retention.js";
@@ -21,7 +22,7 @@ import { ProjectAccessError } from "./project-access.js";
 import type { ProjectFileStore, ProjectRuntimeFileSnapshot } from "./project-file-store.js";
 import type { ProjectStore } from "./project-store.js";
 import type { RuntimeAdapter, RuntimeReasoningEffort } from "../runtime-contracts.js";
-import type { SessionStore, SessionTrashCleanupOptions } from "./session-store.js";
+import type { SessionStore } from "./session-store.js";
 import { redactSecrets } from "../lib/redact-secrets.js";
 import {
   GENERIC_TURN_FAILURE,
@@ -278,17 +279,10 @@ const STALE_RUN_SWEEP_BUFFER_MS = 60_000;
 /** Max orphaned run rows recovered per tick; the rest drain on later ticks. */
 const STALE_RUN_SWEEP_BATCH_SIZE = 100;
 
-const DATASET_SNAPSHOT_CLEANUP_INTERVAL_MS = 60 * 60_000;
-
 export class SchedulerWorker {
   private interval: ReturnType<typeof setInterval> | null = null;
   private activeCount = 0;
-  private projectCleanupInFlight = false;
-  private sessionCleanupInFlight = false;
-  private scheduledSessionCleanupInFlight = false;
-  private storageGcInFlight = false;
-  private datasetSnapshotCleanupInFlight = false;
-  private nextDatasetSnapshotCleanupAt = 0;
+  private readonly maintenance: MaintenanceSweeper;
   // Set by stop(): no new job is claimed after it.
   private stopping = false;
   // Set by refuseNewTurns(): a claimed job still preparing fails instead of
@@ -303,7 +297,9 @@ export class SchedulerWorker {
   constructor(
     private readonly deps: SchedulerWorkerDeps,
     private readonly options: SchedulerWorkerOptions
-  ) {}
+  ) {
+    this.maintenance = new MaintenanceSweeper(deps, options);
+  }
 
   start(intervalMs: number): void {
     if (this.interval) {
@@ -364,11 +360,9 @@ export class SchedulerWorker {
     if (this.stopping) return;
     const executions: Promise<void>[] = [];
 
-    void this.track(this.cleanupExpiredProjectFiles());
-    void this.track(this.cleanupExpiredSessions());
-    void this.track(this.cleanupExpiredScheduledSessions());
-    void this.track(this.drainStorageGc());
-    void this.track(this.releaseExpiredDatasetSnapshots());
+    for (const sweep of this.maintenance.launchAll()) {
+      void this.track(sweep);
+    }
 
     const schedulingEnabled = this.options.schedulingEnabled ?? true;
     if (schedulingEnabled) {
@@ -448,121 +442,6 @@ export class SchedulerWorker {
     }
 
     await Promise.allSettled(executions);
-  }
-
-  // Both session retention jobs purge through the runtime adapter.
-  private sessionPurgeHandlers(): SessionTrashCleanupOptions {
-    return {
-      purgeRuntime: (input) => this.deps.runtimeAdapter.purgeSessionData(input),
-      // The adapter logs a failed kill. This catches only an unexpected throw: the row is gone, so nothing tries again.
-      destroySandbox: async (input) => {
-        try {
-          await this.deps.runtimeAdapter.destroySandbox(input);
-        } catch (error) {
-          this.deps.logger.error({ error, sessionId: input.sessionId, sandboxId: input.sandboxId },
-            "Failed to kill the sandbox of a purged session; it runs until the provider expires it");
-        }
-      },
-    };
-  }
-
-  private async cleanupExpiredSessions(): Promise<void> {
-    if (!this.deps.sessionTrash || !this.deps.sessionStorage || this.sessionCleanupInFlight) return;
-    this.sessionCleanupInFlight = true;
-    try {
-      const result = await this.deps.sessionTrash.cleanupExpired(this.deps.sessionStorage, this.sessionPurgeHandlers());
-      if (result.deletedSessions || result.deletedObjects || result.purgedRuntimes) {
-        this.deps.logger.info(result, "Expired session Trash cleaned up");
-      }
-    } catch (error) {
-      this.deps.logger.error({ error }, "Expired session Trash cleanup failed; will retry");
-    } finally {
-      this.sessionCleanupInFlight = false;
-    }
-  }
-
-  private async cleanupExpiredScheduledSessions(): Promise<void> {
-    const retentionDays = this.options.scheduledSessionRetentionDays;
-    if (!this.deps.scheduledSessions || !this.deps.sessionStorage || !retentionDays) return;
-    if (this.scheduledSessionCleanupInFlight) return;
-    this.scheduledSessionCleanupInFlight = true;
-    try {
-      const result = await this.deps.scheduledSessions.cleanupExpiredScheduled(this.deps.sessionStorage, {
-        ...this.sessionPurgeHandlers(),
-        retentionDays,
-      });
-      if (result.deletedSessions || result.deletedObjects || result.purgedRuntimes) {
-        this.deps.logger.info(result, "Expired scheduled sessions cleaned up");
-      }
-    } catch (error) {
-      this.deps.logger.error({ error }, "Expired scheduled session cleanup failed; will retry");
-    } finally {
-      this.scheduledSessionCleanupInFlight = false;
-    }
-  }
-
-  /** Hourly, but on each tick while a backlog or an error remains. */
-  private async releaseExpiredDatasetSnapshots(): Promise<void> {
-    const retentionDays = this.options.datasetSnapshotRetentionDays;
-    if (!this.deps.datasetSnapshots || !retentionDays || this.datasetSnapshotCleanupInFlight) return;
-    if (Date.now() < this.nextDatasetSnapshotCleanupAt) return;
-    this.datasetSnapshotCleanupInFlight = true;
-    try {
-      const result = await this.deps.datasetSnapshots.releaseExpired(retentionDays);
-      if (result.releasedSnapshots) {
-        this.deps.logger.info(result, "Expired dataset snapshots released");
-      } else {
-        this.nextDatasetSnapshotCleanupAt = Date.now() + DATASET_SNAPSHOT_CLEANUP_INTERVAL_MS;
-      }
-    } catch (error) {
-      this.deps.logger.error({ error }, "Expired dataset snapshot cleanup failed; will retry");
-    } finally {
-      this.datasetSnapshotCleanupInFlight = false;
-    }
-  }
-
-  private async drainStorageGc(): Promise<void> {
-    if (!this.deps.storageGc || this.storageGcInFlight) return;
-    this.storageGcInFlight = true;
-    try {
-      const result = await this.deps.storageGc.drain();
-      if (result.deletedObjects || result.deletedBundles || result.pending) {
-        this.deps.logger.info(result, "Storage cleanup queues drained");
-      }
-    } catch (error) {
-      this.deps.logger.error({ error }, "Storage cleanup queue drain failed; will retry");
-    } finally {
-      this.storageGcInFlight = false;
-    }
-  }
-
-  private async cleanupExpiredProjectFiles(): Promise<void> {
-    if (!this.deps.projectFiles || !this.deps.projectFileStorage) {
-      return;
-    }
-    if (this.projectCleanupInFlight) {
-      return;
-    }
-    this.projectCleanupInFlight = true;
-
-    try {
-      const result = await this.deps.projectFiles.cleanupExpired(
-        this.deps.projectFileStorage,
-      );
-      if (result.deletedFiles || result.deletedObjects) {
-        this.deps.logger.info(
-          result,
-          "Expired project files cleaned up",
-        );
-      }
-    } catch (error) {
-      this.deps.logger.error(
-        { error },
-        "Expired project file cleanup failed; will retry",
-      );
-    } finally {
-      this.projectCleanupInFlight = false;
-    }
   }
 
   /**

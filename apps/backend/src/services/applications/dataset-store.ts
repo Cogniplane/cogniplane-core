@@ -11,16 +11,13 @@ import type {
   DatasetSensitivity,
   DatasetSnapshotRecord,
   DatasetSourceKind,
-  DatasetSyncRunRecord,
-  DatasetSyncStatus
+  DatasetSyncRunRecord
 } from "@cogniplane/shared-types";
 
 import { currentRole, lockTenantMembership } from "../member-authority.js";
 import { checkSource, datasetAccess, liveActor, sourcePresetsSql } from "./work-access.js";
 import { approvedContractSql, sourceNotRetiredSql } from "./publication-audience.js";
 import { assertLiveManagerInTx } from "./application-errors.js";
-import { validTimestamp } from "./input-contract.js";
-import { isoTimestamp } from "../../lib/db-mappers.js";
 import { type Pool, withTenantScope } from "../../lib/db.js";
 import type { PoolClient } from "pg";
 import { uuidv7 } from "../../lib/uuid.js";
@@ -32,13 +29,13 @@ import {
   StoredFileCommitUnknownError,
   withStoredFileTransaction
 } from "../storage/stored-file-transaction.js";
+import { inspectCsvBuffer } from "./dataset-csv.js";
+import { mapDataset, mapGrant, mapSnapshot, mapSyncRun } from "./dataset-store-mappers.js";
+
+export { CsvValidationError, inspectCsvBuffer, parseCsvRecords, validateInputCsvContent } from "./dataset-csv.js";
 
 /** The quality tier of each snapshot that passed the CSV structure checks of `inspectCsvBuffer`. */
 const CHECKED_QUALITY_TIER: DatasetQualityTier = "silver";
-
-export class CsvValidationError extends Error {
-  readonly code = "invalid_csv_dataset" as const;
-}
 
 export class DatasetNotFoundError extends Error {
   readonly code = "dataset_not_found" as const;
@@ -52,301 +49,6 @@ export class DatasetAccessDeniedError extends Error {
 export class DatasetValidationError extends Error {
   readonly code = "invalid_dataset_configuration" as const;
   readonly statusCode = 400 as const;
-}
-
-/** Parses RFC-4180 CSV text into header + data rows without external deps. */
-export function parseCsvRecords(
-  csvText: string,
-  options?: { allowEmpty?: boolean }
-): { headers: string[]; rows: string[][] } {
-  const input = csvText.replace(/^\uFEFF/, "");
-  const records: string[][] = [];
-  let row: string[] = [];
-  let field = "";
-  let inQuotes = false;
-
-  for (let i = 0; i < input.length; i += 1) {
-    const ch = input[i]!;
-    if (inQuotes) {
-      if (ch === '"') {
-        if (input[i + 1] === '"') {
-          field += '"';
-          i += 1;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        field += ch;
-      }
-      continue;
-    }
-    if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === ",") {
-      row.push(field);
-      field = "";
-    } else if (ch === "\r") {
-      if (input[i + 1] === "\n") i += 1;
-      row.push(field);
-      records.push(row);
-      row = [];
-      field = "";
-    } else if (ch === "\n") {
-      row.push(field);
-      records.push(row);
-      row = [];
-      field = "";
-    } else {
-      field += ch;
-    }
-  }
-  if (inQuotes) {
-    throw new CsvValidationError("Unterminated quoted field in CSV.");
-  }
-  if (field.length > 0 || row.length > 0) {
-    row.push(field);
-    records.push(row);
-  }
-  const nonEmpty = records.filter((r) => !(r.length === 1 && r[0] === ""));
-  if (nonEmpty.length === 0) {
-    throw new CsvValidationError("CSV file is empty.");
-  }
-  const headers = nonEmpty[0]!.map((h) => h.trim());
-  if (headers.length === 0 || headers.some((h) => !h)) {
-    throw new CsvValidationError("CSV header row contains an empty column name.");
-  }
-  // DuckDB folds ASCII identifiers and silently renames duplicate headers.
-  // A duplicate could bind an approved column to another column's values.
-  const identifiers = headers.map((name) => name.replace(/[A-Z]/g, (letter) => letter.toLowerCase()));
-  if (new Set(identifiers).size !== headers.length) {
-    throw new CsvValidationError("CSV header row contains duplicate column names.");
-  }
-  const dataRows = nonEmpty.slice(1);
-  if (dataRows.length === 0 && !options?.allowEmpty) {
-    throw new CsvValidationError("CSV dataset must contain at least one data row.");
-  }
-  for (let i = 0; i < dataRows.length; i += 1) {
-    if (dataRows[i]!.length !== headers.length) {
-      throw new CsvValidationError(`CSV row ${i + 2} has ${dataRows[i]!.length} columns, expected ${headers.length}.`);
-    }
-  }
-  return { headers, rows: dataRows };
-}
-
-// DuckDB requires seconds when a timestamp includes a zone.
-function validCsvTimestamp(value: string): boolean {
-  return /^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})?)?)?$/.test(value)
-    && validTimestamp(value);
-}
-
-function inferColumnType(values: string[]): DatasetColumn["type"] {
-  const nonBlank = values.map((v) => v.trim()).filter((v) => v.length > 0);
-  if (nonBlank.length === 0) return "text";
-  if (nonBlank.every((v) => /^(true|false)$/i.test(v))) return "boolean";
-  // Preserve leading-zero numeric identifiers like "001" as text rather than integers (M2).
-  if (nonBlank.some((v) => /^-?0\d+$/.test(v))) return "text";
-  if (nonBlank.every((v) => /^-?\d+$/.test(v))) return "integer";
-  if (nonBlank.every((v) => /^-?\d+(\.\d+)?$/.test(v))) return "number";
-  if (nonBlank.every(validCsvTimestamp)) {
-    return "timestamp";
-  }
-  return "text";
-}
-
-export function validateInputCsvContent(
-  csvBuffer: Buffer,
-  contract: {
-    requiredNonNullColumns?: string[];
-    columnTypes?: Record<string, DatasetColumn["type"]>;
-    allowEmpty?: boolean;
-  }
-): void {
-  const { headers, rows } = parseCsvRecords(csvBuffer.toString("utf8"), { allowEmpty: contract.allowEmpty });
-  const headerIdx = new Map(headers.map((h, i) => [h, i]));
-  const nonNullCols = contract.requiredNonNullColumns ?? [];
-  for (const col of nonNullCols) {
-    const idx = headerIdx.get(col);
-    if (idx === undefined) {
-      throw new CsvValidationError(`Required non-null column "${col}" is missing.`);
-    }
-    for (let r = 0; r < rows.length; r += 1) {
-      const val = (rows[r]![idx] ?? "").trim();
-      if (val.length === 0) {
-        throw new CsvValidationError(`Row ${r + 2} has blank required value for column "${col}".`);
-      }
-    }
-  }
-  const colTypes = contract.columnTypes ?? {};
-  for (const [col, expectedType] of Object.entries(colTypes)) {
-    const idx = headerIdx.get(col);
-    if (idx === undefined) continue;
-    for (let r = 0; r < rows.length; r += 1) {
-      const cell = rows[r]![idx] ?? "";
-      if (cell === "") continue;
-      const val = cell.trim();
-      if (expectedType === "integer" && !/^-?\d+$/.test(val)) {
-        throw new CsvValidationError(`Row ${r + 2} column "${col}" is not a valid integer.`);
-      }
-      if (expectedType === "number" && !/^-?\d+(\.\d+)?$/.test(val)) {
-        throw new CsvValidationError(`Row ${r + 2} column "${col}" is not a valid number.`);
-      }
-      if (expectedType === "boolean" && !/^(true|false)$/i.test(val)) {
-        throw new CsvValidationError(`Row ${r + 2} column "${col}" is not a valid boolean.`);
-      }
-      if (
-        expectedType === "timestamp" &&
-        !validCsvTimestamp(val)
-      ) {
-        throw new CsvValidationError(`Row ${r + 2} column "${col}" is not a valid timestamp.`);
-      }
-    }
-  }
-}
-
-export function inspectCsvBuffer(
-  buffer: Buffer,
-  options?: { allowEmpty?: boolean }
-): {
-  schema: DatasetColumn[];
-  rowCount: number;
-} {
-  const { headers, rows } = parseCsvRecords(buffer.toString("utf8"), options);
-  const schema: DatasetColumn[] = headers.map((name, idx) => ({
-    name,
-    type: rows.length > 0 ? inferColumnType(rows.map((r) => r[idx] ?? "")) : "text"
-  }));
-  return { schema, rowCount: rows.length };
-}
-
-function mapQualityTier(value: unknown): DatasetQualityTier {
-  if (value === "bronze" || value === "silver" || value === "gold") return value;
-  return "unclassified";
-}
-
-function mapSourceKind(value: unknown): DatasetSourceKind {
-  return value === "proxy_mcp" ? "proxy_mcp" : "csv_upload";
-}
-
-function mapSensitivity(value: unknown): DatasetSensitivity {
-  return value === "restricted" ? "restricted" : "standard";
-}
-
-function mapSyncStatus(value: unknown): DatasetSyncStatus {
-  if (value === "running" || value === "succeeded" || value === "failed" || value === "revoked") {
-    return value;
-  }
-  return "idle";
-}
-
-function mapSourceConfig(value: unknown): DatasetProxyMcpSourceConfig | null {
-  if (!value || typeof value !== "object") return null;
-  return value as DatasetProxyMcpSourceConfig;
-}
-
-function mapSnapshot(row: Record<string, unknown>): DatasetSnapshotRecord {
-  return {
-    snapshotId: String(row.snapshot_id),
-    tenantId: String(row.tenant_id),
-    datasetId: String(row.dataset_id),
-    version: Number(row.version),
-    storageBackend: row.storage_backend === "bucket" ? "bucket" : "local",
-    storageKey: String(row.storage_key),
-    sourceFormat: row.source_format === "parquet" ? "parquet" : "csv",
-    qualityTier: mapQualityTier(row.quality_tier),
-    syncRunId: row.sync_run_id ? String(row.sync_run_id) : null,
-    checksumSha256: String(row.checksum_sha256),
-    rowCount: Number(row.row_count),
-    fileSizeBytes: Number(row.file_size_bytes),
-    schema: Array.isArray(row.schema_json) ? (row.schema_json as DatasetColumn[]) : [],
-    sourceSnapshotAt: isoTimestamp(row.source_snapshot_at),
-    uploadedByUserId: row.uploaded_by_user_id ? String(row.uploaded_by_user_id) : null,
-    createdAt: isoTimestamp(row.created_at),
-    storageReleasedAt: row.storage_released_at ? isoTimestamp(row.storage_released_at) : null
-  };
-}
-
-function mapDataset(row: Record<string, unknown>): DatasetRecord {
-  return {
-    datasetId: String(row.dataset_id),
-    tenantId: String(row.tenant_id),
-    name: String(row.name),
-    description: String(row.description ?? ""),
-    sourceKind: mapSourceKind(row.source_kind),
-    sensitivity: mapSensitivity(row.sensitivity),
-    sourceConfig: mapSourceConfig(row.source_config_json),
-    syncEnabled: Boolean(row.sync_enabled),
-    syncIntervalSeconds:
-      row.sync_interval_seconds === null || row.sync_interval_seconds === undefined
-        ? null
-        : Number(row.sync_interval_seconds),
-    nextSyncAt: row.next_sync_at ? isoTimestamp(row.next_sync_at) : null,
-    lastCursor: row.last_cursor ? String(row.last_cursor) : null,
-    lastSyncedAt: row.last_synced_at ? isoTimestamp(row.last_synced_at) : null,
-    lastSyncStatus: mapSyncStatus(row.last_sync_status),
-    lastSyncError: row.last_sync_error ? String(row.last_sync_error) : null,
-    syncConsecutiveFailures: Number(row.sync_consecutive_failures ?? 0),
-    verifiedSnapshotId: row.verified_snapshot_id ? String(row.verified_snapshot_id) : null,
-    sourceVerifiedAt: row.source_verified_at ? isoTimestamp(row.source_verified_at) : null,
-    maxFreshnessSeconds: row.max_freshness_seconds === null ? null : Number(row.max_freshness_seconds),
-    createdByUserId: row.created_by_user_id ? String(row.created_by_user_id) : null,
-    createdAt: isoTimestamp(row.created_at),
-    updatedAt: isoTimestamp(row.updated_at),
-    latestSnapshot: row.snapshot_id
-      ? {
-          snapshotId: String(row.snapshot_id),
-          version: Number(row.s_version),
-          sourceFormat: row.source_format === "parquet" ? "parquet" : "csv",
-          qualityTier: mapQualityTier(row.s_quality_tier),
-          rowCount: Number(row.row_count),
-          fileSizeBytes: Number(row.file_size_bytes),
-          checksumSha256: String(row.checksum_sha256),
-          schema: Array.isArray(row.schema_json) ? (row.schema_json as DatasetColumn[]) : [],
-          sourceSnapshotAt: isoTimestamp(row.source_snapshot_at),
-          createdAt: isoTimestamp(row.s_created_at)
-        }
-      : null
-  };
-}
-
-function mapGrant(row: Record<string, unknown>): DatasetAccessGrantRecord {
-  return {
-    tenantId: String(row.tenant_id),
-    datasetId: String(row.dataset_id),
-    userId: String(row.user_id),
-    role: row.role === "data_owner" ? "data_owner" : "reader",
-    allowPresets: row.allow_presets === true,
-    canUpload: row.can_upload === true,
-    canBuild: row.can_build === true,
-    canSubmit: row.can_submit === true,
-    canReview: row.can_review === true,
-    grantedByUserId: row.granted_by_user_id ? String(row.granted_by_user_id) : null,
-    createdAt: isoTimestamp(row.created_at),
-    updatedAt: isoTimestamp(row.updated_at)
-  };
-}
-
-function mapSyncRun(row: Record<string, unknown>): DatasetSyncRunRecord {
-  return {
-    syncRunId: String(row.sync_run_id),
-    tenantId: String(row.tenant_id),
-    datasetId: String(row.dataset_id),
-    sourceKind: "proxy_mcp",
-    status:
-      row.status === "succeeded" || row.status === "failed" || row.status === "revoked"
-        ? row.status
-        : "running",
-    fencingToken: row.fencing_token === undefined || row.fencing_token === null ? undefined : Number(row.fencing_token),
-    leaseExpiresAt: row.lease_expires_at ? isoTimestamp(row.lease_expires_at) : null,
-    cursorBefore: row.cursor_before ? String(row.cursor_before) : null,
-    cursorAfter: row.cursor_after ? String(row.cursor_after) : null,
-    rowsUpserted: Number(row.rows_upserted ?? 0),
-    rowsDeleted: Number(row.rows_deleted ?? 0),
-    snapshotId: row.snapshot_id ? String(row.snapshot_id) : null,
-    errorCode: row.error_code ? String(row.error_code) : null,
-    errorMessage: row.error_message ? String(row.error_message) : null,
-    startedAt: isoTimestamp(row.started_at),
-    finishedAt: row.finished_at ? isoTimestamp(row.finished_at) : null
-  };
 }
 
 export type DatasetViewer = {

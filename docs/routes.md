@@ -136,23 +136,8 @@ Other auth rules are in the subsystem documents.
 - GET `/application-actions`
 - POST `/application-actions/:actionId/decision`
 
-## [routes/application-webhooks.ts](../apps/backend/src/routes/application-webhooks.ts)
+## [routes/application-reports.ts](../apps/backend/src/routes/application-reports.ts)
 
-- POST `/webhooks/:tenantId/:triggerId`
-
-## [routes/applications.ts](../apps/backend/src/routes/applications.ts)
-
-- GET `/datasets`
-- GET `/datasets/:datasetId`
-- POST `/datasets` (step-up)
-- POST `/datasets/:datasetId/snapshots/csv`
-- POST `/datasets/:datasetId/sync`
-- PUT `/datasets/:datasetId/sync-schedule` (step-up)
-- GET `/datasets/:datasetId/grant-candidates`
-- POST `/datasets/:datasetId/grants`
-- DELETE `/datasets/:datasetId/grants/:userId`
-- GET `/applications`
-- POST `/applications`
 - GET `/report-tasks`
 - GET `/reports`
 - GET `/reports/:applicationId`
@@ -174,6 +159,15 @@ Other auth rules are in the subsystem documents.
 - POST `/applications/:applicationId/publication/close-audience`
 - POST `/applications/:applicationId/publication/decisions` (step-up)
 - POST `/applications/:applicationId/maintenance`
+
+## [routes/application-webhooks.ts](../apps/backend/src/routes/application-webhooks.ts)
+
+- POST `/webhooks/:tenantId/:triggerId`
+
+## [routes/applications.ts](../apps/backend/src/routes/applications.ts)
+
+- GET `/applications`
+- POST `/applications`
 - POST `/applications/pilot-seed`
 - GET `/applications/:applicationId`
 - POST `/applications/:applicationId/releases`
@@ -265,6 +259,18 @@ Other auth rules are in the subsystem documents.
 ## [routes/auth.ts](../apps/backend/src/routes/auth.ts)
 
 - GET `/auth/config`
+
+## [routes/datasets.ts](../apps/backend/src/routes/datasets.ts)
+
+- GET `/datasets`
+- GET `/datasets/:datasetId`
+- POST `/datasets` (step-up)
+- POST `/datasets/:datasetId/snapshots/csv`
+- POST `/datasets/:datasetId/sync`
+- PUT `/datasets/:datasetId/sync-schedule` (step-up)
+- GET `/datasets/:datasetId/grant-candidates`
+- POST `/datasets/:datasetId/grants`
+- DELETE `/datasets/:datasetId/grants/:userId`
 
 ## [routes/health.ts](../apps/backend/src/routes/health.ts)
 

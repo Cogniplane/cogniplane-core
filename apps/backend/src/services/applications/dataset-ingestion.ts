@@ -12,6 +12,7 @@ import { redactSecrets } from "../../lib/redact-secrets.js";
 import type { RuntimeMcpServerRecord } from "../admin-config-records.js";
 import { forwardSignedApplicationProxyRpc } from "../mcp/proxy-forward.js";
 import type { ProxyToolMetadata, ProxyToolMetadataCache } from "../mcp/proxy-tool-metadata-cache.js";
+import { escapeCsvField } from "./dataset-csv.js";
 import {
   DatasetNotFoundError,
   DatasetValidationError,
@@ -69,13 +70,6 @@ const SyncToolPageSchema = z
 /** A row by column name. No prototype: a column can have a name such as "constructor". */
 function emptyRow(): Record<string, string> {
   return Object.create(null) as Record<string, string>;
-}
-
-function escapeCsvField(value: string): string {
-  if (/[",\r\n]/.test(value)) {
-    return `"${value.replaceAll('"', '""')}"`;
-  }
-  return value;
 }
 
 function serializeCsvCell(value: unknown): string {

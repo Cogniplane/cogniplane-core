@@ -73,7 +73,6 @@ import {
   CopilotKitProvider,
   useCopilotKit,
   type CopilotChatAssistantMessageProps,
-  type CopilotChatInputProps,
   type CopilotChatMessageViewProps,
   type ReactActivityMessageRenderer
 } from "@copilotkit/react-core/v2";
@@ -82,7 +81,6 @@ import {
 import "@copilotkit/react-core/v2/styles.css";
 import dynamic from "next/dynamic";
 import {
-  createContext,
   useCallback,
   useContext,
   useEffect,
@@ -91,14 +89,10 @@ import {
   useId,
   useRef,
   useState,
-  type ButtonHTMLAttributes,
-  type ComponentProps,
-  type ComponentType,
-  type CSSProperties
+  type ComponentProps
 } from "react";
-import { Loader2Icon, SquareIcon } from "lucide-react";
 import { randomUUID, type Message as AGUIMessage } from "@ag-ui/client";
-import type { EffortLevel, McpAppCall, Model } from "@cogniplane/shared-types";
+import type { EffortLevel, Model } from "@cogniplane/shared-types";
 
 import {
   DeepAgentsBrowserAgent,
@@ -111,11 +105,27 @@ import { useInspectorOptIn } from "../lib/copilotkit-inspector";
 import { readServerRunning } from "../lib/agui/use-remote-turn";
 import { isAbortError, useSessionConnection } from "../lib/agui/use-session-connection";
 import { ApiError } from "../lib/api-client";
-import { cn } from "../lib/cn";
 import { SHORTCUTS, useShortcut } from "../lib/keyboard-shortcuts";
 import { interruptSession } from "../lib/session-api";
 import { ArtifactCardProvider, type ArtifactCardInventory } from "./artifact-card";
-import { useComposerDraft } from "./composer-drafts";
+import {
+  ChatComposer,
+  CONNECTION_STATUS_DELAY_MS,
+  ConnectionStatus,
+  SessionNotifications,
+  useDelayedFlag
+} from "./chat-composer";
+import {
+  AGENT_ID,
+  asSlot,
+  ChatStatusContext,
+  ComposerContext,
+  McpAppContext,
+  ToolStatusContext,
+  type ChatStatus,
+  type ComposerControls,
+  type McpAppViewContext
+} from "./chat-host-context";
 import { ChatScrollView } from "./chat-scroll-view";
 import { ChatStarters } from "./chat-starters";
 import type { ChatStarter } from "./chat-starters.logic";
@@ -123,28 +133,19 @@ import { ChecklistHostProvider, type ChecklistReplyState } from "./checklist-car
 import { AgentPlan, CopilotRenderSlots, ToolOutcomeContext, ToolTurnSettledContext, type ToolOutcome } from "./copilot-render-slots";
 import { GENERATIVE_UI_CONFIG } from "./generative-ui-catalog";
 import { useGenerativeUiDrafts } from "./generative-ui-drafts";
-import { GenerativeUiInputContext, useGenerativeUiInputContext } from "./generative-ui-input-context";
-import type { InputContext } from "./generative-ui-input-context.logic";
+import { useGenerativeUiInputContext } from "./generative-ui-input-context";
 import type { DraftScope } from "./generative-ui-drafts.logic";
 import { GenerativeUiSidePanel, SidePanelNotice, SidePanelToggle, transcriptRows, useSidePanel } from "./generative-ui-side-panel";
 import { ModelEffortSelector } from "./model-effort-selector";
 import { ContextWindowMeter } from "./context-window-meter";
-import { ApprovalRowView } from "./chat-cards/approval-row";
-import { approvalsByCall, MountedToolCards, ToolApprovalContext, useListedApprovals, type ToolApprovals } from "./chat-cards/tool-approvals";
+import { approvalsByCall, MountedToolCards, ToolApprovalContext, type ToolApprovals } from "./chat-cards/tool-approvals";
 import { MarkdownImage } from "./markdown-image";
 import { RenderBoundary } from "./render-boundary";
 import { SafeMarkdown } from "./safe-markdown";
 import { watchReadingOverflow } from "../lib/reading-overflow";
-import { WidgetDraftNotice, useWidgetDraft, type WidgetDraftComposer, type WidgetDraftSeam } from "./widget-draft";
-import { Button } from "./ui/button";
-import type { ApprovalRow, RuntimeNoticeRow, ToolStatusRow } from "./chat-cards/chat-cards.types";
+import { useWidgetDraft } from "./widget-draft";
+import type { ToolStatusRow } from "./chat-cards/chat-cards.types";
 import { runtimeNoticeRow, type SavedSideState } from "./agui-transcript";
-import {
-  RuntimeNoticeRowView,
-  ToolStatusRowView
-} from "./chat-cards/status-rows";
-
-const AGENT_ID = "deepAgents";
 
 // CopilotKit registers a built-in renderer for `mcp-apps` activity messages. It
 // builds a srcdoc iframe from its own HTML and can run the agent from a widget
@@ -166,24 +167,6 @@ const ACTIVITY_RENDERERS: ReactActivityMessageRenderer<unknown>[] = [
 
 const EMPTY_PROJECT_FILE_IDS: string[] = [];
 const McpAppFrame = dynamic(() => import("./mcp-app-frame").then((module) => module.McpAppFrame), { ssr: false });
-
-type McpAppViewContext = {
-  apps: Record<string, McpAppCall>;
-  sessionId: string;
-  /** How a tool view puts text in the message box. It never sends a message. */
-  draft: WidgetDraftSeam;
-  canEdit: boolean;
-  busy: boolean;
-};
-const McpAppContext = createContext<McpAppViewContext | null>(null);
-
-// CopilotKit types a component slot as its default component, with that
-// component's static parts. renderSlot renders any component with the same
-// props, so only the type needs this cast.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function asSlot<Default extends ComponentType<any>>(component: ComponentType<ComponentProps<Default>>): Default {
-  return component as unknown as Default;
-}
 
 // CopilotKit sanitizes assistant markdown with rehype-sanitize's default
 // schema, after rehype-raw. That schema permits <img>, and Streamdown allows
@@ -257,10 +240,6 @@ function ChatAssistantMessage(props: CopilotChatAssistantMessageProps) {
 
 const ASSISTANT_MESSAGE_SLOT = asSlot<typeof CopilotChatAssistantMessage>(ChatAssistantMessage);
 
-// Live tool failures. Saved failures also reach the cards through the
-// `error` of their saved tool message.
-const ToolStatusContext = createContext<ToolStatusRow[]>([]);
-
 function toolOutcomes(messages: AGUIMessage[], statuses: ToolStatusRow[]): ReadonlyMap<string, ToolOutcome> {
   const outcomes = new Map<string, ToolOutcome>();
   let lastPrompt = messages.length - 1;
@@ -308,452 +287,6 @@ function ChatMessageList(props: CopilotChatMessageViewProps) {
         </div>
       </ToolTurnSettledContext.Provider>
     </ToolOutcomeContext.Provider>
-  );
-}
-
-type ChatStatus = {
-  canEdit: boolean;
-  ready: boolean;
-  running: boolean;
-  remoteRunning: boolean;
-  /** Puts a starter in the message box. Null when the empty chat offers none. */
-  onStarter: ((starter: ChatStarter) => void) | null;
-};
-
-const ChatStatusContext = createContext<ChatStatus | null>(null);
-
-type ComposerControls = {
-  agent: DeepAgentsBrowserAgent;
-  draftScope: DraftScope | undefined;
-  canEdit: boolean;
-  /** The latest session connection delivered its history, and the host
-   *  plans no other one. */
-  ready: boolean;
-  refused: boolean;
-  /** This tab streams the turn: a sent message, or an attached connection. */
-  running: boolean;
-  /** The turn runs on the server without a stream in this tab. */
-  remoteRunning: boolean;
-  messageRefused: boolean;
-  isStopping: boolean;
-  stopError: string | null;
-  onStop: () => void;
-  /** The message box and the draft that a tool view wrote in it. */
-  widgetDraft: WidgetDraftComposer;
-  /** The generated-view values that the next message sends. */
-  inputContext: InputContext;
-};
-
-// CopilotChat takes the composer as a component type, not an element. A
-// context gives the module-level component its per-host values without a new
-// component type on each render, which would remount the composer.
-const ComposerContext = createContext<ComposerControls | null>(null);
-
-function StopButton() {
-  const controls = useContext(ComposerContext);
-  if (!controls) return null;
-  return (
-    <CopilotChatInput.SendButton
-      aria-label={controls.isStopping ? "Stopping" : "Stop"}
-      title={controls.isStopping ? "Stopping…" : "Stop"}
-      data-chat-stop="true"
-      aria-disabled={controls.isStopping}
-      onClick={() => { if (!controls.isStopping) controls.onStop(); }}
-    >
-      {controls.isStopping
-        ? <Loader2Icon aria-hidden="true" className="size-[18px] animate-spin motion-reduce:animate-none" />
-        : <SquareIcon aria-hidden="true" className="size-[18px] fill-current" />}
-    </CopilotChatInput.SendButton>
-  );
-}
-
-function SendButton(props: ButtonHTMLAttributes<HTMLButtonElement>) {
-  return <CopilotChatInput.SendButton {...props} />;
-}
-
-// The SDK names the message box only by its placeholder, which goes away
-// with the first character. This slot gives it a persistent name and says
-// how Enter works. It keeps the SDK box and its props, and adds the height
-// budget of the box (MESSAGE_BOX_BUDGET).
-function MessageTextArea({ className, ...props }: ComponentProps<typeof CopilotChatInput.TextArea>) {
-  const hintId = useId();
-  return (
-    <>
-      <CopilotChatInput.TextArea
-        {...props}
-        className={cn(className, MESSAGE_BOX_BUDGET)}
-        aria-label="Message"
-        aria-describedby={hintId}
-      />
-      <span id={hintId} className="sr-only">Enter sends the message. Shift+Enter starts a new line.</span>
-    </>
-  );
-}
-const MESSAGE_TEXT_AREA_SLOT = asSlot<typeof CopilotChatInput.TextArea>(MessageTextArea);
-
-// The chat has no attachments or tool menu, so it shows no add button.
-const NO_ADD_MENU_SLOT = asSlot<typeof CopilotChatInput.AddMenuButton>(() => null);
-
-// The SDK draws the composer in an overlay with `pointer-events: none`, and
-// only its own message pill sets `pointer-events: auto`. The property is
-// inherited, so every block that the app puts in the composer slot sets
-// `pointer-events-auto` on its own box, or sits in the scroll region of
-// ChatComposer, which sets it. Without it, a mouse click goes through the
-// block to the transcript behind it, and only the keyboard works.
-function ReadOnlyNote() {
-  return (
-    <div role="note" className="pointer-events-auto border-t border-outline-variant bg-surface-container-low px-4 py-3 text-center text-sm text-on-surface-variant">
-      You can read this shared session, but only project owners and editors can send messages.
-    </div>
-  );
-}
-
-function RemoteRunningNote({ controls }: { controls: ComposerControls }) {
-  const { canEdit, messageRefused, isStopping, stopError, onStop } = controls;
-  return (
-    <div className="pointer-events-auto flex flex-col gap-2 border-t border-outline-variant bg-surface-container-low px-4 py-3 text-sm text-on-surface-variant">
-      <div className="flex items-center gap-3">
-        <span aria-hidden="true" className="size-2 shrink-0 animate-pulse rounded-full bg-brand motion-reduce:animate-none" />
-        <p role="status" className="min-w-0 flex-1">
-          {messageRefused
-            ? "Your message was not sent because the agent is still working on this chat. Send it again when the agent finishes."
-            : canEdit
-              ? "The agent is still working on this chat. You can send a message when it finishes."
-              : "The agent is working on this chat. Only project owners and editors can send messages."}
-        </p>
-        {canEdit ? (
-          <Button type="button" variant="outline" size="sm" data-chat-stop="true" aria-disabled={isStopping} onClick={() => { if (!isStopping) onStop(); }}>
-            {isStopping ? "Stopping…" : "Stop"}
-          </Button>
-        ) : null}
-      </div>
-      {stopError ? <p role="alert" className="text-danger">{stopError}</p> : null}
-    </div>
-  );
-}
-
-// The SDK pins the composer to the bottom of the chat area, and the composer
-// grows up from there with no limit. In a short chat area, the blocks above
-// the message box could then grow past the top of the area and hide behind the
-// toolbar, with the Review summary and the Clear draft button out of reach. So
-// the composer has a height budget, and the chat area sets it (`cqh`: see the
-// wrapper of CopilotChat in ChatSession). The blocks above the message box
-// share one scroll region, and it takes what the budget leaves.
-//
-// The budget is 60% of the chat area, but at least 17.25rem: the message box at
-// one row and 128px for the draft decision and Review row. It never goes above the chat area.
-// In an area under 17.25rem the composer covers all of it, and the transcript
-// shows again when the user closes the blocks.
-// A focused transcript control reserves its own height. The composer then
-// gives up accessory space first, with a 148px floor for Message and Send.
-//
-// On a phone, the on-screen keyboard covers the bottom of the chat area, and
-// the chat area keeps its size (the SDK reads the keyboard from
-// `visualViewport`). ChatComposer leaves the height of the keyboard as an empty
-// margin under the composer, and sets it in `--composer-keyboard-offset`. The
-// margin is in the layout of the SDK overlay, and not a transform. So the
-// composer sits above the keyboard, and the overlay is taller by the keyboard
-// height. CopilotChat reads the height of the overlay and adds it to the space
-// at the end of the transcript, so the last messages scroll above the
-// composer, and not behind the keyboard. Both budgets use the part of the chat
-// area that the keyboard leaves. With no keyboard the offset is 0px, and the
-// budgets are the ones above. Tailwind reads class names as plain text, so
-// write each class in full. `_` is a space.
-const COMPOSER_BUDGET =
-  "[--composer-budget:min(calc(100cqh_-_var(--composer-keyboard-offset,0px)),max(calc((100cqh_-_var(--composer-keyboard-offset,0px))_*_0.6),17.25rem),max(9.25rem,calc(100cqh_-_var(--composer-keyboard-offset,0px)_-_var(--transcript-focus-room,0px))))] max-h-(--composer-budget)";
-// The message box scrolls after a share of the chat area, so a long draft
-// cannot take the room of the region. The SDK sizes the box to five rows with
-// an inline `max-height`, so a class needs `!` to cap it lower. The 52px floor
-// is one row with its padding. Reserve 13.75rem for the 128px accessory
-// floor, the scroll cue, the SDK action row, and the bottom gap.
-const MESSAGE_BOX_BUDGET = "max-h-[max(min(calc((100cqh_-_var(--composer-keyboard-offset,0px))_*_0.25),calc(var(--composer-budget)_-_13.75rem)),52px)]!";
-// Accessories retain up to 128px when room permits. Transcript focus can
-// reduce that floor. All content remains reachable through the two scrollers.
-const REGION_FLOOR = "min-h-[min(var(--composer-region-content,0px),8rem,max(0px,calc(var(--composer-budget)_-_9.25rem)))]";
-const KEYBOARD_OFFSET_PROPERTY = "--composer-keyboard-offset";
-const REGION_CONTENT_PROPERTY = "--composer-region-content";
-
-type RegionMetrics = {
-  moreAbove: boolean;
-  /** The element holds more content below the part that shows. */
-  moreBelow: boolean;
-  /** The height of its content, in pixels, whatever its own height is. */
-  content: number;
-};
-const NO_METRICS: RegionMetrics = { moreAbove: false, moreBelow: false, content: 0 };
-
-/** The height of the blocks in the region, with their margins. The scroll
- *  height is not this: it is never under the height of the box, and the floor
- *  of the box comes from this number, so a floor that is too high would hold
- *  itself open. */
-function contentHeight(region: HTMLElement): number {
-  let height = 0;
-  for (const child of region.children) {
-    if (!(child instanceof HTMLElement)) continue;
-    const style = getComputedStyle(child);
-    height += child.offsetHeight + (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0);
-  }
-  return Math.ceil(height);
-}
-
-/** The scroll state of the region of the blocks. A touch screen draws no
- *  scrollbar until the user scrolls, so a separate cue shows while more content
- *  remains below. The content height sets the floor of the
- *  region: it never has to be taller than its content. */
-function useRegionMetrics(element: HTMLElement | null): RegionMetrics {
-  const [metrics, setMetrics] = useState(NO_METRICS);
-  useEffect(() => {
-    if (!element) return;
-    const measure = () => {
-      const next = {
-        moreAbove: element.scrollTop > 1,
-        moreBelow: element.scrollHeight - element.scrollTop - element.clientHeight > 1,
-        content: contentHeight(element)
-      };
-      setMetrics((previous) => previous.moreAbove === next.moreAbove && previous.moreBelow === next.moreBelow && previous.content === next.content ? previous : next);
-    };
-    measure();
-    element.addEventListener("scroll", measure, { passive: true });
-    // The toggle event of a details element does not bubble.
-    element.addEventListener("toggle", measure, true);
-    // The region changes size with the budget. Its blocks change the content
-    // with no change of the region size.
-    const resize = new ResizeObserver(measure);
-    resize.observe(element);
-    const mutation = new MutationObserver(measure);
-    mutation.observe(element, { childList: true, subtree: true, characterData: true });
-    return () => {
-      element.removeEventListener("scroll", measure);
-      element.removeEventListener("toggle", measure, true);
-      resize.disconnect();
-      mutation.disconnect();
-    };
-  }, [element]);
-  return metrics;
-}
-
-/** Reserve only the chat area below the visible viewport at normal zoom.
- *  A viewport can pan without changing the SDK's keyboard-height prop. */
-function useKeyboardOverlap(element: HTMLElement | null, keyboardHeight: number | undefined): number {
-  const [overlap, setOverlap] = useState(0);
-  useLayoutEffect(() => {
-    const viewport = window.visualViewport;
-    const chat = element?.closest('[data-testid="copilot-chat"]');
-    const measure = () => {
-      const reported = typeof keyboardHeight === "number" && Number.isFinite(keyboardHeight) ? Math.max(0, keyboardHeight) : 0;
-      const bottom = chat?.getBoundingClientRect().bottom ?? window.innerHeight;
-      const covered = viewport ? bottom - (viewport.offsetTop + viewport.height) : reported;
-      setOverlap((viewport?.scale ?? 1) <= 1.01 ? Math.max(0, Math.min(reported, covered)) : 0);
-    };
-    measure();
-    viewport?.addEventListener("resize", measure);
-    viewport?.addEventListener("scroll", measure);
-    window.addEventListener("resize", measure);
-    const resize = new ResizeObserver(measure);
-    if (chat) resize.observe(chat);
-    return () => {
-      viewport?.removeEventListener("resize", measure);
-      viewport?.removeEventListener("scroll", measure);
-      window.removeEventListener("resize", measure);
-      resize.disconnect();
-    };
-  }, [element, keyboardHeight]);
-  return overlap;
-}
-
-/** The composer slot. A send needs the restored history and no turn in
- *  progress. While a turn streams, the send button stops it. Enter then does
- *  nothing, so a stray Enter cannot stop the agent. */
-function ChatComposer(props: CopilotChatInputProps) {
-  const controls = useContext(ComposerContext);
-  if (!controls) return null;
-  return <ChatComposerInner controls={controls} inputProps={props} />;
-}
-
-/** Owns `useComposerDraft` locally so typing never re-renders `ChatSession`,
- *  the transcript, or sibling panels. */
-function ChatComposerInner({ controls, inputProps }: { controls: ComposerControls; inputProps: CopilotChatInputProps }) {
-  const composerDraft = useComposerDraft(controls.agent, controls.draftScope, controls.widgetDraft);
-  const { keyboardHeight } = inputProps;
-  const value = composerDraft.value;
-  const onChange = composerDraft.change;
-  const sdkClearing = useRef(false);
-  const submitting = useRef(false);
-  const composerRef = useRef<HTMLDivElement>(null);
-  const [region, setRegion] = useState<HTMLDivElement | null>(null);
-  const lift = useKeyboardOverlap(region, keyboardHeight);
-  const { moreBelow, content: regionContent } = useRegionMetrics(region);
-  const draft = controls.widgetDraft;
-  const shown = controls.canEdit && !controls.refused && !controls.remoteRunning;
-  const bindDraft = draft.bind;
-  const endDraft = draft.end;
-  // The host owns the text of the box. Binding its value and setter
-  // lets a tool view put a draft in the box. The notice below reads the text.
-  // A layout effect binds in the commit that shows the text. So the starters
-  // of an empty chat go away before the browser paints the text, and a click
-  // never meets an older text.
-  useLayoutEffect(() => {
-    if (!shown) return;
-    bindDraft({ value, setValue: onChange });
-    return () => bindDraft(null);
-  }, [shown, bindDraft, onChange, value]);
-  // An empty edit deliberately discards the draft and its explanation.
-  const changeValue = useCallback((next: string) => {
-    if (next.trim() === "") endDraft();
-    onChange(next);
-  }, [endDraft, onChange]);
-  // CopilotChatInput 1.85.0 calls onChange("") synchronously after submit.
-  // Keep the draft until the server confirms it, including refused sends.
-  const submit = (text: string) => {
-    sdkClearing.current = true;
-    if (submitting.current) return;
-    submitting.current = true;
-    composerDraft.beginSend();
-    const release = () => {
-      submitting.current = false;
-      composerDraft.cancelUnstartedSend();
-    };
-    try {
-      void Promise.resolve(inputProps.onSubmitMessage?.(text)).finally(release);
-    } catch (error) {
-      release();
-      throw error;
-    }
-  };
-  const inputChange = (text: string) => {
-    if (sdkClearing.current) { sdkClearing.current = false; return; }
-    changeValue(text);
-  };
-  const clearDraft = useCallback(() => {
-    changeValue("");
-    composerRef.current?.querySelector("textarea")?.focus();
-  }, [changeValue]);
-
-  if (controls.refused) return null;
-  if (controls.remoteRunning) return <RemoteRunningNote controls={controls} />;
-  if (!controls.canEdit) return <ReadOnlyNote />;
-  const canSend = controls.ready && !controls.running;
-  return (
-    // This box is the composer for the keyboard: the blocks and the message box
-    // sit in it, and its bottom margin holds the keyboard. The overlay around it
-    // has no pointer events, so this box has none, and only the blocks and the
-    // message box take them. This box scrolls, so it clips what it holds. The
-    // top padding keeps the 4px focus ring of the message box visible.
-    <div
-      ref={composerRef}
-      className={`flex flex-col scroll-py-2 overflow-y-auto overscroll-contain bg-surface pt-1 pb-2 ${COMPOSER_BUDGET}`}
-      style={lift > 0 ? ({ marginBottom: `${lift}px`, [KEYBOARD_OFFSET_PROPERTY]: `${lift}px` } as CSSProperties) : undefined}
-    >
-      {/* The draft decision comes first. Expanded generated values share this
-          scroll region. The message box stays below it. */}
-      <div
-        ref={setRegion}
-        className={`pointer-events-auto mx-auto w-[calc(100%-2rem)] max-w-3xl scroll-py-2 overflow-y-auto overscroll-contain bg-surface empty:hidden ${REGION_FLOOR}`}
-        style={{ [REGION_CONTENT_PROPERTY]: `${regionContent}px` } as CSSProperties}
-      >
-        {controls.stopError ? (
-          <p role="alert" className="mb-1.5 text-sm text-danger">{controls.stopError}</p>
-        ) : null}
-        {controls.widgetDraft.source !== null && value.trim() !== "" ? (
-          <WidgetDraftNotice source={controls.widgetDraft.source} origin={controls.widgetDraft.origin} draft={value} onClear={clearDraft} />
-        ) : null}
-        <GenerativeUiInputContext context={controls.inputContext} />
-      </div>
-      {moreBelow ? <p aria-hidden="true" data-testid="composer-scroll-cue" className="pointer-events-none mx-auto w-[calc(100%-2rem)] max-w-3xl shrink-0 border-t border-outline-variant bg-surface-container-low px-2 text-center text-xs leading-5 text-on-surface-variant">Scroll for more</p> : null}
-      {composerDraft.persistence !== "ok" ? (
-        <p role="status" className="px-6 text-center text-xs text-on-surface-variant">This tab could not save your message draft. It will reset if you reload.</p>
-      ) : null}
-      {composerDraft.uncertain ? (
-        <p role="status" className="px-6 text-center text-xs text-on-surface-variant">This draft may already have been sent. Check the conversation before sending it again.</p>
-      ) : null}
-      <CopilotChatInput
-        {...inputProps}
-        value={value}
-        // The margin of the box above holds the keyboard. The SDK would move the
-        // message box by the same height again, and only the message box.
-        keyboardHeight={0}
-        className="mx-auto w-[calc(100%-2rem)] shrink-0 [&>div:first-child]:px-0"
-        textArea={MESSAGE_TEXT_AREA_SLOT}
-        onChange={inputChange}
-        isRunning={controls.running}
-        onSubmitMessage={canSend && inputProps.onSubmitMessage ? submit : undefined}
-        onStop={undefined}
-        sendButton={controls.running ? StopButton : SendButton}
-        addMenuButton={NO_ADD_MENU_SLOT}
-        showDisclaimer={false}
-      />
-    </div>
-  );
-}
-
-/** The notification list. Its own component, so a tool card that mounts or
- *  unmounts renders this list again, not the transcript. */
-function SessionNotifications({ approvals, toolApprovals, notices, toolStatuses, onDismiss }: {
-  approvals: ApprovalRow[];
-  toolApprovals: ToolApprovals;
-  notices: RuntimeNoticeRow[];
-  toolStatuses: ToolStatusRow[];
-  onDismiss: () => void;
-}) {
-  const listed = useListedApprovals(approvals, toolApprovals);
-  const [region, setRegion] = useState<HTMLDivElement | null>(null);
-  const { moreBelow, moreAbove } = useRegionMetrics(region);
-  const count = listed.length + notices.length + toolStatuses.length;
-  if (count === 0) return null;
-  return (
-    <div className="shrink-0 border-b border-outline-variant bg-surface px-4 py-2">
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-on-surface-variant">
-        <p>{count} session {count === 1 ? "notification" : "notifications"}{notices.some(row => row.level === "error") ? " · Error" : ""}{notices.some(row => row.level === "warning") ? " · Warning" : ""}</p>
-      {notices.length + toolStatuses.length > 0 && (
-        <button type="button" className="self-end rounded-sm text-sm text-on-surface-variant underline underline-offset-2 outline-none hover:text-on-surface focus-visible:ring-[3px] focus-visible:ring-ring/50" onClick={onDismiss}>
-          Dismiss notifications
-        </button>
-      )}
-      </div>
-      <div ref={setRegion} role="region" aria-label="Session notifications" tabIndex={0} className="max-h-[30vh] scroll-py-2 space-y-2 overflow-y-auto overscroll-contain rounded-sm p-1 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 [scrollbar-gutter:stable]">
-      {listed.map((row) => (
-        <ApprovalRowView key={row.rowId} row={row} onDecision={toolApprovals.onDecision} />
-      ))}
-      {notices.map((row) => (
-        <RuntimeNoticeRowView key={row.rowId} row={row} />
-      ))}
-      {toolStatuses.map((row) => (
-        <ToolStatusRowView key={row.rowId} row={row} />
-      ))}
-      </div>
-      {moreBelow || moreAbove ? <p className="mt-1 border-t border-outline-variant bg-surface pt-1 text-center text-xs text-on-surface-variant">{moreBelow ? "Scroll for more notifications" : "Scroll up for earlier notifications"}</p> : null}
-    </div>
-  );
-}
-
-// A short connection, such as the one after a turn ends, finishes before this
-// delay, so the status does not flash on each turn.
-const CONNECTION_STATUS_DELAY_MS = 400;
-
-/** True once `flag` has stayed true for `delayMs`. False as soon as it is false. */
-function useDelayedFlag(flag: boolean, delayMs: number): boolean {
-  const [shown, setShown] = useState(false);
-  useEffect(() => {
-    if (!flag) return;
-    const timer = setTimeout(() => setShown(true), delayMs);
-    return () => {
-      clearTimeout(timer);
-      setShown(false);
-    };
-  }, [flag, delayMs]);
-  return flag && shown;
-}
-
-/** Says why the chat cannot send yet while it waits for its history. The
- *  shown messages stay, and so does the rest of the bar. It sits beside the
- *  model control (the Side panel button keeps the left edge). On a narrow bar
- *  it takes the first row, so the controls keep their rows. */
-function ConnectionStatus({ restoredBefore }: { restoredBefore: boolean }) {
-  return (
-    <p role="status" className="flex min-w-0 items-center gap-1.5 text-xs text-on-surface-variant @max-md:order-first @max-md:basis-full">
-      <Loader2Icon aria-hidden="true" className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
-      <span>{restoredBefore ? "Reconnecting…" : "Loading chat…"}</span>
-    </p>
   );
 }
 
