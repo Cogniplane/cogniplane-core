@@ -48,7 +48,7 @@ import {
 } from "@ag-ui/client";
 import {
   buildGenerativeUIPrompt, envelopeToManifest, readCopilotKitUIEnvelope,
-  GENERATIVE_UI_CONTEXT_DESCRIPTION, type GenerativeUIManifest, type GenerativeUISurfaceSummary
+  GENERATIVE_UI_ACTIVITY_TYPE, GENERATIVE_UI_CONTEXT_DESCRIPTION, type GenerativeUIManifest, type GenerativeUISurfaceSummary
 } from "@copilotkit/shared";
 import {
   CogniplaneCustomEventSchema, GENERATIVE_UI_CATALOG_ID, GENERATIVE_UI_TARGETS, MAX_GENERATIVE_UI_CONTEXT_LENGTH,
@@ -305,6 +305,26 @@ const TRANSCRIPT_SUBSCRIBER: AgentSubscriber = {
   // the transcript.
   onMessagesSnapshotEvent({ input }) {
     return isReconnectRun(input) ? { messages: [] } : undefined;
+  },
+  // The general JSON Patch reducer clones the whole activity twice. The
+  // server only appends operations and replaces status on this fast path.
+  // Leave unfamiliar patches to the SDK, including edits to older operations.
+  onActivityDeltaEvent({ event, messages, activityMessage }) {
+    if (event.activityType !== GENERATIVE_UI_ACTIVITY_TYPE || activityMessage?.activityType !== event.activityType) return;
+    const content = activityMessage.content;
+    if (!Array.isArray(content.operations)) return;
+    const operations = content.operations.slice();
+    let status = content.status;
+    for (const change of event.patch) {
+      if (change.op === "add" && change.path === "/operations/-") operations.push(change.value);
+      else if (change.op === "replace" && change.path === "/status") status = change.value;
+      else return;
+    }
+    const index = messages.findIndex((message) => message.id === event.messageId);
+    if (index < 0) return;
+    const next = messages.slice();
+    next[index] = { ...activityMessage, content: { ...content, operations, status } };
+    return { messages: next, stopPropagation: true };
   },
   onCustomEvent({ event, messages, input }) {
     const parsed = CogniplaneCustomEventSchema.safeParse(event);

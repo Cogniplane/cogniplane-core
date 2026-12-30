@@ -310,6 +310,9 @@ scheduled turns:
   text and status first. If that write fails or updates no row, the turn cannot
   report success.
 - Reasoning, plan, notices and tool results follow as best-effort writes.
+  The writer batches queued updates to different tools and preserves each
+  tool's update order. If a batch fails, it retries each row separately.
+  An MCP App still needs its own confirmed write before publication.
 - A tool call with no result can be stored as `in_progress` or `failed`
   (`turn-transcript.ts`, `message-store.ts`); how it shows: [tool
   cards](chat-ui.md#tool-cards).

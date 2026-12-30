@@ -235,3 +235,62 @@ describe("custom event storage classification", () => {
     });
   });
 });
+
+describe("TurnTranscript tool batches", () => {
+  it("saves each progress transition once per tool, with a barrier at settleProgress", async () => {
+    const batches: string[][] = [];
+    const messages = {
+      updateContent: async () => ({}),
+      upsertToolResults: async (rows: Array<{ toolResultId: string; input: string; status: string }>) => {
+        batches.push(rows.map((row) => [row.toolResultId, row.input ? "args" : "empty", row.status].join("/")));
+      }
+    } as unknown as TurnTranscriptMessages;
+    const transcript = new TurnTranscript({ messages, tenantId: "t", sessionId: "s", userId: "u", messageId: "a" });
+    for (const event of [...started("a"), ...started("b")]) transcript.apply(event, { saveProgress: true });
+    await transcript.settleProgress();
+    expect(batches).toEqual([
+      ["a/empty/in_progress", "b/empty/in_progress"],
+      ["a/args/in_progress", "b/args/in_progress"]
+    ]);
+    for (const id of ["b", "a"]) transcript.apply(returned(id, "ok"), { saveProgress: true });
+    await transcript.finalize();
+    expect(batches).toHaveLength(3);
+    expect(batches[2]).toEqual(["b/args/completed", "a/args/completed"]);
+  });
+
+  it("bounds scheduled writes by row count and payload size", async () => {
+    const sizes: number[] = [];
+    const messages = {
+      updateContent: async () => ({}),
+      upsertToolResults: async (rows: unknown[]) => { sizes.push(rows.length); },
+      upsertToolResult: async (row: unknown) => { sizes.push(1); return row; }
+    } as unknown as TurnTranscriptMessages;
+    const transcript = new TurnTranscript({ messages, tenantId: "t", sessionId: "s", userId: "u", messageId: "a" });
+    for (let index = 0; index < 53; index++) {
+      const id = String(index);
+      for (const event of started(id)) transcript.apply(event);
+      transcript.apply(returned(id, index < 50 ? "ok" : "x".repeat(700_000)));
+    }
+    await transcript.finalize();
+    expect(sizes).toEqual([50, 2, 1]);
+  });
+
+  it("isolates a failed batch and retries only unsaved results on finalization", async () => {
+    const writes: string[] = [];
+    const messages = {
+      updateContent: async () => ({}),
+      upsertToolResults: async () => { throw new Error("batch failure"); },
+      upsertToolResult: async (row: { toolResultId: string }) => {
+        writes.push(row.toolResultId);
+        if (writes.length === 1) throw new Error("first row failed");
+        return row;
+      }
+    } as unknown as TurnTranscriptMessages;
+    const transcript = new TurnTranscript({ messages, tenantId: "t", sessionId: "s", userId: "u", messageId: "a" });
+    for (const id of ["a", "b"]) transcript.apply(started(id)[0]!, { saveProgress: true });
+    await transcript.settleProgress();
+    expect(writes).toEqual(["a", "b"]);
+    expect((await transcript.finalize()).persisted).toBe(true);
+    expect(writes).toEqual(["a", "b", "a"]);
+  });
+});

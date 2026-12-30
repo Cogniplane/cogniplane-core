@@ -981,54 +981,24 @@ export class MessageStore {
   }
 
   async upsertToolResult(input: UpsertToolResultInput): Promise<ToolResultRecord> {
-    return withTenantScope(this.db, input.tenantId, async (client) => {
-    const upsertedToolResult = await client.query(
-      `
-        INSERT INTO message_tool_results (
-          tenant_id,
-          tool_result_id,
-          message_id,
-          session_id,
-          user_id,
-          kind,
-          title,
-          status,
-          command_text,
-          cwd,
-          server_name,
-          tool_name,
-          input_text,
-          output_text,
-          exit_code,
-          duration_ms,
-          text_offset,
-          mcp_app
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb)
-        ON CONFLICT (tool_result_id)
-        DO UPDATE SET
-          kind = EXCLUDED.kind,
-          title = EXCLUDED.title,
-          status = EXCLUDED.status,
-          command_text = EXCLUDED.command_text,
-          cwd = EXCLUDED.cwd,
-          server_name = EXCLUDED.server_name,
-          tool_name = EXCLUDED.tool_name,
-          input_text = EXCLUDED.input_text,
-          output_text = EXCLUDED.output_text,
-          exit_code = EXCLUDED.exit_code,
-          duration_ms = EXCLUDED.duration_ms,
-          -- ui_resources is not written. A retained legacy value stays as it is.
-          -- Preserve an earlier non-null value: an in-progress upsert writes NULL
-          -- before completion carries the app call, so COALESCE stops the first
-          -- write from clobbering the second on the conflict path.
-          mcp_app = COALESCE(EXCLUDED.mcp_app, message_tool_results.mcp_app),
-          text_offset = COALESCE(EXCLUDED.text_offset, message_tool_results.text_offset),
-          updated_at = NOW()
-        RETURNING
-          ${TOOL_RESULT_RETURNING_COLUMNS}
-      `,
-      [
+    const [saved] = await this.writeToolResults([input], true);
+    return mapToolResult(saved!);
+  }
+
+  /** One ordered insert per batch. Each tool can occur only once per ON CONFLICT statement. */
+  async upsertToolResults(inputs: UpsertToolResultInput[]): Promise<void> {
+    if (inputs.length) await this.writeToolResults(inputs, false);
+  }
+
+  private async writeToolResults(inputs: UpsertToolResultInput[], returnRow: boolean) {
+    const { tenantId, messageId, sessionId, userId } = inputs[0]!;
+    const values: unknown[] = [];
+    const tuples = inputs.map((input) => {
+      if (input.tenantId !== tenantId || input.messageId !== messageId ||
+          input.sessionId !== sessionId || input.userId !== userId) {
+        throw new Error("Tool results must belong to the same message.");
+      }
+      const fields = [
         input.tenantId,
         input.toolResultId,
         input.messageId,
@@ -1050,10 +1020,61 @@ export class MessageStore {
         input.durationMs,
         input.textOffset,
         serializeMcpApp(input.mcpApp)
-      ]
-    );
-
-      return mapToolResult(upsertedToolResult.rows[0]);
+      ];
+      const offset = values.length;
+      values.push(...fields);
+      return `(${fields.map((_, i) => `$${offset + i + 1}`).join(", ")})`;
+    });
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const result = await client.query(
+        `
+          INSERT INTO message_tool_results (
+            tenant_id,
+            tool_result_id,
+            message_id,
+            session_id,
+            user_id,
+            kind,
+            title,
+            status,
+            command_text,
+            cwd,
+            server_name,
+            tool_name,
+            input_text,
+            output_text,
+            exit_code,
+            duration_ms,
+            text_offset,
+            mcp_app
+          )
+          VALUES ${tuples.join(", ")}
+          ON CONFLICT (tool_result_id)
+          DO UPDATE SET
+            kind = EXCLUDED.kind,
+            title = EXCLUDED.title,
+            status = EXCLUDED.status,
+            command_text = EXCLUDED.command_text,
+            cwd = EXCLUDED.cwd,
+            server_name = EXCLUDED.server_name,
+            tool_name = EXCLUDED.tool_name,
+            input_text = EXCLUDED.input_text,
+            output_text = EXCLUDED.output_text,
+            exit_code = EXCLUDED.exit_code,
+            duration_ms = EXCLUDED.duration_ms,
+            -- ui_resources is not written. A retained legacy value stays as it is.
+            -- Preserve an earlier non-null value: an in-progress upsert writes NULL
+            -- before completion carries the app call, so COALESCE stops the first
+            -- write from clobbering the second on the conflict path.
+            mcp_app = COALESCE(EXCLUDED.mcp_app, message_tool_results.mcp_app),
+            text_offset = COALESCE(EXCLUDED.text_offset, message_tool_results.text_offset),
+            updated_at = NOW()
+          ${returnRow ? `RETURNING ${TOOL_RESULT_RETURNING_COLUMNS}` : ""}
+        `,
+        values
+      );
+      if (result.rowCount !== inputs.length) throw new Error("Incomplete tool result write.");
+      return result.rows;
     });
   }
 

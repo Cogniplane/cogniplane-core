@@ -97,8 +97,16 @@ function parseInput(input: unknown): unknown {
   }
 }
 
+type SurfaceState = {
+  known: Set<string>;
+  created: Set<string>;
+  targets: Map<string, GenerativeUiTarget>;
+  activities: Map<string, RenderUiActivity>;
+};
+
 export class RenderUiTurn {
   private readonly calls = new Map<string, RenderUiCall>();
+  private completed?: { calls: RenderUiCall[]; state: SurfaceState };
 
   constructor(private readonly replyId: string) {}
 
@@ -121,11 +129,39 @@ export class RenderUiTurn {
     return placements;
   }
 
-  private build(placements?: Map<string, RenderUiActivity[]>) {
-    const known = new Set<string>();
-    const created = new Set<string>();
-    const targets = new Map<string, GenerativeUiTarget>();
-    const activities = new Map<string, RenderUiActivity>();
+  /** A late provider ID or parallel call can change earlier placements. Only
+   * reuse a contiguous, unchanged prefix with immutable, completed input. */
+  streamActivities(ordered: RenderUiCall[]): RenderUiActivity[] {
+    const calls = [...new Map(ordered.map((call) => [call.id, call])).values()];
+    if (this.completed?.calls.some((old, index) => {
+      const call = calls[index];
+      return !call || old.id !== call.id || old.input !== call.input ||
+        old.status !== call.status || old.output !== call.output;
+    })) this.completed = undefined;
+
+    const start = this.completed?.calls.length ?? 0;
+    let end = start;
+    while (end < calls.length && calls[end]!.status !== "streaming" && typeof calls[end]!.input === "string") end++;
+    if (end > start) {
+      const state = this.build(undefined, calls.slice(start, end), this.completed?.state);
+      const prefix = calls.slice(0, end).map(({ id, status, input, output }) => ({ id, status, input, output }));
+      this.completed = { calls: prefix, state };
+    }
+    const state = end === calls.length && this.completed
+      ? this.completed.state
+      : this.build(undefined, calls.slice(end), this.completed?.state);
+    return [...state.activities.values()];
+  }
+
+  private build(
+    placements?: Map<string, RenderUiActivity[]>,
+    calls: Iterable<RenderUiCall> = this.calls.values(),
+    base?: SurfaceState
+  ) {
+    const known = new Set(base?.known);
+    const created = new Set(base?.created);
+    const targets = new Map(base?.targets);
+    const activities = new Map(base?.activities);
     function addActivity(key: string, callId: string, activity: RenderUiActivity) {
       activities.set(key, activity);
       if (!placements) return;
@@ -134,7 +170,7 @@ export class RenderUiTurn {
       else placements.set(callId, [activity]);
     }
     const results = new Map<string, { rendered: string[]; rejected: GenerativeUIRejectedOperation[] }>();
-    for (const call of this.calls.values()) {
+    for (const call of calls) {
       const input = parseInput(call.input);
       const rejected: GenerativeUIRejectedOperation[] = [];
       const rendered = new Set<string>();
@@ -181,7 +217,14 @@ export class RenderUiTurn {
             targets.set(surfaceId!, target);
           }
           if (kind === "deleteSurface") known.delete(surfaceId!);
-          let activity = activities.get(`surface:${surfaceId}`);
+          const key = `surface:${surfaceId}`;
+          let activity = activities.get(key);
+          // A preview must never mutate a completed surface or an earlier event.
+          if (activity && activity === base?.activities.get(key)) {
+            const content = activity.content;
+            activity = { ...activity, content: { ...content, operations: content.operations.slice(), rejected: content.rejected.slice() } };
+            activities.set(key, activity);
+          }
           if (!activity) {
             activity = {
               id: generativeUISurfaceMessageId(ns),
@@ -196,7 +239,7 @@ export class RenderUiTurn {
                 rejected: []
               }
             };
-            addActivity(`surface:${surfaceId}`, call.id, activity);
+            addActivity(key, call.id, activity);
           }
           const op = parsed.data as A2UIOperation;
           const operationPayload = (op as unknown as Record<string, Record<string, unknown>>)[kind!]!;
@@ -231,7 +274,7 @@ export class RenderUiTurn {
       }
       results.set(call.id, { rendered: [...rendered], rejected });
     }
-    return { activities, results };
+    return { known, created, targets, activities, results };
   }
 }
 

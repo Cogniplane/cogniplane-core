@@ -17,7 +17,7 @@ import { LoadMore } from "./load-more";
 import { SessionActionMenu } from "./session-action-menu";
 import { SessionStatusIndicator } from "./session-status";
 import { resolveSessionStatus } from "./session-status.logic";
-import { formatCompactTime, groupSessions, initialsOf, totalGroupedCount } from "./session-sidebar.logic";
+import { formatCompactTime, groupProjectSessions, groupSessions, initialsOf, totalGroupedCount } from "./session-sidebar.logic";
 
 export type SessionSidebarListModel = {
   sessions: Session[];
@@ -105,14 +105,7 @@ export function SessionSidebar({ list, rename, deletion, pinning, archive, proje
   );
 
   const projectGroups = useMemo(
-    () => activeProjects
-      .map((project) => {
-        const projectNameMatches = normalizedQuery !== "" && project.name.toLowerCase().includes(normalizedQuery);
-        const sessions = list.sessions.filter((session) => session.projectId === project.projectId &&
-          (serverSearch || !normalizedQuery || projectNameMatches || session.sessionName.toLowerCase().includes(normalizedQuery)));
-        return { project, sessions, projectNameMatches };
-      })
-      .filter(({ projectNameMatches, sessions }) => !normalizedQuery || projectNameMatches || sessions.length > 0),
+    () => groupProjectSessions(activeProjects, list.sessions, normalizedQuery, serverSearch),
     [list.sessions, activeProjects, normalizedQuery, serverSearch]
   );
   // A search can match sessions of projects that are not loaded yet. Show

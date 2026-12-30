@@ -31,7 +31,7 @@ import {
   type AccumulatedToolResult
 } from "./agui-turn-accumulator.js";
 import { interruptedFinishReason, isAGUIInterruptedFinish } from "./pi-durable/agui-events.js";
-import type { MessageStore } from "./message-store.js";
+import type { MessageStore, UpsertToolResultInput } from "./message-store.js";
 import { redactSecrets } from "../lib/redact-secrets.js";
 
 export const GENERIC_TURN_FAILURE = "The assistant run failed.";
@@ -54,7 +54,13 @@ export type FinalizedTurn = {
 export type TurnTranscriptMessages = Pick<
   MessageStore,
   "updateContent" | "updateStreamingContent" | "upsertToolResult" | "setRuntimeNotices"
->;
+> & Partial<Pick<MessageStore, "upsertToolResults">>;
+
+type ToolSnapshot = { result: AccumulatedToolResult; text: string };
+const MAX_TOOL_BATCH = 50;
+// A typical call queues start, arguments and result before the next database round trip.
+const MAX_PENDING_SNAPSHOTS = 3 * MAX_TOOL_BATCH;
+const MAX_BATCH_TEXT = 2_000_000;
 
 type TurnTranscriptLogger = {
   warn(payload: unknown, message: string): void;
@@ -144,6 +150,7 @@ export class TurnTranscript {
   private notices: unknown[] = [];
   private noticeVersion = 0;
   private savedNoticeVersion = 0;
+  private pendingTools?: ToolSnapshot[];
   private progress: Promise<void> = Promise.resolve();
   private finalized: Promise<FinalizedTurn> | null = null;
 
@@ -202,7 +209,7 @@ export class TurnTranscript {
   }
 
   // Queues the mid-turn write for an event already recorded: plan, runtime
-  // notices, or the affected tool result. Other events queue nothing. Writes run in order and are best effort.
+  // notices, or the affected tool result. A plan or notice closes the current batch.
   private queueProgress(event: BaseEvent, custom: CogniplaneCustomEvent | null): void {
     const plan = event.type === EventType.STATE_DELTA ? this.turn.planMarkdown : undefined;
     let toolId: string | undefined;
@@ -216,9 +223,18 @@ export class TurnTranscript {
     if (write?.kind === "notices") notices = { snapshot: this.notices.slice(), version: this.noticeVersion };
     const tool = toolId ? this.turn.toolResult(toolId) : undefined;
     if (plan === undefined && !notices && !tool) return;
-    const assistantText = this.turn.assistantText;
     const { messages, tenantId, messageId, userId } = this.input;
+    // Only collect events already waiting for the writer. Never delay a live
+    // update to fill a batch, and never append to an in-flight write.
+    const snapshot = tool ? { result: tool, text: this.turn.assistantText } : undefined;
+    if (snapshot && messages.upsertToolResults && this.pendingTools && this.pendingTools.length < MAX_PENDING_SNAPSHOTS) {
+      this.pendingTools.push(snapshot);
+      return;
+    }
+    const batch = snapshot ? [snapshot] : undefined;
+    this.pendingTools = batch;
     this.progress = this.progress.then(async () => {
+      if (this.pendingTools === batch) this.pendingTools = undefined;
       try {
         if (plan !== undefined && plan !== this.savedPlan) {
           await messages.updateStreamingContent(tenantId, messageId, userId, { planContent: plan });
@@ -228,7 +244,7 @@ export class TurnTranscript {
           await messages.setRuntimeNotices(tenantId, messageId, userId, notices.snapshot);
           this.savedNoticeVersion = notices.version;
         }
-        if (tool) await this.persistTool(tool, assistantText);
+        if (batch) await this.persistTools(batch);
       } catch (err) {
         this.input.logger?.warn({ err, sessionId: this.input.sessionId }, "failed to save AG-UI turn progress");
       }
@@ -339,7 +355,8 @@ export class TurnTranscript {
       this.savedNoticeVersion = this.noticeVersion;
     }
 
-    for (const result of this.turn.toolResults()) await this.persistTool(result);
+    const results = this.turn.toolResults();
+    await this.persistTools(results.map((result) => ({ result, text: this.turn.assistantText })));
   }
 
   // Queued writes can refer to earlier text. Reuse offsets only for the same snapshot.
@@ -348,25 +365,73 @@ export class TurnTranscript {
     return this.offsets.remap(offset);
   }
 
-  private async persistTool(result: AccumulatedToolResult, assistantText = this.turn.assistantText): Promise<void> {
-    const stored = {
-      ...result,
-      textOffset: this.remapOffset(assistantText, result.textOffset)
-    };
-    const fingerprint = JSON.stringify(stored);
-    if (this.savedTools.get(result.toolResultId) === fingerprint) return;
-    const saved = await this.input.messages.upsertToolResult({
-      tenantId: this.input.tenantId,
-      messageId: this.input.messageId,
-      sessionId: this.input.sessionId,
-      userId: this.input.userId,
-      ...stored
-    });
-    if (result.mcpApp) {
-      if (saved.mcpApp) this.savedAppCalls.add(result.toolResultId);
-      else this.input.logger?.warn({ toolCallId: result.toolResultId, sessionId: this.input.sessionId },
-        "MCP App result was not saved; suppressing the live app");
+  private async persistTools(snapshots: ToolSnapshot[]): Promise<void> {
+    // PostgreSQL cannot update one row twice in one INSERT. Keep every
+    // transition in order per tool, batching the first writes together, then
+    // the second writes, etc. The first writes also determine history order.
+    const rounds: ToolSnapshot[][] = [];
+    const counts = new Map<string, number>();
+    for (const snapshot of snapshots) {
+      const id = snapshot.result.toolResultId;
+      const index = counts.get(id) ?? 0;
+      (rounds[index] ??= []).push(snapshot);
+      counts.set(id, index + 1);
     }
-    this.savedTools.set(result.toolResultId, fingerprint);
+    for (const round of rounds) {
+      let batch: ToolSnapshot[] = [];
+      let chars = 0;
+      for (const snapshot of round) {
+        const { input, output, mcpApp } = snapshot.result;
+        const size = input.length + output.length;
+        // An MCP App is published only if the single-row write returns it.
+        if (batch.length && (batch.length >= MAX_TOOL_BATCH || chars + size > MAX_BATCH_TEXT || mcpApp)) {
+          await this.persistRound(batch);
+          batch = [];
+          chars = 0;
+        }
+        if (mcpApp) await this.persistRound([snapshot]);
+        else {
+          batch.push(snapshot);
+          chars += size;
+        }
+      }
+      if (batch.length) await this.persistRound(batch);
+    }
+  }
+
+  private async persistRound(round: ToolSnapshot[]): Promise<void> {
+    const { messages, tenantId, userId, sessionId, messageId, logger } = this.input;
+    const inputs: UpsertToolResultInput[] = [];
+    const fingerprints = new Map<string, string>();
+    for (const { result, text } of round) {
+      const stored = { ...result, textOffset: this.remapOffset(text, result.textOffset) };
+      const fingerprint = JSON.stringify(stored);
+      if (this.savedTools.get(result.toolResultId) === fingerprint) continue;
+      fingerprints.set(result.toolResultId, fingerprint);
+      inputs.push({ tenantId, messageId, sessionId, userId, ...stored });
+    }
+
+    if (inputs.length > 1 && messages.upsertToolResults) {
+      try {
+        await messages.upsertToolResults(inputs);
+        for (const [id, fingerprint] of fingerprints) this.savedTools.set(id, fingerprint);
+        return;
+      } catch (err) {
+        // A bad row must not prevent the other tools from reaching history.
+        logger?.warn({ err, sessionId }, "Tool batch failed, saving each result separately");
+      }
+    }
+    for (const input of inputs) {
+      try {
+        const saved = await messages.upsertToolResult(input);
+        if (input.mcpApp) {
+          if (saved.mcpApp) this.savedAppCalls.add(input.toolResultId);
+          else logger?.warn({ toolCallId: input.toolResultId, sessionId }, "MCP App result was not saved; suppressing the live app");
+        }
+        this.savedTools.set(input.toolResultId, fingerprints.get(input.toolResultId)!);
+      } catch (err) {
+        logger?.warn({ err, sessionId }, "Failed to save tool result");
+      }
+    }
   }
 }

@@ -60,10 +60,12 @@ Standard A2UI v1.0 catalog `cogniplane/standard@1`, rendered by CopilotKit.
   create before update or delete; a deleted id cannot return in the same turn; a
   surface keeps the target it was created with. The browser stays authoritative
   for component and prop validation. MCP tools cannot use the name `render_ui`.
-- `services/pi-durable/render-ui-stream.ts` emits cumulative
-  `generative-ui-surface` activity snapshots while arguments stream. History
-  rebuilds the same activities from saved tool input (`RenderUiTurn`). Surface
-  ids include the assistant reply id.
+- `services/pi-durable/render-ui-stream.ts` sends a full activity snapshot
+  when a surface appears. If the previous operations still match, an AG-UI
+  activity delta can append operations and replace the status. Corrections,
+  withdrawals and errors use full snapshots. History rebuilds the same
+  activities from saved tool input (`RenderUiTurn`). Surface ids include the
+  assistant reply id.
 - Earlier user values go back to the model as read-only records, newest first,
   within `MAX_EARLIER_VALUE_CHARS` per text value and
   `MAX_EARLIER_RECORDS_CHARS` in total

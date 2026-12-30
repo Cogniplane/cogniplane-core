@@ -385,6 +385,34 @@ describe("DeepAgentsBrowserAgent transcript", () => {
     ({ id, role: "assistant", toolCalls: [{ id: toolCallId, type: "function", function: { name: "list_files", arguments: "{}" } }] });
   const result = (toolCallId: string) => ({ id: `${toolCallId}:result`, role: "tool", toolCallId, content: "a.ts" });
 
+  it("applies append and status deltas once and leaves corrections to the SDK on replay", async () => {
+    const activity = { messageId: "ui", activityType: "generative-ui-surface" };
+    const delta = (patch: object[]) => ({ ...activity, type: EventType.ACTIVITY_DELTA, patch });
+    const run = { threadId: "s-1", runId: "live" };
+    stubConnections({ events: [
+      ...historyRun([USER], "attached"),
+      { type: EventType.RUN_STARTED, ...run },
+      { type: EventType.ACTIVITY_SNAPSHOT, ...activity, content: { operations: [1], status: "ready" } },
+      delta([{ op: "add", path: "/operations/-", value: 2 }, { op: "replace", path: "/status", value: "streaming" }]),
+      delta([{ op: "add", path: "/operations/-", value: 3 }, { op: "replace", path: "/operations/0", value: 4 }]),
+      delta([{ op: "replace", path: "/status", value: "ready" }]),
+      { type: EventType.RUN_FINISHED, ...run }
+    ] });
+    const agent = new ProbeAgent({ sessionId: "s-1" });
+    const states: unknown[] = [];
+    agent.subscribe({ onMessagesChanged({ messages }) {
+      const last = messages.at(-1);
+      if (last?.role === "activity") states.push(last.content);
+    } });
+    await agent.connectAgent();
+    expect(states).toEqual([
+      { operations: [1], status: "ready" },
+      { operations: [1, 2], status: "streaming" },
+      { operations: [4, 2, 3], status: "streaming" },
+      { operations: [4, 2, 3], status: "ready" }
+    ]);
+  });
+
   it("restores the final order after an unavailable partial reply grows", async () => {
     // The saved partial reply, while the turn ran without a replay.
     const partial = [

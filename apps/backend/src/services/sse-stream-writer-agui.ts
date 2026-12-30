@@ -42,7 +42,7 @@ import { SseWriter, type RawSseResponse } from "./sse-writer.js";
 import { interruptedResult } from "./pi-durable/agui-events.js";
 import type { TurnEventLog } from "./turn-event-log.js";
 import { bindTurnToolContext } from "./turn-execution.js";
-import { TurnTranscript, classifyTurnFailure, type TurnOutcome } from "./turn-transcript.js";
+import { TurnTranscript, classifyTurnFailure, type TurnOutcome, type TurnTranscriptMessages } from "./turn-transcript.js";
 
 const SSE_HEARTBEAT_INTERVAL_MS = 20_000;
 
@@ -78,7 +78,7 @@ export type StreamAssistantReplyAGUIInput = {
   /** Aborted by Stop or shutdown, including while the request prepares the turn. */
   cancelSignal?: AbortSignal;
   reply: FastifyReply;
-  messages: Pick<MessageStore, "create" | "updateContent" | "updateStreamingContent" | "upsertToolResult" | "setRuntimeNotices">;
+  messages: Pick<MessageStore, "create"> & TurnTranscriptMessages;
   toolContexts: Pick<ToolExecutionContextStore, "create">;
   runtimeAdapter: {
     createSession(input: {

@@ -1,8 +1,9 @@
 import { describe, expect, test } from "vitest";
-import type { Session } from "@cogniplane/shared-types";
+import type { Project, Session } from "@cogniplane/shared-types";
 
 import {
   formatCompactTime,
+  groupProjectSessions,
   groupSessions,
   initialsOf,
   isToday,
@@ -158,4 +159,23 @@ test("search preserves display order and live status, even when results overlap"
   const display = [live, makeSession({ sessionId: "hidden" }), other];
   expect(matchingSessions(display, [other, makeSession({ sessionId: "live" }), other])).toEqual([live, other]);
   expect(matchingSessions(display, [])).toEqual([]);
+});
+
+test("project groups preserve both orders and distinguish server results from local search", () => {
+  const projects = [
+    { projectId: "b", name: "Budget" }, { projectId: "a", name: "Plans" }, { projectId: "c", name: "Empty" }
+  ] as Project[];
+  const rows = [
+    makeSession({ projectId: "a", sessionId: "1", sessionName: "Budget plan" }),
+    makeSession({ projectId: "b", sessionId: "2" }),
+    makeSession({ projectId: "a", sessionId: "3" }),
+    makeSession({ projectId: "other", sessionId: "4" }),
+    makeSession({ sessionId: "5" })
+  ];
+  const groups = (q: string, server = false) => groupProjectSessions(projects, rows, q, server)
+    .map(({ project, sessions }) => [project.projectId, sessions.map((s) => s.sessionId)]);
+  expect(groups("")).toEqual([["b", ["2"]], ["a", ["1", "3"]], ["c", []]]);
+  expect(groups("budget")).toEqual([["b", ["2"]], ["a", ["1"]]]);
+  expect(groups("empty")).toEqual([["c", []]]);
+  expect(groups("budget", true)).toEqual([["b", ["2"]], ["a", ["1", "3"]]]);
 });

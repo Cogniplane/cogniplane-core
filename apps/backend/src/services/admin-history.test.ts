@@ -5,6 +5,14 @@ import { compareSettings } from "./admin-settings-comparison.js";
 
 const row = (payload: unknown, id = "1"): HistoryRow => ({ id, payload, event_type: "admin.tenant_settings.updated", created_at: "2026-09-27T12:00:00.000001Z", user_id: "actor", display_name: "Alex" });
 describe("admin history read boundary", () => {
+  test("formats budget limits and fractional charges without rounding to cents", () => {
+    const budget = (limit: number | null, hold: number) => projectHistoryEvent({
+      ...row({ monthlyLimitUsd: limit, turnReservationUsd: hold }), event_type: "model_spending_policy_updated"
+    }).details.map((detail) => detail.value);
+    expect(budget(1234, 0.000012)).toEqual(["$1,234.00", "$0.000012"]);
+    expect(budget(null, 0)).toEqual(["No limit", "$0.00"]);
+    expect(budget(-1, NaN)).toEqual([]);
+  });
   test("rejects malformed and overflowing IDs without throwing or rounding", () => {
     for (const id of ["abc", "-1", "0", "1.5", "9223372036854775808", "1e3"]) expect(AdminHistoryIdSchema.safeParse(id).success).toBe(false);
     expect(AdminHistoryIdSchema.parse("9007199254740993")).toBe("9007199254740993");

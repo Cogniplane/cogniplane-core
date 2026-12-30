@@ -5,6 +5,7 @@ import { z } from "zod";
 import { MessagePostRequestSchema } from "@cogniplane/shared-types";
 import type { ProjectInstructionsSnapshot, ModelProvider } from "@cogniplane/shared-types";
 
+import type { TurnTranscriptMessages } from "../services/turn-transcript.js";
 import type { AppDependencies } from "../app-dependencies.js";
 import type { RuntimeAdapter } from "../runtime-contracts.js";
 import { apiError, notFoundError, requestError } from "../lib/http-errors.js";
@@ -74,7 +75,7 @@ export type MessageRouteStores = {
   storage: AppDependencies["artifactStorage"];
   limits: AppDependencies["limits"];
   modelSpending?: Pick<AppDependencies["modelSpending"], "hasLimit">;
-  messages: Pick<AppDependencies["messages"], "create" | "addTokenUsage" | "setCostUsd" | "updateContent" | "updateStreamingContent" | "upsertToolResult" | "setRuntimeNotices">;
+  messages: Pick<AppDependencies["messages"], "create" | "addTokenUsage" | "setCostUsd"> & TurnTranscriptMessages;
   toolContexts: Pick<AppDependencies["toolContexts"], "create" | "currentOwnerSecurityVersion">;
   dynamicConfig: Pick<AppDependencies["dynamicConfig"], "getOrCreateTenantSettings">;
   customModels: Pick<AppDependencies["customModels"], "list">;

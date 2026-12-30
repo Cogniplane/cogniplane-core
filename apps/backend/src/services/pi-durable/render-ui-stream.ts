@@ -1,4 +1,4 @@
-import { EventType, type BaseEvent } from "@ag-ui/core";
+import { EventType, type ActivityDeltaEvent, type BaseEvent } from "@ag-ui/core";
 import { A2UI_VERSION, RenderUIArgsStream } from "@copilotkit/shared";
 import { MAX_RENDER_UI_ARGS_CHARS } from "@cogniplane/shared-types";
 import {
@@ -33,7 +33,11 @@ export class RenderUiStream {
     return [...this.calls.values()].sort((a, b) => a.order - b.order || a.index - b.index);
   }
 
-  constructor(private readonly replyId: string) {}
+  private readonly turn: RenderUiTurn;
+
+  constructor(replyId: string) {
+    this.turn = new RenderUiTurn(replyId);
+  }
 
   priorCompletedCalls(): RenderUiCall[] {
     return this.orderedCalls()
@@ -157,11 +161,9 @@ export class RenderUiStream {
   }
 
   private snapshots(final = false): BaseEvent[] {
-    const turn = new RenderUiTurn(this.replyId);
-    for (const call of this.orderedCalls()) {
-      if (call.name === GENERATIVE_UI_RENDER_TOOL && call.input !== null) turn.set(call);
-    }
-    const activities = turn.activities();
+    const activities = this.turn.streamActivities(this.orderedCalls().filter(
+      (call) => call.name === GENERATIVE_UI_RENDER_TOOL && call.input !== null
+    ));
     const currentIds = new Set(activities.map((activity) => activity.id));
     for (const [id, old] of this.previous) {
       if (currentIds.has(id)) continue;
@@ -183,11 +185,13 @@ export class RenderUiStream {
     }
     const events: BaseEvent[] = [];
     for (const activity of activities) {
+      const previous = this.previous.get(activity.id);
+      if (previous === activity) continue;
       const serialized = JSON.stringify(activity.content);
       if (this.emitted.get(activity.id) === serialized) continue;
       this.emitted.set(activity.id, serialized);
       this.previous.set(activity.id, activity);
-      events.push({
+      events.push(appendDelta(previous, activity) ?? {
         type: EventType.ACTIVITY_SNAPSHOT,
         messageId: activity.id,
         activityType: activity.activityType,
@@ -196,4 +200,29 @@ export class RenderUiStream {
     }
     return events;
   }
+}
+
+// Send a full snapshot on creation, correction, withdrawal or failure. Only
+// append to an exact prefix, since a provider can revise its streamed input.
+function appendDelta(previous: RenderUiActivity | undefined, activity: RenderUiActivity): ActivityDeltaEvent | undefined {
+  const before = previous?.content;
+  const after = activity.content;
+  if (!before || before.target !== after.target || before.rejected.length || after.rejected.length ||
+      before.operations.length === 0 || before.operations.length > after.operations.length ||
+      after.status === "error" || before.status === "error") return;
+  // A single create followed by its ready status stays self-contained.
+  if (after.operations.length === 1) return;
+  const patch: ActivityDeltaEvent["patch"] = [];
+  for (const [index, op] of before.operations.entries()) {
+    const next = after.operations[index];
+    if (op !== next && JSON.stringify(op) !== JSON.stringify(next)) return;
+  }
+  for (const value of after.operations.slice(before.operations.length)) {
+    if ("deleteSurface" in value) return;
+    patch.push({ op: "add", path: "/operations/-", value });
+  }
+  if (before.status !== after.status) patch.push({ op: "replace", path: "/status", value: after.status });
+  if (patch.length) return {
+    type: EventType.ACTIVITY_DELTA, messageId: activity.id, activityType: activity.activityType, patch
+  };
 }

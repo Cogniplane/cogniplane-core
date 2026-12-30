@@ -4,6 +4,7 @@ import { GENERATIVE_UI_PANEL_TARGET, MAX_RENDER_UI_ARGS_CHARS, MAX_RENDER_UI_OPE
 import { describe, expect, it, vi } from "vitest";
 
 import { toAguiMessages } from "../agui-history.js";
+import { TurnEventLog } from "../turn-event-log.js";
 import { LIST_TOOL_TEXT_MAX_CHARS } from "../message-store.js";
 import {
   executeRenderUiTool,
@@ -177,6 +178,72 @@ describe("executeRenderUiTool", () => {
 });
 
 describe("RenderUiStream", () => {
+  it("appends only new operations and status without mutating earlier snapshots", () => {
+    const stream = new RenderUiStream("a1");
+    const first = surfaces(stream.start("one", JSON.stringify(args(create()))))[0]!;
+    stream.end("one", false);
+    const next = stream.start("two", JSON.stringify(args(update(), update())));
+    const messageId = "genui:turn:a1:s";
+    expect(next).toEqual([{
+      type: EventType.ACTIVITY_DELTA, activityType: "generative-ui-surface", messageId,
+      patch: [
+        { op: "add", path: "/operations/-", value: update("turn:a1:s") },
+        { op: "add", path: "/operations/-", value: update("turn:a1:s") },
+        { op: "replace", path: "/status", value: "streaming" }
+      ]
+    }]);
+    expect(stream.end("two", false)).toMatchObject([{
+      type: EventType.ACTIVITY_DELTA, messageId, patch: [{ op: "replace", path: "/status", value: "ready" }]
+    }]);
+    expect(first.content).toMatchObject({ operations: [create("turn:a1:s")], status: "streaming" });
+    expect(stream.finish()).toEqual([]);
+  });
+
+  it("retains every update in a long replay and redacts new values inside patches", () => {
+    const stream = new RenderUiStream("a1");
+    const log = new TurnEventLog();
+    const value = "Bearer example-value-for-test-only";
+    for (let i = 0; i < 20; i++) {
+      const id = String(i);
+      const operations = Array.from({ length: 8 }, (_, j) => i + j === 0 ? create() : {
+        version: A2UI_VERSION, updateDataModel: { surfaceId: "s", path: "/total", value }
+      });
+      const input = JSON.stringify(args(...operations));
+      for (const chunk of input.match(/.{1,48}/g)!) {
+        for (const event of stream.push(id, [{ id, index: 0, name: "render_ui", args: chunk }])) log.append(event);
+      }
+      for (const event of [...stream.start(id, input, id), ...stream.end(id, false)]) log.append(event);
+    }
+    const replay = log.subscribe(0, () => {})?.replay;
+    expect(replay).toHaveLength(180);
+    expect(replay?.at(-1)?.event.type).toBe(EventType.ACTIVITY_DELTA);
+    expect(JSON.stringify(replay)).not.toContain("example-value-for-test-only");
+    log.close();
+  });
+
+  it("replaces a revised preview and emits complete snapshots for failures and deletes", () => {
+    const stream = new RenderUiStream("a1");
+    const id = "genui:turn:a1:s";
+    const preview = JSON.stringify(args(create(), update()));
+    stream.push("model", [{ index: 0, id: "a", name: "render_ui", args: preview }]);
+    const corrected = stream.start("one", JSON.stringify(args(create("s", "Corrected"), update())), "a");
+    expect(byId(corrected).get(id)?.operations).toEqual([create("turn:a1:s", "Corrected"), update("turn:a1:s")]);
+    expect(byId(stream.end("one", true)).get(id)).toMatchObject({ status: "error" });
+    const deletion = { version: A2UI_VERSION, deleteSurface: { surfaceId: "s" } };
+    expect(byId(stream.start("two", JSON.stringify(args(deletion)))).get(id)?.operations).toHaveLength(3);
+  });
+
+  it("invalidates completed calls when a late parallel call changes their order", () => {
+    const stream = new RenderUiStream("a1");
+    const input = JSON.stringify(args(create("s", "Later")));
+    stream.push("model", [{ id: "later", index: 1, name: "render_ui", args: input }]);
+    stream.start("two", input, "later");
+    stream.end("two", false);
+    const revised = stream.push("model", [{ id: "earlier", index: 0, name: "render_ui", args: JSON.stringify(args(create())) }]);
+    expect(byId(revised).get("genui:turn:a1:s")?.operations).toEqual([create("turn:a1:s")]);
+    expect(byId(revised).get("genui:error:turn:a1:two")).toMatchObject({ status: "error" });
+  });
+
   it("previews whole operations while arguments stream, and settles them when the tool ends", () => {
     const stream = new RenderUiStream("a1");
     const text = JSON.stringify(args(create("a"), create("b")));

@@ -94,6 +94,7 @@ const ENUMS: Record<string, readonly string[]> = {
 };
 const BOOLEANS = new Set(["reinstated", "platformAssignmentEnded", "enabled", "isBetaTester", "readsEnabled", "writesEnabled", "configChanged"]);
 const USD = new Set(["monthlyLimitUsd", "turnReservationUsd", "actualUsd"]);
+const usdFormatter = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 6 });
 function detailValue(key: string, value: unknown): string | null {
   if (ENUMS[key]) return typeof value === "string" && ENUMS[key].includes(value) ? value.replace(/[_-]/g, " ") : null;
   if (BOOLEANS.has(key)) return typeof value === "boolean" ? value ? "Yes" : "No" : null;
@@ -101,7 +102,7 @@ function detailValue(key: string, value: unknown): string | null {
   if (USD.has(key)) {
     if (key === "monthlyLimitUsd" && value === null) return "No limit";
     return typeof value === "number" && Number.isFinite(value) && value >= 0
-      ? new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 6 }).format(value) : null;
+      ? usdFormatter.format(value) : null;
   }
   if (["version", "revision", "contextWindow", "projectRolesRemoved", "cancelledReviews"].includes(key)) {
     return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? String(value) : null;

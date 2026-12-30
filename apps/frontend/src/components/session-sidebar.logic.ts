@@ -1,4 +1,4 @@
-import type { Session } from "@cogniplane/shared-types";
+import type { Project, Session } from "@cogniplane/shared-types";
 
 export type SessionGroups = {
   attention: Session[];
@@ -44,6 +44,27 @@ export function initialsOf(name: string | undefined, email: string | undefined):
 export function matchingSessions(display: Session[], matches: Session[]): Session[] {
   const ids = new Set(matches.map((session) => session.sessionId));
   return display.filter((session) => ids.has(session.sessionId));
+}
+
+export function groupProjectSessions(
+  projects: Project[], sessions: Session[], normalizedQuery: string, serverSearch: boolean
+) {
+  const byProject = new Map<string, Session[]>();
+  for (const session of sessions) {
+    if (!session.projectId) continue;
+    const group = byProject.get(session.projectId);
+    if (group) group.push(session);
+    else byProject.set(session.projectId, [session]);
+  }
+
+  return projects.map((project) => {
+    const projectNameMatches = normalizedQuery !== "" && project.name.toLowerCase().includes(normalizedQuery);
+    const rows = byProject.get(project.projectId) ?? [];
+    const matches = serverSearch || !normalizedQuery || projectNameMatches
+      ? rows
+      : rows.filter((session) => session.sessionName.toLowerCase().includes(normalizedQuery));
+    return { project, sessions: matches, projectNameMatches };
+  }).filter((group) => !normalizedQuery || group.projectNameMatches || group.sessions.length > 0);
 }
 
 export function groupSessions(
