@@ -94,7 +94,6 @@ export type AccumulatedToolResult = {
 };
 
 type PendingCall = {
-  order: number;
   toolCallId: string;
   toolCallName: string;
   input: string;
@@ -117,12 +116,30 @@ export type ReasoningSegment = {
   text: string;
 };
 
+function snapshotToolResult(call: PendingCall): AccumulatedToolResult {
+  return {
+    toolResultId: call.toolCallId,
+    kind: call.kind,
+    title: call.toolCallName,
+    status: call.status,
+    command: call.command,
+    cwd: null,
+    server: call.server,
+    toolName: call.toolCallName,
+    input: call.input,
+    output: call.output,
+    exitCode: null,
+    durationMs: call.durationMs,
+    textOffset: call.textOffset,
+    ...(call.mcpApp ? { mcpApp: call.mcpApp } : {})
+  };
+}
+
 export class AguiTurnAccumulator {
   assistantText = "";
   planMarkdown = "";
 
   private readonly calls = new Map<string, PendingCall>();
-  private order = 0;
   // Reasoning bursts in stream order. A new burst opens on REASONING_MESSAGE_START
   // (the translator closes the prior reasoning before each text/tool boundary, so
   // each START is a distinct positioned burst); content appends to the open one.
@@ -168,7 +185,6 @@ export class AguiTurnAccumulator {
         // A repeat START for the same id keeps the first (mirrors upsert).
         if (!this.calls.has(e.toolCallId)) {
           this.calls.set(e.toolCallId, {
-            order: this.order++,
             toolCallId: e.toolCallId,
             toolCallName: e.toolCallName ?? "tool",
             input: "",
@@ -268,26 +284,15 @@ export class AguiTurnAccumulator {
     }
   }
 
-  /** The turn's tool results in stream order, ready to be upserted. */
+  /** Snapshot only the affected call before a queued write. */
+  toolResult(id: string): AccumulatedToolResult | undefined {
+    const call = this.calls.get(id);
+    return call && snapshotToolResult(call);
+  }
+
+  /** The map keeps the order of the first START for each call. */
   toolResults(): AccumulatedToolResult[] {
-    return [...this.calls.values()]
-      .sort((a, b) => a.order - b.order)
-      .map((call) => ({
-        toolResultId: call.toolCallId,
-        kind: call.kind,
-        title: call.toolCallName,
-        status: call.status,
-        command: call.command,
-        cwd: null,
-        server: call.server,
-        toolName: call.toolCallName,
-        input: call.input,
-        output: call.output,
-        exitCode: null,
-        durationMs: call.durationMs,
-        textOffset: call.textOffset,
-        ...(call.mcpApp ? { mcpApp: call.mcpApp } : {})
-      }));
+    return Array.from(this.calls.values(), snapshotToolResult);
   }
 
   /** The turn's reasoning bursts in stream order, each positioned by `offset`.

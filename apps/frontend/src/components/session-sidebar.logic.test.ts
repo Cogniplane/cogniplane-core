@@ -6,6 +6,7 @@ import {
   groupSessions,
   initialsOf,
   isToday,
+  matchingSessions,
   totalGroupedCount
 } from "./session-sidebar.logic";
 
@@ -149,4 +150,12 @@ describe("totalGroupedCount", () => {
     };
     expect(totalGroupedCount(groups)).toBe(5);
   });
+});
+
+test("search preserves display order and live status, even when results overlap", () => {
+  const live = makeSession({ sessionId: "live", isRunning: true });
+  const other = makeSession({ sessionId: "other" });
+  const display = [live, makeSession({ sessionId: "hidden" }), other];
+  expect(matchingSessions(display, [other, makeSession({ sessionId: "live" }), other])).toEqual([live, other]);
+  expect(matchingSessions(display, [])).toEqual([]);
 });

@@ -12,6 +12,7 @@ import {
   ToolResultSchema
 } from "@cogniplane/shared-types";
 
+import { redactSecrets } from "../lib/redact-secrets.js";
 import { CUSTOM_EVENT_STORAGE } from "./agui-turn-accumulator.js";
 import { toAguiMessages, type HistoryMessage } from "./agui-history.js";
 import { interruptedResult } from "./pi-durable/agui-events.js";
@@ -45,6 +46,29 @@ const historyOf = (rows: Map<string, { status: string; output: string }>, status
   toAguiMessages([{ messageId: "a1", role: "assistant", status, content: "",
     toolResults: [...rows].map(([toolResultId, row]) => ({ toolResultId, toolName: "execute", title: "execute", input: "{}", ...row })) } as HistoryMessage])
     .filter((message) => message.role === "tool");
+
+it("keeps each queued tool snapshot and remaps offsets when text changes", async () => {
+  const writes: { toolResultId: string; textOffset: number; input: string; output: string }[] = [];
+  const messages = {
+    updateContent: async () => ({}),
+    upsertToolResult: async (row: typeof writes[number]) => { writes.push(row); return row; }
+  } as unknown as TurnTranscriptMessages;
+  const transcript = new TurnTranscript({ messages, tenantId: "t", sessionId: "s", userId: "u", messageId: "a" });
+  const first = "First. ";
+  const next = "Bearer example-value-for-test-only and more. ";
+  const text = (delta: string) => ({ type: EventType.TEXT_MESSAGE_CONTENT, delta } as BaseEvent);
+  for (const event of [text(first), ...started("a"), text(next), ...started("b"), returned("a", "ok")]) {
+    transcript.apply(event, { saveProgress: true });
+  }
+  await transcript.finalize();
+  const secondOffset = redactSecrets(first + next).length;
+  expect(secondOffset).not.toBe((first + next).length);
+  expect(writes.map((row) => [row.toolResultId, row.textOffset, row.input !== "", row.output])).toEqual([
+    ["a", first.length, false, ""], ["a", first.length, true, ""],
+    ["b", secondOffset, false, ""], ["b", secondOffset, true, ""],
+    ["a", first.length, true, "ok"]
+  ]);
+});
 
 describe("TurnTranscript tool calls that never returned", () => {
   it("keeps an unfinished call in_progress when the turn stopped, and history shows it as interrupted", async () => {

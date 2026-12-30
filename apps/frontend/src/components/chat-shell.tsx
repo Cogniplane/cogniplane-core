@@ -25,6 +25,7 @@ import { useProjectList } from "../hooks/use-project-list";
 
 import { applyLiveTurn, latestCompletedTurn, resolveSessionStatus } from "./session-status.logic";
 import { SessionSidebar } from "./session-sidebar";
+import { matchingSessions } from "./session-sidebar.logic";
 import { SESSION_DRAWER, WorkspaceSidebarFrame } from "./workspace-sidebar-frame";
 import { SessionCreateDialog } from "./session-create-dialog";
 import { SessionDeleteDialog } from "./session-delete-dialog";
@@ -545,7 +546,7 @@ export function ChatShell() {
           onAddToProject={addSessionToProject}
           list={{
             sessions: sessionList.search?.trim()
-              ? displaySessions.filter((session) => sessionList.sidebarSessions.some((row) => row.sessionId === session.sessionId))
+              ? matchingSessions(displaySessions, sessionList.sidebarSessions)
               : displaySessions,
             search: sessionList.search,
             onSearch: sessionList.setSearch,

@@ -126,18 +126,14 @@ function interleaveAssistantTurn(
     ...toolResults.map((tr, index) => ({ kind: "tool" as const, offset: tr.textOffset ?? 0, index, tr }))
   ].sort((a, b) => a.offset - b.offset || rank(a.kind) - rank(b.kind));
 
-  const uiTurn = new RenderUiTurn(messageId);
+  let uiTurn: RenderUiTurn | undefined;
   for (const tr of toolResults) {
-    if (tr.title === GENERATIVE_UI_RENDER_TOOL) {
-      uiTurn.set({ id: tr.toolResultId, input: tr.input, output: tr.output,
-        status: tr.status === "completed" ? "ready" : "error" });
-    }
+    if (tr.title !== GENERATIVE_UI_RENDER_TOOL) continue;
+    uiTurn ??= new RenderUiTurn(messageId);
+    uiTurn.set({ id: tr.toolResultId, input: tr.input, output: tr.output,
+      status: tr.status === "completed" ? "ready" : "error" });
   }
-  // Place a generative UI surface at the call that first creates it. Later
-  // calls update that surface and do not add a copy.
-  const activities = uiTurn.activities();
-  const placed = new Set<string>();
-  const placementTurn = new RenderUiTurn(messageId);
+  const placements = uiTurn?.activitiesByCall();
   let cursor = 0;
   for (const insertion of insertions) {
     const offset = Math.max(cursor, Math.min(insertion.offset, content.length));
@@ -148,15 +144,8 @@ function interleaveAssistantTurn(
       out.push(reasoningMessage(messageId, insertion.index, insertion.text));
     } else {
       const tr = insertion.tr;
-      if (tr.title === GENERATIVE_UI_RENDER_TOOL) {
-        placementTurn.set({ id: tr.toolResultId, input: tr.input, output: tr.output,
-          status: tr.status === "completed" ? "ready" : "error" });
-        for (const activity of placementTurn.activities()) {
-          if (placed.has(activity.id)) continue;
-          placed.add(activity.id);
-          out.push(activities.find((final) => final.id === activity.id)!);
-        }
-      }
+      const group = placements?.get(tr.toolResultId);
+      if (group) out.push(...group);
       out.push({ id: `${messageId}:call:${insertion.index}`, role: "assistant", toolCalls: [toolCall(tr)] });
       if (!running || tr.status !== "in_progress") out.push(toolResultMessage(tr));
     }

@@ -23,8 +23,8 @@ export { GENERATIVE_UI_RENDER_TOOL };
 const id = z.string().min(1).max(200);
 const components = z.array(z.object({ id, component: id }).passthrough()).min(1).max(200);
 const payload = z.object({ surfaceId: id });
-const operationSchema = z.union([
-  z.object({
+const operationSchemas = {
+  createSurface: z.object({
     version: z.literal(A2UI_VERSION),
     createSurface: payload
       .extend({
@@ -36,16 +36,16 @@ const operationSchema = z.union([
       })
       .strict()
   }).strict(),
-  z.object({ version: z.literal(A2UI_VERSION), updateComponents: payload.extend({ components }).strict() }).strict(),
-  z.object({
+  updateComponents: z.object({ version: z.literal(A2UI_VERSION), updateComponents: payload.extend({ components }).strict() }).strict(),
+  updateDataModel: z.object({
     version: z.literal(A2UI_VERSION),
     updateDataModel: payload
       .extend({ path: z.string().optional(), value: z.unknown() })
       .strict()
       .refine((v) => Object.hasOwn(v, "value"))
   }).strict(),
-  z.object({ version: z.literal(A2UI_VERSION), deleteSurface: payload.strict() }).strict()
-]);
+  deleteSurface: z.object({ version: z.literal(A2UI_VERSION), deleteSurface: payload.strict() }).strict()
+};
 
 export const renderUiArgsSchema = z
   .object({
@@ -114,11 +114,25 @@ export class RenderUiTurn {
     return [...this.build().activities.values()];
   }
 
-  private build() {
+  /** Each activity stays at the call that created it, with all later updates applied. */
+  activitiesByCall(): Map<string, RenderUiActivity[]> {
+    const placements = new Map<string, RenderUiActivity[]>();
+    this.build(placements);
+    return placements;
+  }
+
+  private build(placements?: Map<string, RenderUiActivity[]>) {
     const known = new Set<string>();
     const created = new Set<string>();
     const targets = new Map<string, GenerativeUiTarget>();
     const activities = new Map<string, RenderUiActivity>();
+    function addActivity(key: string, callId: string, activity: RenderUiActivity) {
+      activities.set(key, activity);
+      if (!placements) return;
+      const group = placements.get(callId);
+      if (group) group.push(activity);
+      else placements.set(callId, [activity]);
+    }
     const results = new Map<string, { rendered: string[]; rejected: GenerativeUIRejectedOperation[] }>();
     for (const call of this.calls.values()) {
       const input = parseInput(call.input);
@@ -138,13 +152,18 @@ export class RenderUiTurn {
       } else {
         const { operations, target } = input as { operations: unknown[]; target: GenerativeUiTarget };
         for (const [index, raw] of operations.entries()) {
-          const parsed = operationSchema.safeParse(raw);
           const kind = getOperationKind(raw);
+          const parsed = kind && kind !== "callRendererFunction" ? operationSchemas[kind].safeParse(raw) : undefined;
+          if (!parsed?.success) {
+            rejected.push({
+              index,
+              reason: `Use one supported ${A2UI_VERSION} surface operation with valid fields; renderer functions are disabled`
+            });
+            continue;
+          }
           const surfaceId = getOperationSurfaceId(raw);
           let reason: string | undefined;
-          if (!parsed.success) {
-            reason = `Use one supported ${A2UI_VERSION} surface operation with valid fields; renderer functions are disabled`;
-          } else if (kind === "createSurface" && created.has(surfaceId!)) {
+          if (kind === "createSurface" && created.has(surfaceId!)) {
             reason = "Surface id already used in this turn";
           } else if (kind !== "createSurface" && !known.has(surfaceId!)) {
             reason = "Create this surface in the current turn first";
@@ -177,7 +196,7 @@ export class RenderUiTurn {
                 rejected: []
               }
             };
-            activities.set(`surface:${surfaceId}`, activity);
+            addActivity(`surface:${surfaceId}`, call.id, activity);
           }
           const op = parsed.data as A2UIOperation;
           const operationPayload = (op as unknown as Record<string, Record<string, unknown>>)[kind!]!;
@@ -191,7 +210,7 @@ export class RenderUiTurn {
       }
       if (rendered.size === 0 && (rejected.length > 0 || call.status === "error")) {
         const ns = `${CALL_ERROR_PREFIX}turn:${this.replyId}:${call.id}`;
-        activities.set(`error:${call.id}`, {
+        addActivity(`error:${call.id}`, call.id, {
           id: generativeUISurfaceMessageId(ns),
           role: "activity",
           activityType: GENERATIVE_UI_ACTIVITY_TYPE,

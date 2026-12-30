@@ -23,46 +23,37 @@ export function parseCsvRecords(
   const records: string[][] = [];
   let row: string[] = [];
   let field = "";
-  let inQuotes = false;
-
-  for (let i = 0; i < input.length; i += 1) {
-    const ch = input[i]!;
-    if (inQuotes) {
-      if (ch === '"') {
-        if (input[i + 1] === '"') {
-          field += '"';
-          i += 1;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        field += ch;
-      }
-      continue;
-    }
+  // Copy runs of ordinary text together. Only quotes and delimiters change the parser state.
+  const boundary = /[,"\r\n]/g;
+  let start = 0;
+  while (boundary.test(input)) {
+    const index = boundary.lastIndex - 1;
+    field += input.slice(start, index);
+    const ch = input[index]!;
     if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === ",") {
-      row.push(field);
-      field = "";
-    } else if (ch === "\r") {
-      if (input[i + 1] === "\n") i += 1;
-      row.push(field);
-      records.push(row);
-      row = [];
-      field = "";
-    } else if (ch === "\n") {
-      row.push(field);
-      records.push(row);
-      row = [];
-      field = "";
+      start = index + 1;
+      for (;;) {
+        const quote = input.indexOf('"', start);
+        if (quote < 0) throw new CsvValidationError("Unterminated quoted field in CSV.");
+        field += input.slice(start, quote);
+        start = quote + 1;
+        if (input[start] !== '"') break;
+        field += '"';
+        start += 1;
+      }
     } else {
-      field += ch;
+      row.push(field);
+      field = "";
+      start = index + 1;
+      if (ch !== ",") {
+        if (ch === "\r" && input[start] === "\n") start += 1;
+        records.push(row);
+        row = [];
+      }
     }
+    boundary.lastIndex = start;
   }
-  if (inQuotes) {
-    throw new CsvValidationError("Unterminated quoted field in CSV.");
-  }
+  field += input.slice(start);
   if (field.length > 0 || row.length > 0) {
     row.push(field);
     records.push(row);
@@ -171,7 +162,9 @@ export function inspectCsvBuffer(
   rowCount: number;
 } {
   const { headers, rows } = parseCsvRecords(buffer.toString("utf8"), options);
-  const schema: DatasetColumn[] = headers.map((name, idx) => ({
+  // A sliced column name can retain the entire CSV after the rows are gone.
+  // Copy only the headers that will outlive this inspection.
+  const schema: DatasetColumn[] = structuredClone(headers).map((name, idx) => ({
     name,
     type: rows.length > 0 ? inferColumnType(rows.map((r) => r[idx] ?? "")) : "text"
   }));

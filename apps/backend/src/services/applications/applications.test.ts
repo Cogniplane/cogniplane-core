@@ -38,6 +38,25 @@ import { FakePool } from "../../test-helpers/fake-pool.js";
 import type { E2bSandboxClassLike, E2bSandboxLike } from "../runtime/e2b-sandbox.js";
 
 describe("CSV snapshot parser", () => {
+  test("keeps the original column names in a snapshot schema", () => {
+    const csv = Buffer.from('Account_Description,"Région, numéro"\r\nOpening balance,42');
+    expect(inspectCsvBuffer(csv)).toEqual({
+      rowCount: 1,
+      schema: [{ name: "Account_Description", type: "text" }, { name: "Région, numéro", type: "integer" }]
+    });
+  });
+
+  test("preserves long fields, quoted newlines, escaped quotes and trailing empty cells", () => {
+    const note = "Résumé, ".repeat(2000);
+    const csv = `id,note,extra\r\n1,"${note}""OK""\r\nnext",\r2,plain,\n3,"",`;
+    expect(parseCsvRecords(csv).rows).toEqual([
+      ["1", `${note}"OK"\r\nnext`, ""],
+      ["2", "plain", ""],
+      ["3", "", ""]
+    ]);
+    expect(() => parseCsvRecords(`id,note\n1,"${note}""`)).toThrow("Unterminated quoted field");
+  });
+
   test("parses quoted CSV fields and infers column types", () => {
     const csv = [
       'ticket_id,title,open_flag,priority,updated_at',

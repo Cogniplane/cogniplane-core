@@ -137,6 +137,7 @@ function progressWriteOf(
 export class TurnTranscript {
   private readonly turn = new AguiTurnAccumulator();
   private eventOutcome: TurnOutcome = { status: "completed" };
+  private offsets?: { text: string; remap: (offset: number) => number };
   private readonly savedTools = new Map<string, string>();
   private readonly savedAppCalls = new Set<string>();
   private savedPlan = "";
@@ -213,7 +214,7 @@ export class TurnTranscript {
     const write = custom ? progressWriteOf(custom) : null;
     if (write?.kind === "tool") toolId = write.toolCallId;
     if (write?.kind === "notices") notices = { snapshot: this.notices.slice(), version: this.noticeVersion };
-    const tool = toolId ? this.turn.toolResults().find((item) => item.toolResultId === toolId) : undefined;
+    const tool = toolId ? this.turn.toolResult(toolId) : undefined;
     if (plan === undefined && !notices && !tool) return;
     const assistantText = this.turn.assistantText;
     const { messages, tenantId, messageId, userId } = this.input;
@@ -318,12 +319,10 @@ export class TurnTranscript {
   // show it as interrupted (displayedToolStatus).
   private async writeRichTranscript(): Promise<void> {
     const { messages, tenantId, messageId, userId } = this.input;
-    const remapOffset = makeOffsetRemap(this.turn.assistantText);
-
     const reasoningContent = this.turn.reasoningText.trim();
     const reasoningSegments = this.turn
       .reasoningSegments()
-      .map((segment) => ({ ...segment, offset: remapOffset(segment.offset) }));
+      .map((segment) => ({ ...segment, offset: this.remapOffset(this.turn.assistantText, segment.offset) }));
     const planContent = this.turn.planMarkdown.trim();
     if (reasoningContent || reasoningSegments.length > 0 || planContent !== this.savedPlan) {
       await messages.updateStreamingContent(tenantId, messageId, userId, {
@@ -343,10 +342,16 @@ export class TurnTranscript {
     for (const result of this.turn.toolResults()) await this.persistTool(result);
   }
 
+  // Queued writes can refer to earlier text. Reuse offsets only for the same snapshot.
+  private remapOffset(text: string, offset: number): number {
+    if (this.offsets?.text !== text) this.offsets = { text, remap: makeOffsetRemap(text) };
+    return this.offsets.remap(offset);
+  }
+
   private async persistTool(result: AccumulatedToolResult, assistantText = this.turn.assistantText): Promise<void> {
     const stored = {
       ...result,
-      textOffset: makeOffsetRemap(assistantText)(result.textOffset)
+      textOffset: this.remapOffset(assistantText, result.textOffset)
     };
     const fingerprint = JSON.stringify(stored);
     if (this.savedTools.get(result.toolResultId) === fingerprint) return;

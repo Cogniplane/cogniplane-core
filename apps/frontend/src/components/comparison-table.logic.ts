@@ -19,10 +19,12 @@ export function comparisonCaption(title: string | undefined): string {
   return (title ? cleanLine(title) : "") || DEFAULT_CAPTION;
 }
 
+const cellNumber = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 17 });
+
 /** A number as the model gave it: thousands separators, no rounding. */
 export function formatCellNumber(value: number): string {
   // -0 would print as "-0".
-  return (Object.is(value, -0) ? 0 : value).toLocaleString("en-US", { maximumSignificantDigits: 17 });
+  return cellNumber.format(Object.is(value, -0) ? 0 : value);
 }
 
 export type CellDisplay = { kind: "value"; text: string } | { kind: "missing" };

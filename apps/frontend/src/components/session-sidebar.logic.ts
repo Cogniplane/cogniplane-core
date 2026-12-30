@@ -40,6 +40,12 @@ export function initialsOf(name: string | undefined, email: string | undefined):
   return source.slice(0, 2).toUpperCase();
 }
 
+/** Keep the display order and live status of sessions that match the server search. */
+export function matchingSessions(display: Session[], matches: Session[]): Session[] {
+  const ids = new Set(matches.map((session) => session.sessionId));
+  return display.filter((session) => ids.has(session.sessionId));
+}
+
 export function groupSessions(
   sessions: Session[],
   pinnedSessionIds: Set<string>,

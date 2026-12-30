@@ -369,6 +369,28 @@ describe("RenderUiStream", () => {
 });
 
 describe("render_ui history", () => {
+  it("places each final surface and call error once, before its originating tool card", () => {
+    const tool = (id: string, textOffset: number, ...operations: unknown[]) => ({
+      toolResultId: id, toolName: "render_ui", title: "render_ui", status: "completed" as const,
+      input: JSON.stringify(args(...operations)), output: "", textOffset
+    });
+    const history = toAguiMessages([{
+      messageId: "a", role: "assistant", status: "completed", content: "AB",
+      toolResults: [
+        tool("first", 0, create("x"), create("y")),
+        tool("bad", 1, update("missing")),
+        tool("last", 1, update("y"), create("z"), update("x"))
+      ]
+    }]);
+    expect(history.map((message) => message.id)).toEqual([
+      "genui:turn:a:x", "genui:turn:a:y", "a:call:0", "first:result", "a:text:0",
+      "genui:error:turn:a:bad", "a:call:1", "bad:result",
+      "genui:turn:a:z", "a:call:2", "last:result", "a:text:tail"
+    ]);
+    expect(history[0]).toMatchObject({ content: { operations: [create("turn:a:x"), update("turn:a:x")] } });
+    expect(history[1]).toMatchObject({ content: { operations: [create("turn:a:y"), update("turn:a:y")] } });
+  });
+
   it("restores side-panel surfaces of several replies in reply order", () => {
     const tool = (surfaceId: string) => ({
       toolResultId: `call-${surfaceId}`,
