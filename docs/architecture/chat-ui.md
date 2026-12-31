@@ -17,6 +17,12 @@ principles are in `apps/frontend/PRODUCT.md`.
 - The shell reuses unchanged sidebar rows when the user switches sessions.
   Each row mounts its action menu on first use. The chat host mounts a new
   provider for each session so that drafts and approvals stay separate.
+- Selecting a session starts the detail requests before the host mounts.
+  The query cache shares these requests with the new view. While the SDK
+  loads, the shell lets an editor start a draft. The full composer takes
+  the text and selection for that user, tenant and session. Sending still
+  waits for the connection. Pending sends and drafts from tools or starters
+  wait for the full composer and its notices.
 - Each kind of chat state has one owner:
 
   | State | Owner |
@@ -39,6 +45,23 @@ principles are in `apps/frontend/PRODUCT.md`.
   errors](frontend.md#render-errors).
 - Generated UI events and renderer callbacks never start an agent turn. Only the
   user's Send starts a turn.
+
+### Session shortcuts
+
+Enter `/help` in the message box to list the shortcuts. An exact shortcut
+shows a local result above the composer and adds nothing to the transcript.
+Other text, including a command with extra words, follows the usual send path.
+
+| Shortcut | Result |
+|---|---|
+| `/files` | Number of ready session files and the first ten names |
+| `/usage` | Latest reported context size and recorded cost of the loaded messages |
+| `/overview` | Message count, usage and files |
+| `/refresh` | Reload the session details and show the updated overview |
+
+The reports use the last successful read of the current visit. A clipped
+transcript limits usage to the latest messages. A failed refresh hides the
+reports. No shortcut calls the model or runs an external tool.
 
 ## Generative UI (`render_ui`)
 

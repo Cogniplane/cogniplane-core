@@ -65,6 +65,7 @@ vi.mock("../hooks/use-chat-workspace", () => ({
     saved: undefined,
     hasSessionData: true,
     loadError: null,
+    prefetchSessionData: vi.fn(),
     refreshSessionData: vi.fn(async () => undefined),
     artifactState: {
       visibleSelectedArtifactIds: [], isUploadingArtifact: false, downloadArtifactId: null,

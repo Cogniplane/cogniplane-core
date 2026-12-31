@@ -195,6 +195,7 @@ vi.mock("../hooks/use-chat-workspace", () => ({
     })(),
     hasSessionData: shellState.sessionData === "ready" || shellState.sessionData === "cached-error",
     loadError: shellState.sessionData === "error" || shellState.sessionData === "cached-error" ? "HTTP 503" : null,
+    prefetchSessionData: vi.fn(),
     refreshSessionData: queryActions.refresh,
     artifactState: {
       visibleSelectedArtifactIds: [], isUploadingArtifact: false, downloadArtifactId: null,

@@ -24,6 +24,7 @@ import { setProjectSession } from "../lib/project-api";
 import { useProjectList } from "../hooks/use-project-list";
 
 import { applyLiveTurn, latestCompletedTurn, resolveSessionStatus } from "./session-status.logic";
+import { LoadingChat, SessionActions, WorkspaceSession } from "./workspace-session";
 import { SessionSidebar } from "./session-sidebar";
 import { matchingSessions } from "./session-sidebar.logic";
 import { SESSION_DRAWER, WorkspaceSidebarFrame } from "./workspace-sidebar-frame";
@@ -54,7 +55,7 @@ import {
 // client chunks (served as CF assets, not counted against the Worker size).
 const CopilotChatHost = dynamic(
   () => import("./copilot-chat-host").then((m) => m.CopilotChatHost),
-  { ssr: false, loading: () => <WorkspaceLoading label="Loading chat…" /> }
+  { ssr: false, loading: LoadingChat }
 );
 import {
   ARTIFACT_PANE_WIDTH,
@@ -226,13 +227,22 @@ export function ChatShell() {
     ? selectedProjectFileIds.length - confirmedProjectFileIds.length
     : 0;
 
+  const chatWorkspace = useChatWorkspace({
+    selectedSessionId: sessionList.selectedSessionId,
+    onError: setSessionListError
+  });
+  const { prefetchSessionData, refreshSessionData, reports } = chatWorkspace;
+  const actions = useMemo(() => sessionId ? {
+    reports, refresh: () => refreshSessionData(sessionId)
+  } : null, [reports, refreshSessionData, sessionId]);
   const { selectSession: select } = sessionList;
   const selectSession = useCallback(
     (sessionId: string) => {
+      prefetchSessionData(sessionId);
       select(sessionId);
       if (window.matchMedia("(max-width: 767px)").matches) setIsSidebarOpen(false);
     },
-    [select]
+    [select, prefetchSessionData]
   );
 
   // Quick jump opens a session with a link to "/?session=<id>". On this page the link
@@ -323,10 +333,6 @@ export function ChatShell() {
     ? `Could not load the model list: ${modelsQuery.error instanceof Error ? modelsQuery.error.message : String(modelsQuery.error)}`
     : null;
 
-  const chatWorkspace = useChatWorkspace({
-    selectedSessionId: sessionList.selectedSessionId,
-    onError: setSessionListError
-  });
 
   const { messages } = chatWorkspace;
 
@@ -467,9 +473,9 @@ export function ChatShell() {
     [displaySessions, turnRunning, sessionList.selectedSessionId]
   );
 
-  const contextTokens = latestContextTokens(chatWorkspace.messages);
+  const contextTokens = useMemo(() => latestContextTokens(messages), [messages]);
   const contextWindow = contextWindowForModel(selectedModel);
-  const sessionCost = sessionCostUsd(chatWorkspace.messages);
+  const sessionCost = useMemo(() => sessionCostUsd(messages), [messages]);
   // CopilotChat loads the transcript and plan through the session connection.
   // The saved data arrives through the query cache, also after the chat
   // mounted. The chat takes its side state from `chatWorkspace.saved`: failed
@@ -732,55 +738,64 @@ export function ChatShell() {
                 }}
                 onShowSessions={isSidebarOpen ? undefined : () => setIsSidebarOpen(true)}
               >
-                <CopilotChatHost
-                  session={{
-                    id: sessionList.selectedSessionId,
-                    saved: chatWorkspace.saved,
-                    isRunning: selectedIsServerRunning,
-                    latestTurnSequence: selectedRawSession?.latestTurnSequence,
-                    canEdit: selectedDisplaySession?.canEdit !== false,
-                    initialPrompt: resolveDraftIntent?.sessionId === sessionId && resolveDraftIntent.projectId === projectId && !resolveDraftIntent.sent
-                      ? `Resolve the selected project draft conflict. The selected draft ID is ${resolveDraftIntent.draftId}. First call project_get_conflict_context with that draft ID and compare the base, latest published, and proposed text. If the intended merge is clear, call project_reconcile_conflict with the same draft ID and the merged text. If it is ambiguous, explain the alternatives and do not write a draft. Never promote, delete, or change folders.`
-                      : undefined
-                  }}
-                  modelSelection={{
-                    model,
-                    effort,
-                    models: allModels,
-                    showEffortSelector,
-                    onModelChange: setModel,
-                    onEffortChange: setEffort
-                  }}
-                  usage={{ contextTokens, contextWindow, sessionCostUsd: sessionCost }}
-                  artifactIds={chatWorkspace.artifactState.visibleSelectedArtifactIds}
-                  projectFileIds={confirmedProjectFileIds}
-                  artifactInventory={artifactInventory}
-                  draftScope={user ? { userId: user.userId, tenantId: user.tenantId } : undefined}
-                  liveTurns={liveTurns}
-                  events={{
-                    onInitialPromptSent: () => setResolveDraftIntent((current) => current ? { ...current, sent: true } : null),
-                    onArtifactsChanged: () => {
-                      if (!sessionId) return;
-                      void chatWorkspace.refreshSessionData(sessionId).catch(() => {
-                        // The session query shows the refresh error in the workspace banner.
-                      });
-                    },
-                    onTurnSettled: () => {
-                      // The connection reports the turn as settling until
-                      // the session list has the saved state of the turn.
-                      const listReload = sessionList.reload();
-                      if (projectId) void queryClient.invalidateQueries({ queryKey: queryKeys.projects.library(projectId) });
-                      // CopilotKit owns the live stream, so persisted state (token
-                      // usage, cost) only lands via a REST reload once a turn ends.
-                      if (sessionList.selectedSessionId) {
-                        void chatWorkspace.refreshSessionData(sessionList.selectedSessionId).catch(() => {
-                          // The session query exposes this failure in the workspace banner.
-                        });
-                      }
-                      return listReload;
-                    }
-                  }}
-                />
+                <WorkspaceSession
+                  key={JSON.stringify([user?.tenantId, user?.userId, sessionList.selectedSessionId])}
+                  sessionId={sessionList.selectedSessionId}
+                  scope={user ? { userId: user.userId, tenantId: user.tenantId } : undefined}
+                  canDraft={Boolean(user && selectedRawSession && selectedRawSession.canEdit !== false && !selectedIsServerRunning && !resolveDraftIntent)}
+                >
+                  <SessionActions.Provider value={actions}>
+                    <CopilotChatHost
+                      session={{
+                        id: sessionList.selectedSessionId,
+                        saved: chatWorkspace.saved,
+                        isRunning: selectedIsServerRunning,
+                        latestTurnSequence: selectedRawSession?.latestTurnSequence,
+                        canEdit: selectedDisplaySession?.canEdit !== false,
+                        initialPrompt: resolveDraftIntent?.sessionId === sessionId && resolveDraftIntent.projectId === projectId && !resolveDraftIntent.sent
+                          ? `Resolve the selected project draft conflict. The selected draft ID is ${resolveDraftIntent.draftId}. First call project_get_conflict_context with that draft ID and compare the base, latest published, and proposed text. If the intended merge is clear, call project_reconcile_conflict with the same draft ID and the merged text. If it is ambiguous, explain the alternatives and do not write a draft. Never promote, delete, or change folders.`
+                          : undefined
+                      }}
+                      modelSelection={{
+                        model,
+                        effort,
+                        models: allModels,
+                        showEffortSelector,
+                        onModelChange: setModel,
+                        onEffortChange: setEffort
+                      }}
+                      usage={{ contextTokens, contextWindow, sessionCostUsd: sessionCost }}
+                      artifactIds={chatWorkspace.artifactState.visibleSelectedArtifactIds}
+                      projectFileIds={confirmedProjectFileIds}
+                      artifactInventory={artifactInventory}
+                      draftScope={user ? { userId: user.userId, tenantId: user.tenantId } : undefined}
+                      liveTurns={liveTurns}
+                      events={{
+                        onInitialPromptSent: () => setResolveDraftIntent((current) => current ? { ...current, sent: true } : null),
+                        onArtifactsChanged: () => {
+                          if (!sessionId) return;
+                          void chatWorkspace.refreshSessionData(sessionId).catch(() => {
+                            // The session query shows the refresh error in the workspace banner.
+                          });
+                        },
+                        onTurnSettled: () => {
+                          // The connection reports the turn as settling until
+                          // the session list has the saved state of the turn.
+                          const listReload = sessionList.reload();
+                          if (projectId) void queryClient.invalidateQueries({ queryKey: queryKeys.projects.library(projectId) });
+                          // CopilotKit owns the live stream, so persisted state (token
+                          // usage, cost) only lands via a REST reload once a turn ends.
+                          if (sessionList.selectedSessionId) {
+                            void chatWorkspace.refreshSessionData(sessionList.selectedSessionId).catch(() => {
+                              // The session query exposes this failure in the workspace banner.
+                            });
+                          }
+                          return listReload;
+                        }
+                      }}
+                    />
+                  </SessionActions.Provider>
+                </WorkspaceSession>
               </ChatRenderBoundary>
             ) : sessionList.isLoadingSessions ? (
               <WorkspaceLoading label="Loading sessions…" />

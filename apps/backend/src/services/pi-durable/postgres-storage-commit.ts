@@ -177,6 +177,19 @@ export class PostgresCommitState {
     this.current = current;
   }
 
+  /** Only a session with no commits can start with a complete empty index. */
+  static empty(): PostgresCommitState {
+    return new PostgresCommitState(new Map(), new Map(), new Map(), new Map());
+  }
+
+  /** Validation mutates the maps. A transaction that rolls back must leave
+   * the published index untouched. Document records are replaced, never edited. */
+  fork(): PostgresCommitState {
+    return new PostgresCommitState(
+      new Map(this.recordIds), new Map(this.documents), new Map(this.versions), new Map(this.current)
+    );
+  }
+
   static async read(
     client: PoolClient,
     tenantId: string,
@@ -320,6 +333,7 @@ export class PostgresCommitState {
       if (action.create !== undefined) {
         const record: DocumentRecord = {
           ...action.create,
+          scope: { ...action.create.scope },
           createdAt: seq,
           ...(action.retire ? { retiredAt: seq } : {})
         } as DocumentRecord;
@@ -336,6 +350,10 @@ export class PostgresCommitState {
         this.versions.set(id, action.content.version);
       }
     }
+  }
+
+  hasRecord(id: number): boolean {
+    return this.recordIds.has(id);
   }
 
   document(id: DocumentId): DocumentRecord {
@@ -438,13 +456,18 @@ export class PostgresPendingWrites {
     seq: Seq,
     state: PostgresCommitState
   ): void {
-    for (const write of writes) this.addWrite(write, seq);
+    // A task or submission can be updated repeatedly. Its identity has
+    // already been checked under the header lock and needs only one insert.
+    for (const write of writes) {
+      const claim = claimOf(write);
+      if (claim && !state.hasRecord(claim.id)) this.recordIds.set(claim.id, claim.table);
+      this.addWrite(write, seq);
+    }
+    state.apply(writes, actions, seq);
     for (const [id, action] of actions) this.addDocument(id, action, seq, state.document(id));
   }
 
   private addWrite(write: StorageWrite, seq: Seq): void {
-    const claim = claimOf(write);
-    if (claim !== undefined) this.recordIds.set(claim.id, claim.table);
     switch (write.type) {
       case "conversation":
         this.conversations.push({

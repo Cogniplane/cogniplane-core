@@ -118,6 +118,21 @@ describe("useSessionData: refreshSessionData vs in-flight sends", () => {
     apiState.approvals = [];
   });
 
+  it("shares an in-flight selection read and only offers reports after a successful visit", async () => {
+    const { result, rerender } = renderSessionData(null);
+    act(() => result.current.prefetchSessionData("s-1"));
+    rerender({ sessionId: "s-1" });
+    expect(apiState.pendingMessageLoads).toHaveLength(1);
+    expect(result.current.reports).toBeUndefined();
+    await settleInitialLoad(result, [serverMessage("m", "hello")]);
+    expect(result.current.reports?.usage).toContain("0 context tokens");
+    expect(result.current.reports?.files).toContain("No ready files");
+    rerender({ sessionId: "s-2" });
+    expect(result.current.reports).toBeUndefined();
+    await act(async () => apiState.pendingMessageLoads.shift()?.reject(new Error("denied")));
+    expect(result.current.reports).toBeUndefined();
+  });
+
   it("a refresh that completes uninterrupted replaces messages with the server snapshot", async () => {
     const { result } = renderSessionData();
     await settleInitialLoad(result, [serverMessage("m-1", "turn 1 question")]);

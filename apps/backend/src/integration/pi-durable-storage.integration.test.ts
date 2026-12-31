@@ -119,10 +119,10 @@ function commitGate(pool: pg.Pool) {
   };
 }
 
-if (adminDatabaseUrl()) {
+for (const mirrorCommits of adminDatabaseUrl() ? [false, true] : []) {
   registerStorageConformance(
     { describe, expect, it },
-    "PostgresDurableStorage (app_user + RLS + WriteFence)",
+    `PostgresDurableStorage (app_user + RLS + WriteFence, mirror=${mirrorCommits})`,
     async (use) => {
       const h = await createPersonalSession();
       const execStore = new SessionExecutionStore(appPool(), `conf-${randomUUID()}`);
@@ -132,7 +132,8 @@ if (adminDatabaseUrl()) {
         pool: appPool(),
         tenantId: h.tenantId,
         sessionId: h.sessionId,
-        fence
+        fence,
+        mirrorCommits
       });
       try {
         await use(storage);
@@ -149,6 +150,73 @@ describe.skipIf(!adminDatabaseUrl())("PostgresDurableStorage Cogniplane invarian
   afterAll(async () => {
     await superuserPool().query("UPDATE pi_durable_sessions SET wake_active = false, wake_at = NULL");
   });
+  test("the harness reads committed data locally and drops it when a peer advances the sequence", async () => {
+    const { tenantId, sessionId, actor } = await createPersonalSession();
+    const owner = new SessionExecutionStore(appPool(), "mirror-owner");
+    const { execution, fence } = await startTurn(owner, actor, "rt-mirror");
+    let connections = 0;
+    const pool = { connect: () => { connections++; return appPool().connect(); } } as pg.Pool;
+    const storage = await PostgresDurableStorage.open({ pool, tenantId, sessionId, fence, mirrorCommits: true });
+    const peer = await PostgresDurableStorage.open({ pool: appPool(), tenantId, sessionId, fence });
+    try {
+      const root = { type: "conversation" as const, value: { id: ROOT_CONVERSATION_ID } };
+      const id = await storage.mintId<EntryId>();
+      const entry = { type: "entry" as const, value: { id, conversationId: ROOT_CONVERSATION_ID, kind: "app.tag", data: "first" } };
+      const result = await storage.commit([[root, entry], [entry]], () => undefined, BACKGROUND_CONTEXT);
+      expect(result).toMatchObject({ kind: "refused", stored: 1 });
+      const count = connections;
+      entry.value.data = "changed by caller";
+      expect((await storage.entry(id, BACKGROUND_CONTEXT))?.entry.data).toBe("first");
+      expect(connections).toBe(count);
+      expect((await peer.entry(id, BACKGROUND_CONTEXT))?.entry.data).toBe("first");
+
+      const next = await storage.mintId<EntryId>();
+      await peer.commit([[{ ...entry, value: { ...entry.value, id: next, data: "second" } }]], () => undefined, BACKGROUND_CONTEXT);
+      expect(await storage.readCurrentNextSeq()).not.toBe(storage.getLastCommittedSeq());
+      expect((await storage.entry(next, BACKGROUND_CONTEXT))?.entry.data).toBe("second");
+      await owner.stop(actor);
+      await expect(storage.commit([[root]], () => undefined, BACKGROUND_CONTEXT)).rejects.toThrow(SessionExecutionError);
+    } finally {
+      await storage.close(BACKGROUND_CONTEXT);
+      await peer.close(BACKGROUND_CONTEXT);
+      await owner.release(execution);
+    }
+  });
+
+  test("mirrored reads see only committed batches and fall back to PostgreSQL at the size limit", async () => {
+    const { tenantId, sessionId, actor } = await createPersonalSession();
+    const owner = new SessionExecutionStore(appPool(), "mirror-size");
+    const { execution, fence } = await startTurn(owner, actor, "rt-size");
+    const gate = commitGate(appPool());
+    let connections = 0;
+    const pool = { connect: () => { connections++; return gate.pool.connect(); } } as pg.Pool;
+    const storage = await PostgresDurableStorage.open({ pool, tenantId, sessionId, fence, mirrorCommits: true });
+    try {
+      gate.arm();
+      const root = { type: "conversation" as const, value: { id: ROOT_CONVERSATION_ID } };
+      const first = storage.commit([[root]], () => undefined, BACKGROUND_CONTEXT);
+      await gate.waiting;
+      try {
+        expect(await storage.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT)).toBeUndefined();
+      } finally {
+        gate.open();
+      }
+      await first;
+      expect(await storage.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT)).toEqual(root.value);
+
+      const id = await storage.mintId<EntryId>();
+      const data = "a".repeat(1024 * 1024);
+      const entry = { id, conversationId: ROOT_CONVERSATION_ID, kind: "app.large", data };
+      await storage.commit([[{ type: "entry", value: entry }]], () => undefined, BACKGROUND_CONTEXT);
+      const count = connections;
+      expect((await storage.entry(id, BACKGROUND_CONTEXT))?.entry.data).toBe(data);
+      expect(connections).toBe(count + 1);
+    } finally {
+      await storage.close(BACKGROUND_CONTEXT);
+      await owner.release(execution);
+    }
+  });
+
   test("preserves monotonic mintId(), entries, and custom documents across reopen and Harness lifecycle", async () => {
     const h = await createPersonalSession();
     const replicaA = new SessionExecutionStore(appPool(), "replica-a");
@@ -170,6 +238,7 @@ describe.skipIf(!adminDatabaseUrl())("PostgresDurableStorage Cogniplane invarian
       pool: appPool(),
       tenantId: h.tenantId,
       sessionId: h.sessionId,
+      mirrorCommits: true,
       fence: turn1.fence
     });
     const harness1 = await Harness.open(

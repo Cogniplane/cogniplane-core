@@ -21,6 +21,8 @@ import type { ApprovalRow, RuntimeNoticeRow, ToolStatusRow } from "./chat-cards/
 import { RuntimeNoticeRowView, ToolStatusRowView } from "./chat-cards/status-rows";
 import { useListedApprovals, type ToolApprovals } from "./chat-cards/tool-approvals";
 import { asSlot, ComposerContext, type ComposerControls } from "./chat-host-context";
+import { COMMAND_HELP, sessionCommand, type SessionCommand } from "./session-commands";
+import { SessionActions } from "./workspace-session";
 import { useComposerDraft } from "./composer-drafts";
 import { GenerativeUiInputContext } from "./generative-ui-input-context";
 import { Button } from "./ui/button";
@@ -208,6 +210,12 @@ function ChatComposerInner({ controls, inputProps }: { controls: ComposerControl
   const sdkClearing = useRef(false);
   const submitting = useRef(false);
   const composerRef = useRef<HTMLDivElement>(null);
+  const actions = useContext(SessionActions);
+  const [command, setCommand] = useState<SessionCommand | "failed" | null>(null);
+  const early = composerDraft.early;
+  useLayoutEffect(() => {
+    early?.finish(composerRef.current?.querySelector("textarea"));
+  }, [early]);
   const [region, setRegion] = useState<HTMLDivElement | null>(null);
   const lift = useKeyboardOverlap(region, keyboardHeight);
   const { moreBelow, content: regionContent } = useRegionMetrics(region);
@@ -221,12 +229,22 @@ function ChatComposerInner({ controls, inputProps }: { controls: ComposerControl
     return () => bindDraft(null);
   }, [shown, bindDraft, onChange, value]);
   const changeValue = useCallback((next: string) => {
+    setCommand(null);
     if (next.trim() === "") endDraft();
     onChange(next);
   }, [endDraft, onChange]);
   const submit = (text: string) => {
     sdkClearing.current = true;
     if (submitting.current) return;
+    const local = actions && sessionCommand(text);
+    if (local && controls.ready && !controls.running) {
+      changeValue("");
+      setCommand(local);
+      if (local === "/refresh") {
+        void actions.refresh().catch(() => setCommand(current => current === local ? "failed" : current));
+      }
+      return;
+    }
     submitting.current = true;
     composerDraft.beginSend();
     const release = () => {
@@ -253,6 +271,11 @@ function ChatComposerInner({ controls, inputProps }: { controls: ComposerControl
   if (controls.remoteRunning) return <RemoteRunningNote controls={controls} />;
   if (!controls.canEdit) return <ReadOnlyNote />;
   const canSend = controls.ready && !controls.running;
+  const report = command === "/help" ? COMMAND_HELP
+    : command === "failed" ? "Could not refresh session details."
+    : command === "/files" ? actions?.reports?.files
+    : command === "/usage" ? actions?.reports?.usage
+    : command ? actions?.reports?.overview : null;
   return (
     <div
       ref={composerRef}
@@ -264,6 +287,15 @@ function ChatComposerInner({ controls, inputProps }: { controls: ComposerControl
         className={`pointer-events-auto mx-auto w-[calc(100%-2rem)] max-w-3xl scroll-py-2 overflow-y-auto overscroll-contain bg-surface empty:hidden ${REGION_FLOOR}`}
         style={{ [REGION_CONTENT_PROPERTY]: `${regionContent}px` } as CSSProperties}
       >
+        {actions && canSend && (command || value.startsWith("/")) ? (
+          <div role="status" className="flex items-center gap-2 py-1 text-sm text-on-surface-variant">
+            <span className="min-w-0 flex-1 break-words">
+              {command ? report ?? "Session details unavailable. Try /refresh."
+                : sessionCommand(value) ? "This shortcut runs here without sending a message." : COMMAND_HELP}
+            </span>
+            {command ? <Button type="button" size="sm" variant="ghost" onClick={() => setCommand(null)}>Dismiss</Button> : null}
+          </div>
+        ) : null}
         {controls.stopError ? (
           <p role="alert" className="mb-1.5 text-sm text-danger">{controls.stopError}</p>
         ) : null}

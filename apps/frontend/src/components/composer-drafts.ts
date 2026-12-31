@@ -1,9 +1,10 @@
 "use client";
 
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useContext, useLayoutEffect, useRef, useState } from "react";
 import { CogniplaneCustomEventSchema } from "@cogniplane/shared-types";
 import type { AbstractAgent } from "@ag-ui/client";
 import { httpFailure, isReconnectRun } from "../lib/agui/deep-agents-browser-agent";
+import { DraftHandoff } from "./workspace-session";
 import type { DraftScope } from "./generative-ui-drafts.logic";
 import type { WidgetDraftComposer } from "./widget-draft";
 import {
@@ -15,10 +16,14 @@ import {
  *  the SDK input. CopilotChat's eager clear and failed-send restoration cannot
  *  overwrite it. Only a persisted prompt confirms a send. */
 export function useComposerDraft(agent: AbstractAgent, scope: DraftScope | undefined, widget: WidgetDraftComposer) {
-  const [initial] = useState(() => loadComposerDraft(scope, agent.threadId));
+  const handoff = useContext(DraftHandoff);
+  const [early] = useState(() => handoff?.sessionId === agent.threadId &&
+    handoff.scope?.userId === scope?.userId && handoff.scope?.tenantId === scope?.tenantId &&
+    handoff.epoch === composerClearEpoch() ? handoff : null);
+  const [initial] = useState(() => early?.draft ?? loadComposerDraft(scope, agent.threadId));
   const [value, setValue] = useState(initial.text);
   const [uncertain, setUncertain] = useState(initial.pending === true);
-  const [persistence, setPersistence] = useState<ComposerPersistence>("ok");
+  const [persistence, setPersistence] = useState<ComposerPersistence>(early?.persistence ?? "ok");
   const current = useRef<ComposerDraft>(initial);
   const revision = useRef(0);
   const epoch = useRef(composerClearEpoch());
@@ -120,5 +125,5 @@ export function useComposerDraft(agent: AbstractAgent, scope: DraftScope | undef
     });
     return () => { disposed = true; subscription.unsubscribe(); };
   }, [agent, end, live, persist]);
-  return { value, change, beginSend, cancelUnstartedSend, persistence, uncertain };
+  return { early, value, change, beginSend, cancelUnstartedSend, persistence, uncertain };
 }

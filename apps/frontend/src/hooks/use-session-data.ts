@@ -5,6 +5,7 @@ import { useCallback, useMemo } from "react";
 
 import type { Approval, Artifact, Message } from "@cogniplane/shared-types";
 
+import { sessionReports } from "../components/session-commands";
 import { savedSideState, type SavedSideState } from "../components/agui-transcript";
 import { nextReadOrder } from "../lib/agui/read-order";
 import { listArtifacts } from "../lib/artifact-api";
@@ -14,6 +15,7 @@ import { listApprovals } from "../lib/session-api";
 
 type SessionData = {
   messages: Message[];
+  hasMore: boolean;
   artifacts: Artifact[];
   approvals: Approval[];
   /** The read order of the request, taken before it starts. The chat compares
@@ -30,6 +32,7 @@ async function loadSessionData(sessionId: string, signal?: AbortSignal): Promise
   ]);
   return {
     messages: messagePage.messages,
+    hasMore: messagePage.hasMore,
     artifacts,
     approvals,
     readOrder
@@ -38,6 +41,7 @@ async function loadSessionData(sessionId: string, signal?: AbortSignal): Promise
 
 const EMPTY_SESSION_DATA: SessionData = {
   messages: [],
+  hasMore: false,
   artifacts: [],
   approvals: [],
   readOrder: 0
@@ -83,6 +87,24 @@ export function useSessionData(input: {
       : String(sessionDetailQuery.error)
     : null;
 
+  // Start the three authorized reads on selection, before React mounts the
+  // next chat. Its observer shares the in-flight request by session key.
+  const prefetchSessionData = useCallback((sessionId: string) => {
+    void queryClient.prefetchQuery({
+      queryKey: queryKeys.sessions.detail(sessionId),
+      queryFn: ({ signal }) => loadSessionData(sessionId, signal),
+      staleTime: 0
+    });
+  }, [queryClient]);
+
+  // A new server snapshot replaces the reports as a unit. Do not serve a
+  // previous visit's results on a denied or failed read.
+  const reports = useMemo(() =>
+    isSessionDataReady && sessionData && !sessionDetailQuery.isError && !sessionDetailQuery.isFetching
+      ? sessionReports(sessionData.messages, sessionData.artifacts, sessionData.hasMore)
+      : undefined,
+  [isSessionDataReady, sessionData, sessionDetailQuery.isError, sessionDetailQuery.isFetching]);
+
   const refreshSessionData = useCallback(
     async (sessionId: string) => {
       const queryKey = queryKeys.sessions.detail(sessionId);
@@ -109,6 +131,8 @@ export function useSessionData(input: {
     savedApprovals: sessionData?.approvals ?? EMPTY_SESSION_DATA.approvals,
     /** The side state for the chat, from a fetch of this visit. */
     saved,
+    reports,
+    prefetchSessionData,
     refreshSessionData,
     /** The session's data is known, from this visit or from the cache. */
     hasSessionData: sessionData !== undefined

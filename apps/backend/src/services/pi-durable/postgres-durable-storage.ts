@@ -17,6 +17,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { apply, type Op } from "@earendil-works/chord/delta";
 import type { JsonValue } from "@earendil-works/chord/json";
 import {
+  MemoryStorage,
   StorageRequestError,
   type CommitResult,
   type ConversationId,
@@ -98,6 +99,8 @@ export type PostgresDurableStorageOptions = {
   sessionId: string;
   fence: CheckpointWriteFence;
   wakeMeta?: PostgresDurableStorageWakeMeta;
+  /** Only the exclusive turn harness can serve reads from its own commits. */
+  mirrorCommits?: boolean;
 };
 
 export type PersistedWakeState = {
@@ -119,7 +122,33 @@ type CachedWakeState = {
   executionId: string | null;
 };
 
+// Bound the extra state retained by a warm harness. PostgreSQL remains the
+// source of truth for older sessions, wake workers and recovery after a crash.
+const MAX_MIRROR_BYTES = 1024 * 1024;
+const MAX_MIRROR_BATCHES = 128;
+
+class CommittedState {
+  readonly reads = new MemoryStorage();
+  index = PostgresCommitState.empty();
+  nextSeq = INITIAL_NEXT_SEQ;
+  private bytes = 0;
+
+  advance(batches: readonly (readonly StorageWrite[])[], seqs: Seq[], index: PostgresCommitState): boolean {
+    if (this.nextSeq + seqs.length > INITIAL_NEXT_SEQ + MAX_MIRROR_BATCHES) return false;
+    for (const [i, seq] of seqs.entries()) {
+      if (seq !== this.nextSeq) return false;
+      this.bytes += Buffer.byteLength(JSON.stringify(batches[i]));
+      if (this.bytes > MAX_MIRROR_BYTES) return false;
+      this.reads.prepareCommit(batches[i]!, seq).apply();
+      this.nextSeq++;
+    }
+    this.index = index;
+    return true;
+  }
+}
+
 export class PostgresDurableStorage implements Storage {
+  private mirror?: CommittedState;
   private readonly pool: Pool;
   readonly tenantId: string;
   readonly sessionId: string;
@@ -151,6 +180,7 @@ export class PostgresDurableStorage implements Storage {
     this.nextId = initial.nextId;
     this.lastCommittedSeq = initial.nextSeq;
     this.lastPersistedWake = initial.persistedWake;
+    if (options.mirrorCommits && initial.nextSeq === INITIAL_NEXT_SEQ) this.mirror = new CommittedState();
   }
 
   /**
@@ -227,7 +257,9 @@ export class PostgresDurableStorage implements Storage {
          WHERE tenant_id = $1 AND session_id = $2`,
         [this.tenantId, this.sessionId]
       );
-      return result.rows[0] ? toSafeInt(result.rows[0].next_seq, "next_seq") : INITIAL_NEXT_SEQ;
+      const seq = result.rows[0] ? toSafeInt(result.rows[0].next_seq, "next_seq") : INITIAL_NEXT_SEQ;
+      if (this.mirror?.nextSeq !== seq) this.mirror = undefined;
+      return seq;
     });
   }
 
@@ -575,6 +607,7 @@ export class PostgresDurableStorage implements Storage {
     let committedNextSeq = this.lastCommittedSeq;
     let committedWakeState: CachedWakeState | null = this.lastPersistedWake;
     let committedNextId: number | undefined;
+    let pendingIndex: PostgresCommitState | undefined;
     const executionId = this.fence.executionId;
 
     await withTenantScope(this.pool, this.tenantId, async (client) => {
@@ -582,7 +615,10 @@ export class PostgresDurableStorage implements Storage {
       const header = await ensureAndLockSessionHeader(client, this.tenantId, this.sessionId);
       let nextSeq = header.nextSeq;
 
-      const state = await PostgresCommitState.read(client, this.tenantId, this.sessionId, batches);
+      // The locked header proves the in-memory index covers every prior write.
+      if (this.mirror?.nextSeq !== header.nextSeq) this.mirror = undefined;
+      pendingIndex = this.mirror?.index.fork();
+      const state = pendingIndex ?? await PostgresCommitState.read(client, this.tenantId, this.sessionId, batches);
       const pending = new PostgresPendingWrites();
 
       let touchedRunnableWake = false;
@@ -595,7 +631,6 @@ export class PostgresDurableStorage implements Storage {
           break;
         }
         const seq = nextSeq++ as Seq;
-        state.apply(writes, checked.actions, seq);
         pending.add(writes, checked.actions, seq, state);
         seqs.push(seq);
         candidateNextId = Math.max(candidateNextId, this.candidateNextId(writes));
@@ -680,8 +715,21 @@ export class PostgresDurableStorage implements Storage {
         }
         committedNextSeq = nextSeq;
       }
+    }).catch((error: unknown) => {
+      // A connection failure during COMMIT can leave its outcome unknown.
+      this.mirror = undefined;
+      throw error;
     });
 
+    // Publish only the accepted prefix, after COMMIT and before the receipts.
+    // A mirror failure must never turn a durable success into a retry.
+    if (this.mirror && pendingIndex) {
+      try {
+        if (!this.mirror.advance(batches, seqs, pendingIndex)) this.mirror = undefined;
+      } catch {
+        this.mirror = undefined;
+      }
+    }
     this.nextId = Math.max(this.nextId, candidateNextId);
     if (committedNextId !== undefined) this.recordCommittedIdBound(executionId, committedNextId - 1);
     this.lastCommittedSeq = committedNextSeq;
@@ -704,6 +752,7 @@ export class PostgresDurableStorage implements Storage {
 
   async conversation(id: ConversationId, context: Context): Promise<ConversationRecord | undefined> {
     return this.admitRead(context, async () => {
+      if (this.mirror) return this.mirror.reads.conversation(id, context);
       return withTenantScope(this.pool, this.tenantId, async (client) => {
         return this.readConversation(client, id);
       });
@@ -717,6 +766,7 @@ export class PostgresDurableStorage implements Storage {
     context: Context
   ): Promise<Page<ConversationRecord, Cursor>> {
     return this.admitRead(context, async () => {
+      if (this.mirror) return this.mirror.reads.scanConversations(query, limit, cursor, context);
       const start = scanStart(query.order, cursor, "ascending");
       const clauses = ["tenant_id = $1", "session_id = $2"];
       const params: unknown[] = [this.tenantId, this.sessionId];
@@ -783,6 +833,11 @@ export class PostgresDurableStorage implements Storage {
         throw new StorageRequestError("Storage.entry() requires an entry ID");
       }
 
+      if (this.mirror) {
+        return maybeContext === undefined
+          ? this.mirror.reads.entry(entryId, context)
+          : this.mirror.reads.entry(idOrConversationId as ConversationId, entryId, context);
+      }
       return withTenantScope(this.pool, this.tenantId, async (client) => {
         let conversation: ConversationRecord | undefined;
         if (maybeContext !== undefined) {
@@ -825,6 +880,7 @@ export class PostgresDurableStorage implements Storage {
     context: Context
   ): Promise<(EntryRecord & { readonly head: EntryId }) | undefined> {
     return this.admitRead(context, async () => {
+      if (this.mirror) return this.mirror.reads.findLatestHeadMarker(conversationId, atOrBeforeEntryId, context);
       return withTenantScope(this.pool, this.tenantId, async (client) => {
         let conversation = await this.readConversation(client, conversationId);
         if (conversation === undefined) {
@@ -872,6 +928,7 @@ export class PostgresDurableStorage implements Storage {
     context: Context
   ): Promise<Page<EntryRecord, Cursor>> {
     return this.admitRead(context, async () => {
+      if (this.mirror) return this.mirror.reads.scanEntries(query, limit, cursor, context);
       const { order, after } = scanStart(query.order, cursor, "descending");
       return withTenantScope(this.pool, this.tenantId, async (client) => {
         if (order === "ascending") {
@@ -926,6 +983,7 @@ export class PostgresDurableStorage implements Storage {
     context: Context
   ): Promise<TaskRecord<JsonValue, JsonValue, JsonValue> | undefined> {
     return this.admitRead(context, async () => {
+      if (this.mirror) return this.mirror.reads.task(id, context);
       return withTenantScope(this.pool, this.tenantId, async (client) => {
         const result = await client.query<{ record: string }>(
           `SELECT record
@@ -946,6 +1004,7 @@ export class PostgresDurableStorage implements Storage {
   ): Promise<Page<TaskRecord<JsonValue, JsonValue, JsonValue>, Cursor>> {
     return this.admitRead(context, async () => {
       if (query.kind !== undefined) assertCleanIndexedString(query.kind, "task kind");
+      if (this.mirror) return this.mirror.reads.scanTasks(query, limit, cursor, context);
       const start = scanStart(query.order, cursor, "ascending");
       const clauses = ["tenant_id = $1", "session_id = $2"];
       const params: unknown[] = [this.tenantId, this.sessionId];
@@ -997,6 +1056,7 @@ export class PostgresDurableStorage implements Storage {
 
   async submission(id: SubmissionId, context: Context): Promise<SubmissionRecord | undefined> {
     return this.admitRead(context, async () => {
+      if (this.mirror) return this.mirror.reads.submission(id, context);
       return withTenantScope(this.pool, this.tenantId, async (client) => {
         const result = await client.query<{ record: string }>(
           `SELECT record
@@ -1016,6 +1076,7 @@ export class PostgresDurableStorage implements Storage {
     context: Context
   ): Promise<Page<SubmissionRecord, Cursor>> {
     return this.admitRead(context, async () => {
+      if (this.mirror) return this.mirror.reads.scanSubmissions(query, limit, cursor, context);
       const start = scanStart(query.order, cursor, "ascending");
       const clauses = ["tenant_id = $1", "session_id = $2"];
       const params: unknown[] = [this.tenantId, this.sessionId];
@@ -1066,6 +1127,7 @@ export class PostgresDurableStorage implements Storage {
         throw new StorageRequestError("Invalid requestId: empty");
       }
       assertCleanIndexedString(requestId, "requestId");
+      if (this.mirror) return this.mirror.reads.submissionByRequest(conversationId, requestId, context);
       return withTenantScope(this.pool, this.tenantId, async (client) => {
         const result = await client.query<{ record: string }>(
           `SELECT record
@@ -1093,6 +1155,7 @@ export class PostgresDurableStorage implements Storage {
         }
         assertCleanIndexedString(address.key, "document key");
       }
+      if (this.mirror) return this.mirror.reads.findDocument(address, at, context);
       const parts = addressParts(address);
       return withTenantScope(this.pool, this.tenantId, async (client) => {
         const result =
@@ -1143,6 +1206,7 @@ export class PostgresDurableStorage implements Storage {
 
   async document(id: DocumentId, at: DocumentPoint, context: Context): Promise<StoredDocument | undefined> {
     return this.admitRead(context, async () => {
+      if (this.mirror) return this.mirror.reads.document(id, at, context);
       return withTenantScope(this.pool, this.tenantId, async (client) => {
         return this.materializeDocument(client, id, at);
       });
@@ -1157,6 +1221,7 @@ export class PostgresDurableStorage implements Storage {
   ): Promise<Page<DocumentRecord, Cursor>> {
     return this.admitRead(context, async () => {
       if (query.kind !== undefined) assertCleanIndexedString(query.kind, "document kind");
+      if (this.mirror) return this.mirror.reads.scanDocuments(query, limit, cursor, context);
       const scope = scopeColumns(query.scope);
       const clauses = [
         "tenant_id = $1",
@@ -1208,6 +1273,7 @@ export class PostgresDurableStorage implements Storage {
   close(_context: Context): Promise<void> {
     if (this.closing === undefined) {
       this.closed = true;
+      this.mirror = undefined;
       this.closing = this.drainReads();
     }
     return this.closing;

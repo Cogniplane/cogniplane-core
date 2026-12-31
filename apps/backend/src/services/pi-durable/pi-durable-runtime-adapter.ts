@@ -1652,6 +1652,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
                 tenantId: state.tenantId,
                 sessionId: state.sessionId,
                 fence: checkpointFence,
+                mirrorCommits: true,
                 wakeMeta: {
                   ownerSecurityVersion: ownerIdentity?.securityVersion ?? null,
                   modelId

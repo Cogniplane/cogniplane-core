@@ -19,6 +19,7 @@ vi.mock("./context-window-meter", () => ({ ContextWindowMeter: () => null }));
 
 import { ev, FixtureServer, idleHistory, installBrowserLayoutStubs } from "../test-helpers/agui-fixture-server";
 import { EARLIER_RECORDS_HEADING, MAX_EARLIER_RECORDS_CHARS } from "../lib/agui/deep-agents-browser-agent";
+import { LoadingChat, SessionActions, WorkspaceSession } from "./workspace-session";
 import { CopilotChatHost } from "./copilot-chat-host";
 import { DRAFT_STORAGE_KEY, type DraftScope } from "./generative-ui-drafts.logic";
 
@@ -330,5 +331,52 @@ describe("the catalog guide with the larger catalog", () => {
       ? context.length - context.slice(context.indexOf(`\n\n${EARLIER_RECORDS_HEADING}`)).length
       : context.length;
     expect(MAX_GENERATIVE_UI_CONTEXT_LENGTH - guideLength - 400).toBeGreaterThan(MAX_EARLIER_RECORDS_CHARS);
+  });
+});
+
+describe("workspace session", () => {
+  it("hands a draft to the connected composer without sending it, even with blocked storage", async () => {
+    server.connect("s-1", idleHistory([]));
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new Error("blocked"); });
+    const view = (ready: boolean) => (
+      <WorkspaceSession sessionId="s-1" scope={USER} canDraft>
+        {ready ? hostElement() : <LoadingChat />}
+      </WorkspaceSession>
+    );
+    const { rerender } = render(view(false));
+    const draft = screen.getByRole("textbox", { name: "Message" });
+    draft.focus();
+    fireEvent.change(draft, { target: { value: "keep this" } });
+    (draft as HTMLTextAreaElement).setSelectionRange(2, 5);
+    fireEvent.keyDown(draft, { key: "Enter" });
+    expect(server.calls).toEqual([]);
+    rerender(view(true));
+    await waitFor(() => expect(composer().value).toBe("keep this"));
+    expect(document.activeElement).toBe(composer());
+    expect([composer().selectionStart, composer().selectionEnd]).toEqual([2, 5]);
+    expect(server.sent).toEqual([]);
+  });
+
+  it("resolves explicit shortcuts without a turn and sends other text unchanged", async () => {
+    server.connect("s-1", idleHistory([]));
+    server.messageReplies = [(stream) => { stream.push(ev.runStarted("a9"), ev.runFinished("a9")); stream.finish(); }];
+    const refresh = vi.fn(async () => undefined);
+    const reports = { usage: "Saved usage", files: "Saved files", overview: "Saved overview" };
+    render(<SessionActions.Provider value={{ reports, refresh }}>{hostElement()}</SessionActions.Provider>);
+    const send = async (text: string) => {
+      fireEvent.change(composer(), { target: { value: text } });
+      await waitFor(() => expect((screen.getByTestId("copilot-send-button") as HTMLButtonElement).disabled).toBe(false));
+      await act(async () => { fireEvent.keyDown(composer(), { key: "Enter" }); });
+    };
+    await send("/usage");
+    await screen.findByText("Saved usage");
+    expect(composer().value).toBe("");
+    await send("/files");
+    await screen.findByText("Saved files");
+    await send("/refresh");
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(server.sent).toEqual([]);
+    await send("/usage for last month");
+    await waitFor(() => expect(server.sent[0]?.text).toBe("/usage for last month"));
   });
 });
