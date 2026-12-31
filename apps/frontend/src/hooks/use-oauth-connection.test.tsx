@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, renderHook } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createTestQueryClient, waitForHook } from "../test-helpers/query-client";
 
 const api = vi.hoisted(() => ({
   createGithubAuthorizationUrl: vi.fn(),
@@ -19,7 +20,7 @@ import { useGithubConnection } from "./use-github-connection";
 import { useNotionConnection } from "./use-notion-connection";
 
 function renderConnection<T>(hook: () => T) {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const queryClient = createTestQueryClient();
   const wrapper = ({ children }: { children: ReactNode }) =>
     createElement(QueryClientProvider, { client: queryClient }, children);
   return { ...renderHook(hook, { wrapper }), queryClient };
@@ -94,7 +95,7 @@ describe.each([
   it("keeps its provider status in a distinct query cache entry", async () => {
     const { result, queryClient } = renderTestConnection(testCase.hook);
 
-    await waitFor(() => expect(result.current.status?.configured).toBe(true));
+    await waitForHook(() => expect(result.current.status?.configured).toBe(true));
 
     expect(testCase.fetchStatus).toHaveBeenCalledOnce();
     expect(queryClient.getQueryData<{ configured: boolean }>(testCase.queryKey)?.configured).toBe(
@@ -106,12 +107,12 @@ describe.each([
     testCase.fetchStatus.mockRejectedValueOnce("unavailable");
     const { result } = renderTestConnection(testCase.hook);
 
-    await waitFor(() => expect(result.current.error).toContain("Failed to load"));
+    await waitForHook(() => expect(result.current.error).toContain("Failed to load"));
     await act(async () => {
       await result.current.reload();
     });
 
-    await waitFor(() => expect(result.current.status?.configured).toBe(true));
+    await waitForHook(() => expect(result.current.status?.configured).toBe(true));
     expect(result.current.error).toBeNull();
   });
 
@@ -120,7 +121,7 @@ describe.each([
       .mockRejectedValueOnce("unavailable")
       .mockResolvedValueOnce(`https://${testCase.provider.toLowerCase()}.example/authorize`);
     const { result } = renderTestConnection(testCase.hook);
-    await waitFor(() => expect(result.current.status).not.toBeNull());
+    await waitForHook(() => expect(result.current.status).not.toBeNull());
 
     await act(async () => result.current.connect());
     expect(result.current.error).toBe(testCase.connectFallback);
@@ -135,14 +136,14 @@ describe.each([
   it("reports a failed disconnect, then clears the error and invalidates after retry", async () => {
     testCase.disconnect.mockRejectedValueOnce("unavailable").mockResolvedValueOnce(undefined);
     const { result } = renderTestConnection(testCase.hook);
-    await waitFor(() => expect(result.current.status).not.toBeNull());
+    await waitForHook(() => expect(result.current.status).not.toBeNull());
 
     act(() => result.current.disconnect());
-    await waitFor(() => expect(result.current.error).toBe(testCase.disconnectFallback));
+    await waitForHook(() => expect(result.current.error).toBe(testCase.disconnectFallback));
     expect(result.current.busyKey).toBeNull();
 
     act(() => result.current.disconnect());
-    await waitFor(() => expect(result.current.error).toBeNull());
-    await waitFor(() => expect(testCase.fetchStatus).toHaveBeenCalledTimes(2));
+    await waitForHook(() => expect(result.current.error).toBeNull());
+    await waitForHook(() => expect(testCase.fetchStatus).toHaveBeenCalledTimes(2));
   });
 });

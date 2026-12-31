@@ -1,7 +1,6 @@
 import Fastify from "fastify";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { MCP_APP_CSP_DIRECTIVES, type CspDeclarationEntry } from "@cogniplane/shared-types";
-import { CSP_INTERSECTION_VECTORS } from "@cogniplane/shared-types/csp-source-vectors";
+import type { CspDeclarationEntry } from "@cogniplane/shared-types";
 
 import { sessionRoutesApp } from "../test-helpers/session-routes-app.js";
 
@@ -83,7 +82,7 @@ it("passes only the declared sources that were approved for the same list", asyn
     { directive: "resourceDomains", source: "https://cdn.vendor.com" }
   ];
   const app = await widget({
-    connectDomains: ["https://api.vendor.com", "https://attacker.example.net", "https://vendor.com"],
+    connectDomains: ["https://API.Vendor.com:443", "https://attacker.example.net", "https://vendor.com", "wss://api.vendor.com"],
     resourceDomains: ["https://cdn.vendor.com", "https://api.vendor.com"],
     frameDomains: ["https://api.vendor.com"]
   }, { listApproved: async () => approved, recordRequested: async () => undefined });
@@ -112,18 +111,6 @@ it("never passes a public suffix wildcard, an address, localhost or a source wit
   expect(store.recordRequested).toHaveBeenCalledExactlyOnceWith("tenant", "quote-server",
     [{ directive: "connectDomains", source: "https://api.vendor.com" }]);
 });
-
-it.each(CSP_INTERSECTION_VECTORS.map((vector) => [vector.name, vector] as const))(
-  "applies the shared intersection vector: %s",
-  async (_name, vector) => {
-    const approved = MCP_APP_CSP_DIRECTIVES.flatMap((directive) =>
-      (vector.approved[directive] ?? []).map((source) => ({ directive, source })));
-    const app = await widget(vector.declared, { listApproved: async () => approved, recordRequested: async () => undefined });
-    const { approvedDomains, ...allowed } = (await served(app))._meta!.ui.csp;
-    expect(allowed).toEqual(vector.allowed);
-    expect(approvedDomains).toEqual(Object.fromEntries(MCP_APP_CSP_DIRECTIVES.map((key) => [key, vector.approved[key] ?? []])));
-  }
-);
 
 it("opens the widget with no outside domain when the approvals cannot be read", async () => {
   const store: Store = {

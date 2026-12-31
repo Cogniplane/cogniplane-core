@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider, type QueryClientConfig } from "@tanstack/react-query";
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { QueryClientProvider, type QueryClientConfig } from "@tanstack/react-query";
+import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createTestQueryClient, waitForHook } from "../test-helpers/query-client";
 import type { AdminMcpServer } from "@cogniplane/shared-types";
 import type { ReactNode } from "react";
 
@@ -28,26 +29,23 @@ const input = {
   upstreamAuthName: null, audience: "members" as const
 };
 
-const clients: QueryClient[] = [];
 beforeEach(() => {
   vi.mocked(listAdminMcpServers).mockResolvedValue([server("docs"), server("search")]);
 });
 afterEach(() => {
   cleanup();
-  for (const client of clients.splice(0)) client.clear();
   vi.resetAllMocks();
 });
 
 function renderMcp(options: QueryClientConfig = { defaultOptions: { queries: { retry: false }, mutations: { retry: false } } }) {
-  const client = new QueryClient(options);
-  clients.push(client);
+  const client = createTestQueryClient(options);
   const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
   return { ...renderHook(useAdminMcpData, { wrapper }), client };
 }
 
 async function renderLoaded() {
   const hook = renderMcp();
-  await waitFor(() => expect(hook.result.current.loaded).toBe(true));
+  await waitForHook(() => expect(hook.result.current.loaded).toBe(true));
   return hook;
 }
 
@@ -55,7 +53,7 @@ it("starts loading, then returns the servers", async () => {
   const hook = renderMcp();
   expect(hook.result.current).toMatchObject({ loading: true, loaded: false, mcpServers: [] });
 
-  await waitFor(() => expect(hook.result.current.loaded).toBe(true));
+  await waitForHook(() => expect(hook.result.current.loaded).toBe(true));
   expect(hook.result.current.mcpServers.map((s) => s.serverId)).toEqual(["docs", "search"]);
   expect(hook.result.current).toMatchObject({ loading: false, busyKey: null, loadError: null, saveError: null });
   expect(hook.result.current.listGeneration).toBeGreaterThan(0);
@@ -65,10 +63,10 @@ it("shows the load fallback and reloads on request", async () => {
   vi.mocked(listAdminMcpServers).mockRejectedValueOnce("offline");
   const { result } = renderMcp();
 
-  await waitFor(() => expect(result.current.loadError).toBe("Failed to load MCP connections."));
+  await waitForHook(() => expect(result.current.loadError).toBe("Failed to load MCP connections."));
 
   await act(async () => { await result.current.reload(); });
-  await waitFor(() => expect(result.current.loadError).toBeNull());
+  await waitForHook(() => expect(result.current.loadError).toBeNull());
   expect(result.current.mcpServers).toHaveLength(2);
 });
 
@@ -80,12 +78,12 @@ it("saves a connection, marks the page busy, and refreshes everything that depen
 
   let saving!: Promise<void>;
   act(() => { saving = result.current.handleSubmit(input, { serverId: "docs", expectedVersion: 1 }); });
-  await waitFor(() => expect(result.current.busyKey).toBe("mcp"));
+  await waitForHook(() => expect(result.current.busyKey).toBe("mcp"));
   expect(saveAdminMcpConnection).toHaveBeenCalledWith(input, { serverId: "docs", expectedVersion: 1 });
   expect(invalidate).not.toHaveBeenCalled();
 
   await act(async () => { finish(); await saving; });
-  await waitFor(() => expect(result.current.busyKey).toBeNull());
+  await waitForHook(() => expect(result.current.busyKey).toBeNull());
   const refreshed = invalidate.mock.calls.map(([filters]) => filters?.queryKey);
   expect(refreshed).toEqual([
     queryKeys.admin.mcpServers(), queryKeys.admin.tenantSettings(),
@@ -101,9 +99,9 @@ it("rejects a failed save so the form stays open, shows the error, and still ref
     await expect(result.current.handleSubmit(input, null)).rejects.toThrow("Route path is taken.");
   });
 
-  await waitFor(() => expect(result.current.saveError).toBe("Route path is taken."));
+  await waitForHook(() => expect(result.current.saveError).toBe("Route path is taken."));
   // Another admin may have changed the connection, so a failure reloads it too.
-  await waitFor(() => expect(listAdminMcpServers).toHaveBeenCalledTimes(2));
+  await waitForHook(() => expect(listAdminMcpServers).toHaveBeenCalledTimes(2));
 });
 
 it("marks the page busy while an audience change runs", async () => {
@@ -113,10 +111,10 @@ it("marks the page busy while an audience change runs", async () => {
 
   let changing!: Promise<void>;
   act(() => { changing = result.current.handleSetInheritedAudience("search", "members"); });
-  await waitFor(() => expect(result.current.busyKey).toBe("mcp"));
+  await waitForHook(() => expect(result.current.busyKey).toBe("mcp"));
 
   await act(async () => { finish(); await changing; });
-  await waitFor(() => expect(result.current.busyKey).toBeNull());
+  await waitForHook(() => expect(result.current.busyKey).toBeNull());
 });
 
 it("sets the audience of an inherited server and shows the fallback when that fails", async () => {
@@ -128,7 +126,7 @@ it("sets the audience of an inherited server and shows the fallback when that fa
   });
 
   expect(setInheritedAdminMcpAudience).toHaveBeenCalledWith("search", "test_users");
-  await waitFor(() => expect(result.current.saveError).toBe("Failed to save MCP availability."));
+  await waitForHook(() => expect(result.current.saveError).toBe("Failed to save MCP availability."));
 });
 
 it("clears a failed connection save once an audience change succeeds", async () => {
@@ -137,11 +135,11 @@ it("clears a failed connection save once an audience change succeeds", async () 
   const { result } = await renderLoaded();
 
   await act(async () => { await result.current.handleSubmit(input, null).catch(() => undefined); });
-  await waitFor(() => expect(result.current.saveError).toBe("Route path is taken."));
+  await waitForHook(() => expect(result.current.saveError).toBe("Route path is taken."));
 
   await act(async () => { await result.current.handleSetInheritedAudience("search", "members"); });
 
-  await waitFor(() => expect(result.current.saveError).toBeNull());
+  await waitForHook(() => expect(result.current.saveError).toBeNull());
 });
 
 it("clears a failed audience change once a connection save succeeds", async () => {
@@ -150,11 +148,11 @@ it("clears a failed audience change once a connection save succeeds", async () =
   const { result } = await renderLoaded();
 
   await act(async () => { await result.current.handleSetInheritedAudience("search", "members").catch(() => undefined); });
-  await waitFor(() => expect(result.current.saveError).toBe("Server is not inherited."));
+  await waitForHook(() => expect(result.current.saveError).toBe("Server is not inherited."));
 
   await act(async () => { await result.current.handleSubmit(input, { serverId: "docs", expectedVersion: 1 }); });
 
-  await waitFor(() => expect(result.current.saveError).toBeNull());
+  await waitForHook(() => expect(result.current.saveError).toBeNull());
 });
 
 it("does not mark the list loaded while the first load is retrying, or after it fails", async () => {
@@ -165,11 +163,11 @@ it("does not mark the list loaded while the first load is retrying, or after it 
   const { result, client } = renderMcp({ defaultOptions: { queries: { retry: 1, retryDelay: 0 } } });
 
   // The retry is in flight.
-  await waitFor(() => expect(listAdminMcpServers).toHaveBeenCalledTimes(2));
+  await waitForHook(() => expect(listAdminMcpServers).toHaveBeenCalledTimes(2));
   expect(result.current).toMatchObject({ loading: true, loaded: false, mcpServers: [] });
 
   await act(async () => { failRetry(); });
-  await waitFor(() => expect(client.getQueryState(queryKeys.admin.mcpServers())?.status).toBe("error"));
+  await waitForHook(() => expect(client.getQueryState(queryKeys.admin.mcpServers())?.status).toBe("error"));
   expect(result.current).toMatchObject({ loading: false, loaded: false, mcpServers: [] });
 });
 
@@ -178,13 +176,13 @@ it("distinguishes successful empty data from a failed refresh with retained rows
   const generation = result.current.listGeneration;
   vi.mocked(listAdminMcpServers).mockRejectedValueOnce(new Error("Synthetic refresh unavailable"));
   await act(async () => { await result.current.reload(); });
-  await waitFor(() => expect(result.current.loadError).toBe("Synthetic refresh unavailable"));
+  await waitForHook(() => expect(result.current.loadError).toBe("Synthetic refresh unavailable"));
   expect(result.current.loaded).toBe(true);
   expect(result.current.mcpServers.map(server => server.serverId)).toEqual(["docs", "search"]);
   expect(result.current.listGeneration).toBe(generation);
   vi.mocked(listAdminMcpServers).mockResolvedValueOnce([]);
   await act(async () => { await result.current.reload(); });
-  await waitFor(() => expect(result.current.mcpServers).toEqual([]));
+  await waitForHook(() => expect(result.current.mcpServers).toEqual([]));
   expect(result.current.loaded).toBe(true);
   expect(result.current.loadError).toBeNull();
 });

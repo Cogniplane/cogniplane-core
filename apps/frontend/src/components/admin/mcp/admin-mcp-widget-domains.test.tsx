@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AdminMcpServer, AdminMcpWidgetDomains as WidgetDomainsView } from "@cogniplane/shared-types";
-import { CSP_SOURCE_VECTORS } from "@cogniplane/shared-types/csp-source-vectors";
 
+import { createTestQueryClient } from "@/test-helpers/query-client";
 import { changeAdminMcpWidgetDomain, getAdminMcpWidgetDomains } from "@/lib/admin-api";
 import { ApiError } from "@/lib/api-client";
 import { AdminMcpWidgetDomains } from "./admin-mcp-widget-domains";
@@ -23,7 +23,7 @@ const asked: WidgetDomainsView = {
 };
 
 function renderDomains(open = true) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  const client = createTestQueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   const page = render(<QueryClientProvider client={client}><AdminMcpWidgetDomains server={server} open={open} /></QueryClientProvider>);
   return { ...page, client, reopen: () => page.rerender(<QueryClientProvider client={client}><AdminMcpWidgetDomains server={server} open /></QueryClientProvider>) };
 }
@@ -221,37 +221,28 @@ it("keeps what was typed when the server refuses it", async () => {
   expect((screen.getByLabelText("Domain") as HTMLInputElement).value).toBe("https://embed.vendor.com");
 });
 
-it.each(CSP_SOURCE_VECTORS.filter((vector) => vector.directive === "connectDomains" && vector.reason !== null && vector.reason !== "too_long")
-  .map((vector) => [vector.name, vector] as const))(
-  "does not send %s, and says why",
-  async (_name, vector) => {
-    renderDomains();
-    await screen.findByRole("list", { name: "Widget domains" });
-    fireEvent.change(screen.getByLabelText("Domain"), { target: { value: vector.source } });
-    fireEvent.click(screen.getByRole("button", { name: "Approve domain" }));
-    const message = await screen.findByRole("alert");
-    expect(message.textContent!.length).toBeGreaterThan(10);
-    expect(screen.getByLabelText("Domain").getAttribute("aria-invalid")).toBe("true");
-    expect(screen.getByLabelText("Domain").getAttribute("aria-describedby")).toBe(message.id);
-    expect(changeAdminMcpWidgetDomain).not.toHaveBeenCalled();
-  }
-);
-
-it("explains a wildcard on a public suffix in plain words", async () => {
+it("explains a rejected wildcard on the field and clears the error on edit", async () => {
   renderDomains();
   await screen.findByRole("list", { name: "Widget domains" });
-  fireEvent.change(screen.getByLabelText("Domain"), { target: { value: "https://*.co.uk" } });
+  const input = screen.getByLabelText("Domain");
+  fireEvent.change(input, { target: { value: "https://*.co.uk" } });
   fireEvent.click(screen.getByRole("button", { name: "Approve domain" }));
-  expect((await screen.findByRole("alert")).textContent).toContain("cannot cover a public suffix");
+  const message = await screen.findByRole("alert");
+  expect(message.textContent).toContain("cannot cover a public suffix");
+  expect(input.getAttribute("aria-invalid")).toBe("true");
+  expect(input.getAttribute("aria-describedby")).toBe(message.id);
+  expect(changeAdminMcpWidgetDomain).not.toHaveBeenCalled();
+
+  fireEvent.change(input, { target: { value: "https://vendor.co.uk" } });
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
-it("clears the message when the person edits the field", async () => {
+it("does not submit an empty domain", async () => {
   renderDomains();
   await screen.findByRole("list", { name: "Widget domains" });
   fireEvent.click(screen.getByRole("button", { name: "Approve domain" }));
   expect((await screen.findByRole("alert")).textContent).toContain("Enter a source");
-  fireEvent.change(screen.getByLabelText("Domain"), { target: { value: "h" } });
-  expect(screen.queryByRole("alert")).toBeNull();
+  expect(changeAdminMcpWidgetDomain).not.toHaveBeenCalled();
 });
 
 it("shows a load error with a reload button", async () => {

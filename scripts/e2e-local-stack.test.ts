@@ -10,11 +10,11 @@ const sessionId = "session-smoke-1";
 const expectedText = "COGNIPLANE_SMOKE_TEST_OK";
 const userId = "smoke-user";
 const devAuthKey = "smoke-dev-key";
-const fastTimeouts = {
-  COGNIPLANE_E2E_REQUEST_TIMEOUT_MS: "400",
-  COGNIPLANE_E2E_STREAM_TIMEOUT_MS: "600",
-  COGNIPLANE_E2E_CLEANUP_TIMEOUT_MS: "400"
-};
+// Only shorten the deadline under test. A slow worker starting the first
+// request must not turn a stream or cleanup check into a request timeout.
+const requestTimeout = { COGNIPLANE_E2E_REQUEST_TIMEOUT_MS: "400" };
+const streamTimeout = { COGNIPLANE_E2E_STREAM_TIMEOUT_MS: "600" };
+const cleanupTimeout = { COGNIPLANE_E2E_CLEANUP_TIMEOUT_MS: "400" };
 // The child is killed after this time, so a regression fails the test and does not hang it.
 const childKillAfterMs = 15_000;
 
@@ -149,7 +149,7 @@ const deleteAfterStreamClosed: Handler = (response, fixture) => {
   void fixture.messagesClosed.then(() => deleted(response, fixture));
 };
 
-async function runCli(fixtureUrl: string, env: Record<string, string> = fastTimeouts) {
+async function runCli(fixtureUrl: string, env: Record<string, string> = {}) {
   const startedAt = performance.now();
   const child = spawn(process.execPath, [script], {
     env: {
@@ -158,6 +158,9 @@ async function runCli(fixtureUrl: string, env: Record<string, string> = fastTime
       COGNIPLANE_USER_ID: userId,
       DEV_HEADERS_AUTH_KEY: devAuthKey,
       COGNIPLANE_EXPECTED_TEXT: expectedText,
+      COGNIPLANE_E2E_REQUEST_TIMEOUT_MS: undefined,
+      COGNIPLANE_E2E_STREAM_TIMEOUT_MS: undefined,
+      COGNIPLANE_E2E_CLEANUP_TIMEOUT_MS: undefined,
       ...env
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -238,7 +241,7 @@ test("fails when the replayed assistant text does not match the expected text", 
 test("stops when the server never sends response headers to a request", async () => {
   const fixture = await startFixture({ "POST /sessions": neverRespond });
 
-  const result = await runCli(fixture.url);
+  const result = await runCli(fixture.url, requestTimeout);
 
   expect(result.signal).toBeNull();
   expect(result.exitCode).toBe(1);
@@ -258,7 +261,7 @@ test("stops when a request body stalls after headers and still cleans up", async
     [`DELETE /sessions/${sessionId}`]: deleted
   });
 
-  const result = await runCli(fixture.url);
+  const result = await runCli(fixture.url, requestTimeout);
 
   expect(result.signal).toBeNull();
   expect(result.exitCode).toBe(1);
@@ -275,7 +278,7 @@ test("stops when POST /messages never sends response headers and still cleans up
     [`DELETE /sessions/${sessionId}`]: deleteAfterStreamClosed
   });
 
-  const result = await runCli(fixture.url);
+  const result = await runCli(fixture.url, streamTimeout);
 
   expect(result.signal).toBeNull();
   expect(result.exitCode).toBe(1);
@@ -294,7 +297,7 @@ test("stops when the event stream never finishes, closes it, and still cleans up
     [`DELETE /sessions/${sessionId}`]: deleteAfterStreamClosed
   });
 
-  const result = await runCli(fixture.url);
+  const result = await runCli(fixture.url, streamTimeout);
 
   expect(result.signal).toBeNull();
   expect(result.exitCode).toBe(1);
@@ -313,7 +316,7 @@ test("closes the event stream on RUN_ERROR before cleanup", async () => {
   });
 
   // A long stream deadline shows that the RUN_ERROR frame ends the run, not the deadline.
-  const result = await runCli(fixture.url, { ...fastTimeouts, COGNIPLANE_E2E_STREAM_TIMEOUT_MS: "20000" });
+  const result = await runCli(fixture.url, { COGNIPLANE_E2E_STREAM_TIMEOUT_MS: "20000" });
 
   expect(result.signal).toBeNull();
   expect(result.exitCode).toBe(1);
@@ -334,7 +337,7 @@ test("a stalled cleanup after a passing run only warns and does not hang", async
     [`DELETE /sessions/${sessionId}`]: neverRespond
   });
 
-  const result = await runCli(fixture.url);
+  const result = await runCli(fixture.url, cleanupTimeout);
 
   expect(result.signal).toBeNull();
   expect(result.exitCode).toBe(0);
@@ -354,7 +357,7 @@ test("keeps the original stream failure when cleanup also times out", async () =
     [`DELETE /sessions/${sessionId}`]: neverRespond
   });
 
-  const result = await runCli(fixture.url);
+  const result = await runCli(fixture.url, { ...streamTimeout, ...cleanupTimeout });
 
   expect(result.signal).toBeNull();
   expect(result.exitCode).toBe(1);
@@ -373,7 +376,7 @@ test.each(["0", "-5", "", "abc", "1.5", "Infinity", "2147483648"])(
   async (value) => {
     const fixture = await startFixture({});
 
-    const result = await runCli(fixture.url, { ...fastTimeouts, COGNIPLANE_E2E_REQUEST_TIMEOUT_MS: value });
+    const result = await runCli(fixture.url, { COGNIPLANE_E2E_REQUEST_TIMEOUT_MS: value });
 
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain(

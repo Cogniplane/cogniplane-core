@@ -1,7 +1,6 @@
 // Test vectors for the content security policy sources of MCP app widgets.
-// The shared-types tests run them against `csp-sources.ts`. The frontend tests run
-// them against the same file and against the script of the sandbox page, which
-// has its own copy of the rules. Add a case here, not in one test file.
+// The shared parser and the sandbox page implement the same rules separately.
+// Run these cases against both implementations.
 //
 // `needsSuffixList` marks a case that only the public suffix list can decide,
 // such as *.co.uk. The sandbox page has no list, so its tests skip these cases.

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { createTestQueryClient, waitForHook } from "../test-helpers/query-client";
 import type { AdminSessionDetailResponse } from "@cogniplane/shared-types";
 import type { ReactNode } from "react";
 
@@ -55,7 +56,7 @@ function apiError(status: number, body: { error: string; message?: string }, pat
 
 function renderDetail(sessionId: string | null) {
   // retryDelay 0 keeps the two retries of a transient error fast.
-  const client = new QueryClient({ defaultOptions: { queries: { retryDelay: 0 } } });
+  const client = createTestQueryClient({ defaultOptions: { queries: { retryDelay: 0 } } });
   const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
   return renderHook(() => useAdminSessionDetailData(sessionId), { wrapper });
 }
@@ -64,7 +65,7 @@ it("returns the detail of a loaded session", async () => {
   vi.mocked(getAdminSessionDetail).mockResolvedValue(detail);
   const { result } = renderDetail("s1");
 
-  await waitFor(() => expect(result.current.detail).toBe(detail));
+  await waitForHook(() => expect(result.current.detail).toBe(detail));
   expect(result.current).toMatchObject({ error: null, available: true, isNotFound: false, isLoading: false });
 });
 
@@ -81,7 +82,7 @@ it("reports a missing session once, without retries or an error message", async 
   vi.mocked(getAdminSessionDetail).mockRejectedValue(apiError(404, { error: "session_not_found" }));
   const { result } = renderDetail("s1");
 
-  await waitFor(() => expect(result.current.isNotFound).toBe(true));
+  await waitForHook(() => expect(result.current.isNotFound).toBe(true));
   expect(result.current).toMatchObject({ detail: null, error: null, available: true });
   expect(getAdminSessionDetail).toHaveBeenCalledTimes(1);
 });
@@ -95,7 +96,7 @@ it.each([
   vi.mocked(getAdminSessionDetail).mockRejectedValue(apiError(404, body));
   const { result } = renderDetail("s1");
 
-  await waitFor(() => expect(result.current.available).toBe(false));
+  await waitForHook(() => expect(result.current.available).toBe(false));
   expect(result.current).toMatchObject({
     detail: null, isNotFound: false, error: "Session review is not available on this deployment yet."
   });
@@ -105,7 +106,7 @@ it("retries a failed load twice, then shows the server's message", async () => {
   vi.mocked(getAdminSessionDetail).mockRejectedValue(apiError(500, { error: "internal", message: "Database is busy." }));
   const { result } = renderDetail("s1");
 
-  await waitFor(() => expect(result.current.error).toBe("Database is busy."));
+  await waitForHook(() => expect(result.current.error).toBe("Database is busy."));
   expect(getAdminSessionDetail).toHaveBeenCalledTimes(3);
   expect(result.current.available).toBe(true);
 });
@@ -113,7 +114,7 @@ it("retries a failed load twice, then shows the server's message", async () => {
 it("reports complete lists for a session that fits in the first pages, and loads nothing", async () => {
   vi.mocked(getAdminSessionDetail).mockResolvedValue(pagedDetail(["m1"], null));
   const { result } = renderDetail("s1");
-  await waitFor(() => expect(ids(result)).toEqual(["m1"]));
+  await waitForHook(() => expect(ids(result)).toEqual(["m1"]));
 
   expect(result.current.timelines.messages).toMatchObject({ hasMore: false, isLoading: false, error: null });
   act(() => result.current.timelines.messages.loadMore());
@@ -126,16 +127,16 @@ it("appends each next page of messages and follows the cursor to the end", async
     .mockResolvedValueOnce({ items: [message("m3")], nextCursor: "c2" })
     .mockResolvedValueOnce({ items: [message("m4")], nextCursor: null });
   const { result } = renderDetail("s1");
-  await waitFor(() => expect(result.current.timelines.messages.hasMore).toBe(true));
+  await waitForHook(() => expect(result.current.timelines.messages.hasMore).toBe(true));
 
   act(() => result.current.timelines.messages.loadMore());
   expect(result.current.timelines.messages.isLoading).toBe(true);
-  await waitFor(() => expect(ids(result)).toEqual(["m1", "m2", "m3"]));
+  await waitForHook(() => expect(ids(result)).toEqual(["m1", "m2", "m3"]));
   expect(listAdminSessionMessages).toHaveBeenLastCalledWith("s1", "c1");
   expect(result.current.timelines.messages).toMatchObject({ hasMore: true, isLoading: false });
 
   act(() => result.current.timelines.messages.loadMore());
-  await waitFor(() => expect(ids(result)).toEqual(["m1", "m2", "m3", "m4"]));
+  await waitForHook(() => expect(ids(result)).toEqual(["m1", "m2", "m3", "m4"]));
   expect(listAdminSessionMessages).toHaveBeenLastCalledWith("s1", "c2");
   expect(result.current.timelines.messages.hasMore).toBe(false);
   // The other lists were complete: their routes got no request.
@@ -156,14 +157,14 @@ it("pages the tool results and the tool events apart from the messages", async (
     items: [{ toolCallId: "call2" }] as AdminSessionDetailResponse["toolEvents"], nextCursor: "e2"
   });
   const { result } = renderDetail("s1");
-  await waitFor(() => expect(result.current.timelines.toolEvents.hasMore).toBe(true));
+  await waitForHook(() => expect(result.current.timelines.toolEvents.hasMore).toBe(true));
 
   act(() => {
     result.current.timelines.messageToolResults.loadMore();
     result.current.timelines.toolEvents.loadMore();
   });
-  await waitFor(() => expect(result.current.detail?.toolEvents).toHaveLength(1));
-  await waitFor(() => expect(result.current.detail?.messageToolResults).toHaveLength(1));
+  await waitForHook(() => expect(result.current.detail?.toolEvents).toHaveLength(1));
+  await waitForHook(() => expect(result.current.detail?.messageToolResults).toHaveLength(1));
   expect(listAdminSessionToolResults).toHaveBeenCalledWith("s1", "r1");
   expect(listAdminSessionToolEvents).toHaveBeenCalledWith("s1", "e1");
   expect(result.current.timelines.messageToolResults.hasMore).toBe(false);
@@ -176,7 +177,7 @@ it("sends one request for a list while its page loads", async () => {
   const page = deferred<{ items: Message[]; nextCursor: string | null }>();
   vi.mocked(listAdminSessionMessages).mockReturnValue(page.promise);
   const { result } = renderDetail("s1");
-  await waitFor(() => expect(result.current.timelines.messages.hasMore).toBe(true));
+  await waitForHook(() => expect(result.current.timelines.messages.hasMore).toBe(true));
 
   act(() => {
     result.current.timelines.messages.loadMore();
@@ -195,17 +196,17 @@ it("keeps the loaded rows and the cursor when a page fails, so that the admin ca
     .mockRejectedValueOnce(apiError(500, { error: "internal", message: "Database is busy." }, "/admin/sessions/s1/messages"))
     .mockResolvedValueOnce({ items: [message("m2")], nextCursor: null });
   const { result } = renderDetail("s1");
-  await waitFor(() => expect(result.current.timelines.messages.hasMore).toBe(true));
+  await waitForHook(() => expect(result.current.timelines.messages.hasMore).toBe(true));
 
   act(() => result.current.timelines.messages.loadMore());
-  await waitFor(() => expect(result.current.timelines.messages.error).toBe("Database is busy."));
+  await waitForHook(() => expect(result.current.timelines.messages.error).toBe("Database is busy."));
   expect(result.current.timelines.messages).toMatchObject({ hasMore: true, isLoading: false });
   expect(ids(result)).toEqual(["m1"]);
   // The failure of a page is not a failure of the detail.
   expect(result.current.error).toBeNull();
 
   act(() => result.current.timelines.messages.loadMore());
-  await waitFor(() => expect(ids(result)).toEqual(["m1", "m2"]));
+  await waitForHook(() => expect(ids(result)).toEqual(["m1", "m2"]));
   expect(listAdminSessionMessages).toHaveBeenLastCalledWith("s1", "c1");
   expect(result.current.timelines.messages.error).toBeNull();
 });
@@ -219,14 +220,14 @@ it("drops the loaded pages when the detail loads again, and ignores a page that 
     .mockResolvedValueOnce({ items: [message("m2")], nextCursor: "c2" })
     .mockReturnValueOnce(late.promise);
   const { result } = renderDetail("s1");
-  await waitFor(() => expect(result.current.timelines.messages.hasMore).toBe(true));
+  await waitForHook(() => expect(result.current.timelines.messages.hasMore).toBe(true));
   act(() => result.current.timelines.messages.loadMore());
-  await waitFor(() => expect(ids(result)).toEqual(["m1", "m2"]));
+  await waitForHook(() => expect(ids(result)).toEqual(["m1", "m2"]));
 
   // A page of the old detail is still on its way when the admin reloads.
   act(() => result.current.timelines.messages.loadMore());
   act(() => result.current.retry());
-  await waitFor(() => expect(ids(result)).toEqual(["m1", "new"]));
+  await waitForHook(() => expect(ids(result)).toEqual(["m1", "new"]));
 
   await act(async () => late.resolve({ items: [message("stale")], nextCursor: null }));
   expect(ids(result)).toEqual(["m1", "new"]);
@@ -234,6 +235,6 @@ it("drops the loaded pages when the detail loads again, and ignores a page that 
   expect(result.current.timelines.messages).toMatchObject({ hasMore: true, isLoading: false });
   vi.mocked(listAdminSessionMessages).mockResolvedValueOnce({ items: [message("m3")], nextCursor: null });
   act(() => result.current.timelines.messages.loadMore());
-  await waitFor(() => expect(ids(result)).toEqual(["m1", "new", "m3"]));
+  await waitForHook(() => expect(ids(result)).toEqual(["m1", "new", "m3"]));
   expect(listAdminSessionMessages).toHaveBeenLastCalledWith("s1", "c9");
 });

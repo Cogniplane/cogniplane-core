@@ -1,7 +1,6 @@
 import Fastify from "fastify";
 import { expect, onTestFinished, test, vi } from "vitest";
 import { AdminMcpWidgetDomainsSchema, CSP_SOURCE_ERROR_MESSAGES, type AdminMcpWidgetDomains } from "@cogniplane/shared-types";
-import { CSP_SOURCE_VECTORS } from "@cogniplane/shared-types/csp-source-vectors";
 import type { Pool } from "../../lib/db.js";
 import type { AdminMcpServerRecord } from "../../services/admin-config-records.js";
 import { AdminConfigError } from "../../services/admin-config-error.js";
@@ -110,28 +109,34 @@ test("approves a normalized source for the admin's tenant and records who did it
   })]);
 });
 
-test.each(CSP_SOURCE_VECTORS.map((vector) => [vector.name, vector] as const))(
-  "applies the shared source rules to an approval of %s",
-  async (_name, vector) => {
-    const { app, mcpAppCsp } = await setup();
-    const response = await app.inject({
-      method: "POST", url: `${base}/approve`, payload: { directive: vector.directive, source: vector.source }
-    });
-    if (vector.reason === null) {
-      expect(response.statusCode).toBe(200);
-      expect(mcpAppCsp.approve).toHaveBeenCalledExactlyOnceWith(
-        "tenant-a", "research", { directive: vector.directive, source: vector.normalized }, "admin-a", expect.any(Function)
-      );
-    } else {
-      // The empty source and the over-long source fail the request schema before the rules run.
-      expect(response.statusCode).toBe(400);
-      expect(mcpAppCsp.approve).not.toHaveBeenCalled();
-      if (vector.reason !== "empty" && vector.reason !== "too_long") {
-        expect(response.json().message).toBe(CSP_SOURCE_ERROR_MESSAGES[vector.reason]);
-      }
-    }
-  }
-);
+// The shared parser owns the source matrix. Here the directive must reach
+// the parser, and a rejection must reach the client without a store write.
+test("allows a WebSocket for connections but refuses it for frames", async () => {
+  const { app, mcpAppCsp } = await setup();
+  const source = "wss://live.vendor.com";
+  const approve = (directive: string) => app.inject({
+    method: "POST", url: `${base}/approve`, payload: { directive, source }
+  });
+  const rejected = await approve("frameDomains");
+  expect(rejected.statusCode).toBe(400);
+  expect(rejected.json().message).toBe(CSP_SOURCE_ERROR_MESSAGES.scheme_not_allowed);
+  expect(mcpAppCsp.approve).not.toHaveBeenCalled();
+
+  expect((await approve("connectDomains")).statusCode).toBe(200);
+  expect(mcpAppCsp.approve).toHaveBeenCalledExactlyOnceWith(
+    "tenant-a", "research", { directive: "connectDomains", source }, "admin-a", expect.any(Function)
+  );
+});
+
+test("rejects a public suffix wildcard before granting access", async () => {
+  const { app, mcpAppCsp } = await setup();
+  const response = await app.inject({
+    method: "POST", url: `${base}/approve`, payload: { directive: "connectDomains", source: "https://*.co.uk" }
+  });
+  expect(response.statusCode).toBe(400);
+  expect(response.json().message).toBe(CSP_SOURCE_ERROR_MESSAGES.public_suffix_wildcard);
+  expect(mcpAppCsp.approve).not.toHaveBeenCalled();
+});
 
 test("rejects an unknown source list, extra fields and caller-supplied identity", async () => {
   const { app, mcpAppCsp } = await setup();
@@ -140,6 +145,8 @@ test("rejects an unknown source list, extra fields and caller-supplied identity"
     { directive: "scriptDomains", source: "https://api.vendor.com" },
     { directive: "connectDomains", source: "https://api.vendor.com", tenantId: "tenant-b" },
     { directive: "connectDomains", source: "https://api.vendor.com", approvedBy: "someone-else" },
+    { directive: "connectDomains", source: "" },
+    { directive: "connectDomains", source: "a".repeat(301) },
     { directive: "connectDomains", source: 42 }
   ]) {
     expect((await app.inject({ method: "POST", url: `${base}/approve`, payload })).statusCode).toBe(400);

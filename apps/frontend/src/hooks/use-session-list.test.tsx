@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { QueryClientProvider, useQuery } from "@tanstack/react-query";
+import { act, cleanup, renderHook } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createTestQueryClient, waitForHook } from "../test-helpers/query-client";
 
 import type { Session } from "@cogniplane/shared-types";
 
@@ -45,7 +46,7 @@ function makeSession(sessionId: string): Session {
 }
 
 function renderSessionList(syncUrl = true) {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const queryClient = createTestQueryClient();
   const wrapper = ({ children }: { children: ReactNode }) =>
     createElement(QueryClientProvider, { client: queryClient }, children);
   return renderHook(({ enabled }) => useSessionList({ enabled, syncUrl }), { wrapper, initialProps: { enabled: true } });
@@ -83,7 +84,7 @@ afterEach(() => {
 describe("useSessionList: deleting the selected session", () => {
   it("falls back to the first remaining session and persists the choice", async () => {
     const { result } = renderSessionList();
-    await waitFor(() => expect(result.current.sessions).toHaveLength(2));
+    await waitForHook(() => expect(result.current.sessions).toHaveLength(2));
 
     act(() => result.current.selectSession("s-1"));
     expect(result.current.selectedSessionId).toBe("s-1");
@@ -93,7 +94,7 @@ describe("useSessionList: deleting the selected session", () => {
       await result.current.confirmDelete();
     });
 
-    await waitFor(() => expect(result.current.selectedSessionId).toBe("s-2"));
+    await waitForHook(() => expect(result.current.selectedSessionId).toBe("s-2"));
     // Persisted too, so a reload doesn't reopen the session that's gone.
     expect(window.localStorage.getItem("cogniplane:selected-session-id:v2:t-1:u-1")).toBe("s-2");
     expect(result.current.sessions.map((s) => s.sessionId)).toEqual(["s-2"]);
@@ -102,7 +103,7 @@ describe("useSessionList: deleting the selected session", () => {
   it("clears the selection when the deleted session was the last one", async () => {
     serverSessions = [makeSession("s-1")];
     const { result } = renderSessionList();
-    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+    await waitForHook(() => expect(result.current.sessions).toHaveLength(1));
 
     act(() => result.current.selectSession("s-1"));
     act(() => result.current.deleteSession("s-1"));
@@ -110,13 +111,13 @@ describe("useSessionList: deleting the selected session", () => {
       await result.current.confirmDelete();
     });
 
-    await waitFor(() => expect(result.current.selectedSessionId).toBeNull());
+    await waitForHook(() => expect(result.current.selectedSessionId).toBeNull());
     expect(window.localStorage.getItem("cogniplane:selected-session-id:v2:t-1:u-1")).toBeNull();
   });
 
   it("leaves the selection alone when a different session is deleted", async () => {
     const { result } = renderSessionList();
-    await waitFor(() => expect(result.current.sessions).toHaveLength(2));
+    await waitForHook(() => expect(result.current.sessions).toHaveLength(2));
 
     act(() => result.current.selectSession("s-2"));
     act(() => result.current.deleteSession("s-1"));
@@ -124,14 +125,14 @@ describe("useSessionList: deleting the selected session", () => {
       await result.current.confirmDelete();
     });
 
-    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+    await waitForHook(() => expect(result.current.sessions).toHaveLength(1));
     expect(result.current.selectedSessionId).toBe("s-2");
   });
 });
 
 it("creates a project session through the project endpoint", async () => {
   const { result } = renderSessionList();
-  await waitFor(() => expect(result.current.sessions).toHaveLength(2));
+  await waitForHook(() => expect(result.current.sessions).toHaveLength(2));
 
   await act(async () => { await result.current.createSession("project-1"); });
 
@@ -142,7 +143,7 @@ it("creates a project session through the project endpoint", async () => {
 });
 
 it("reloads session lists without refetching an active detail query", async () => {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const queryClient = createTestQueryClient();
   const loadDetail = vi.fn(async () => ({ messages: [] }));
   const wrapper = ({ children }: { children: ReactNode }) =>
     createElement(QueryClientProvider, { client: queryClient }, children);
@@ -150,7 +151,7 @@ it("reloads session lists without refetching an active detail query", async () =
     useQuery({ queryKey: queryKeys.sessions.detail("s-1"), queryFn: loadDetail });
     return useSessionList();
   }, { wrapper });
-  await waitFor(() => expect(result.current.sessions).toHaveLength(2));
+  await waitForHook(() => expect(result.current.sessions).toHaveLength(2));
   expect(loadDetail).toHaveBeenCalledOnce();
   const listCalls = api.listSessions.mock.calls.length;
   await act(async () => { await result.current.reload(); });
@@ -160,13 +161,13 @@ it("reloads session lists without refetching an active detail query", async () =
 
 it("preserves session references on identical refetches and retention during a mutation", async () => {
   const { result } = renderSessionList();
-  await waitFor(() => expect(result.current.sessions).toHaveLength(2));
+  await waitForHook(() => expect(result.current.sessions).toHaveLength(2));
   const sessions = result.current.sessions;
   await act(async () => { await result.current.reload(); });
   expect(result.current.sessions).toBe(sessions);
   api.listSessions.mockImplementation(() => new Promise(() => {}));
   await act(async () => { await result.current.createSession(); });
-  await waitFor(() => expect(result.current.sessions).toHaveLength(3));
+  await waitForHook(() => expect(result.current.sessions).toHaveLength(3));
   expect(result.current.trashRetentionDays).toBe(7);
 });
 
@@ -179,10 +180,10 @@ describe("archiving sessions", () => {
       return { ...makeSession(id), status: "archived" };
     });
     const { result } = renderSessionList();
-    await waitFor(() => expect(result.current.selectedSessionId).toBe("s-1"));
+    await waitForHook(() => expect(result.current.selectedSessionId).toBe("s-1"));
     const historyLength = window.history.length;
     act(() => result.current.archiveSession("s-1"));
-    await waitFor(() => expect(result.current.sessions).toHaveLength(last ? 0 : 1));
+    await waitForHook(() => expect(result.current.sessions).toHaveLength(last ? 0 : 1));
     expect(window.history.length).toBe(historyLength);
     expect(window.location.search).toBe(last ? "?chat=1" : "?session=s-2");
     expect(result.current.selectedSessionId).toBe(last ? null : "s-2");
@@ -192,9 +193,9 @@ describe("archiving sessions", () => {
   it("keeps the session and selection on archive failure", async () => {
     api.archiveSession.mockRejectedValueOnce(new Error("Session has a pending approval"));
     const { result } = renderSessionList();
-    await waitFor(() => expect(result.current.selectedSessionId).toBe("s-1"));
+    await waitForHook(() => expect(result.current.selectedSessionId).toBe("s-1"));
     act(() => result.current.archiveSession("s-1"));
-    await waitFor(() => expect(result.current.error).toBe("Session has a pending approval"));
+    await waitForHook(() => expect(result.current.error).toBe("Session has a pending approval"));
     expect(result.current.listError).toBeNull();
     expect(result.current.sessions).toHaveLength(2);
     expect(result.current.selectedSessionId).toBe("s-1");
@@ -205,7 +206,7 @@ it("opens a linked session before the stored selection and updates the link when
   window.localStorage.setItem("cogniplane:selected-session-id:v2:t-1:u-1", "s-1");
   window.history.replaceState(null, "", "/?session=s-2");
   const { result } = renderSessionList();
-  await waitFor(() => expect(result.current.selectedSessionId).toBe("s-2"));
+  await waitForHook(() => expect(result.current.selectedSessionId).toBe("s-2"));
   act(() => result.current.selectSession("s-1"));
   expect(new URLSearchParams(window.location.search).get("session")).toBe("s-1");
 });
@@ -213,7 +214,7 @@ it("opens a linked session before the stored selection and updates the link when
 it("does not select an inaccessible session from a link", async () => {
   window.history.replaceState(null, "", "/?session=someone-elses-session");
   const { result } = renderSessionList();
-  await waitFor(() => expect(result.current.missingLink).toBe(true));
+  await waitForHook(() => expect(result.current.missingLink).toBe(true));
   expect(result.current.selectedSessionId).toBeNull();
   act(() => result.current.selectSession("s-1"));
   expect(result.current.missingLink).toBe(false);
@@ -222,20 +223,20 @@ it("does not select an inaccessible session from a link", async () => {
 
 it("navigates between sessions with Back and Forward", async () => {
   const { result } = renderSessionList();
-  await waitFor(() => expect(result.current.selectedSessionId).toBe("s-1"));
+  await waitForHook(() => expect(result.current.selectedSessionId).toBe("s-1"));
   const initialLength = window.history.length;
   act(() => result.current.selectSession("s-2"));
   expect(window.history.length).toBe(initialLength + 1);
   act(() => window.history.back());
-  await waitFor(() => expect(result.current.selectedSessionId).toBe("s-1"));
+  await waitForHook(() => expect(result.current.selectedSessionId).toBe("s-1"));
   act(() => window.history.forward());
-  await waitFor(() => expect(result.current.selectedSessionId).toBe("s-2"));
+  await waitForHook(() => expect(result.current.selectedSessionId).toBe("s-2"));
 });
 
 it.each([false, true])("does not read or change session URLs on other routes, syncUrl: %s", async (syncUrl) => {
   window.history.replaceState(null, "", "/artifacts?session=s-2&filter=pdf");
   const { result } = renderSessionList(syncUrl);
-  await waitFor(() => expect(result.current.selectedSessionId).toBe("s-1"));
+  await waitForHook(() => expect(result.current.selectedSessionId).toBe("s-1"));
   act(() => result.current.selectSession("s-2"));
   expect(window.location.pathname + window.location.search).toBe("/artifacts?session=s-2&filter=pdf");
 });
@@ -243,39 +244,39 @@ it.each([false, true])("does not read or change session URLs on other routes, sy
 it("leaves the root URL alone unless URL sync is enabled", async () => {
   window.history.replaceState(null, "", "/?session=s-2");
   const { result } = renderSessionList(false);
-  await waitFor(() => expect(result.current.selectedSessionId).toBe("s-1"));
+  await waitForHook(() => expect(result.current.selectedSessionId).toBe("s-1"));
   expect(window.location.search).toBe("?session=s-2");
 });
 
 it("clears the session URL on sign-out and preserves an initial link during auth loading", async () => {
   window.history.replaceState(null, "", "/?session=s-2");
   const { result, rerender } = renderSessionList();
-  await waitFor(() => expect(result.current.selectedSessionId).toBe("s-2"));
+  await waitForHook(() => expect(result.current.selectedSessionId).toBe("s-2"));
   rerender({ enabled: false });
-  await waitFor(() => expect(result.current.selectedSessionId).toBeNull());
+  await waitForHook(() => expect(result.current.selectedSessionId).toBeNull());
   expect(window.location.search).toBe("?chat=1");
   window.history.replaceState(null, "", "/?session=s-1");
   rerender({ enabled: false });
-  await waitFor(() => expect(window.location.search).toBe("?session=s-1"));
+  await waitForHook(() => expect(window.location.search).toBe("?session=s-1"));
   rerender({ enabled: true });
-  await waitFor(() => expect(result.current.selectedSessionId).toBe("s-1"));
+  await waitForHook(() => expect(result.current.selectedSessionId).toBe("s-1"));
 });
 
 it("replaces a deleted session URL without adding history and rejects stale history entries", async () => {
   const { result } = renderSessionList();
-  await waitFor(() => expect(result.current.selectedSessionId).toBe("s-1"));
+  await waitForHook(() => expect(result.current.selectedSessionId).toBe("s-1"));
   act(() => result.current.selectSession("s-2"));
   const length = window.history.length;
   act(() => result.current.deleteSession("s-2"));
   await act(async () => { await result.current.confirmDelete(); });
-  await waitFor(() => expect(result.current.selectedSessionId).toBe("s-1"));
-  await waitFor(() => expect(window.location.search).toBe("?session=s-1"));
+  await waitForHook(() => expect(result.current.selectedSessionId).toBe("s-1"));
+  await waitForHook(() => expect(window.location.search).toBe("?session=s-1"));
   expect(window.history.length).toBe(length);
   act(() => {
     window.history.replaceState(null, "", "/?session=s-2");
     window.dispatchEvent(new PopStateEvent("popstate"));
   });
-  await waitFor(() => expect(result.current.missingLink).toBe(true));
+  await waitForHook(() => expect(result.current.missingLink).toBe(true));
   expect(result.current.selectedSessionId).toBeNull();
 });
 
@@ -287,13 +288,13 @@ it("loads older pages, retains rows on failure, retries and deduplicates session
       nextCursor: cursor ? null : "older", trashRetentionDays: 7 };
   });
   const { result } = renderSessionList();
-  await waitFor(() => expect(result.current.hasMore).toBe(true));
+  await waitForHook(() => expect(result.current.hasMore).toBe(true));
   act(() => result.current.loadMore());
-  await waitFor(() => expect(result.current.error).toBe("Page unavailable"));
+  await waitForHook(() => expect(result.current.error).toBe("Page unavailable"));
   expect(result.current.sessions.map((s) => s.sessionId)).toEqual(["s-1", "s-2"]);
   fail = false;
   act(() => result.current.loadMore());
-  await waitFor(() => expect(result.current.sessions.map((s) => s.sessionId)).toEqual(["s-1", "s-2", "s-3"]));
+  await waitForHook(() => expect(result.current.sessions.map((s) => s.sessionId)).toEqual(["s-1", "s-2", "s-3"]));
   expect(result.current.hasMore).toBe(false);
   expect(result.current.selectedSessionId).toBe("s-1");
   act(() => result.current.selectSession("s-3"));
@@ -310,10 +311,10 @@ it.each(["url", "storage"])("restores an older %s selection and pins outside the
     nextCursor: null, trashRetentionDays: 7
   }));
   const { result } = renderSessionList();
-  await waitFor(() => expect(result.current.selectedSession?.sessionId).toBe("old"));
+  await waitForHook(() => expect(result.current.selectedSession?.sessionId).toBe("old"));
   expect(result.current.sessions.some((s) => s.sessionId === "pinned")).toBe(true);
   act(() => result.current.setSearch("found"));
-  await waitFor(() => expect(result.current.sidebarSessions.map((s) => s.sessionId)).toEqual(["found-old"]));
+  await waitForHook(() => expect(result.current.sidebarSessions.map((s) => s.sessionId)).toEqual(["found-old"]));
   expect(result.current.selectedSession?.sessionId).toBe("old");
   act(() => result.current.selectSession("found-old"));
   // Once selected, the session is resolved independently when search is cleared.
@@ -321,7 +322,7 @@ it.each(["url", "storage"])("restores an older %s selection and pins outside the
     sessions: ids ? ids.map(makeSession) : [makeSession("recent")], nextCursor: null, trashRetentionDays: 7
   }));
   act(() => result.current.setSearch(""));
-  await waitFor(() => expect(result.current.selectedSession?.sessionId).toBe("found-old"));
+  await waitForHook(() => expect(result.current.selectedSession?.sessionId).toBe("found-old"));
   expect(window.location.search).toBe("?session=found-old");
 });
 
@@ -336,7 +337,7 @@ it("does not load or poll another organization's saved selection and pins", asyn
     sessions: [makeSession("recent")], nextCursor: null, trashRetentionDays: 7
   }));
   const { result } = renderSessionList();
-  await waitFor(() => expect(result.current.selectedSessionId).toBe("recent"));
+  await waitForHook(() => expect(result.current.selectedSessionId).toBe("recent"));
   const requestedIds = (api.listSessions.mock.calls as Array<[{ ids?: string[] }?]>).flatMap(([input]) => input?.ids ?? []);
   expect(requestedIds).toEqual([]);
   // The unscoped keys are removed; they mixed organizations.
@@ -350,7 +351,7 @@ it("writes pins only under the signed-in organization's key", async () => {
     sessions: [makeSession("s-1")], nextCursor: null, trashRetentionDays: 7
   }));
   const { result } = renderSessionList();
-  await waitFor(() => expect(result.current.selectedSessionId).toBe("s-1"));
+  await waitForHook(() => expect(result.current.selectedSessionId).toBe("s-1"));
   act(() => result.current.togglePinSession("s-1"));
   expect(JSON.parse(window.localStorage.getItem("cogniplane:pinned-sessions:v2:t-1:u-1") ?? "[]")).toEqual(["s-1"]);
   expect(window.localStorage.getItem("cogniplane:pinned-sessions:v2:t-2:u-1")).toBe(JSON.stringify(["other-org-pinned"]));
@@ -364,12 +365,12 @@ it("keeps a saved URL on lookup failure and restores it after retry", async () =
     return { sessions: [makeSession(ids ? "old" : "recent")], nextCursor: null, trashRetentionDays: 7 };
   });
   const { result } = renderSessionList();
-  await waitFor(() => expect(result.current.error).toContain("saved sessions"));
+  await waitForHook(() => expect(result.current.error).toContain("saved sessions"));
   expect(window.location.search).toBe("?session=old");
   expect(result.current.selectedSessionId).toBeNull();
   fail = false;
   await act(async () => { await result.current.reload(); });
-  await waitFor(() => expect(result.current.selectedSession?.sessionId).toBe("old"));
+  await waitForHook(() => expect(result.current.selectedSession?.sessionId).toBe("old"));
 });
 
 it("resolves an older history link and clears the selection when access ends", async () => {
@@ -377,17 +378,17 @@ it("resolves an older history link and clears the selection when access ends", a
     sessions: ids ? ids.includes("old") ? [makeSession("old")] : [] : [makeSession("recent")], nextCursor: null, trashRetentionDays: 7
   }));
   const { result } = renderSessionList();
-  await waitFor(() => expect(result.current.selectedSessionId).toBe("recent"));
+  await waitForHook(() => expect(result.current.selectedSessionId).toBe("recent"));
   act(() => {
     window.history.pushState(null, "", "/?session=old");
     window.dispatchEvent(new PopStateEvent("popstate"));
   });
-  await waitFor(() => expect(result.current.selectedSession?.sessionId).toBe("old"));
+  await waitForHook(() => expect(result.current.selectedSession?.sessionId).toBe("old"));
   act(() => {
     window.history.pushState(null, "", "/?session=denied");
     window.dispatchEvent(new PopStateEvent("popstate"));
   });
-  await waitFor(() => expect(result.current.missingLink).toBe(true));
+  await waitForHook(() => expect(result.current.missingLink).toBe(true));
   expect(result.current.selectedSessionId).toBeNull();
   expect(window.location.search).toBe("?session=denied");
 });
@@ -399,7 +400,7 @@ it("resolves more than one page of saved pins through bounded requests", async (
     sessions: (ids ?? ["recent"]).map(makeSession), nextCursor: null, trashRetentionDays: 7
   }));
   const { result } = renderSessionList();
-  await waitFor(() => expect(result.current.sessions).toHaveLength(106));
+  await waitForHook(() => expect(result.current.sessions).toHaveLength(106));
   const batches = api.listSessions.mock.calls.map(([options]) => options?.ids).filter(Boolean) as string[][];
   expect(batches.map((ids) => ids.length)).toEqual([100, 5]);
   expect(new Set(batches.flat())).toEqual(new Set(pins));
@@ -412,11 +413,11 @@ it("ignores a late search response after switching terms", async () => {
     return { sessions: [makeSession(search || "recent")], nextCursor: null, trashRetentionDays: 7 };
   });
   const { result } = renderSessionList();
-  await waitFor(() => expect(result.current.selectedSessionId).toBe("recent"));
+  await waitForHook(() => expect(result.current.selectedSessionId).toBe("recent"));
   act(() => result.current.setSearch("first"));
-  await waitFor(() => expect(release).toBeTypeOf("function"));
+  await waitForHook(() => expect(release).toBeTypeOf("function"));
   act(() => result.current.setSearch("second"));
-  await waitFor(() => expect(result.current.sidebarSessions[0]?.sessionId).toBe("second"));
+  await waitForHook(() => expect(result.current.sidebarSessions[0]?.sessionId).toBe("second"));
   await act(async () => { release({ sessions: [makeSession("first")], trashRetentionDays: 7 }); });
   expect(result.current.sidebarSessions[0]?.sessionId).toBe("second");
   expect(result.current.selectedSessionId).toBe("recent");
@@ -431,20 +432,20 @@ it.each(["delete", "archive"])("excludes search-only hits after clearing and fro
   api.deleteSession.mockImplementation(async () => { removed = true; });
   api.archiveSession.mockImplementation(async () => { removed = true; return { ...makeSession("recent"), status: "archived" }; });
   const { result } = renderSessionList();
-  await waitFor(() => expect(result.current.selectedSessionId).toBe("recent"));
+  await waitForHook(() => expect(result.current.selectedSessionId).toBe("recent"));
   act(() => result.current.setSearch("term"));
-  await waitFor(() => expect(result.current.sidebarSessions[0]?.sessionId).toBe("search-only"));
+  await waitForHook(() => expect(result.current.sidebarSessions[0]?.sessionId).toBe("search-only"));
   act(() => result.current.setSearch(""));
   expect(result.current.sessions.map((row) => row.sessionId)).toEqual(["recent"]);
   act(() => result.current.setSearch("term"));
-  await waitFor(() => expect(result.current.sidebarSessions[0]?.sessionId).toBe("search-only"));
+  await waitForHook(() => expect(result.current.sidebarSessions[0]?.sessionId).toBe("search-only"));
   if (action === "delete") {
     act(() => result.current.deleteSession("recent"));
     await act(async () => { await result.current.confirmDelete(); });
   } else {
     act(() => result.current.archiveSession("recent"));
   }
-  await waitFor(() => expect(result.current.selectedSessionId).toBeNull());
+  await waitForHook(() => expect(result.current.selectedSessionId).toBeNull());
   expect(window.location.search).toBe("?chat=1");
 });
 
@@ -458,12 +459,12 @@ it.each([false, true])("does not substitute another session for an unavailable l
     return new Promise((resolve) => { resolveBase = resolve; });
   });
   const { result } = renderSessionList();
-  await waitFor(() => expect(resolveBase).toBeTypeOf("function"));
+  await waitForHook(() => expect(resolveBase).toBeTypeOf("function"));
   act(() => result.current.setSearch("term"));
-  await waitFor(() => expect(result.current.sidebarSessions[0]?.sessionId).toBe("search-only"));
+  await waitForHook(() => expect(result.current.sidebarSessions[0]?.sessionId).toBe("search-only"));
   expect(result.current.selectedSessionId).toBeNull();
   await act(async () => { resolveBase({ sessions: hasBase ? [makeSession("recent")] : [], trashRetentionDays: 7 }); });
-  await waitFor(() => expect(result.current.missingLink).toBe(true));
+  await waitForHook(() => expect(result.current.missingLink).toBe(true));
   expect(window.location.search).toBe("?session=missing");
   expect(result.current.selectedSessionId).toBeNull();
   expect(window.localStorage.getItem("cogniplane:selected-session-id:v2:t-1:u-1")).toBe("also-missing");
@@ -484,11 +485,11 @@ describe("useSessionList: New session link", () => {
     const { result } = renderSessionList();
 
     // The request shows while the list loads, and the link leaves the address bar at once.
-    await waitFor(() => expect(result.current.newSessionRequested).toBe(true));
+    await waitForHook(() => expect(result.current.newSessionRequested).toBe(true));
     expect(window.location.search).toBe("?chat=1");
     await act(async () => { resolveList({ sessions: serverSessions, trashRetentionDays: 7 }); });
 
-    await waitFor(() => expect(window.location.search).toBe("?chat=1"));
+    await waitForHook(() => expect(window.location.search).toBe("?chat=1"));
     expect(result.current.selectedSessionId).toBeNull();
     expect(window.localStorage.getItem(SAVED)).toBeNull();
     expect(result.current.newSessionRequested).toBe(false);
@@ -501,8 +502,8 @@ describe("useSessionList: New session link", () => {
     // The link of the error pages.
     window.history.replaceState(null, "", NEW_SESSION_HREF);
     const first = renderSessionList();
-    await waitFor(() => expect(first.result.current.sessions).toHaveLength(2));
-    await waitFor(() => expect(first.result.current.newSessionRequested).toBe(false));
+    await waitForHook(() => expect(first.result.current.sessions).toHaveLength(2));
+    await waitForHook(() => expect(first.result.current.newSessionRequested).toBe(false));
 
     await act(async () => { await first.result.current.createSession(); });
     expect(first.result.current.selectedSessionId).toBe("new-session");
@@ -512,7 +513,7 @@ describe("useSessionList: New session link", () => {
     // A plain reload restores the new session.
     expect(window.location.search).toBe("?session=new-session");
     const reload = renderSessionList();
-    await waitFor(() => expect(reload.result.current.selectedSessionId).toBe("new-session"));
+    await waitForHook(() => expect(reload.result.current.selectedSessionId).toBe("new-session"));
     expect(reload.result.current.newSessionRequested).toBe(false);
   });
 
@@ -520,7 +521,7 @@ describe("useSessionList: New session link", () => {
     window.localStorage.setItem(SAVED, "s-2");
     window.history.replaceState(null, "", `/?${NEW_SESSION_PARAM}=1`);
     const { result } = renderSessionList(false);
-    await waitFor(() => expect(result.current.selectedSessionId).toBe("s-2"));
+    await waitForHook(() => expect(result.current.selectedSessionId).toBe("s-2"));
     expect(result.current.newSessionRequested).toBe(false);
     expect(window.location.search).toBe(`?${NEW_SESSION_PARAM}=1`);
   });

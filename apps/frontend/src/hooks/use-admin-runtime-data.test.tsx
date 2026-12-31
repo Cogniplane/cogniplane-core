@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider, type QueryClientConfig } from "@tanstack/react-query";
+import { QueryClientProvider, type QueryClientConfig } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createTestQueryClient, waitForHook } from "../test-helpers/query-client";
 import type { AdminRuntimeConfig, RuntimeRolloutResponse, RuntimeSessionSummary } from "@cogniplane/shared-types";
 import type { ReactNode } from "react";
 import { getRuntimeConfig, listRuntimeSessions, rolloutRuntimeSessions } from "../lib/admin-api";
@@ -15,16 +16,15 @@ const session: RuntimeSessionSummary = {
   configSummary: { manifestHash: "m", configBundleHash: "c", runtimePolicy: { id: "default", version: 1, hash: "p" }, skillVersions: [], mcpServerVersions: [] }
 };
 const config: AdminRuntimeConfig = { e2bTemplateId: "tpl", platformProviders: ["anthropic"] };
-const clients: QueryClient[] = [];
 beforeEach(() => { vi.mocked(listRuntimeSessions).mockResolvedValue([session]); vi.mocked(getRuntimeConfig).mockResolvedValue(config); });
-afterEach(() => { cleanup(); for (const client of clients.splice(0)) client.clear(); vi.resetAllMocks(); });
+afterEach(() => { cleanup(); vi.resetAllMocks(); });
 function setup(options: QueryClientConfig = { defaultOptions: { queries: { retry: false }, mutations: { retry: false } } }) {
-  const client = new QueryClient(options); clients.push(client);
+  const client = createTestQueryClient(options);
   const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
   return { client, wrapper };
 }
 function renderRuntime(options?: QueryClientConfig) { const env = setup(options); return { ...renderHook(useAdminRuntimeData, { wrapper: env.wrapper }), ...env }; }
-async function loaded() { const hook = renderRuntime(); await waitFor(() => expect(hook.result.current.sessionsLoaded).toBe(true)); return hook; }
+async function loaded() { const hook = renderRuntime(); await waitForHook(() => expect(hook.result.current.sessionsLoaded).toBe(true)); return hook; }
 
 it("separates first-read pending from a successful empty result", async () => {
   let finish!: (sessions: RuntimeSessionSummary[]) => void;
@@ -33,18 +33,18 @@ it("separates first-read pending from a successful empty result", async () => {
   expect(result.current.sessionsLoaded).toBe(false);
   expect(result.current.sessionsLoading).toBe(true);
   await act(async () => finish([]));
-  await waitFor(() => expect(result.current.sessionsLoaded).toBe(true));
+  await waitForHook(() => expect(result.current.sessionsLoaded).toBe(true));
   expect(result.current.runtimeSessions).toEqual([]);
   expect(result.current.sessionsLoading).toBe(false);
 });
 it("makes configuration failure independent, keeps sessions and supports a local retry", async () => {
   vi.mocked(getRuntimeConfig).mockRejectedValueOnce(new Error("config down"));
   const { result } = renderRuntime({ defaultOptions: { queries: { retry: 3, retryDelay: 0 } } });
-  await waitFor(() => expect(result.current.configError).toBe("config down"));
+  await waitForHook(() => expect(result.current.configError).toBe("config down"));
   expect(result.current).toMatchObject({ runtimeSessions: [session], runtimeConfig: null, sessionsError: null });
   expect(getRuntimeConfig).toHaveBeenCalledTimes(1);
   act(() => result.current.onRetryConfig());
-  await waitFor(() => expect(result.current.runtimeConfig).toEqual(config));
+  await waitForHook(() => expect(result.current.runtimeConfig).toEqual(config));
   expect(listRuntimeSessions).toHaveBeenCalledTimes(1);
 });
 it("keeps initial Reload mounted and focused across the real QueryClient error-to-pending transition", async () => {
@@ -67,7 +67,7 @@ it("keeps confirmed records on a failed refresh", async () => {
   const { result } = await loaded();
   vi.mocked(listRuntimeSessions).mockRejectedValue(new Error("refresh down"));
   act(() => result.current.onRetrySessions());
-  await waitFor(() => expect(result.current.sessionsError).toBe("refresh down"));
+  await waitForHook(() => expect(result.current.sessionsError).toBe("refresh down"));
   expect(result.current.sessionsLoaded).toBe(true);
   expect(result.current.runtimeSessions).toEqual([session]);
 });
@@ -76,27 +76,27 @@ it.each([["onDrainIdle", "drain_idle", "drain"], ["onRefreshIdle", "refresh_idle
   vi.mocked(rolloutRuntimeSessions).mockReturnValue(new Promise(resolve => { finish = resolve; }));
   const { result } = await loaded();
   act(() => { result.current[handler](); result.current[handler](); result.current.onDrainIdle(); result.current.onRefreshIdle(); });
-  await waitFor(() => expect(rolloutRuntimeSessions).toHaveBeenCalledTimes(1));
+  await waitForHook(() => expect(rolloutRuntimeSessions).toHaveBeenCalledTimes(1));
   expect(rolloutRuntimeSessions).toHaveBeenCalledWith(action, expect.anything());
-  await waitFor(() => expect(result.current.busyKey).toBe(busyKey));
+  await waitForHook(() => expect(result.current.busyKey).toBe(busyKey));
   expect(listRuntimeSessions).toHaveBeenCalledTimes(1);
   const response = { action, affectedSessionIds: ["session-r1", "session-r2"] };
   await act(async () => finish(response));
-  await waitFor(() => expect(result.current.rolloutResult).toEqual(response));
-  await waitFor(() => expect(listRuntimeSessions).toHaveBeenCalledTimes(2));
+  await waitForHook(() => expect(result.current.rolloutResult).toEqual(response));
+  await waitForHook(() => expect(listRuntimeSessions).toHaveBeenCalledTimes(2));
   act(() => result.current.onPrepareRollout());
-  await waitFor(() => expect(result.current.rolloutResult).toBeNull());
+  await waitForHook(() => expect(result.current.rolloutResult).toBeNull());
 });
 it("keeps rollout and list failures separate and allows retry after a failed mutation", async () => {
   vi.mocked(listRuntimeSessions).mockRejectedValue(new Error("list down"));
   vi.mocked(rolloutRuntimeSessions).mockRejectedValueOnce(new Error("reset down"));
   const { result } = renderRuntime();
-  await waitFor(() => expect(result.current.sessionsError).toBe("list down"));
+  await waitForHook(() => expect(result.current.sessionsError).toBe("list down"));
   act(() => result.current.onDrainIdle());
-  await waitFor(() => expect(result.current.rolloutError).toBe("reset down"));
+  await waitForHook(() => expect(result.current.rolloutError).toBe("reset down"));
   expect(result.current.sessionsError).toBe("list down");
   vi.mocked(rolloutRuntimeSessions).mockResolvedValue({ action: "drain_idle", affectedSessionIds: [] });
   act(() => result.current.onDrainIdle());
-  await waitFor(() => expect(result.current.rolloutResult?.affectedSessionIds).toEqual([]));
+  await waitForHook(() => expect(result.current.rolloutResult?.affectedSessionIds).toEqual([]));
   expect(result.current.rolloutError).toBeNull();
 });

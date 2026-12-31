@@ -5,13 +5,9 @@ import { computeNextCronRunAt } from "./cron.js";
 describe("computeNextCronRunAt", () => {
   const NOW = new Date("2026-05-09T12:34:56.000Z");
 
-  test("returns the next ISO timestamp at minute precision in UTC", () => {
+  test("advances past the current minute and returns the next UTC minute", () => {
     const next = computeNextCronRunAt("* * * * *", "UTC", NOW);
     expect(next).toBe("2026-05-09T12:35:00.000Z");
-  });
-
-  test("hourly @ minute=0 gives the next top-of-hour", () => {
-    expect(computeNextCronRunAt("0 * * * *", "UTC", NOW)).toBe("2026-05-09T13:00:00.000Z");
   });
 
   test("respects timezone (America/New_York: 0 9 * * * is 13:00 UTC during EDT)", () => {
@@ -20,11 +16,6 @@ describe("computeNextCronRunAt", () => {
     expect(computeNextCronRunAt("0 9 * * *", "America/New_York", NOW)).toBe(
       "2026-05-09T13:00:00.000Z"
     );
-  });
-
-  test("does not re-fire at the current minute when expression matches now", () => {
-    const next = computeNextCronRunAt("* * * * *", "UTC", NOW);
-    expect(next).toBe("2026-05-09T12:35:00.000Z");
   });
 
   test("throws on empty expression", () => {
@@ -58,7 +49,7 @@ describe("computeNextCronRunAt", () => {
     expect(result).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00\.000Z$/);
   });
 
-  test("trims whitespace before counting fields", () => {
+  test("trims whitespace and schedules the next top of the hour", () => {
     expect(computeNextCronRunAt("   0 * * * *  ", "UTC", NOW)).toBe(
       "2026-05-09T13:00:00.000Z"
     );

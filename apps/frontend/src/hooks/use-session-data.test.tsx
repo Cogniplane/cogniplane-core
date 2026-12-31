@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, renderHook, waitFor, cleanup } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { act, renderHook, cleanup } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createTestQueryClient, waitForHook } from "../test-helpers/query-client";
 
 // vitest runs with globals:false, so RTL cannot auto-register its cleanup.
 afterEach(cleanup);
@@ -84,7 +85,7 @@ function approval(approvalId: string, sessionId: string): Approval {
 function renderSessionData(initialSessionId: string | null = "s-1", bootstrap = false) {
   // Mirror the app's 30s staleTime: a switch-back inside that window is exactly
   // the case where the cache would otherwise be served with no refetch.
-  const queryClient = new QueryClient({
+  const queryClient = createTestQueryClient({
     defaultOptions: { queries: { retry: false, staleTime: 30_000 } }
   });
   const wrapper = ({ children }: { children: ReactNode }) =>
@@ -108,7 +109,7 @@ async function settleInitialLoad(
   await act(async () => {
     apiState.pendingMessageLoads.shift()?.resolve(resultMessages);
   });
-  await waitFor(() => {
+  await waitForHook(() => {
     expect(result.current.saved).toBeDefined();
     expect(result.current.messages).toHaveLength(resultMessages.length);
   });
@@ -126,7 +127,7 @@ describe("useSessionData: refreshSessionData vs in-flight sends", () => {
       messages: [serverMessage("m", "hello")], hasMore: true, artifacts: [], approvals: [approval("a", "s-1")]
     });
     const { result } = renderSessionData("s-1", true);
-    await waitFor(() => expect(result.current.reports?.usage).toContain("Latest messages only"));
+    await waitForHook(() => expect(result.current.reports?.usage).toContain("Latest messages only"));
     expect(result.current.savedApprovals[0]?.approvalId).toBe("a");
     expect(bootstrapRequest).toHaveBeenCalledTimes(1);
     expect(bootstrapRequest.mock.calls[0]?.[0]).toBe("/sessions/s-1/bootstrap");
@@ -156,7 +157,7 @@ describe("useSessionData: refreshSessionData vs in-flight sends", () => {
     act(() => {
       refreshDone = result.current.refreshSessionData("s-1");
     });
-    await waitFor(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
+    await waitForHook(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
 
     await act(async () => {
       apiState.pendingMessageLoads.shift()?.resolve([
@@ -166,7 +167,7 @@ describe("useSessionData: refreshSessionData vs in-flight sends", () => {
       await refreshDone;
     });
 
-    await waitFor(() =>
+    await waitForHook(() =>
       expect(result.current.messages.map((m) => m.content)).toEqual([
         "turn 1 question",
         "turn 1 answer"
@@ -183,11 +184,11 @@ describe("useSessionData: refreshSessionData vs in-flight sends", () => {
     act(() => {
       firstRefresh = result.current.refreshSessionData("s-1");
     });
-    await waitFor(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
+    await waitForHook(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
     act(() => {
       secondRefresh = result.current.refreshSessionData("s-1");
     });
-    await waitFor(() => expect(apiState.pendingMessageLoads).toHaveLength(2));
+    await waitForHook(() => expect(apiState.pendingMessageLoads).toHaveLength(2));
 
     const [resolveFirst, resolveSecond] = apiState.pendingMessageLoads.splice(0, 2);
 
@@ -202,7 +203,7 @@ describe("useSessionData: refreshSessionData vs in-flight sends", () => {
       await firstRefresh;
     });
 
-    await waitFor(() =>
+    await waitForHook(() =>
       expect(result.current.messages.map((m) => m.content)).toEqual(["newer snapshot"])
     );
   });
@@ -224,7 +225,7 @@ describe("useSessionData: switch-back serves fresh data, not the cached snapshot
     await act(async () => {
       apiState.pendingMessageLoads.shift()?.resolve([serverMessage("m-9", "B turn 1")]);
     });
-    await waitFor(() => expect(result.current.saved).toBeDefined());
+    await waitForHook(() => expect(result.current.saved).toBeDefined());
 
     // Back to A, well inside the 30s stale window. The cached A entry is
     // returned synchronously, but it predates whatever the agent wrote while
@@ -234,7 +235,7 @@ describe("useSessionData: switch-back serves fresh data, not the cached snapshot
     // The consumer reads `initialMessages` once, at construction, so readiness
     // must stay false while only the stale snapshot is available. Asserting the
     // query was invalidated would pass here with the bug still on screen.
-    await waitFor(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
+    await waitForHook(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
     expect(result.current.saved).toBeUndefined();
 
     // The post-switch fetch lands with the turn that arrived while away.
@@ -245,7 +246,7 @@ describe("useSessionData: switch-back serves fresh data, not the cached snapshot
       ]);
     });
 
-    await waitFor(() => expect(result.current.saved).toBeDefined());
+    await waitForHook(() => expect(result.current.saved).toBeDefined());
     expect(result.current.messages.map((m) => m.content)).toEqual([
       "A turn 1",
       "A turn 2, written while away"
@@ -260,7 +261,7 @@ describe("useSessionData: switch-back serves fresh data, not the cached snapshot
     act(() => {
       refreshDone = result.current.refreshSessionData("s-1");
     });
-    await waitFor(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
+    await waitForHook(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
     expect(result.current.saved).toBeDefined();
     await act(async () => {
       apiState.pendingMessageLoads.shift()?.resolve([
@@ -288,18 +289,18 @@ describe("useSessionData: a failed post-switch refetch falls back to the cache",
     await act(async () => {
       apiState.pendingMessageLoads.shift()?.resolve([serverMessage("m-9", "B turn 1")]);
     });
-    await waitFor(() => expect(result.current.saved).toBeDefined());
+    await waitForHook(() => expect(result.current.saved).toBeDefined());
 
     // Back to A; the freshness refetch fails (network blip, 5xx, restart).
     rerender({ sessionId: "s-1" });
-    await waitFor(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
+    await waitForHook(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
     await act(async () => {
       apiState.pendingMessageLoads.shift()?.reject(new Error("network down"));
     });
 
     // `dataUpdatedAt` never advances on a failure, so a gate keyed only on it
     // would leave the shell rendering an empty pane over good cached rows.
-    await waitFor(() => expect(result.current.saved).toBeDefined());
+    await waitForHook(() => expect(result.current.saved).toBeDefined());
     expect(result.current.messages.map((m) => m.content)).toEqual(["A turn 1"]);
   });
 
@@ -311,24 +312,24 @@ describe("useSessionData: a failed post-switch refetch falls back to the cache",
     await act(async () => {
       apiState.pendingMessageLoads.shift()?.resolve([serverMessage("m-2", "B cached")]);
     });
-    await waitFor(() => expect(result.current.saved).toBeDefined());
+    await waitForHook(() => expect(result.current.saved).toBeDefined());
 
     rerender({ sessionId: "s-1" });
-    await waitFor(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
+    await waitForHook(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
     await act(async () => {
       apiState.pendingMessageLoads.shift()?.reject(new Error("first revisit failed"));
     });
-    await waitFor(() => expect(result.current.saved).toBeDefined());
+    await waitForHook(() => expect(result.current.saved).toBeDefined());
 
     rerender({ sessionId: "s-2" });
-    await waitFor(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
+    await waitForHook(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
     await act(async () => {
       apiState.pendingMessageLoads.shift()?.resolve([serverMessage("m-2", "B refreshed")]);
     });
-    await waitFor(() => expect(result.current.saved).toBeDefined());
+    await waitForHook(() => expect(result.current.saved).toBeDefined());
 
     rerender({ sessionId: "s-1" });
-    await waitFor(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
+    await waitForHook(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
 
     expect(result.current.messages.map((message) => message.content)).toEqual(["A cached"]);
     expect(result.current.saved).toBeUndefined();
@@ -336,7 +337,7 @@ describe("useSessionData: a failed post-switch refetch falls back to the cache",
     await act(async () => {
       apiState.pendingMessageLoads.shift()?.reject(new Error("second revisit failed"));
     });
-    await waitFor(() => expect(result.current.saved).toBeDefined());
+    await waitForHook(() => expect(result.current.saved).toBeDefined());
   });
 });
 
@@ -370,7 +371,7 @@ describe("useSessionData: session-scoped ownership", () => {
       apiState.pendingMessageLoads.shift()?.reject(new Error("session unavailable"));
     });
 
-    await waitFor(() => expect(result.current.loadError).toBe("session unavailable"));
+    await waitForHook(() => expect(result.current.loadError).toBe("session unavailable"));
     expect(result.current.messages).toEqual([]);
     expect(result.current.artifacts).toEqual([]);
     expect(result.current.saved).toBeUndefined();
@@ -385,11 +386,11 @@ describe("useSessionData: session-scoped ownership", () => {
     act(() => {
       refreshA = result.current.refreshSessionData("s-1");
     });
-    await waitFor(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
+    await waitForHook(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
     act(() => {
       refreshB = result.current.refreshSessionData("s-2");
     });
-    await waitFor(() => expect(apiState.pendingMessageLoads).toHaveLength(2));
+    await waitForHook(() => expect(apiState.pendingMessageLoads).toHaveLength(2));
     const [loadA, loadB] = apiState.pendingMessageLoads.splice(0, 2);
 
     await act(async () => {
@@ -399,7 +400,7 @@ describe("useSessionData: session-scoped ownership", () => {
       await refreshA;
     });
 
-    await waitFor(() =>
+    await waitForHook(() =>
       expect(result.current.messages.map((message) => message.content)).toEqual(["session A"])
     );
   });
@@ -414,7 +415,7 @@ describe("useSessionData: session-scoped ownership", () => {
       first = result.current.refreshSessionData("s-1");
       second = result.current.refreshSessionData("s-1");
     });
-    await waitFor(() => expect(apiState.pendingMessageLoads).toHaveLength(2));
+    await waitForHook(() => expect(apiState.pendingMessageLoads).toHaveLength(2));
     const [older, newer] = apiState.pendingMessageLoads.splice(0, 2);
 
     await act(async () => {
@@ -423,7 +424,7 @@ describe("useSessionData: session-scoped ownership", () => {
       older?.resolve([serverMessage("old", "older call")]);
       await first;
     });
-    await waitFor(() =>
+    await waitForHook(() =>
       expect(result.current.messages.map((message) => message.content)).toEqual(["newest call"])
     );
   });
@@ -441,7 +442,7 @@ describe("useSessionData: saved side state for the chat", () => {
     apiState.approvals = [approval("ap-1", "s-1")];
     const { result } = renderSessionData();
     // The request is in flight: a live event from now on is newer than its result.
-    await waitFor(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
+    await waitForHook(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
     const liveEvent = nextReadOrder();
     await settleInitialLoad(result, [serverMessage("m-1", "question")]);
 
@@ -453,11 +454,11 @@ describe("useSessionData: saved side state for the chat", () => {
     act(() => {
       refreshDone = result.current.refreshSessionData("s-1");
     });
-    await waitFor(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
+    await waitForHook(() => expect(apiState.pendingMessageLoads).toHaveLength(1));
     await act(async () => {
       apiState.pendingMessageLoads.shift()?.resolve([serverMessage("m-1", "question")]);
       await refreshDone;
     });
-    await waitFor(() => expect(result.current.saved?.readOrder).toBeGreaterThan(liveEvent));
+    await waitForHook(() => expect(result.current.saved?.readOrder).toBeGreaterThan(liveEvent));
   });
 });

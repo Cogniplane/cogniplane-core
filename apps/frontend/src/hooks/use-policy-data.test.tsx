@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createTestQueryClient, waitForHook } from "../test-helpers/query-client";
 import type { PolicyRule, PolicyRuleInput, PolicyRulePatch } from "@cogniplane/shared-types";
 import type { ReactNode } from "react";
 
@@ -21,23 +22,20 @@ const rules = [{ ruleId: "a" }, { ruleId: "b" }, { ruleId: "c" }] as PolicyRule[
 const input = { name: "Block secrets" } as PolicyRuleInput;
 const patch = { name: "Block secrets", expectedRevision: 3 } as PolicyRulePatch;
 
-const clients: QueryClient[] = [];
 beforeEach(() => {
   vi.mocked(api.listPolicyRules).mockResolvedValue(rules);
   vi.mocked(api.listPolicyLintWarnings).mockResolvedValue([]);
 });
 afterEach(() => {
   cleanup();
-  for (const client of clients.splice(0)) client.clear();
   vi.resetAllMocks();
 });
 
 async function renderLoaded() {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity }, mutations: { retry: false } } });
-  clients.push(client);
+  const client = createTestQueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity }, mutations: { retry: false } } });
   const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
   const hook = renderHook(usePolicyData, { wrapper });
-  await waitFor(() => expect(hook.result.current.rules).toHaveLength(3));
+  await waitForHook(() => expect(hook.result.current.rules).toHaveLength(3));
   return { ...hook, client };
 }
 
@@ -53,7 +51,7 @@ it("creates a rule without an id, updates one with an id and its revision, and r
 
   expect(api.createPolicyRule).toHaveBeenCalledWith(input);
   expect(api.updatePolicyRule).toHaveBeenCalledWith("b", patch);
-  await waitFor(() => {
+  await waitForHook(() => {
     expect(api.listPolicyRules).toHaveBeenCalledTimes(3);
     expect(api.listPolicyLintWarnings).toHaveBeenCalledTimes(3);
   });
@@ -65,7 +63,7 @@ it("returns false from a failed save and shows the server message", async () => 
 
   await act(async () => { expect(await result.current.saveRule({ ruleId: null, input })).toBe("failed"); });
 
-  await waitFor(() => expect(result.current.error).toBe("Rule name is taken."));
+  await waitForHook(() => expect(result.current.error).toBe("Rule name is taken."));
 });
 
 it("shows the latest action's failure with its own fallback, and recovers on retry", async () => {
@@ -77,17 +75,17 @@ it("shows the latest action's failure with its own fallback, and recovers on ret
   const { result } = await renderLoaded();
 
   await act(async () => { await result.current.saveRule({ ruleId: null, input }); });
-  await waitFor(() => expect(result.current.error).toBe("Failed to save policy rule."));
+  await waitForHook(() => expect(result.current.error).toBe("Failed to save policy rule."));
 
   act(() => { void result.current.deleteRule("b"); });
-  await waitFor(() => expect(result.current.busyKey).toBe("delete-b"));
+  await waitForHook(() => expect(result.current.busyKey).toBe("delete-b"));
   expect(result.current.error).toBeNull();
 
   await act(async () => { rejectDelete(new Error("Rule is in use.")); });
-  await waitFor(() => expect(result.current.error).toBe("Rule is in use."));
+  await waitForHook(() => expect(result.current.error).toBe("Rule is in use."));
 
   act(() => { void result.current.deleteRule("b"); });
-  await waitFor(() => expect(result.current.busyKey).toBeNull());
+  await waitForHook(() => expect(result.current.busyKey).toBeNull());
   expect(result.current.error).toBeNull();
 });
 
@@ -102,7 +100,7 @@ it("guards all rule actions synchronously while a save is pending", async () => 
     void result.current.deleteRule("b");
     void result.current.reorderRules(["b", "a", "c"]);
   });
-  await waitFor(() => expect(api.createPolicyRule).toHaveBeenCalledTimes(1));
+  await waitForHook(() => expect(api.createPolicyRule).toHaveBeenCalledTimes(1));
   expect(api.deletePolicyRule).not.toHaveBeenCalled();
   expect(api.reorderPolicyRules).not.toHaveBeenCalled();
   await act(async () => { resolveSave(rules[0]!); await saved; });
@@ -150,12 +148,11 @@ it("shows any other refusal of an edit as a failure, and never reads a create's 
 
 it("shows the load fallback when the rules fail to load without an Error", async () => {
   vi.mocked(api.listPolicyRules).mockRejectedValue("offline");
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-  clients.push(client);
+  const client = createTestQueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
   const { result } = renderHook(usePolicyData, { wrapper });
 
-  await waitFor(() => expect(result.current.error).toBe("Failed to load Policy Center."));
+  await waitForHook(() => expect(result.current.error).toBe("Failed to load Policy Center."));
 });
 
 it("names the rule being deleted in busyKey", async () => {
@@ -164,7 +161,7 @@ it("names the rule being deleted in busyKey", async () => {
 
   act(() => { void result.current.deleteRule("b"); });
 
-  await waitFor(() => expect(result.current.busyKey).toBe("delete-b"));
+  await waitForHook(() => expect(result.current.busyKey).toBe("delete-b"));
 });
 
 it("paints a reorder at once and rolls it back when the server rejects it", async () => {
@@ -175,13 +172,13 @@ it("paints a reorder at once and rolls it back when the server rejects it", asyn
   vi.mocked(api.listPolicyRules).mockReturnValue(new Promise(() => {}));
 
   act(() => { void result.current.reorderRules(["c", "a", "b"]); });
-  await waitFor(() => expect(ids(result.current.rules)).toEqual(["c", "a", "b"]));
+  await waitForHook(() => expect(ids(result.current.rules)).toEqual(["c", "a", "b"]));
   expect(result.current.busyKey).toBe("reorder");
 
   await act(async () => { reject(new Error("Order changed.")); });
 
-  await waitFor(() => expect(ids(client.getQueryData<PolicyRule[]>(queryKeys.admin.policyRules())!)).toEqual(["a", "b", "c"]));
-  await waitFor(() => expect(result.current.error).toBe("Order changed."));
+  await waitForHook(() => expect(ids(client.getQueryData<PolicyRule[]>(queryKeys.admin.policyRules())!)).toEqual(["a", "b", "c"]));
+  await waitForHook(() => expect(result.current.error).toBe("Order changed."));
 });
 
 it("keeps cached rules distinct from a failed first read and retries locally", async () => {
@@ -189,36 +186,35 @@ it("keeps cached rules distinct from a failed first read and retries locally", a
   expect(result.current.rulesState).toBe("current");
   vi.mocked(api.listPolicyRules).mockRejectedValueOnce(new Error("Offline"));
   act(() => result.current.retryRules());
-  await waitFor(() => expect(result.current.rulesState).toBe("stale"));
+  await waitForHook(() => expect(result.current.rulesState).toBe("stale"));
   expect(result.current.rules).toEqual(rules);
   act(() => result.current.retryRules());
-  await waitFor(() => expect(result.current.rulesState).toBe("current"));
+  await waitForHook(() => expect(result.current.rulesState).toBe("current"));
   expect(result.current.rulesError).toBeNull();
 });
 
 it("reports lint failure independently and retries only lint", async () => {
   vi.mocked(api.listPolicyLintWarnings).mockRejectedValueOnce(new Error("Lint offline"));
   const { result } = await renderLoaded();
-  await waitFor(() => expect(result.current.lintState).toBe("unavailable"));
+  await waitForHook(() => expect(result.current.lintState).toBe("unavailable"));
   expect(result.current.rulesState).toBe("current");
   expect(result.current.lintError).toBe("Lint offline");
   act(() => result.current.retryLint());
-  await waitFor(() => expect(result.current.lintState).toBe("current"));
+  await waitForHook(() => expect(result.current.lintState).toBe("current"));
   expect(api.listPolicyRules).toHaveBeenCalledTimes(1);
 });
 
 it("distinguishes an initial pending read, an unavailable read and a successful zero", async () => {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  clients.push(client);
+  const client = createTestQueryClient();
   let rejectRead!: (error: Error) => void;
   vi.mocked(api.listPolicyRules).mockReturnValueOnce(new Promise((_, reject) => { rejectRead = reject; })).mockResolvedValue([]);
   const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
   const { result } = renderHook(usePolicyData, { wrapper });
   expect(result.current.rulesState).toBe("loading");
   await act(async () => rejectRead(new Error("Read failed")));
-  await waitFor(() => expect(result.current.rulesState).toBe("unavailable"));
+  await waitForHook(() => expect(result.current.rulesState).toBe("unavailable"));
   act(() => result.current.retryRules());
-  await waitFor(() => expect(result.current.rulesState).toBe("current"));
+  await waitForHook(() => expect(result.current.rulesState).toBe("current"));
   expect(result.current.rules).toEqual([]);
 });
 

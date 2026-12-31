@@ -17,7 +17,11 @@ export default defineConfig({
     },
     projects: [
       "apps/backend/vitest.config.ts",
-      "apps/backend/vitest.integration.config.ts",
+      // Every backend integration suite needs PostgreSQL or Redis. Without
+      // either URL, skipIf would still import every file in a serial worker.
+      ...(process.env.INTEGRATION_DATABASE_URL || process.env.INTEGRATION_REDIS_URL
+        ? ["apps/backend/vitest.integration.config.ts"]
+        : []),
       "apps/frontend/vitest.config.ts",
       "private/sharepoint-overlay-backend/vitest.config.ts",
       {

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, onTestFinished, test } from "vitest";
 import Fastify from "fastify";
 
 import type { Pool } from "../../lib/db.js";
@@ -59,6 +59,7 @@ async function buildApp(options: {
     release: () => {}
   };
   const app = Fastify();
+  onTestFinished(() => app.close());
   // `db.query` serves the admin guard (ensureUser). The tenant-scoped reads
   // of the route go through `connect`, and only those are captured.
   app.decorate("db", { connect: async () => client, query: async () => ({ rows: [] }) } as unknown as Pool);
@@ -118,14 +119,12 @@ describe.each(ROUTES)("GET /admin/sessions/:sessionId/%s", (route) => {
     expect(response.statusCode).toBe(403);
     expect(response.json()).toEqual({ error: "admin_required" });
     expect(captured).toEqual([]);
-    await app.close();
   });
 
   test("refuses a session id that is not a UUID with 400", async () => {
     const { app } = await buildApp({});
     const response = await app.inject({ method: "GET", url: `/admin/sessions/nope/${route}` });
     expect(response.statusCode).toBe(400);
-    await app.close();
   });
 
   test("refuses a malformed cursor with 400 invalid_cursor and runs no query", async () => {
@@ -134,7 +133,6 @@ describe.each(ROUTES)("GET /admin/sessions/:sessionId/%s", (route) => {
     expect(response.statusCode).toBe(400);
     expect(response.json()).toEqual({ error: "invalid_cursor", message: "The pagination cursor is malformed." });
     expect(captured).toEqual([]);
-    await app.close();
   });
 
   test("writes one admin.session.viewed event for the page, before it reads the page", async () => {
@@ -154,7 +152,6 @@ describe.each(ROUTES)("GET /admin/sessions/:sessionId/%s", (route) => {
     const order = captured.map((query) => query.text);
     expect(order.findIndex((text) => text.includes("INSERT INTO audit_events")))
       .toBeLessThan(order.findIndex((text) => text.includes("LIMIT $3")));
-    await app.close();
   });
 
   test("the event of a later page holds the position that the page starts after", async () => {
@@ -165,7 +162,6 @@ describe.each(ROUTES)("GET /admin/sessions/:sessionId/%s", (route) => {
     expect(auditWrites(captured).map((event) => event.payload)).toEqual([
       expect.objectContaining({ part: AUDIT_PART[route], after })
     ]);
-    await app.close();
   });
 
   test("returns the page of a session in Trash, and the event says that it is in Trash", async () => {
@@ -179,7 +175,6 @@ describe.each(ROUTES)("GET /admin/sessions/:sessionId/%s", (route) => {
     expect(auditWrites(captured).map((event) => event.payload)).toEqual([
       expect.objectContaining({ projectId: "project-1", trashed: true })
     ]);
-    await app.close();
   });
 
   test("fails with no page when the audit event cannot be written", async () => {
@@ -189,7 +184,6 @@ describe.each(ROUTES)("GET /admin/sessions/:sessionId/%s", (route) => {
     expect(response.body).not.toContain("hello");
     expect(captured.some((query) => query.text.includes("INSERT INTO audit_events"))).toBe(true);
     expect(captured.some((query) => query.text.includes("LIMIT $3"))).toBe(false);
-    await app.close();
   });
 
   test("returns 404 session_not_found and reads no page when the tenant has no such session", async () => {
@@ -200,7 +194,6 @@ describe.each(ROUTES)("GET /admin/sessions/:sessionId/%s", (route) => {
     const sessionQuery = captured.find((query) => query.text.includes("FROM sessions s"))!;
     expect(sessionQuery.values).toEqual(["tenant-a", SESSION_ID,"admin-1"]);
     expect(captured.filter((query) => query.text.includes("LIMIT $3"))).toEqual([]);
-    await app.close();
   });
 
   test("binds the tenant, the session, the clamped limit, the byte budget and the cursor position", async () => {
@@ -213,28 +206,21 @@ describe.each(ROUTES)("GET /admin/sessions/:sessionId/%s", (route) => {
     // The largest limit is 200; the query asks for one more row.
     expect(page.values).toEqual(["tenant-a", SESSION_ID, 201, 2_000_000, "2026-04-20T10:01:00.123456Z", "42"]);
     expect(page.text).toContain("(t.created_at, t.id) > ($5::timestamptz, $6::bigint)");
-    await app.close();
   });
 
-  test("computes the row bytes for the rows that the row limit kept, not for all rows of the session", async () => {
+  test("limits the first page before computing row bytes and applies no cursor predicate", async () => {
     const { app, captured } = await buildApp({});
-    await app.inject({ method: "GET", url });
+    const response = await app.inject({ method: "GET", url });
+    expect(response.statusCode).toBe(200);
     const page = captured.find((query) => query.text.includes("LIMIT $3"))!;
+    expect(page.values).toEqual(["tenant-a", SESSION_ID, 101, 2_000_000]);
+    expect(page.text).not.toContain("$5");
     // The innermost query starts at `t.id,`. A size expression in it would run
     // below the sort of all session rows (see readTimelinePage).
     const innermost = page.text.slice(page.text.indexOf("t.id,"), page.text.indexOf("LIMIT $3"));
     expect(innermost).toContain("ORDER BY t.created_at ASC, t.id ASC");
     expect(innermost).not.toContain("octet_length");
     expect(page.text.slice(0, page.text.indexOf("t.id,"))).toContain("octet_length(page.");
-  });
-
-  test("reads the first page without a cursor predicate, with the default limit", async () => {
-    const { app, captured } = await buildApp({});
-    await app.inject({ method: "GET", url });
-    const page = captured.find((query) => query.text.includes("LIMIT $3"))!;
-    expect(page.values).toEqual(["tenant-a", SESSION_ID, 101, 2_000_000]);
-    expect(page.text).not.toContain("$5");
-    await app.close();
   });
 });
 
@@ -256,7 +242,6 @@ describe("GET /admin/sessions/:sessionId/messages paging", () => {
       planContent: "", modelName: "model-x", inputTokens: 1, outputTokens: 2, totalTokens: 3, costUsd: 0.5,
       detailJson: { a: 1 }, createdAt: "2026-04-20T10:01:00.000Z"
     });
-    await app.close();
   });
 
   test("returns a cursor when the byte budget ended the page before the row limit", async () => {
@@ -265,7 +250,6 @@ describe("GET /admin/sessions/:sessionId/messages paging", () => {
     const body = (await app.inject({ method: "GET", url: `${url}?limit=2` })).json();
     expect(body.items).toHaveLength(1);
     expect(decodeTimelineCursor(body.nextCursor)).toEqual({ createdAt: "2026-04-20T10:01:00.000001Z", id: "10" });
-    await app.close();
   });
 
   test("returns no cursor on the last page", async () => {
@@ -273,6 +257,5 @@ describe("GET /admin/sessions/:sessionId/messages paging", () => {
     const body = (await app.inject({ method: "GET", url: `${url}?limit=2` })).json();
     expect(body.items).toHaveLength(2);
     expect(body.nextCursor).toBeNull();
-    await app.close();
   });
 });

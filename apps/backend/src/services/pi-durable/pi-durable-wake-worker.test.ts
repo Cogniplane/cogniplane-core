@@ -214,62 +214,6 @@ describe("PiDurableWakeWorker", () => {
     expect(await worker.tick()).toBe(0);
   });
 
-  it("aborts an in-flight wake immediately when execution heartbeat returns false", async () => {
-    let observedAbort = false;
-    let wakeStarted!: () => void;
-    const startedPromise = new Promise<void>((resolve) => {
-      wakeStarted = resolve;
-    });
-
-    const query = vi.fn().mockResolvedValue({
-      rows: [{ tenant_id: "t-1", session_id: "s-lease-loss", user_id: "u-1", wake_at: null }]
-    });
-    const lease = makeExecution("s-lease-loss", "t-1", "u-1");
-    const executions = {
-      acquire: vi.fn().mockResolvedValue(lease),
-      heartbeat: vi.fn().mockResolvedValue(false),
-      release: vi.fn().mockResolvedValue(undefined)
-    };
-    const runtime: PiDurableWakeRunner = {
-      wakeDurableSession: vi.fn(async (input) => {
-        wakeStarted();
-        await new Promise<void>((resolve) => {
-          if (input.signal?.aborted) {
-            observedAbort = true;
-            resolve();
-            return;
-          }
-          input.signal?.addEventListener(
-            "abort",
-            () => {
-              observedAbort = true;
-              resolve();
-            },
-            { once: true }
-          );
-        });
-        return { wake: { active: true } };
-      })
-    };
-
-    const worker = new PiDurableWakeWorker({
-      privilegedDb: { query },
-      executions,
-      runtime,
-      logger: createSilentLogger(),
-      leaseMs: 30_000,
-      heartbeatMs: 500
-    });
-
-    await worker.tick();
-    await startedPromise;
-    await worker.waitForInFlight();
-
-    expect(executions.heartbeat).toHaveBeenCalled();
-    expect(observedAbort).toBe(true);
-    expect(executions.release).toHaveBeenCalledWith(lease);
-  });
-
   it("schedules due sessions round-robin across tenants so one tenant cannot starve another", async () => {
     const query = vi.fn().mockResolvedValue({
       rows: [
@@ -486,6 +430,8 @@ describe("PiDurableWakeWorker", () => {
       expect(wakeSignal?.aborted).toBe(true);
       await worker.waitForInFlight();
 
+      expect(executions.heartbeat).toHaveBeenCalledTimes(3);
+      expect(executions.release).toHaveBeenCalledExactlyOnceWith(lease);
       const messages = warn.mock.calls.map((call) => call[1]);
       expect(messages).toContain("Pi Durable wake execution lease lost; aborting in-flight wake");
       expect(messages).toContain("Failed to release execution lease after Pi Durable wake");

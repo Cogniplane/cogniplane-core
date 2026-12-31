@@ -91,9 +91,31 @@ async function renderSignedIn() {
   return { getAuth: () => auth as AuthApi, getDraftStore: () => draftStore as DraftStore, fetchMock };
 }
 
-describe("Agent behavior draft identity boundary", () => {
-  it.each(["organization", "person", "revoked session"])("clears the draft after a change to %s", async (change) => {
+function seedSessionDrafts() {
+  const identity = { userId: SIGNED_IN_USER.userId, tenantId: SIGNED_IN_USER.tenantId };
+  expect(saveComposerDraft(identity, "s-1", { text: "Unsent words", written: null })).toBe("ok");
+  expect(saveSessionDrafts(window.sessionStorage, identity, "s-1", {
+    form: { target: "side-panel", count: 1, digest: "d", values: { "/notes": "Unsent words" } }
+  }, 1)).toBe("ok");
+  expectSessionDraftsSaved();
+}
+
+function expectSessionDraftsSaved() {
+  expect(window.sessionStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY)).toContain("Unsent words");
+  expect(window.sessionStorage.getItem(DRAFT_STORAGE_KEY)).toContain("Unsent words");
+}
+
+function expectSessionDraftsCleared() {
+  expect(window.sessionStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY)).toBeNull();
+  expect(window.sessionStorage.getItem(DRAFT_STORAGE_KEY)).toBeNull();
+}
+
+afterEach(() => window.sessionStorage.clear());
+
+describe("Draft identity boundary", () => {
+  it.each(["organization", "person", "revoked session"])("clears all drafts after a change to %s", async (change) => {
     const { getAuth, getDraftStore, fetchMock } = await renderSignedIn();
+    seedSessionDrafts();
     const baseline = makeTenantSettings({ tenantId: SIGNED_IN_USER.tenantId });
     const draft = { ...buildDraft(baseline), developerInstructions: "Unfinished organization instructions" };
     getDraftStore().write({ baseline, draft });
@@ -110,76 +132,24 @@ describe("Agent behavior draft identity boundary", () => {
       await act(async () => { await getAuth().completeLogin("new-token"); });
     }
     expect(getDraftStore().read()).toBeNull();
+    expectSessionDraftsCleared();
 
     fetchMock.mockResolvedValue(jsonResponse(200, SIGNED_IN_USER));
     await act(async () => { await getAuth().completeLogin("back-to-first-identity"); });
     expect(getDraftStore().read()).toBeNull();
+    expectSessionDraftsCleared();
   });
 
-  it("keeps the draft when refreshing the same signed-in session", async () => {
+  it("keeps all drafts when refreshing the same signed-in session", async () => {
     const { getAuth, getDraftStore, fetchMock } = await renderSignedIn();
+    seedSessionDrafts();
     const baseline = makeTenantSettings({ tenantId: SIGNED_IN_USER.tenantId });
     const draft = { ...buildDraft(baseline), developerInstructions: "Keep this draft" };
     getDraftStore().write({ baseline, draft });
     fetchMock.mockResolvedValue(jsonResponse(200, { accessToken: token("refreshed-token") }));
     await act(async () => { await getAuth().refreshToken(); });
     expect(getDraftStore().read()?.draft).toBe(draft);
-  });
-});
-
-// Composer text and generated-view edits end with the signed-in session.
-describe.each(["generated UI", "composer"])("%s draft identity boundary", (kind) => {
-  const seed = () => kind === "composer" ? saveComposerDraft({ userId: SIGNED_IN_USER.userId, tenantId: SIGNED_IN_USER.tenantId },
-    "s-1", { text: "Unsent words", written: null }) : saveSessionDrafts(window.sessionStorage, { userId: SIGNED_IN_USER.userId, tenantId: SIGNED_IN_USER.tenantId },
-    "s-1", { form: { target: "side-panel", count: 1, digest: "d", values: { "/notes": "Unsent words" } } }, 1);
-  const stored = () => window.sessionStorage.getItem(kind === "composer" ? COMPOSER_DRAFT_STORAGE_KEY : DRAFT_STORAGE_KEY);
-  afterEach(() => window.sessionStorage.clear());
-
-  it.each(["organization", "person", "revoked session"])("clears the drafts after a change to %s", async (change) => {
-    const { getAuth, fetchMock } = await renderSignedIn();
-    expect(seed()).toBe("ok");
-    expect(stored()).toContain("Unsent words");
-
-    if (change === "revoked session") {
-      fetchMock.mockResolvedValue(jsonResponse(401, { error: "invalid_refresh_token" }));
-      await act(async () => { await getAuth().refreshToken(); });
-    } else {
-      fetchMock.mockResolvedValue(jsonResponse(200, {
-        ...SIGNED_IN_USER,
-        ...(change === "organization" ? { tenantId: "t-2" } : { userId: "u-2" })
-      }));
-      await act(async () => { await getAuth().completeLogin("new-token"); });
-    }
-    expect(stored()).toBeNull();
-  });
-
-  it("clears the drafts at sign-out", async () => {
-    Object.defineProperty(window, "location", { configurable: true, value: { href: "http://localhost:3000/", protocol: "http:" } });
-    const { getAuth, fetchMock } = await renderSignedIn();
-    seed();
-    fetchMock.mockResolvedValue(jsonResponse(200, { ok: true }));
-    await act(async () => { await getAuth().logout(); });
-    expect(stored()).toBeNull();
-  });
-
-  it("keeps the drafts when sign-out fails, and when the same session refreshes", async () => {
-    const { getAuth, fetchMock } = await renderSignedIn();
-    seed();
-    fetchMock.mockResolvedValue(jsonResponse(200, { accessToken: token("refreshed-token") }));
-    await act(async () => { await getAuth().refreshToken(); });
-    expect(stored()).toContain("Unsent words");
-
-    fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
-    await act(async () => { await getAuth().logout(); });
-    expect(stored()).toContain("Unsent words");
-  });
-
-  it.each([403, 429, 500])("keeps the drafts when sign-out answers %i", async (status) => {
-    const { getAuth, fetchMock } = await renderSignedIn();
-    seed();
-    fetchMock.mockResolvedValue(jsonResponse(status, { error: "sign_out_failed" }));
-    await act(async () => { await getAuth().logout(); });
-    expect(stored()).toContain("Unsent words");
+    expectSessionDraftsSaved();
   });
 });
 
@@ -568,12 +538,14 @@ describe("AuthProvider — refresh and logout are JSON posts", () => {
     expectJsonPost(fetchMock, "/auth/refresh");
   });
 
-  it("sends a JSON body on logout", async () => {
+  it("sends a JSON body on logout and clears the session and its drafts", async () => {
     const { getAuth, fetchMock } = await renderSignedIn();
+    seedSessionDrafts();
     fetchMock.mockResolvedValue(jsonResponse(200, { ok: true }));
 
     await act(async () => { await getAuth().logout(); });
 
+    expectSessionDraftsCleared();
     expectJsonPost(fetchMock, "/auth/logout");
     expect(window.location.href).toBe("/login");
     expect(getAccessToken()).toBeNull();
@@ -582,9 +554,11 @@ describe("AuthProvider — refresh and logout are JSON posts", () => {
 
   it("keeps the session and shows an error when the sign-out request fails", async () => {
     const { getAuth, fetchMock } = await renderSignedIn();
+    seedSessionDrafts();
     fetchMock.mockRejectedValue(new TypeError("Failed to fetch"));
 
     await act(async () => { await getAuth().logout(); });
+    expectSessionDraftsSaved();
 
     // The refresh cookie can still be valid, so the tab does not pretend to be signed out.
     expect(vi.mocked(toast.error)).toHaveBeenCalledWith("Sign-out failed. Try again.");
@@ -599,6 +573,7 @@ describe("AuthProvider — refresh and logout are JSON posts", () => {
     const { getAuth, fetchMock } = await renderSignedIn();
     const epoch = getSessionEpoch();
     vi.mocked(toast.error).mockClear();
+    seedSessionDrafts();
     fetchMock.mockResolvedValue(jsonResponse(status, { error: "sign_out_failed" }));
 
     await act(async () => { await getAuth().logout(); });
@@ -609,6 +584,7 @@ describe("AuthProvider — refresh and logout are JSON posts", () => {
     expect(screen.getByTestId("user").textContent).toBe(SIGNED_IN_USER.email);
     expect(getAccessToken()).toBe("tok-boot");
     expect(getSessionEpoch()).toBe(epoch);
+    expectSessionDraftsSaved();
     expect(document.cookie).toContain("cogniplane_session_hint=1");
   });
 

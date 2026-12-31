@@ -138,6 +138,7 @@ test("ArtifactStore.consumeDownloadToken binds only the token and gates on token
   // The token is the credential: identity comes from the token row, so the
   // token is the only bound value.
   expect(db.requiredLastQuery.values).toEqual(["tok-123"]);
+  expect(db.requiredLastQuery.text).toContain("artifact.status = 'ready'");
   // Structural invariant with no fake equivalent: consume must reject expired
   // tokens in SQL so an expired token is never burned (the route surfaces
   // expiry as a repeatable 410). The expiry predicate is the ONLY way to assert
@@ -153,6 +154,7 @@ test("ArtifactStore.peekDownloadToken is read-only and omits the expiry filter s
 
   expect(db.lastQuery).toBeTruthy();
   expect(db.requiredLastQuery.values).toEqual(["tok-123"]);
+  expect(db.requiredLastQuery.text).toContain("artifact.status = 'ready'");
   // Structural invariants with no DB-backed equivalent in a fake:
   // 1. Peek must NOT mutate the row — a failed storage read later cannot have
   //    already burned the token. The absence of an UPDATE / consumed_at write
@@ -164,20 +166,7 @@ test("ArtifactStore.peekDownloadToken is read-only and omits the expiry filter s
   expect(db.requiredLastQuery.text.includes("expires_at > NOW()")).toBe(false);
 });
 
-test("ArtifactStore peek and consume both gate on a ready artifact", async () => {
-  const peekDb = new CaptureDatabase();
-  await new ArtifactStore({} as Pool, peekDb as unknown as Pool).peekDownloadToken({ token: "tok-123" });
-  const consumeDb = new CaptureDatabase();
-  await new ArtifactStore({} as Pool, consumeDb as unknown as Pool).consumeDownloadToken({ token: "tok-123", audit: downloadAudit });
-
-  // Redemption re-checks the status, so a token minted before a deletion stops
-  // working. Peek and consume share the condition, so a refused request never
-  // burns the token.
-  expect(peekDb.requiredLastQuery.text).toContain("artifact.status = 'ready'");
-  expect(consumeDb.requiredLastQuery.text).toContain("artifact.status = 'ready'");
-});
-
-test("ArtifactStore.listForUser always scopes to tenant + user and excludes deleted/derived", async () => {
+test("ArtifactStore.listForUser defaults to visible artifacts for this tenant and user, newest first", async () => {
   const db = new CaptureDatabase();
   const store = new ArtifactStore(db as unknown as Pool);
 
@@ -191,14 +180,6 @@ test("ArtifactStore.listForUser always scopes to tenant + user and excludes dele
   expect(db.requiredLastQuery.text).toContain("user_id = $2");
   expect(db.requiredLastQuery.text).toContain("status <> 'deleted'");
   expect(db.requiredLastQuery.text).toContain("artifact_type <> 'derived'");
-});
-
-test("ArtifactStore.listForUser default sort is created_desc with id DESC tiebreaker", async () => {
-  const db = new CaptureDatabase();
-  const store = new ArtifactStore(db as unknown as Pool);
-
-  await store.listForUser("tenant-A", "user-1", {});
-
   expect(db.requiredLastQuery.text).toContain("ORDER BY created_at DESC, id DESC");
 });
 

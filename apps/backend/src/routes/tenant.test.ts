@@ -418,6 +418,7 @@ test("DELETE member: removing an owner returns 403 cannot_remove_owner and never
   expect(response.statusCode).toBe(403);
   expect(response.json()).toEqual({ error: "cannot_remove_owner" });
   expect(tracked.deleteCalled).toBe(false);
+  expect(tracked.disableJobsCalled).toBe(false);
 });
 
 test("DELETE member: an admin cannot remove another admin, but an owner can", async () => {
@@ -461,7 +462,7 @@ test("DELETE member: unknown member returns 404 member_not_found and never issue
   expect(tracked.deleteCalled).toBe(false);
 });
 
-test("DELETE member: happy path returns 200 and fires DELETE scoped to tenant + target user", async () => {
+test("DELETE member: disables jobs, removes membership and audits the same tenant and user in one transaction", async () => {
   const { db, tracked } = makeMembersDb("member");
   const app = makeMembersApp("admin", "admin-user");
   onTestFinished(() => app.close());
@@ -477,9 +478,19 @@ test("DELETE member: happy path returns 200 and fires DELETE scoped to tenant + 
   // the DELETE must be scoped to this tenant AND this target user.
   expect(tracked.deleteValues).toContain("tenant-1");
   expect(tracked.deleteValues).toContain("member-user");
-  // The audit event is written in the membership transaction, after the delete.
-  // The transaction then takes the member's sandboxes.
-  expect(tracked.statements.slice(-4)).toEqual(["audit", "lock_chats", "stop_leases", "take_sandboxes"]);
+  // Left enabled, these keep running as synthetic turns under the removed
+  // user's identity and stored OAuth tokens.
+  expect(tracked.disableJobsCalled).toBe(true);
+  expect(tracked.disableJobsValues).toContain("tenant-1");
+  expect(tracked.disableJobsValues).toContain("member-user");
+  // Both statements ran on the same client, before the commit — the disable is
+  // not a best-effort follow-up that a crash could skip.
+  // The member's sandboxes are taken last, in the same transaction.
+  expect(tracked.statements).toEqual([
+    "lock_tenant", "lock_identity", "lock_chats", "lock_membership", "disable_jobs", ...END_ACCOUNT, "delete_project_roles",
+    "delete_membership", "audit",
+    "lock_chats", "stop_leases", "take_sandboxes"
+  ]);
   expect(tracked.audits).toEqual([
     { type: "tenant.member.removed", payload: { targetUserId: "member-user", previousRole: "member", projectRolesRemoved: 2, revision: expect.any(String), platformAssignmentEnded: false, cancelledReviews: 0, handover: { orphanedProjects: [] } } }
   ]);
@@ -754,44 +765,6 @@ test("DELETE member: a refused removal stops nothing", async () => {
 
   expect(response.statusCode).toBe(403);
   expect(securityChanges.calls).toEqual([]);
-});
-
-test("DELETE member: disables the removed member's scheduled jobs in the same transaction", async () => {
-  const { db, tracked } = makeMembersDb("member");
-  const app = makeMembersApp("admin", "admin-user");
-  onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: stepUpServices(true) });
-  await app.ready();
-
-  const response = await app.inject({ method: "DELETE", payload: { emergency: true }, url: "/tenant/members/member-user" });
-
-  expect(response.statusCode).toBe(200);
-  // Left enabled, these keep running as synthetic turns under the removed
-  // user's identity and stored OAuth tokens.
-  expect(tracked.disableJobsCalled).toBe(true);
-  expect(tracked.disableJobsValues).toContain("tenant-1");
-  expect(tracked.disableJobsValues).toContain("member-user");
-  // Both statements ran on the same client, before the commit — the disable is
-  // not a best-effort follow-up that a crash could skip.
-  // The member's sandboxes are taken last, in the same transaction.
-  expect(tracked.statements).toEqual([
-    "lock_tenant", "lock_identity", "lock_chats", "lock_membership", "disable_jobs", ...END_ACCOUNT, "delete_project_roles",
-    "delete_membership", "audit",
-    "lock_chats", "stop_leases", "take_sandboxes"
-  ]);
-});
-
-test("DELETE member: an owner rejection disables no jobs", async () => {
-  const { db, tracked } = makeMembersDb("owner");
-  const app = makeMembersApp("owner", "owner-user");
-  onTestFinished(() => app.close());
-  await registerTenantRoutes(app, { integrationDescriptors: new IntegrationRegistry(), dataRoutes: devDataRoutes(), afterSecurityChange: IGNORE_SECURITY_CHANGE, db: db as never, tenantOrgSettings: makeFakeOrgSettingsStore().store, localAuth: stepUpServices(true) });
-  await app.ready();
-
-  const response = await app.inject({ method: "DELETE", url: "/tenant/members/other-owner" });
-
-  expect(response.statusCode).toBe(403);
-  expect(tracked.disableJobsCalled).toBe(false);
 });
 
 // ---------------------------------------------------------------------------

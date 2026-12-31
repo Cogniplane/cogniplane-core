@@ -10,8 +10,7 @@ import {
 } from "./csp-sources.js";
 import { CSP_INTERSECTION_VECTORS, CSP_SOURCE_VECTORS } from "./csp-source-vectors.js";
 
-// The same vectors run in the frontend tests against this file and against the
-// sandbox page, so the two copies of the rules cannot drift apart.
+// The sandbox page tests run these vectors against its own copy of the rules.
 
 describe("parseCspSource", () => {
   it.each(CSP_SOURCE_VECTORS.map((vector) => [vector.name, vector] as const))("%s", (_name, vector) => {

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createTestQueryClient, waitForHook } from "../test-helpers/query-client";
 import type { SkillImportResponse, AdminSkill, AdminSkillReleaseSnapshot, SkillMarketplaceCatalog, SkillMarketplaceEntry, TenantDetails } from "@cogniplane/shared-types";
 import type { ReactNode } from "react";
 
@@ -21,7 +22,6 @@ const tenant = { settings: { skillMarketplaceManifestUrl: "https://example.com/m
 const entry = { slug: "pdf", name: "PDF tools", repositoryUrl: "https://github.com/o/r", ref: "main", subdirectory: "pdf" } as SkillMarketplaceEntry;
 const snapshot = {} as AdminSkillReleaseSnapshot;
 
-const clients: QueryClient[] = [];
 beforeEach(() => {
   vi.mocked(api.listAdminSkills).mockResolvedValue(skills);
   vi.mocked(api.getSkillMarketplace).mockResolvedValue(marketplace);
@@ -29,16 +29,14 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
-  for (const client of clients.splice(0)) client.clear();
   vi.resetAllMocks();
 });
 
 async function renderLoaded() {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 }, mutations: { retry: false } } });
-  clients.push(client);
+  const client = createTestQueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 }, mutations: { retry: false } } });
   const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
   const hook = renderHook(useAdminSkillsData, { wrapper });
-  await waitFor(() => expect(hook.result.current.manifestState.status).toBe("ready"));
+  await waitForHook(() => expect(hook.result.current.manifestState.status).toBe("ready"));
   return { ...hook, client };
 }
 
@@ -58,12 +56,11 @@ it("returns the loaded skills, marketplace, and manifest URL", async () => {
 
 it("shows the load fallback when a query fails without an Error", async () => {
   vi.mocked(api.getSkillMarketplace).mockRejectedValue("offline");
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-  clients.push(client);
+  const client = createTestQueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
   const { result } = renderHook(useAdminSkillsData, { wrapper });
 
-  await waitFor(() => expect(result.current.catalogState).toMatchObject({ status: "failed", error: "Could not load the marketplace." }));
+  await waitForHook(() => expect(result.current.catalogState).toMatchObject({ status: "failed", error: "Could not load the marketplace." }));
 });
 
 it("serializes entries and operations with a synchronous guard, then admits the next task", async () => {
@@ -77,7 +74,7 @@ it("serializes entries and operations with a synchronous guard, then admits the 
     refused = result.current.handleMarketplaceImport({ ...entry, slug: "csv" }).catch(error => error.message);
   });
   expect(await refused).toContain("Another skill operation is still pending");
-  await waitFor(() => expect(result.current.busyKey).toBe("skill-import-marketplace-pdf"));
+  await waitForHook(() => expect(result.current.busyKey).toBe("skill-import-marketplace-pdf"));
   expect(api.importAdminSkillGithub).toHaveBeenCalledTimes(1);
   await expect(result.current.handleSaveManifestUrl(null)).rejects.toThrow("Another skill operation");
   expect(api.updateTenantMarketplaceManifestUrl).not.toHaveBeenCalled();
@@ -93,7 +90,7 @@ it("shows the fallback when a mutation rejects with a falsy value", async () => 
 
   await act(async () => { await result.current.handleZipImport(new File([], "s.zip")).catch(() => undefined); });
 
-  await waitFor(() => expect(result.current.error).toBe("Failed to import zip skill bundle."));
+  await waitForHook(() => expect(result.current.error).toBe("Failed to import zip skill bundle."));
 });
 
 it("shows the latest action's failure, clears it when a new action starts, and recovers on retry", async () => {
@@ -103,18 +100,18 @@ it("shows the latest action's failure, clears it when a new action starts, and r
   const { result } = await renderLoaded();
 
   await act(async () => { await result.current.handleMarketplaceImport(entry).catch(() => undefined); });
-  await waitFor(() => expect(result.current.error).toBe("Failed to import PDF tools from the marketplace."));
+  await waitForHook(() => expect(result.current.error).toBe("Failed to import PDF tools from the marketplace."));
 
   let published!: Promise<unknown>;
   act(() => { published = result.current.handlePublish("s1", snapshot).catch(() => undefined); });
-  await waitFor(() => expect(result.current.busyKey).toBe("publish-skill-s1"));
+  await waitForHook(() => expect(result.current.busyKey).toBe("publish-skill-s1"));
   expect(result.current.error).toBeNull();
 
   await act(async () => { publish.resolve(Promise.reject(new Error("Snapshot is stale.")) as never); await published; });
-  await waitFor(() => expect(result.current.error).toBe("Snapshot is stale."));
+  await waitForHook(() => expect(result.current.error).toBe("Snapshot is stale."));
 
   await act(async () => { await result.current.handlePublish("s1", snapshot); });
-  await waitFor(() => expect(result.current.error).toBeNull());
+  await waitForHook(() => expect(result.current.error).toBeNull());
 });
 
 it("clears an earlier failure after a different action succeeds", async () => {
@@ -123,10 +120,10 @@ it("clears an earlier failure after a different action succeeds", async () => {
   const { result } = await renderLoaded();
 
   await act(async () => { await result.current.handleDisable("s1", snapshot).catch(() => undefined); });
-  await waitFor(() => expect(result.current.error).toBe("Failed to disable skill."));
+  await waitForHook(() => expect(result.current.error).toBe("Failed to disable skill."));
 
   await act(async () => { await result.current.handleSaveManifestUrl(null); });
-  await waitFor(() => expect(result.current.error).toBeNull());
+  await waitForHook(() => expect(result.current.error).toBeNull());
 });
 
 it("reports a failed disable with its own fallback", async () => {
@@ -135,7 +132,7 @@ it("reports a failed disable with its own fallback", async () => {
 
   await act(async () => { await result.current.handleDisable("s1", snapshot).catch(() => undefined); });
 
-  await waitFor(() => expect(result.current.error).toBe("Failed to disable skill."));
+  await waitForHook(() => expect(result.current.error).toBe("Failed to disable skill."));
 });
 
 it("reloads skills after a failed activation, because the revision may have committed", async () => {
@@ -147,7 +144,7 @@ it("reloads skills after a failed activation, because the revision may have comm
     await result.current.handleActivateRevision({ skillId: "s1", skillRevisionId: 7, expectedSnapshot: snapshot }).catch(() => undefined);
   });
 
-  await waitFor(() => expect(api.listAdminSkills).toHaveBeenCalledTimes(2));
+  await waitForHook(() => expect(api.listAdminSkills).toHaveBeenCalledTimes(2));
   expect(result.current.error).toBe("audit write failed");
 });
 
@@ -157,7 +154,7 @@ it("reloads the marketplace and tenant after the manifest URL changes", async ()
 
   await act(async () => { await result.current.handleSaveManifestUrl("https://example.com/new.json"); });
 
-  await waitFor(() => {
+  await waitForHook(() => {
     expect(api.getSkillMarketplace).toHaveBeenCalledTimes(2);
     expect(api.getTenantDetails).toHaveBeenCalledTimes(2);
   });
@@ -168,15 +165,14 @@ it("keeps three initial reads distinct and never calls an unknown manifest empty
   const load = pending<TenantDetails>();
   vi.mocked(api.getTenantDetails).mockReturnValue(load.promise);
   vi.mocked(api.getSkillMarketplace).mockRejectedValue(new Error("Catalog offline"));
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  clients.push(client);
+  const client = createTestQueryClient();
   const { result } = renderHook(useAdminSkillsData, { wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider> });
   expect(result.current.manifestUrl).toBeUndefined();
   expect(result.current.manifestState.status).toBe("pending");
-  await waitFor(() => expect(result.current.catalogState.status).toBe("failed"));
+  await waitForHook(() => expect(result.current.catalogState.status).toBe("failed"));
   expect(result.current.libraryState.status).toBe("ready");
   await act(async () => { load.resolve(tenant); });
-  await waitFor(() => expect(result.current.manifestState.status).toBe("ready"));
+  await waitForHook(() => expect(result.current.manifestState.status).toBe("ready"));
   expect(result.current.catalogState.status).toBe("failed");
 });
 
@@ -184,11 +180,11 @@ it("retains the library after its failed refresh and retries only the library", 
   const { result } = await renderLoaded();
   vi.mocked(api.listAdminSkills).mockRejectedValueOnce(new Error("Library offline"));
   act(() => result.current.libraryState.retry());
-  await waitFor(() => expect(result.current.libraryState.status).toBe("stale"));
+  await waitForHook(() => expect(result.current.libraryState.status).toBe("stale"));
   expect(result.current.skills).toEqual(skills);
   expect(result.current.catalogState.status).toBe("ready");
   expect(api.getSkillMarketplace).toHaveBeenCalledTimes(1);
   act(() => result.current.libraryState.retry());
-  await waitFor(() => expect(result.current.libraryState.status).toBe("ready"));
+  await waitForHook(() => expect(result.current.libraryState.status).toBe("ready"));
   expect(api.listAdminSkills).toHaveBeenCalledTimes(3);
 });

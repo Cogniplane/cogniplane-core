@@ -6,97 +6,51 @@ import {
   getPreviewLanguage,
   isCsvArtifact,
   isImageArtifact,
+  isOfficeArtifact,
   isPdfArtifact,
   readTextWithinLimit,
   TEXT_PREVIEW_MAX_BYTES
 } from "./artifact-preview";
 import { csvOfBytes, countedStream } from "../test-helpers/preview-streams";
 
-describe("canPreviewArtifact", () => {
-  it("returns true for text/plain", () =>
-    expect(canPreviewArtifact({ mimeType: "text/plain", status: "ready" })).toBe(true));
+const docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+const xlsx = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+const pptx = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
 
-  it("returns true for application/json", () =>
-    expect(canPreviewArtifact({ mimeType: "application/json", status: "ready" })).toBe(true));
-
-  it("returns false for deleted artifacts", () =>
-    expect(canPreviewArtifact({ mimeType: "text/plain", status: "deleted" })).toBe(false));
-
-  it("returns false for failed artifacts", () =>
-    expect(canPreviewArtifact({ mimeType: "text/plain", status: "failed" })).toBe(false));
-
-  it("returns false for unsupported MIME type", () =>
-    expect(canPreviewArtifact({ mimeType: "application/octet-stream", status: "ready" })).toBe(false));
-
-  it("returns true for image/png", () =>
-    expect(canPreviewArtifact({ mimeType: "image/png", status: "ready" })).toBe(true));
-  it("returns true for image/jpeg", () =>
-    expect(canPreviewArtifact({ mimeType: "image/jpeg", status: "ready" })).toBe(true));
-  it("returns true for application/pdf", () =>
-    expect(canPreviewArtifact({ mimeType: "application/pdf", status: "ready" })).toBe(true));
-  it("returns true for DOCX and XLSX, and false for PPTX", () => {
-    expect(canPreviewArtifact({ mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", status: "ready" })).toBe(true);
-    expect(canPreviewArtifact({ mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", status: "ready" })).toBe(true);
-    expect(canPreviewArtifact({ mimeType: "application/vnd.openxmlformats-officedocument.presentationml.presentation", status: "ready" })).toBe(false);
+describe("artifact preview", () => {
+  it.each([
+    ["text/plain", "text"], ["application/json", "text"], ["text/csv", "csv"],
+    ["image/png", "image"], ["image/jpeg", "image"], ["image/gif", "image"], ["image/webp", "image"],
+    ["application/pdf", "pdf"], [docx, "office"], [xlsx, "office"]
+  ])("selects the right viewer and size limit for %s", (mimeType, kind) => {
+    expect(canPreviewArtifact({ mimeType, status: "ready" })).toBe(true);
+    expect(isImageArtifact(mimeType)).toBe(kind === "image");
+    expect(isOfficeArtifact(mimeType)).toBe(kind === "office");
+    expect(isPdfArtifact(mimeType)).toBe(kind === "pdf");
+    expect(isCsvArtifact(mimeType)).toBe(kind === "csv");
+    expect(exceedsTextPreviewLimit({ mimeType, fileSizeBytes: TEXT_PREVIEW_MAX_BYTES * 20 }))
+      .toBe(kind === "text" || kind === "csv");
   });
-});
 
-describe("exceedsTextPreviewLimit", () => {
-  it("returns false for a text file at the limit", () =>
-    expect(exceedsTextPreviewLimit({ mimeType: "text/csv", fileSizeBytes: TEXT_PREVIEW_MAX_BYTES })).toBe(false));
-  it("returns true for a text file over the limit", () =>
-    expect(exceedsTextPreviewLimit({ mimeType: "text/html", fileSizeBytes: TEXT_PREVIEW_MAX_BYTES + 1 })).toBe(true));
-  it("returns false for a large image", () =>
-    expect(exceedsTextPreviewLimit({ mimeType: "image/png", fileSizeBytes: TEXT_PREVIEW_MAX_BYTES * 20 })).toBe(false));
-  it("returns false for a large PDF", () =>
-    expect(exceedsTextPreviewLimit({ mimeType: "application/pdf", fileSizeBytes: TEXT_PREVIEW_MAX_BYTES * 20 })).toBe(false));
-  it("returns false for a large Office file: the backend has its own limit", () =>
-    expect(exceedsTextPreviewLimit({ mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", fileSizeBytes: TEXT_PREVIEW_MAX_BYTES * 5 })).toBe(false));
-});
+  it.each(["deleted", "failed"] as const)("refuses a %s artifact even with a supported type", (status) => {
+    expect(canPreviewArtifact({ mimeType: "text/plain", status })).toBe(false);
+  });
 
-describe("isImageArtifact", () => {
-  it("returns true for image/png", () =>
-    expect(isImageArtifact("image/png")).toBe(true));
-  it("returns true for image/jpeg", () =>
-    expect(isImageArtifact("image/jpeg")).toBe(true));
-  it("returns true for image/gif", () =>
-    expect(isImageArtifact("image/gif")).toBe(true));
-  it("returns true for image/webp", () =>
-    expect(isImageArtifact("image/webp")).toBe(true));
-  it("returns false for text/plain", () =>
-    expect(isImageArtifact("text/plain")).toBe(false));
-  it("returns false for application/pdf", () =>
-    expect(isImageArtifact("application/pdf")).toBe(false));
-});
+  it.each(["application/octet-stream", pptx])("refuses the unsupported type %s", (mimeType) => {
+    expect(canPreviewArtifact({ mimeType, status: "ready" })).toBe(false);
+  });
 
-describe("isPdfArtifact", () => {
-  it("returns true for application/pdf", () =>
-    expect(isPdfArtifact("application/pdf")).toBe(true));
-  it("returns false for image/png", () =>
-    expect(isPdfArtifact("image/png")).toBe(false));
-  it("returns false for text/plain", () =>
-    expect(isPdfArtifact("text/plain")).toBe(false));
-});
+  it("allows text at the exact limit and refuses one byte more", () => {
+    expect(exceedsTextPreviewLimit({ mimeType: "text/csv", fileSizeBytes: TEXT_PREVIEW_MAX_BYTES })).toBe(false);
+    expect(exceedsTextPreviewLimit({ mimeType: "text/html", fileSizeBytes: TEXT_PREVIEW_MAX_BYTES + 1 })).toBe(true);
+  });
 
-describe("getPreviewLanguage", () => {
-  it("maps text/x-python to python", () =>
-    expect(getPreviewLanguage("text/x-python")).toBe("python"));
-
-  it("maps application/json to json", () =>
-    expect(getPreviewLanguage("application/json")).toBe("json"));
-
-  it("maps text/markdown to markdown", () =>
-    expect(getPreviewLanguage("text/markdown")).toBe("markdown"));
-
-  it("maps unknown to plaintext", () =>
-    expect(getPreviewLanguage("application/octet-stream")).toBe("plaintext"));
-});
-
-describe("isCsvArtifact", () => {
-  it("returns true for text/csv", () =>
-    expect(isCsvArtifact("text/csv")).toBe(true));
-  it("returns false for text/plain", () =>
-    expect(isCsvArtifact("text/plain")).toBe(false));
+  it.each([
+    ["text/x-python", "python"], ["application/json", "json"], ["text/markdown", "markdown"],
+    ["application/octet-stream", "plaintext"]
+  ])("maps %s to %s", (mimeType, language) => {
+    expect(getPreviewLanguage(mimeType)).toBe(language);
+  });
 });
 
 describe("readTextWithinLimit at the text preview limit", () => {
