@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useRef } from "react";
+import { useId, useRef, useState } from "react";
 import { ArchiveIcon, ClipboardIcon, FolderPlusIcon, LinkIcon, MoreHorizontalIcon, PencilIcon, PinIcon, SparklesIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -24,7 +24,29 @@ export type SessionActionMenuProps = {
   triggerClassName?: string;
 };
 
-export function SessionActionMenu(props: SessionActionMenuProps) {
+// Keep a real keyboard-accessible button on each row. Mount Radix once the
+// user asks for that row's menu, then retain its trigger for focus return.
+export function SidebarSessionMenu(props: SessionActionMenuProps) {
+  const [mounted, setMounted] = useState(false);
+  if (mounted) return <SessionActionMenu {...props} defaultOpen />;
+  return (
+    <Button
+      type="button" variant="ghost" size="icon-sm" className={props.triggerClassName}
+      aria-label={`Session actions for ${props.sessionName}`} aria-haspopup="menu"
+      aria-expanded={false} onClick={() => setMounted(true)}
+      onKeyDown={(event) => {
+        if (event.key === "ArrowDown" || event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          setMounted(true);
+        }
+      }}
+    >
+      <MoreHorizontalIcon />
+    </Button>
+  );
+}
+
+export function SessionActionMenu(props: SessionActionMenuProps & { defaultOpen?: boolean }) {
   // Rename must run after Radix restores focus, or the menu steals focus back
   // from the title editor immediately after the action selects it.
   const renameAfterClose = useRef(false);
@@ -48,7 +70,7 @@ export function SessionActionMenu(props: SessionActionMenuProps) {
   };
 
   return (
-    <DropdownMenu>
+    <DropdownMenu defaultOpen={props.defaultOpen}>
       <DropdownMenuTrigger asChild>
         <Button ref={triggerRef} type="button" variant="ghost" size="icon-sm" className={props.triggerClassName} aria-label={`Session actions for ${props.sessionName}`}>
           <MoreHorizontalIcon />

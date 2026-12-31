@@ -82,6 +82,7 @@ import {
 } from "../session-execution-store.js";
 import { calculateCostUsd } from "../token-cost-calculator.js";
 import { bindTurnToolContext } from "../turn-execution.js";
+import { batchUiDeltas } from "./render-ui-stream.js";
 import { AguiTurnEmitter } from "./agui-emitter.js";
 import { approvalRequiredEvent, interruptedResult, runtimeNoticeEvent, turnStopReasonOf } from "./agui-events.js";
 import type {
@@ -1131,6 +1132,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
       const { promptText, turnImages } = splitUserInputs(input.prompt, input.userInputs);
 
       const queue = new AsyncQueue<BaseEvent>();
+      const pushEvent = batchUiDeltas((event) => queue.push(event));
       const preRunEvents: BaseEvent[] = [];
 
       const pendingWorkspaceReset = firstTurnOfRuntime
@@ -1168,13 +1170,13 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
           replyText += (ev as { delta?: string }).delta ?? "";
         }
         if (runStarted) {
-          queue.push(ev);
+          pushEvent(ev);
           return;
         }
         if (ev.type === EventType.RUN_STARTED || ev.type === EventType.RUN_ERROR) {
-          queue.push(ev);
+          pushEvent(ev);
           runStarted = true;
-          for (const pending of preRunEvents.splice(0)) queue.push(pending);
+          for (const pending of preRunEvents.splice(0)) pushEvent(pending);
           if (
             pendingWorkspaceReset &&
             this.pendingWorkspaceResetNotices.get(session.sessionId)?.noticeId === pendingWorkspaceReset.noticeId
@@ -1980,7 +1982,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
           }
 
           bridge.finish({ finishUi: true, settleUnsettledCards: true });
-          queue.push({ type: EventType.RUN_FINISHED, threadId: state.threadId, runId: responseId } as BaseEvent);
+          pushEvent({ type: EventType.RUN_FINISHED, threadId: state.threadId, runId: responseId } as BaseEvent);
           queue.end();
         } catch (rawErr: unknown) {
           turnFailed = true;
@@ -1998,7 +2000,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
               { err, sessionId: state.sessionId, timeoutMs: this.config.RUNTIME_TURN_TIMEOUT_MS },
               "AG-UI turn exceeded RUNTIME_TURN_TIMEOUT_MS and was aborted"
             );
-            queue.push({
+            pushEvent({
               type: EventType.RUN_ERROR,
               message: "The turn exceeded the platform time limit and was stopped."
             } as BaseEvent);
@@ -2009,7 +2011,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
             turnAbort.abort("security_change");
           }
           if (turnAbort.signal.aborted) {
-            queue.push({
+            pushEvent({
               type: EventType.RUN_FINISHED,
               threadId: state.threadId,
               runId: responseId,
@@ -2019,7 +2021,7 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
             return;
           }
           this.log.error({ err, sessionId: state.sessionId }, "AG-UI turn failed");
-          queue.push({
+          pushEvent({
             type: EventType.RUN_ERROR,
             message: clientSafeTurnFailureMessage(err)
           } as BaseEvent);
@@ -3768,20 +3770,22 @@ export class PiDurableRuntimeAdapter implements RuntimeAdapter {
     userId: string;
     execution?: SessionExecution;
   }): Promise<string | null> {
-    const [session, membershipRole] = await Promise.all([
-      this.stores.sessions.getReadable(input.tenantId, input.sessionId, input.userId),
-      this.stores.tenantMembers.getActiveRole?.(input.tenantId, input.userId) ?? Promise.resolve("member")
-    ]);
-    if (
-      !membershipRole ||
-      !session ||
-      session.status !== "active" ||
-      session.purpose === "project_reference" ||
-      (session.projectId ? input.execution?.projectId !== session.projectId : Boolean(input.execution?.projectId))
-    ) {
+    const { tenantId, sessionId, userId } = input;
+    const { tenantMembers, sessions } = this.stores;
+    let access: { projectId: string | null } | null;
+    if (tenantMembers.getRuntimeSessionAccess) {
+      access = await tenantMembers.getRuntimeSessionAccess(tenantId, sessionId, userId);
+    } else {
+      const [session, role] = await Promise.all([
+        sessions.getReadable(tenantId, sessionId, userId),
+        tenantMembers.getActiveRole?.(tenantId, userId) ?? Promise.resolve("member")
+      ]);
+      access = role && session?.status === "active" && session.purpose !== "project_reference" ? session : null;
+    }
+    if (!access || (input.execution?.projectId ?? null) !== (access.projectId ?? null)) {
       throw new SessionExecutionError("session_unavailable", 403);
     }
-    return session.projectId;
+    return access.projectId;
   }
 
   private async requireLiveToolContext(sessionId: string, runtimeId: string): Promise<void> {

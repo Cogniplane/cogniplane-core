@@ -172,7 +172,7 @@ export type PiDurableRuntimeStores = {
   modelSpending: Pick<ModelSpendingStore, "reserve" | "startCall" | "completeCall" | "failCall" | "finish">;
   skillBundles?: Pick<SkillBundleStorage, "materializeBundle">;
   tenantMembers: Pick<TenantMemberStore, "isUserBetaTester"> &
-    Partial<Pick<TenantMemberStore, "getActiveRole">>;
+    Partial<Pick<TenantMemberStore, "getActiveRole" | "getRuntimeSessionAccess">>;
   toolContexts: Pick<ToolExecutionContextStore, "extend" | "liveness"> &
     Partial<Pick<ToolExecutionContextStore, "create">>;
   activeTurns: Pick<ActiveTurnsRegistry, "keepAlive" | "snapshot">;

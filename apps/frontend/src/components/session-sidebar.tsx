@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { memo, useCallback, useMemo, useState } from "react";
 import { AlertCircleIcon, ArchiveIcon, ChevronDownIcon, ChevronRightIcon, FolderIcon, PinIcon, PlusIcon, SearchIcon, SettingsIcon } from "lucide-react";
 
 import { useAuth } from "../lib/auth-context";
@@ -14,9 +14,9 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import type { ProjectListControl } from "../hooks/use-project-list";
 import { LoadMore } from "./load-more";
-import { SessionActionMenu } from "./session-action-menu";
+import { SidebarSessionMenu } from "./session-action-menu";
 import { SessionStatusIndicator } from "./session-status";
-import { resolveSessionStatus } from "./session-status.logic";
+import { resolveSessionStatus, type SessionStatus } from "./session-status.logic";
 import { formatCompactTime, groupProjectSessions, groupSessions, initialsOf, totalGroupedCount } from "./session-sidebar.logic";
 
 export type SessionSidebarListModel = {
@@ -122,6 +122,13 @@ export function SessionSidebar({ list, rename, deletion, pinning, archive, proje
     ? addProjectId
     : activeProjects[0]?.projectId ?? "";
 
+  const firstProjectId = activeProjects[0]?.projectId ?? "";
+  const openAddToProject = useCallback((sessionId: string) => {
+    setAddSessionId(sessionId);
+    setAddProjectId(firstProjectId);
+    setAddError(null);
+  }, [firstProjectId]);
+
   const renderSessionRow = (session: Session) => {
     const isActive = session.sessionId === list.selectedId;
     const isPinned = pinning.ids.has(session.sessionId);
@@ -130,7 +137,6 @@ export function SessionSidebar({ list, rename, deletion, pinning, archive, proje
     const hasError = list.errorId === session.sessionId || (!isStreaming && session.hasTurnFailed === true);
     const status = resolveSessionStatus({ pendingApproval: needsAttention, failed: hasError, running: isStreaming });
     const canAddToProject = !session.projectId && session.status === "active" && session.purpose === "normal";
-    const canEdit = session.canEdit !== false;
     const busy =
       archive?.busyId === session.sessionId ||
       rename.busyId === session.sessionId ||
@@ -165,56 +171,23 @@ export function SessionSidebar({ list, rename, deletion, pinning, archive, proje
     }
 
     return (
-      <article
+      <SessionRow
         key={session.sessionId}
-        className={`group relative mx-2 flex min-h-10 items-center gap-1 rounded-md px-2 py-2 transition-colors ${
-          isActive
-            ? "bg-brand-surface ring-1 ring-inset ring-brand-border"
-            : "hover:bg-surface-container"
-        }`}
-      >
-        <button
-          type="button"
-          onClick={() => list.onSelect(session.sessionId)}
-          className="flex min-h-8 min-w-0 flex-1 flex-col items-start gap-1 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-brand/60 focus-visible:ring-offset-1"
-        >
-          <span
-            className={`w-full min-w-0 truncate text-sm ${
-              needsAttention ? "font-semibold text-warning" : isActive ? "font-medium text-on-surface" : "text-on-surface-variant"
-            }`}
-          >
-            {session.sessionName}
-          </span>
-          <span className="flex shrink-0 items-center gap-1.5 text-xs text-on-surface-faint">
-            <SessionStatusIndicator
-              status={status}
-              startedAt={session.activeTurnStartedAt}
-            />
-            {isPinned ? <PinIcon role="img" aria-label="Pinned session" className="size-3 fill-current" /> : null}
-            {status === "ready" ? <span>{formatCompactTime(session.updatedAt)}</span> : null}
-          </span>
-        </button>
-        <SessionActionMenu
-          triggerClassName="size-10 md:size-8"
-          sessionId={session.sessionId}
-          sessionName={session.sessionName}
-          isPinned={isPinned}
-          busy={busy}
-          isRunning={isStreaming || Boolean(session.isRunning)}
-          hasPendingApprovals={needsAttention}
-          onRename={canEdit ? () => rename.onStartRename(session) : undefined}
-          onTogglePin={() => pinning.onToggle(session.sessionId)}
-          onAddToProject={canAddToProject && onAddToProject && activeProjects.length > 0
-            ? () => {
-              setAddSessionId(session.sessionId);
-              setAddProjectId(activeProjects[0]?.projectId ?? "");
-              setAddError(null);
-            }
-            : undefined}
-          onArchive={canEdit && archive ? () => archive.onArchive(session.sessionId) : undefined}
-          onDelete={canEdit ? () => deletion.onRequest(session.sessionId) : undefined}
-        />
-      </article>
+        session={session}
+        isActive={isActive}
+        isPinned={isPinned}
+        isStreaming={isStreaming}
+        needsAttention={needsAttention}
+        status={status}
+        busy={busy}
+        time={status === "ready" ? formatCompactTime(session.updatedAt) : ""}
+        onSelect={list.onSelect}
+        onRename={rename.onStartRename}
+        onTogglePin={pinning.onToggle}
+        onAddToProject={canAddToProject && onAddToProject && activeProjects.length ? openAddToProject : undefined}
+        onArchive={archive?.onArchive}
+        onDelete={deletion.onRequest}
+      />
     );
   };
 
@@ -530,3 +503,72 @@ function SessionGroupSection(props: { title: string; count: number; children: Re
     </div>
   );
 }
+
+// Session changes and streamed updates only invalidate the affected rows.
+// Pass individual callbacks, not the list models rebuilt by the shell.
+const SessionRow = memo(function SessionRow({
+  session, isActive, isPinned, isStreaming, needsAttention, status, busy, time,
+  onSelect, onRename, onTogglePin, onAddToProject, onArchive, onDelete
+}: {
+  session: Session;
+  isActive: boolean;
+  isPinned: boolean;
+  isStreaming: boolean;
+  needsAttention: boolean;
+  status: SessionStatus;
+  busy: boolean;
+  time: string;
+  onSelect: (id: string) => void;
+  onRename: (session: Session) => void;
+  onTogglePin: (id: string) => void;
+  onAddToProject?: (id: string) => void;
+  onArchive?: (id: string) => void;
+  onDelete: (id: string) => void;
+}) {
+  const canEdit = session.canEdit !== false;
+  return (
+    <article
+      className={`group relative mx-2 flex min-h-10 items-center gap-1 rounded-md px-2 py-2 transition-colors ${
+        isActive
+          ? "bg-brand-surface ring-1 ring-inset ring-brand-border"
+          : "hover:bg-surface-container"
+      }`}
+    >
+      <button
+        type="button"
+        onClick={() => onSelect(session.sessionId)}
+        className="flex min-h-8 min-w-0 flex-1 flex-col items-start gap-1 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-brand/60 focus-visible:ring-offset-1"
+      >
+        <span
+          className={`w-full min-w-0 truncate text-sm ${
+            needsAttention ? "font-semibold text-warning" : isActive ? "font-medium text-on-surface" : "text-on-surface-variant"
+          }`}
+        >
+          {session.sessionName}
+        </span>
+        <span className="flex shrink-0 items-center gap-1.5 text-xs text-on-surface-faint">
+          <SessionStatusIndicator
+            status={status}
+            startedAt={session.activeTurnStartedAt}
+          />
+          {isPinned ? <PinIcon role="img" aria-label="Pinned session" className="size-3 fill-current" /> : null}
+          {status === "ready" ? <span>{time}</span> : null}
+        </span>
+      </button>
+      <SidebarSessionMenu
+        triggerClassName="size-10 md:size-8"
+        sessionId={session.sessionId}
+        sessionName={session.sessionName}
+        isPinned={isPinned}
+        busy={busy}
+        isRunning={isStreaming || Boolean(session.isRunning)}
+        hasPendingApprovals={needsAttention}
+        onRename={canEdit ? () => onRename(session) : undefined}
+        onTogglePin={() => onTogglePin(session.sessionId)}
+        onAddToProject={onAddToProject ? () => onAddToProject(session.sessionId) : undefined}
+        onArchive={canEdit && onArchive ? () => onArchive(session.sessionId) : undefined}
+        onDelete={canEdit ? () => onDelete(session.sessionId) : undefined}
+      />
+    </article>
+  );
+});

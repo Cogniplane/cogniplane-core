@@ -1,4 +1,5 @@
 import { type Pool, withTenantScope } from "../lib/db.js";
+import { sessionReadAccessSql } from "./session-access.js";
 import { AuditEventStore, type AuditEventInput } from "./audit-event-store.js";
 
 import type { TenantMemberRecord } from "./admin-config-records.js";
@@ -125,6 +126,23 @@ export class TenantMemberStore {
   async getActiveRole(tenantId: string, userId: string): Promise<TenantMembershipRole | null> {
     const state = await this.getAuthState(tenantId, userId);
     return state?.accountStatus === "active" ? state.role : null;
+  }
+
+  /** Read the caller's active membership and session access in the same snapshot.
+   * Each runtime guard checks again, including after a tool or approval wait. */
+  async getRuntimeSessionAccess(tenantId: string, sessionId: string, userId: string) {
+    return withTenantScope(this.db, tenantId, async (client) => {
+      const result = await client.query<AuthStateRow & { project_id: string | null }>(
+        `SELECT member.*, s.project_id
+         FROM sessions s CROSS JOIN (${AUTH_STATE_SQL}) member
+         WHERE s.tenant_id = $1 AND s.session_id = $3
+           AND s.status = 'active' AND s.purpose <> 'project_reference'
+           AND ${sessionReadAccessSql("s", "$2")}`,
+        [tenantId, userId, sessionId]
+      );
+      const row = result.rows[0];
+      return row && mapAuthState(row)?.accountStatus === "active" ? { projectId: row.project_id } : null;
+    });
   }
 
   async listTenantMembers(tenantId: string): Promise<TenantMemberRecord[]> {

@@ -4,22 +4,28 @@
 // panel with the real CopilotKit runtime runs in copilot-chat-host.panel tests;
 // here the SDK surface is a stand-in that throws for one surface id.
 
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
+const manager = vi.hoisted(() => ({
+  registerTarget: () => () => undefined,
+  setActiveThread: vi.fn(),
+  subscribe: vi.fn(() => () => undefined),
+  getVersion: () => 0
+}));
 const surface = vi.hoisted(() => ({ current: "", failing: new Set<string>() }));
 
 vi.mock("@copilotkit/react-core/v2/generative-ui", async (importOriginal) => ({
   ...await importOriginal<typeof import("@copilotkit/react-core/v2/generative-ui")>(),
-  useGenerativeUIRuntime: () => ({ manager: { registerTarget: () => () => undefined } }),
+  useGenerativeUIRuntime: () => ({ manager }),
   GenerativeUISurface: () => {
     if (surface.failing.has(surface.current)) throw new Error("secret view data");
     return <p>{`Rendered ${surface.current}`}</p>;
   }
 }));
 
-import { GenerativeUiSidePanel, type SidePanelState } from "./generative-ui-side-panel";
+import { GenerativeUiSidePanel, useSidePanelState, type SidePanelState } from "./generative-ui-side-panel";
 
 function stateFor(surfaceId: string): SidePanelState {
   const view = { surfaceId, reply: 1, title: `View ${surfaceId}`, status: "ready" as const };
@@ -74,4 +80,15 @@ it("keeps Escape working in the modal panel on a narrow screen", () => {
   expect(within(dialog).getByRole("alert")).toBeTruthy();
   fireEvent.keyDown(within(dialog).getByRole("button", { name: "Try again" }), { key: "Escape" });
   expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+it("does not subscribe the host to surface changes when the panel has no views", () => {
+  const agent = { threadId: "chat", messages: [], subscribe: vi.fn(() => ({ unsubscribe: vi.fn() })) };
+  manager.subscribe.mockClear();
+  const { result } = renderHook(() =>
+    useSidePanelState(agent as unknown as Parameters<typeof useSidePanelState>[0], "chat")
+  );
+  expect(result.current.state.hasView).toBe(false);
+  expect(agent.subscribe).toHaveBeenCalled();
+  expect(manager.subscribe).not.toHaveBeenCalled();
 });

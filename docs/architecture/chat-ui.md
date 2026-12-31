@@ -14,7 +14,9 @@ principles are in `apps/frontend/PRODUCT.md`.
 - Preserve both paths: live streaming, and reload seeding from saved history
   (`services/agui-history.ts` on the backend). Tests:
   `copilot-chat-host*.test.tsx`, `services/agui-history.test.ts`.
-- The host mounts a new provider for each session, so no state crosses sessions.
+- The shell reuses unchanged sidebar rows when the user switches sessions.
+  Each row mounts its action menu on first use. The chat host mounts a new
+  provider for each session so that drafts and approvals stay separate.
 - Each kind of chat state has one owner:
 
   | State | Owner |
@@ -62,7 +64,9 @@ Standard A2UI v1.0 catalog `cogniplane/standard@1`, rendered by CopilotKit.
   for component and prop validation. MCP tools cannot use the name `render_ui`.
 - `services/pi-durable/render-ui-stream.ts` sends a full activity snapshot
   when a surface appears. If the previous operations still match, an AG-UI
-  activity delta can append operations and replace the status. Corrections,
+  activity delta can append operations and replace the status. The runtime
+  combines consecutive deltas for one surface in order. It sends the batch
+  before a different event or on the next event loop turn. Corrections,
   withdrawals and errors use full snapshots. History rebuilds the same
   activities from saved tool input (`RenderUiTurn`). Surface ids include the
   assistant reply id.

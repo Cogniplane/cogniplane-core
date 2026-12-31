@@ -1,5 +1,5 @@
 import { EventType, type ActivityDeltaEvent, type BaseEvent } from "@ag-ui/core";
-import { A2UI_VERSION, RenderUIArgsStream } from "@copilotkit/shared";
+import { A2UI_VERSION, GENERATIVE_UI_ACTIVITY_TYPE, RenderUIArgsStream } from "@copilotkit/shared";
 import { MAX_RENDER_UI_ARGS_CHARS } from "@cogniplane/shared-types";
 import {
   GENERATIVE_UI_RENDER_TOOL,
@@ -20,6 +20,41 @@ type StreamCall = RenderUiCall & {
   order: number;
   index: number;
 };
+
+/** Send the first snapshot immediately. Within one event-loop turn combine
+ * consecutive patches for the same surface, in order, before replay and SSE.
+ * Every other event (including errors and run completion) flushes the batch. */
+export function batchUiDeltas(emit: (event: BaseEvent) => void): (event: BaseEvent) => void {
+  let pending: ActivityDeltaEvent | undefined;
+  let scheduled: NodeJS.Immediate | undefined;
+  const flush = () => {
+    if (!pending) return;
+    if (scheduled) clearImmediate(scheduled);
+    scheduled = undefined;
+    const event = pending;
+    pending = undefined;
+    emit(event);
+  };
+
+  return (event) => {
+    if (event.type !== EventType.ACTIVITY_DELTA ||
+        (event as ActivityDeltaEvent).activityType !== GENERATIVE_UI_ACTIVITY_TYPE) {
+      flush();
+      emit(event);
+      return;
+    }
+    const delta = event as ActivityDeltaEvent;
+    if (pending && (pending.messageId !== delta.messageId || pending.patch.length + delta.patch.length > 32)) {
+      flush();
+    }
+    if (pending) {
+      pending.patch.push(...delta.patch);
+    } else {
+      pending = { ...delta, patch: [...delta.patch] };
+      scheduled = setImmediate(flush);
+    }
+  };
+}
 
 export class RenderUiStream {
   private readonly calls = new Map<string, StreamCall>();

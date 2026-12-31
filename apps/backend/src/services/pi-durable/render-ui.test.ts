@@ -1,5 +1,5 @@
 import { EventType, type BaseEvent } from "@ag-ui/client";
-import { A2UI_VERSION } from "@copilotkit/shared";
+import { A2UI_VERSION, GENERATIVE_UI_ACTIVITY_TYPE } from "@copilotkit/shared";
 import { GENERATIVE_UI_PANEL_TARGET, MAX_RENDER_UI_ARGS_CHARS, MAX_RENDER_UI_OPERATIONS } from "@cogniplane/shared-types";
 import { describe, expect, it, vi } from "vitest";
 
@@ -15,7 +15,7 @@ import {
   RenderUiTurn,
   renderUiArgsSchema
 } from "./render-ui.js";
-import { RenderUiStream } from "./render-ui-stream.js";
+import { batchUiDeltas, RenderUiStream } from "./render-ui-stream.js";
 
 const create = (surfaceId = "s", text = "Plan") => ({
   version: A2UI_VERSION,
@@ -174,6 +174,44 @@ describe("executeRenderUiTool", () => {
     const duplicate = executeRenderUiTool("a1", prior, "c2", args(create()), true);
     expect(duplicate.isError).toBe(true);
     expect(JSON.parse(duplicate.output).rejected[0].reason).toBe("Surface id already used in this turn");
+  });
+});
+
+describe("batchUiDeltas", () => {
+  const delta = (id: string, value: number) => ({
+    type: EventType.ACTIVITY_DELTA as const, messageId: id, activityType: GENERATIVE_UI_ACTIVITY_TYPE,
+    patch: [{ op: "add", path: "/operations/-", value }]
+  });
+
+  it("keeps order and flushes before another surface, a correction or a terminal event", async () => {
+    const events: BaseEvent[] = [];
+    const push = batchUiDeltas(event => events.push(event));
+    const first = delta("a", 1);
+    const correction = { type: EventType.ACTIVITY_SNAPSHOT, messageId: "b" };
+    const error = { type: EventType.RUN_ERROR, message: "stopped" };
+    push(first);
+    push(delta("a", 2));
+    push(delta("b", 3));
+    push(correction);
+    push(delta("b", 4));
+    push(error);
+    expect(first.patch).toHaveLength(1);
+    expect(events).toEqual([
+      { ...first, patch: [...first.patch, ...delta("a", 2).patch] },
+      delta("b", 3), correction, delta("b", 4), error
+    ]);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(events).toHaveLength(5);
+  });
+
+  it("bounds each burst and delivers the tail without waiting for more input", async () => {
+    const events: BaseEvent[] = [];
+    const push = batchUiDeltas(event => events.push(event));
+    for (let i = 0; i < 80; i++) push(delta("a", i));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(events).toHaveLength(3);
+    expect(events.flatMap(event => (event as ReturnType<typeof delta>).patch))
+      .toEqual(Array.from({ length: 80 }, (_, i) => delta("a", i).patch[0]));
   });
 });
 

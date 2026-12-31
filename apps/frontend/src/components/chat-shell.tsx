@@ -226,12 +226,13 @@ export function ChatShell() {
     ? selectedProjectFileIds.length - confirmedProjectFileIds.length
     : 0;
 
+  const { selectSession: select } = sessionList;
   const selectSession = useCallback(
     (sessionId: string) => {
-      sessionList.selectSession(sessionId);
+      select(sessionId);
       if (window.matchMedia("(max-width: 767px)").matches) setIsSidebarOpen(false);
     },
-    [sessionList]
+    [select]
   );
 
   // Quick jump opens a session with a link to "/?session=<id>". On this page the link

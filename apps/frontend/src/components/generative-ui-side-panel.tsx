@@ -287,7 +287,10 @@ export function useSidePanelState(
     readRef.current?.();
   }, []);
 
-  useSyncExternalStore(manager?.subscribe ?? noSubscription, manager?.getVersion ?? noVersion, noVersion);
+  // The agent subscription above discovers the first panel. Until then,
+  // chat-only surface edits must not re-render the entire chat host.
+  const panelManager = listed.length ? manager : undefined;
+  useSyncExternalStore(panelManager?.subscribe ?? noSubscription, panelManager?.getVersion ?? noVersion, noVersion);
   // The SDK skips a surface whose createSurface failed and shows an older
   // one, so each view carries its own state, and the panel never takes the
   // state of an older view for the state of the shown one.

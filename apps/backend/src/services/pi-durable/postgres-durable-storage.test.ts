@@ -68,6 +68,11 @@ describe("PostgresDurableStorage unit guards and commit helpers", () => {
     expect(result).toEqual({ kind: "none" });
     const sql = pool.queries.map(({ text }) => text);
     expect(sql.filter((text) => text.includes("app.current_tenant_id"))).toHaveLength(2);
+    const parentLocks = sql.filter((text) => text.includes("FOR KEY SHARE"));
+    expect(parentLocks).toHaveLength(2);
+    for (const statement of parentLocks) {
+      expect(statement).toMatch(/FROM sessions.*FROM tenants.*FOR KEY SHARE.*FOR KEY SHARE/s);
+    }
     expect(sql.filter((text) => /FROM pi_durable_sessions\b.*FOR UPDATE/s.test(text))).toHaveLength(2);
     expect(sql.some((text) => text.includes("INSERT INTO pi_durable_sessions"))).toBe(false);
   });

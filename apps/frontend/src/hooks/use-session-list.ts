@@ -333,6 +333,12 @@ export function useSessionList(input?: { enabled?: boolean; syncUrl?: boolean })
     onError: (err) => setMutationError(err instanceof Error ? err.message : "Failed to archive session")
   });
 
+  const { mutate: archive } = archiveMutation;
+  const archiveSession = useCallback((sessionId: string) => {
+    setMutationError(null);
+    archive(sessionId);
+  }, [archive]);
+
   const selectedSession = useMemo(
     () => sessions.find((s) => s.sessionId === selectedSessionId) ?? null,
     [sessions, selectedSessionId]
@@ -458,10 +464,7 @@ export function useSessionList(input?: { enabled?: boolean; syncUrl?: boolean })
     confirmRename,
     renameSessionDirect,
     busySessionId,
-    archiveSession: (sessionId: string) => {
-      setMutationError(null);
-      archiveMutation.mutate(sessionId);
-    },
+    archiveSession,
     deleteSession: deleteSessionHandler,
     pendingDeleteSessionId,
     cancelDelete,

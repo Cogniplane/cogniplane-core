@@ -327,3 +327,38 @@ it("shows search matches in projects that are not loaded instead of No matches",
   expect(screen.getByRole("button", { name: /^Budget review/ })).toBeTruthy();
   expect(screen.queryByText("No matches")).toBeNull();
 });
+
+it("reuses unchanged session rows and keeps a menu initialized when the selection moves", async () => {
+  const readEditAccess = vi.fn(() => true);
+  const sessions = [
+    session,
+    { ...session, sessionId: "two", sessionName: "Second" },
+    { ...session, sessionId: "three", sessionName: "Third", get canEdit() { return readEditAccess(); } }
+  ];
+  const list = {
+    sessions, selectedId: session.sessionId, isLoading: false, streamingIds: new Set<string>(),
+    errorId: null, onSelect: vi.fn(), onCreate: vi.fn(), onNewSession: vi.fn()
+  };
+  const props = {
+    list,
+    rename: { busyId: null, sessionId: null, renameDraft: "", onStartRename: vi.fn(), onCancelRename: vi.fn(),
+      onConfirmRename: vi.fn(), onRenameDraftChange: vi.fn() },
+    deletion: { busyId: null, onRequest: vi.fn() },
+    pinning: { busyId: null, ids: new Set<string>(), onToggle: vi.fn() }
+  };
+  const view = render(<SessionSidebar {...props} />);
+  const actions = () => screen.getByRole("button", { name: "Session actions for Third" });
+  expect(actions().getAttribute("aria-expanded")).toBe("false");
+  fireEvent.keyDown(actions(), { key: "ArrowDown" });
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Pin session" }));
+  await waitFor(() => expect(actions().getAttribute("aria-expanded")).toBe("false"));
+  expect(props.pinning.onToggle).toHaveBeenCalledWith("three");
+  const trigger = actions();
+  expect(readEditAccess).toHaveBeenCalled();
+  readEditAccess.mockClear();
+  view.rerender(<SessionSidebar {...props} list={{ ...list, selectedId: "two" }} />);
+  expect(readEditAccess).not.toHaveBeenCalled();
+  expect(actions()).toBe(trigger);
+  view.rerender(<SessionSidebar {...props} list={{ ...list, selectedId: "three" }} />);
+  expect(readEditAccess).toHaveBeenCalled();
+});

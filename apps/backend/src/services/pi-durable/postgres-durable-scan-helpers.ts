@@ -116,15 +116,13 @@ export async function lockParentsAndExecution(client: PoolClient, fence: Checkpo
 
 /** tenants (FOR KEY SHARE) -> sessions (FOR KEY SHARE), the first steps of the global lock order. */
 export async function lockParents(client: PoolClient, tenantId: string, sessionId: string): Promise<void> {
-  const tenant = await client.query<{ ok: number }>(
-    "SELECT 1 AS ok FROM tenants WHERE tenant_id = $1 FOR KEY SHARE",
-    [tenantId]
-  );
-  if (!tenant.rows[0]) {
-    throw new SessionExecutionError("execution_stopped", 403);
-  }
+  // The scalar subquery must return the locked tenant before PostgreSQL
+  // can lock its session. Keep the lease check in the following statement.
   const session = await client.query<{ ok: number }>(
-    "SELECT 1 AS ok FROM sessions WHERE tenant_id = $1 AND session_id = $2 FOR KEY SHARE",
+    `SELECT 1 AS ok FROM sessions
+     WHERE tenant_id = (SELECT tenant_id FROM tenants WHERE tenant_id = $1 FOR KEY SHARE)
+       AND session_id = $2
+     FOR KEY SHARE`,
     [tenantId, sessionId]
   );
   if (!session.rows[0]) {

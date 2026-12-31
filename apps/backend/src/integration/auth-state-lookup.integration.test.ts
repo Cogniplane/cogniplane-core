@@ -16,7 +16,7 @@ import { withSecurityChange } from "../services/auth/security-change.js";
 import { PrivilegedAuthStateLookup, TenantMemberStore } from "../services/tenant-member-store.js";
 import { IGNORE_SECURITY_CHANGE } from "../test-helpers/security-change.js";
 import { adminDatabaseUrl, appPool, maintenancePool, superuserPool } from "./support/database.js";
-import { seedMembership, seedTenant, seedUser } from "./support/fixtures.js";
+import { seedMembership, seedSession, seedTenant, seedUser } from "./support/fixtures.js";
 
 const META: RequestMeta = { ipAddress: "203.0.113.9", userAgent: "integration" };
 const ORIGIN = "https://app.test";
@@ -65,6 +65,25 @@ function recordStatements(pool: pg.Pool): { pool: pg.Pool; statements: Statement
 }
 
 describe.skipIf(!adminDatabaseUrl())("auth state lookup", () => {
+  test("runtime access reads session and membership together and rechecks revocation", async () => {
+    const tenantId = await seedTenant();
+    const userId = await seedUser();
+    const other = await seedUser();
+    await seedMembership(tenantId, userId);
+    await seedMembership(tenantId, other);
+    const sessionId = await seedSession(tenantId, userId);
+    const { pool, statements } = recordStatements(appPool());
+    const store = new TenantMemberStore(pool);
+    await expect(store.getRuntimeSessionAccess(tenantId, sessionId, userId)).resolves.toEqual({ projectId: null });
+    expect(statements.map(s => s.firstLine.split(" ")[0])).toEqual(["BEGIN", "SELECT", "SELECT", "COMMIT"]);
+    await expect(store.getRuntimeSessionAccess(tenantId, sessionId, other)).resolves.toBeNull();
+    await expect(store.getRuntimeSessionAccess(await seedTenant(), sessionId, userId)).resolves.toBeNull();
+    await superuserPool().query(
+      "UPDATE accounts SET status='disabled' WHERE tenant_id=$1 AND user_id=$2", [tenantId, userId]
+    );
+    await expect(store.getRuntimeSessionAccess(tenantId, sessionId, userId)).resolves.toBeNull();
+  });
+
   test("sends one statement on the maintenance pool, with the tenant and user as parameters", async () => {
     const tenantId = await seedTenant();
     const userId = await seedUser();
