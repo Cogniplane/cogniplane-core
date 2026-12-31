@@ -46,11 +46,32 @@ principles are in `apps/frontend/PRODUCT.md`.
 - Generated UI events and renderer callbacks never start an agent turn. Only the
   user's Send starts a turn.
 
+### Native chat experiment
+
+Add `chatClient=native` to the query string of a personal chat link.
+The default client and project chats use the full CopilotKit host.
+The native client connects directly to the same AG-UI stream and shows
+plain text. It initially renders up to 40 messages. **Show earlier messages**
+adds 40 at a time from the loaded history. **Full chat** opens the full
+renderer for this visit.
+
+The native client reads saved details through
+`GET /sessions/:sessionId/bootstrap`. One session access check precedes the
+three parallel reads. The response contains bounded messages, visible files
+and the caller's pending approvals. The AG-UI connection still delivers the
+ordered history and live events.
+
+The client loads the UI catalog when composing a prompt. An approval opens
+the full renderer immediately. Tool results and generated views switch to
+the full renderer when the turn finishes. It reconnects to the saved session
+without sending the prompt a second time. Each client owns its connection
+for the lifetime of that session view.
+
 ### Session shortcuts
 
 Enter `/help` in the message box to list the shortcuts. An exact shortcut
 shows a local result above the composer and adds nothing to the transcript.
-Other text, including a command with extra words, follows the usual send path.
+Only `/report` takes an argument. Other text follows the usual send path.
 
 | Shortcut | Result |
 |---|---|
@@ -58,8 +79,17 @@ Other text, including a command with extra words, follows the usual send path.
 | `/usage` | Latest reported context size and recorded cost of the loaded messages |
 | `/overview` | Message count, usage and files |
 | `/refresh` | Reload the session details and show the updated overview |
+| `/reports` | Reports shared with the signed-in user |
+| `/report <title>` | Shared publications with that exact title |
 
-The reports use the last successful read of the current visit. A clipped
+The two publication commands request the current reader list from
+`GET /reports`. The result shows the publication period, update status and
+source verification time. It can show an older published value with its
+status when a refresh fails. The chat does not run an application, publish
+a replacement, or send report values to the model. The reader query checks
+access again when the tab returns.
+
+The session summaries use the last successful read of the current visit. A clipped
 transcript limits usage to the latest messages. A failed refresh hides the
 reports. No shortcut calls the model or runs an external tool.
 

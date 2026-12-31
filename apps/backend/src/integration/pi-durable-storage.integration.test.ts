@@ -15,6 +15,7 @@ import {
   Harness,
   ROOT_CONVERSATION_ID,
   SessionFailed,
+  type DocumentId,
   type EntryId
 } from "@earendil-works/pi-durable";
 import { registerStorageConformance } from "@earendil-works/pi-durable/testing";
@@ -119,25 +120,50 @@ function commitGate(pool: pg.Pool) {
   };
 }
 
-for (const mirrorCommits of adminDatabaseUrl() ? [false, true] : []) {
+for (const mode of adminDatabaseUrl() ? ["sql", "warm", "restart"] : []) {
   registerStorageConformance(
     { describe, expect, it },
-    `PostgresDurableStorage (app_user + RLS + WriteFence, mirror=${mirrorCommits})`,
+    `PostgresDurableStorage (app_user + RLS + WriteFence, mode=${mode})`,
     async (use) => {
       const h = await createPersonalSession();
       const execStore = new SessionExecutionStore(appPool(), `conf-${randomUUID()}`);
       const runtimeId = `rt-${randomUUID()}`;
       const { execution, fence } = await startTurn(execStore, h.actor, runtimeId, 120_000);
-      const storage = await PostgresDurableStorage.open({
+      const open = () => PostgresDurableStorage.open({
         pool: appPool(),
         tenantId: h.tenantId,
         sessionId: h.sessionId,
         fence,
-        mirrorCommits
+        mirrorCommits: mode !== "sql"
       });
+      const storage = await open();
+      // Keep the writer's uncommitted ID reservations. In restart mode read
+      // exclusively through a fresh instance after each checkpoint.
+      let reader = storage;
+      const commit: PostgresDurableStorage["commit"] = async (...args) => {
+        if (reader !== storage) await reader.close(BACKGROUND_CONTEXT);
+        // A receipt callback may read immediately, before commit resolves.
+        reader = storage;
+        const result = await storage.commit(...args);
+        reader = await open();
+        return result;
+      };
       try {
-        await use(storage);
+        await use(mode === "restart" ? new Proxy(storage, {
+          get(target, property) {
+            if (property === "commit") return commit;
+            if (property === "close") return async () => {
+              if (reader !== storage) await reader.close(BACKGROUND_CONTEXT);
+              reader = storage;
+              await storage.close(BACKGROUND_CONTEXT);
+            };
+            const instance = property === "mintId" ? target : reader;
+            const value = Reflect.get(instance, property);
+            return typeof value === "function" ? value.bind(instance) : value;
+          }
+        }) : storage);
       } finally {
+        if (reader !== storage) await reader.close(BACKGROUND_CONTEXT);
         await storage.close(BACKGROUND_CONTEXT).catch(() => undefined);
         await execStore.release(execution).catch(() => undefined);
         await PostgresDurableStorage.purgeSession(appPool(), h.tenantId, h.sessionId).catch(() => undefined);
@@ -150,6 +176,56 @@ describe.skipIf(!adminDatabaseUrl())("PostgresDurableStorage Cogniplane invarian
   afterAll(async () => {
     await superuserPool().query("UPDATE pi_durable_sessions SET wake_active = false, wake_at = NULL");
   });
+  test("one checkpoint statement writes the journal and snapshots for replay after restart", async () => {
+    const { tenantId, sessionId, actor } = await createPersonalSession();
+    const owner = new SessionExecutionStore(appPool(), "journal-owner");
+    const { execution, fence } = await startTurn(owner, actor, "rt-journal");
+    const statements: string[] = [];
+    const pool = { connect: async () => {
+      const client = await appPool().connect();
+      return new Proxy(client, {
+        get(target, property) {
+          if (property !== "query") return Reflect.get(target, property);
+          return (sql: string, params: unknown[]) => {
+            statements.push(sql);
+            return target.query(sql, params);
+          };
+        }
+      });
+    } } as pg.Pool;
+    const open = () => PostgresDurableStorage.open({ pool, tenantId, sessionId, fence, mirrorCommits: true });
+    let storage = await open();
+    try {
+      const id = await storage.mintId<EntryId>();
+      const doc = await storage.mintId<DocumentId>();
+      const entry = { type: "entry" as const, value: { id, conversationId: ROOT_CONVERSATION_ID, kind: "app.tag", data: "one\0two" } };
+      const base = (n: number) => ({ kind: "base" as const, version: 1, value: { n } });
+      const result = await storage.commit([
+        [{ type: "conversation", value: { id: ROOT_CONVERSATION_ID } },
+          { type: "document.create", record: { id: doc, scope: { kind: "session" }, kind: "app.counter" }, content: base(0) }],
+        [entry, { type: "document.change", id: doc, content: base(1) }]
+      ], () => undefined, BACKGROUND_CONTEXT);
+      expect(result.stored).toBe(2);
+      const journal = statements.find(sql => sql.includes("INSERT INTO pi_durable_entries"));
+      expect(journal).toContain("INSERT INTO pi_durable_document_revisions");
+      expect(journal).toContain("INSERT INTO pi_durable_conversations");
+      expect(journal).toContain("UPDATE pi_durable_sessions");
+      await storage.close(BACKGROUND_CONTEXT);
+      storage = await open();
+      statements.length = 0;
+      expect(await storage.entry(id, BACKGROUND_CONTEXT)).toMatchObject({ entry: entry.value, commitSeq: 2 });
+      expect(await storage.document(doc, "current", BACKGROUND_CONTEXT)).toMatchObject({ value: { n: 1 }, record: { createdAt: 1 } });
+      expect(statements).toEqual([]);
+      expect(await storage.commit([[entry]], () => undefined, BACKGROUND_CONTEXT)).toMatchObject({ kind: "refused", stored: 0 });
+      expect(await storage.commit([[{ type: "document.change", id: doc, content: base(2) }]], () => undefined, BACKGROUND_CONTEXT))
+        .toMatchObject({ kind: "stored", stored: 1 });
+      expect(storage.getLastCommittedSeq()).toBe(4);
+    } finally {
+      await storage.close(BACKGROUND_CONTEXT);
+      await owner.release(execution);
+    }
+  });
+
   test("the harness reads committed data locally and drops it when a peer advances the sequence", async () => {
     const { tenantId, sessionId, actor } = await createPersonalSession();
     const owner = new SessionExecutionStore(appPool(), "mirror-owner");

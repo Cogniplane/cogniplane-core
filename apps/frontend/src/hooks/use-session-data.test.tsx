@@ -24,6 +24,9 @@ const apiState = vi.hoisted(() => ({
   approvals: [] as unknown[]
 }));
 
+const bootstrapRequest = vi.hoisted(() => vi.fn());
+vi.mock("../lib/api-client", () => ({ requestJson: bootstrapRequest }));
+
 vi.mock("../lib/message-api", () => ({
   listMessages: vi.fn(
     () =>
@@ -78,7 +81,7 @@ function approval(approvalId: string, sessionId: string): Approval {
   };
 }
 
-function renderSessionData(initialSessionId: string | null = "s-1") {
+function renderSessionData(initialSessionId: string | null = "s-1", bootstrap = false) {
   // Mirror the app's 30s staleTime: a switch-back inside that window is exactly
   // the case where the cache would otherwise be served with no refetch.
   const queryClient = new QueryClient({
@@ -89,7 +92,7 @@ function renderSessionData(initialSessionId: string | null = "s-1") {
 
   const rendered = renderHook(
     ({ sessionId }: { sessionId: string | null }) =>
-      useSessionData({ selectedSessionId: sessionId }),
+      useSessionData({ selectedSessionId: sessionId, bootstrap }),
     { wrapper, initialProps: { sessionId: initialSessionId } }
   );
   return { ...rendered, queryClient };
@@ -116,6 +119,18 @@ describe("useSessionData: refreshSessionData vs in-flight sends", () => {
     apiState.pendingMessageLoads.length = 0;
     apiState.artifacts = [];
     apiState.approvals = [];
+  });
+
+  it("bootstraps the saved details with one read and keeps the clipped transcript warning", async () => {
+    bootstrapRequest.mockResolvedValueOnce({
+      messages: [serverMessage("m", "hello")], hasMore: true, artifacts: [], approvals: [approval("a", "s-1")]
+    });
+    const { result } = renderSessionData("s-1", true);
+    await waitFor(() => expect(result.current.reports?.usage).toContain("Latest messages only"));
+    expect(result.current.savedApprovals[0]?.approvalId).toBe("a");
+    expect(bootstrapRequest).toHaveBeenCalledTimes(1);
+    expect(bootstrapRequest.mock.calls[0]?.[0]).toBe("/sessions/s-1/bootstrap");
+    expect(apiState.pendingMessageLoads).toHaveLength(0);
   });
 
   it("shares an in-flight selection read and only offers reports after a successful visit", async () => {

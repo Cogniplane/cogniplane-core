@@ -2,7 +2,8 @@ import { z } from "zod";
 
 import { IsoDateSchema } from "./_helpers.js";
 
-import { MessagesListResponseSchema } from "./message.js";
+import { ArtifactsListResponseSchema } from "./artifact.js";
+import { ApprovalsListResponseSchema, MessagesListResponseSchema } from "./message.js";
 
 export const SESSION_TRASH_RETENTION_DAYS = 30;
 
@@ -65,6 +66,11 @@ export const SessionMessagesResponseSchema = MessagesListResponseSchema.extend({
 });
 
 export type SessionMessagesResponse = z.infer<typeof SessionMessagesResponseSchema>;
+
+export const SessionBootstrapSchema = MessagesListResponseSchema.extend({
+  ...ArtifactsListResponseSchema.shape,
+  ...ApprovalsListResponseSchema.shape
+});
 
 export const SessionCapabilitySelectionSchema = z.object({
   skillIds: z.array(z.string().min(1).max(200)).max(500),

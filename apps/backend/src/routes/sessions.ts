@@ -20,6 +20,7 @@ import {
 
 import {
   SESSION_TRASH_RETENTION_DAYS,
+  SessionBootstrapSchema,
   SessionEnvelopeSchema,
   SessionMessagesResponseSchema,
   SessionsListResponseSchema
@@ -35,6 +36,8 @@ import { serialize } from "../lib/serialize-response.js";
 import { openSseResponse } from "../lib/open-sse-response.js";
 import { uuidv7 } from "../lib/uuid.js";
 import { hasReplyAfterLastPrompt, historyRunEvents } from "../services/agui-history.js";
+import { toArtifactResponse } from "../services/artifacts/artifact-response.js";
+import { approvalAllowsTurnScope } from "../services/policy/policy-approval-proof.js";
 import { SseWriter } from "../services/sse-writer.js";
 import type { TurnCoordinationBus } from "../services/turn-coordination-bus.js";
 import {
@@ -90,6 +93,8 @@ export function buildSessionRouteStores(deps: AppDependencies) {
   return {
     sessions: deps.sessions,
     messages: deps.messages,
+    artifacts: deps.artifacts,
+    approvals: deps.approvals,
     dynamicConfig: deps.dynamicConfig,
     tenantMembers: deps.tenantMembers,
     policyService: deps.policyService,
@@ -107,6 +112,8 @@ export function buildSessionRouteStores(deps: AppDependencies) {
 export type SessionRouteStores = {
   sessions: Pick<AppDependencies["sessions"], "listPage" | "create" | "rename" | "getReadable" | "getOwned" | "remove" | "setArchived" | "restoreDeleted">
     & { getRetentionDays?: () => number };
+  artifacts: Pick<AppDependencies["artifacts"], "listBySession">;
+  approvals: Pick<AppDependencies["approvals"], "listPending">;
   messages: Pick<AppDependencies["messages"], "listBySession" | "getMcpAppCall">;
   dynamicConfig?: Pick<AppDependencies["dynamicConfig"], "getMcpServerForUser" | "compileRuntimeConfig">;
   tenantMembers?: Pick<AppDependencies["tenantMembers"], "isUserBetaTester">;
@@ -682,6 +689,29 @@ async function registerScopedSessionRoutes(
     // configured recovery period. The retention worker purges them after expiry.
     reply.code(204);
     return null;
+  });
+
+  // One access check for the three independent reads of the sidebar and
+  // composer. The ordered AG-UI connection still owns the live transcript.
+  app.get("/sessions/:sessionId/bootstrap", async (request, reply) => {
+    reply.header("cache-control", "private, no-store");
+    const params = parseRequestInput(reply, sessionIdParams, request.params);
+    if (!params.ok) return params.response;
+    const { tenantId, userId } = request.auth;
+    const { sessionId } = params.value;
+    const session = await stores.sessions.getReadable(tenantId, sessionId, userId);
+    if (!session || !canBrowseSessionContent(session)) return reply.code(404).send(notFoundError("session_not_found"));
+
+    const [{ messages, hasMore }, artifacts, approvals] = await Promise.all([
+      stores.messages.listBySession(tenantId, sessionId, userId),
+      stores.artifacts.listBySession(tenantId, sessionId, userId),
+      stores.approvals.listPending(tenantId, sessionId, userId)
+    ]);
+    return serialize(SessionBootstrapSchema, {
+      messages, hasMore,
+      artifacts: artifacts.filter(file => file.artifactType !== "derived").map(toArtifactResponse),
+      approvals: approvals.map(approval => ({ ...approval, allowForTurn: approvalAllowsTurnScope(approval) }))
+    });
   });
 
   app.get("/sessions/:sessionId/messages", async (request, reply) => {

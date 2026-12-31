@@ -4,13 +4,15 @@ import type { SessionReports } from "./workspace-session";
 
 // Only explicit, complete commands run locally. Never interpret free text,
 // generated instructions or tool arguments as an application action.
-const commands = ["/usage", "/files", "/overview", "/refresh", "/help"] as const;
-export type SessionCommand = typeof commands[number];
+const commands = ["/usage", "/files", "/overview", "/refresh", "/help", "/reports", "/report"] as const;
+export type SessionCommand = typeof commands[number] | `/report ${string}`;
 export function sessionCommand(text: string): SessionCommand | undefined {
-  return commands.find(command => command === text.trim());
+  const trimmed = text.trim();
+  if (trimmed.startsWith("/report ")) return `/report ${trimmed.slice(8).trim()}`;
+  return commands.find(command => command === trimmed);
 }
 
-export const COMMAND_HELP = "Session shortcuts · /usage · /files · /overview · /refresh · /help";
+export const COMMAND_HELP = "Session shortcuts · /usage · /files · /overview · /refresh · /reports · /report <title> · /help";
 
 export function sessionReports(messages: Message[], artifacts: Artifact[], hasMore: boolean): SessionReports {
   const available = artifacts.filter(file => file.status === "ready");

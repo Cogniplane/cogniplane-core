@@ -53,6 +53,10 @@ import {
 // statically pulls the entire CopilotKit tree into the OpenNext server bundle,
 // which blew past Cloudflare's Worker size limit. `ssr: false` keeps it in the
 // client chunks (served as CF assets, not counted against the Worker size).
+const NativeChatHost = dynamic(
+  () => import("./native-chat-host").then((m) => m.NativeChatHost),
+  { ssr: false, loading: LoadingChat }
+);
 const CopilotChatHost = dynamic(
   () => import("./copilot-chat-host").then((m) => m.CopilotChatHost),
   { ssr: false, loading: LoadingChat }
@@ -71,6 +75,11 @@ import {
   deriveStreamingSessionIds
 } from "./session-list-derivations";
 import { contextWindowForModel, latestContextTokens, sessionCostUsd } from "./session-usage";
+
+function ChatClient({ native, ...props }: import("./copilot-chat-host").ChatHostProps & { native: boolean }) {
+  const full = <CopilotChatHost {...props} />;
+  return native ? <NativeChatHost {...props}>{full}</NativeChatHost> : full;
+}
 
 export function ChatShell() {
   const { isLoading: authIsLoading, user } = useAuth();
@@ -227,7 +236,9 @@ export function ChatShell() {
     ? selectedProjectFileIds.length - confirmedProjectFileIds.length
     : 0;
 
+  const nativeChat = searchParams.get("chatClient") === "native" && !projectId && !resolveDraftIntent;
   const chatWorkspace = useChatWorkspace({
+    bootstrap: nativeChat,
     selectedSessionId: sessionList.selectedSessionId,
     onError: setSessionListError
   });
@@ -745,7 +756,8 @@ export function ChatShell() {
                   canDraft={Boolean(user && selectedRawSession && selectedRawSession.canEdit !== false && !selectedIsServerRunning && !resolveDraftIntent)}
                 >
                   <SessionActions.Provider value={actions}>
-                    <CopilotChatHost
+                    <ChatClient
+                      native={nativeChat}
                       session={{
                         id: sessionList.selectedSessionId,
                         saved: chatWorkspace.saved,

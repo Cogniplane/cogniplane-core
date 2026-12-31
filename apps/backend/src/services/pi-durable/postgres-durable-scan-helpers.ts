@@ -14,7 +14,7 @@ import {
   SessionExecutionError,
   type CheckpointWriteFence
 } from "../session-execution-store.js";
-import { toSafeInt } from "./postgres-storage-commit.js";
+import { readNextId, toSafeInt } from "./postgres-storage-commit.js";
 
 export function assertValidFence(fence: CheckpointWriteFence, tenantId: string, sessionId: string): void {
   const fields = [
@@ -173,7 +173,7 @@ export async function ensureAndLockSessionHeader(
     throw new SessionExecutionError("execution_stopped", 403);
   }
   return {
-    nextId: toSafeInt(row.rows[0].next_id, "next_id"),
+    nextId: readNextId(row.rows[0].next_id),
     nextSeq: toSafeInt(row.rows[0].next_seq, "next_seq"),
     wakeActive: row.rows[0].wake_active,
     wakeAtMs: row.rows[0].wake_at ? row.rows[0].wake_at.getTime() : null,

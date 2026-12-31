@@ -89,12 +89,12 @@ export type ConnectionEvent =
   | { type: "refresh_ended" }
   | { type: "busy_refusal_cleared" };
 
-export function initialConnectionState(server: { running: boolean; sequence?: number }): ConnectionState {
+export function initialConnectionState(server: { running: boolean; sequence?: number; autoConnect?: boolean }): ConnectionState {
   return {
     view: "loading",
     turn: "none",
-    pending: false,
-    nextConnection: null,
+    pending: Boolean(server.autoConnect),
+    nextConnection: server.autoConnect ? { failures: 0 } : null,
     failures: 0,
     poll: 0,
     settles: 0,
@@ -339,7 +339,8 @@ export type SessionConnectionOptions = {
   serverRunning: boolean;
   /** The sequence of the newest turn in the session list. */
   serverSequence?: number;
-  /** Starts a session connection through CopilotKit. */
+  /** Start the first connection too when no provider starts it. */
+  autoConnect?: boolean;
   connect: () => Promise<unknown>;
   /** Called once when a turn ended and the saved data can change. A returned
    *  promise ends when the caller refreshed the saved turn state. */
@@ -379,7 +380,7 @@ export type SessionConnection = {
 export function useSessionConnection(agent: DeepAgentsBrowserAgent, options: SessionConnectionOptions): SessionConnection {
   const { sessionId, serverRunning, serverSequence } = options;
   const [state, dispatch] = useReducer(
-    connectionReducer, { running: serverRunning, sequence: serverSequence }, initialConnectionState
+    connectionReducer, { running: serverRunning, sequence: serverSequence, autoConnect: options.autoConnect }, initialConnectionState
   );
   if (serverRunning !== state.serverRunning || serverSequence !== state.serverSequence) {
     dispatch({ type: "server_turn", running: serverRunning, sequence: serverSequence });

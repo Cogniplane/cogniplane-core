@@ -3,7 +3,8 @@
 import { isCancelledError, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useMemo } from "react";
 
-import type { Approval, Artifact, Message } from "@cogniplane/shared-types";
+import { requestJson } from "../lib/api-client";
+import { SessionBootstrapSchema, type Approval, type Artifact, type Message } from "@cogniplane/shared-types";
 
 import { sessionReports } from "../components/session-commands";
 import { savedSideState, type SavedSideState } from "../components/agui-transcript";
@@ -23,8 +24,15 @@ type SessionData = {
   readOrder: number;
 };
 
-async function loadSessionData(sessionId: string, signal?: AbortSignal): Promise<SessionData> {
+async function loadSessionData(sessionId: string, signal: AbortSignal, bootstrap?: boolean): Promise<SessionData> {
   const readOrder = nextReadOrder();
+  if (bootstrap) {
+    const data = await requestJson(`/sessions/${encodeURIComponent(sessionId)}/bootstrap`, SessionBootstrapSchema, { signal });
+    return {
+      messages: data.messages.map(m => ({ ...m, reasoningContent: m.reasoningContent ?? "", planContent: m.planContent ?? "" })),
+      hasMore: data.hasMore ?? false, artifacts: data.artifacts, approvals: data.approvals, readOrder
+    };
+  }
   const [messagePage, artifacts, approvals] = await Promise.all([
     listMessages(sessionId, signal),
     listArtifacts(sessionId, signal),
@@ -49,8 +57,9 @@ const EMPTY_SESSION_DATA: SessionData = {
 
 export function useSessionData(input: {
   selectedSessionId: string | null;
+  bootstrap?: boolean;
 }) {
-  const { selectedSessionId } = input;
+  const { selectedSessionId, bootstrap } = input;
   const queryClient = useQueryClient();
 
   const sessionDetailQuery = useQuery({
@@ -59,7 +68,7 @@ export function useSessionData(input: {
       : ["sessions", "detail", "__no-session__"],
     queryFn: ({ signal }) => {
       if (!selectedSessionId) return Promise.resolve(EMPTY_SESSION_DATA);
-      return loadSessionData(selectedSessionId, signal);
+      return loadSessionData(selectedSessionId, signal, bootstrap);
     },
     enabled: selectedSessionId !== null,
     staleTime: 0
@@ -92,10 +101,10 @@ export function useSessionData(input: {
   const prefetchSessionData = useCallback((sessionId: string) => {
     void queryClient.prefetchQuery({
       queryKey: queryKeys.sessions.detail(sessionId),
-      queryFn: ({ signal }) => loadSessionData(sessionId, signal),
+      queryFn: ({ signal }) => loadSessionData(sessionId, signal, bootstrap),
       staleTime: 0
     });
-  }, [queryClient]);
+  }, [queryClient, bootstrap]);
 
   // A new server snapshot replaces the reports as a unit. Do not serve a
   // previous visit's results on a denied or failed read.
@@ -112,14 +121,14 @@ export function useSessionData(input: {
       try {
         await queryClient.fetchQuery({
           queryKey,
-          queryFn: ({ signal }) => loadSessionData(sessionId, signal),
+          queryFn: ({ signal }) => loadSessionData(sessionId, signal, bootstrap),
           staleTime: 0
         });
       } catch (error) {
         if (!isCancelledError(error)) throw error;
       }
     },
-    [queryClient]
+    [queryClient, bootstrap]
   );
 
   return {

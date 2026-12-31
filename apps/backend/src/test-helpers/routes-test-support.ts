@@ -885,6 +885,8 @@ export async function createTestApp(
     executions: { stop: async () => { throw new Error("Unexpected shared execution"); } },
     sessions,
     messages,
+    artifacts,
+    approvals,
     dynamicConfig: {
       getMcpServerForUser: async () => { throw new Error("No MCP app server in this test"); },
       compileRuntimeConfig: async () => { throw new Error("No MCP app config in this test"); }

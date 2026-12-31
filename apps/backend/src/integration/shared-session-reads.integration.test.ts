@@ -20,6 +20,7 @@ import { AuditEventStore } from "../services/audit-event-store.js";
 import { registerProjectRoutes, type ProjectRouteStores } from "../routes/projects.js";
 import { registerAdminArtifactRoutes } from "../routes/admin/admin-artifact-routes.js";
 import { registerArtifactRoutes } from "../routes/artifacts.js";
+import { ApprovalStore } from "../services/auth/approval-store.js";
 import { registerSessionRoutes, type SessionRouteStores } from "../routes/sessions.js";
 import { createTestConfig } from "../test-helpers/test-config.js";
 import { appPool, superuserPool, adminDatabaseUrl } from "./support/database.js";
@@ -75,7 +76,7 @@ async function setup() {
     dynamicConfig: { compileProjectCatalog: async () => ({ skills: [], mcpServers: [] }), compileRuntimeConfig: async () => ({ skills: [], mcpServers: [] }), listMcpServers: async () => [] },
   } as unknown as SessionCapabilityStores);
   await registerAdminArtifactRoutes(app, { artifacts });
-  await registerSessionRoutes(app, { sessions, messages } as unknown as SessionRouteStores);
+  await registerSessionRoutes(app, { sessions, messages, artifacts, approvals: new ApprovalStore(appPool()) } as unknown as SessionRouteStores);
   await registerProjectRoutes(app, {
     projects,
     projectFiles,
@@ -108,6 +109,13 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
     expect((await h.app.inject({ method: "PUT", url: `/projects/${h.actor.projectId}`, payload: { name: "Denied" } })).statusCode).toBe(403);
     const history = await h.app.inject(`/sessions/${h.sessionId}/messages`);
     expect(history.statusCode).toBe(200);
+    const bootstrap = await h.app.inject(`/sessions/${h.sessionId}/bootstrap`);
+    expect(bootstrap.statusCode).toBe(200);
+    expect(bootstrap.headers["cache-control"]).toBe("private, no-store");
+    expect(bootstrap.json()).toMatchObject({
+      messages: history.json().messages, hasMore: false, approvals: [],
+      artifacts: [{ artifactId: h.artifact.artifactId }]
+    });
     expect(history.json().messages).toMatchObject([
       { userId: h.userId, content: "Question" },
       { userId: h.viewerId, content: "Shared result", toolResults: [{ output: "Shared source" }] },
@@ -186,10 +194,12 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
     await seedMembership(h.tenantId, admin, "admin");
     h.authenticate(admin, h.tenantId, true);
     expect((await h.app.inject(`/sessions/${h.sessionId}/messages`)).statusCode).toBe(404);
+    expect((await h.app.inject(`/sessions/${h.sessionId}/bootstrap`)).statusCode).toBe(404);
     expect((await h.app.inject(`/downloads/${token}`)).statusCode).toBe(404);
     await h.members.setMember(h.actor, h.userId, null, { confirmNoOwner: true });
     h.authenticate(h.userId);
     expect((await h.app.inject(`/sessions/${h.sessionId}/messages`)).statusCode).toBe(404);
+    expect((await h.app.inject(`/sessions/${h.sessionId}/bootstrap`)).statusCode).toBe(404);
     expect((await h.artifacts.listForUser(h.tenantId, h.userId, {})).items).toEqual([]);
     expect(await h.artifacts.getReadable(h.tenantId, h.artifact.artifactId, h.userId)).toBeNull();
   });
@@ -596,6 +606,7 @@ describe.skipIf(!adminDatabaseUrl())("shared session reads", () => {
     expect(await h.sessions.getReadable(h.tenantId, privateSession.sessionId, h.userId)).not.toBeNull();
     await superuserPool().query("UPDATE sessions SET status='deleted' WHERE session_id=$1", [h.sessionId]);
     expect((await h.app.inject(`/sessions/${h.sessionId}/messages`)).statusCode).toBe(404);
+    expect((await h.app.inject(`/sessions/${h.sessionId}/bootstrap`)).statusCode).toBe(404);
     expect(await h.artifacts.listByProject(h.tenantId, h.viewerId, h.actor.projectId)).toEqual([]);
     expect((await h.app.inject({ method: "POST", url: `/artifacts/${h.artifact.artifactId}/download-token` })).statusCode).toBe(404);
   });

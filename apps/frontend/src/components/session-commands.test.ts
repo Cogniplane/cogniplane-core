@@ -24,3 +24,10 @@ test("reports mark clipped history and list only ready files", () => {
   expect(reports.files).toBe("Ready files (1): budget.csv");
   expect(reports.overview).toContain("2 messages");
 });
+
+test("a report selection is explicit and keeps the exact title", () => {
+  expect(sessionCommand("/reports")).toBe("/reports");
+  expect(sessionCommand("/report Weekly revenue")).toBe("/report Weekly revenue");
+  expect(sessionCommand("Explain /report Weekly revenue")).toBeUndefined();
+  expect(sessionCommand("/reporting")).toBeUndefined();
+});

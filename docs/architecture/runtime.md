@@ -97,14 +97,23 @@ at the next turn:
   A new lease discards uncommitted file changes from the previous execution
   before it accepts uploads. This prevents a failed write or deletion from
   overwriting a newer change on another replica.
-- A personal chat harness that starts at the first sequence keeps a bounded
-  copy of its committed state in Pi's `MemoryStorage`. It serves reads from
+- The immutable rows of `pi_durable_entries` form the entry journal. Their
+  commit sequences and the retained document revisions preserve ordering.
+  Tasks and submissions store only their latest snapshots. One SQL statement
+  writes the pending rows, session header and wake metadata. A document copy
+  first flushes any pending source changes in the same transaction.
+- A personal chat harness keeps a bounded copy of its committed state in
+  Pi's `MemoryStorage`. It serves reads from
   this copy and uses the matching index to validate writes under the locked
   session header. PostgreSQL still checks the lease and commits each checkpoint
   before the harness gets its receipt. Only the accepted batches enter the copy.
   A sequence mismatch, a failed commit, a copy failure, or more than 128
-  batches or 1 MiB of serialized writes disables the copy. A reopened session
-  with existing checkpoints and the wake worker read directly from PostgreSQL.
+  batches or 1 MiB of serialized writes disables the copy.
+- On reopen, the harness can rebuild the copy from one PostgreSQL snapshot
+  of the journal, conversations, document revisions and current records.
+  The snapshot must match the header sequence and fit the limits. A session
+  that cannot be replayed, including one with a retired latest-only document,
+  uses indexed PostgreSQL reads. The wake worker always uses PostgreSQL.
 - Idle teardown keeps the session's durable history. Permanent session deletion
   purges it via `PostgresDurableStorage.purgeSession`, and composite foreign
   keys cascade on session and tenant deletion.

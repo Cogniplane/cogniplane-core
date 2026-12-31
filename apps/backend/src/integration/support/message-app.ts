@@ -148,7 +148,7 @@ export async function buildMessageApp(options: MessageAppOptions) {
     await registerMessageRoutes(app, { ...routeStores, runtimeAdapter, activeTurns });
     await registerApprovalRoutes(app, { approvals: stores.approvals, sessions: stores.sessions, runtimeAdapter });
     await registerSessionRoutes(app, {
-      ...stores, limits: routeStores.limits, activeTurns, runtimeAdapter
+      ...stores, artifacts: routeStores.artifacts, limits: routeStores.limits, activeTurns, runtimeAdapter
     });
     const server = { app, runtimeAdapter };
     servers.push(server);

@@ -420,6 +420,7 @@ Other auth rules are in the subsystem documents.
 - POST `/sessions/:sessionId/restore`
 - POST `/sessions/:sessionId/interrupt`
 - DELETE `/sessions/:sessionId`
+- GET `/sessions/:sessionId/bootstrap`
 - GET `/sessions/:sessionId/messages`
 
 ## [routes/settings.ts](../apps/backend/src/routes/settings.ts)

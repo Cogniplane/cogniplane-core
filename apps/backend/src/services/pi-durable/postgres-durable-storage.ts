@@ -75,9 +75,11 @@ import {
   PostgresPendingWrites,
   prepareDocumentActions,
   scopeColumns,
+  readNextId,
   toSafeInt,
   type DocumentAction
 } from "./postgres-storage-commit.js";
+import { readJournal } from "./postgres-journal.js";
 import { readStoredPublication, type PublicationState, type StoredPublication } from "./publication.js";
 
 const INITIAL_NEXT_ID = 2; // ROOT_CONVERSATION_ID = 1
@@ -123,7 +125,7 @@ type CachedWakeState = {
 };
 
 // Bound the extra state retained by a warm harness. PostgreSQL remains the
-// source of truth for older sessions, wake workers and recovery after a crash.
+// source of truth for journal replay, oversized sessions and wake workers.
 const MAX_MIRROR_BYTES = 1024 * 1024;
 const MAX_MIRROR_BATCHES = 128;
 
@@ -132,6 +134,18 @@ class CommittedState {
   index = PostgresCommitState.empty();
   nextSeq = INITIAL_NEXT_SEQ;
   private bytes = 0;
+
+  static replay(batches: StorageWrite[][]): CommittedState | undefined {
+    const state = new CommittedState();
+    for (const writes of batches) {
+      const seq = state.nextSeq as Seq;
+      const actions = prepareDocumentActions(writes);
+      state.index.check(writes, actions);
+      state.index.apply(writes, actions, seq);
+      if (!state.advance([writes], [seq], state.index)) return undefined;
+    }
+    return state;
+  }
 
   advance(batches: readonly (readonly StorageWrite[])[], seqs: Seq[], index: PostgresCommitState): boolean {
     if (this.nextSeq + seqs.length > INITIAL_NEXT_SEQ + MAX_MIRROR_BATCHES) return false;
@@ -170,6 +184,7 @@ export class PostgresDurableStorage implements Storage {
       nextId: number;
       nextSeq: number;
       persistedWake: CachedWakeState | null;
+      recovered?: CommittedState;
     }
   ) {
     this.pool = options.pool;
@@ -180,7 +195,7 @@ export class PostgresDurableStorage implements Storage {
     this.nextId = initial.nextId;
     this.lastCommittedSeq = initial.nextSeq;
     this.lastPersistedWake = initial.persistedWake;
-    if (options.mirrorCommits && initial.nextSeq === INITIAL_NEXT_SEQ) this.mirror = new CommittedState();
+    if (options.mirrorCommits) this.mirror = initial.nextSeq === INITIAL_NEXT_SEQ ? new CommittedState() : initial.recovered;
   }
 
   /**
@@ -214,10 +229,24 @@ export class PostgresDurableStorage implements Storage {
           persistedWake: null
         };
       }
+      const nextSeq = toSafeInt(row.next_seq, "next_seq");
+      let recovered: CommittedState | undefined;
+      if (options.mirrorCommits && nextSeq > INITIAL_NEXT_SEQ && nextSeq <= MAX_MIRROR_BATCHES) {
+        const journal = await readJournal(client, options.tenantId, options.sessionId, nextSeq, MAX_MIRROR_BYTES);
+        if (journal) {
+          try {
+            recovered = CommittedState.replay(journal);
+          } catch {
+            // A snapshot the in-memory implementation cannot replay remains
+            // readable through the same SQL path as a large session.
+          }
+        }
+      }
       const hasRetryState = row.wake_failure_count > 0 || row.wake_retry_after !== null;
       return {
-        nextId: toSafeInt(row.next_id, "next_id"),
-        nextSeq: toSafeInt(row.next_seq, "next_seq"),
+        nextId: readNextId(row.next_id),
+        nextSeq,
+        recovered,
         persistedWake: hasRetryState
           ? null
           : {
@@ -658,8 +687,6 @@ export class PostgresDurableStorage implements Storage {
         }
       }
 
-      await pending.flush(client, this.tenantId, this.sessionId);
-
       if (seqs.length > 0) {
         const persistedNextId = Math.max(header.nextId, candidateNextId);
         committedNextId = persistedNextId;
@@ -672,8 +699,8 @@ export class PostgresDurableStorage implements Storage {
                 : minSleepUntilMs
               : header.wakeAtMs;
           const nextWakeAt = nextWakeAtMs === null ? null : new Date(nextWakeAtMs);
-          await client.query(
-            `UPDATE pi_durable_sessions
+          await pending.flush(client, this.tenantId, this.sessionId, {
+            sql: `UPDATE pi_durable_sessions
              SET next_id = $3,
                  next_seq = $4,
                  wake_active = $5,
@@ -683,7 +710,7 @@ export class PostgresDurableStorage implements Storage {
                  wake_model_id = COALESCE($9, wake_model_id),
                  updated_at = now()
              WHERE tenant_id = $1 AND session_id = $2`,
-            [
+            params: [
               this.tenantId,
               this.sessionId,
               persistedNextId,
@@ -694,19 +721,19 @@ export class PostgresDurableStorage implements Storage {
               this.wakeMeta.ownerSecurityVersion ?? null,
               this.wakeMeta.modelId ?? null
             ]
-          );
+          });
           committedWakeState = {
             active: nextWakeActive,
             atMs: nextWakeAtMs,
             executionId: this.fence.executionId
           };
         } else {
-          await client.query(
-            `UPDATE pi_durable_sessions
+          await pending.flush(client, this.tenantId, this.sessionId, {
+            sql: `UPDATE pi_durable_sessions
              SET next_id = $3, next_seq = $4, updated_at = now()
              WHERE tenant_id = $1 AND session_id = $2`,
-            [this.tenantId, this.sessionId, persistedNextId, nextSeq]
-          );
+            params: [this.tenantId, this.sessionId, persistedNextId, nextSeq]
+          });
           committedWakeState = {
             active: header.wakeActive,
             atMs: header.wakeAtMs,

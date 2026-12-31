@@ -4,7 +4,7 @@
 // front inside one fenced transaction, validates each batch in memory against
 // prior accepted batches, stops at the first semantic refusal (keeping earlier
 // batches durable), and flushes accepted rows per table via parameterized
-// multi-row `unnest(...)` statements scoped to (tenant_id, session_id).
+// multi-row `unnest(...)` expressions in one statement scoped to (tenant_id, session_id).
 
 import type { PoolClient } from "pg";
 import type {
@@ -49,6 +49,13 @@ export function toSafeInt(value: string | number, label: string): number {
     throw new Error(`Invalid safe integer for ${label}: ${String(value)}`);
   }
   return num;
+}
+
+// The successor of the last mintable ID is an exhaustion sentinel. It can
+// be persisted exactly as a bigint and must still allow reads on reopen.
+export function readNextId(value: string): number {
+  const exhausted = Number.MAX_SAFE_INTEGER + 1;
+  return value === String(exhausted) ? exhausted : toSafeInt(value, "next_id");
 }
 
 export function scopeColumns(scope: DocumentRecord["scope"]): {
@@ -536,10 +543,23 @@ export class PostgresPendingWrites {
     this.revisions.delete(id);
   }
 
-  async flush(client: PoolClient, tenantId: string, sessionId: string): Promise<void> {
+  async flush(
+    client: PoolClient, tenantId: string, sessionId: string,
+    header?: { sql: string; params: unknown[] }
+  ): Promise<void> {
+    // The event journal and its projections become visible together. No
+    // command reads a sibling's output. A clear removes only old revisions,
+    // whose sequences precede every insertion in this flush.
+    const commands: string[] = [];
+    const values: unknown[] = [];
+    const append = (sql: string, params: unknown[]) => {
+      const bound = sql.replace(/\$(\d+)/g, (_, n: string) => `$${values.length + Number(n)}`);
+      commands.push(`write_${commands.length} AS (${bound})`);
+      values.push(...params);
+    };
     if (this.recordIds.size > 0) {
       const entries = [...this.recordIds];
-      await client.query(
+      append(
         `INSERT INTO pi_durable_record_ids (tenant_id, session_id, id, record_type)
          SELECT $1, $2, r.id, r.record_type
          FROM unnest($3::bigint[], $4::text[]) AS r(id, record_type)
@@ -549,7 +569,7 @@ export class PostgresPendingWrites {
     }
 
     if (this.conversations.length > 0) {
-      await client.query(
+      append(
         `INSERT INTO pi_durable_conversations (tenant_id, session_id, id, owner_conversation_id, owner_task_id, record)
          SELECT $1, $2, c.id, c.owner_conversation_id, c.owner_task_id, c.record
          FROM unnest($3::bigint[], $4::bigint[], $5::bigint[], $6::text[])
@@ -566,7 +586,7 @@ export class PostgresPendingWrites {
     }
 
     if (this.entries.length > 0) {
-      await client.query(
+      append(
         `INSERT INTO pi_durable_entries (tenant_id, session_id, id, conversation_id, head, commit_seq, record)
          SELECT $1, $2, e.id, e.conversation_id, e.head, e.commit_seq, e.record
          FROM unnest($3::bigint[], $4::bigint[], $5::bigint[], $6::bigint[], $7::text[])
@@ -585,7 +605,7 @@ export class PostgresPendingWrites {
 
     if (this.tasks.size > 0) {
       const list = [...this.tasks.values()];
-      await client.query(
+      append(
         `INSERT INTO pi_durable_tasks
            (tenant_id, session_id, id, conversation_id, kind, status, abort_requested, background, record)
          SELECT $1, $2, t.id, t.conversation_id, t.kind, t.status, t.abort_requested, t.background, t.record
@@ -614,7 +634,7 @@ export class PostgresPendingWrites {
 
     if (this.submissions.size > 0) {
       const list = [...this.submissions.values()];
-      await client.query(
+      append(
         `INSERT INTO pi_durable_submissions
            (tenant_id, session_id, id, conversation_id, request_id, status, record)
          SELECT $1, $2, s.id, s.conversation_id, s.request_id, s.status, s.record
@@ -640,7 +660,7 @@ export class PostgresPendingWrites {
     if (this.documents.size > 0) {
       const list = [...this.documents.values()];
       const parts = list.map((record) => addressParts(record));
-      await client.query(
+      append(
         `INSERT INTO pi_durable_documents
            (tenant_id, session_id, id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record)
          SELECT $1, $2, d.id, d.kind, d.family, d.key_value, d.scope_kind, d.owner_id, d.created_at, d.retired_at, d.record
@@ -668,7 +688,7 @@ export class PostgresPendingWrites {
     }
 
     if (this.cleared.size > 0) {
-      await client.query(
+      append(
         `DELETE FROM pi_durable_document_revisions
          WHERE tenant_id = $1 AND session_id = $2 AND document_id = ANY($3::bigint[])`,
         [tenantId, sessionId, [...this.cleared]]
@@ -677,7 +697,7 @@ export class PostgresPendingWrites {
 
     const flatRevisions = [...this.revisions.values()].flat();
     if (flatRevisions.length > 0) {
-      await client.query(
+      append(
         `INSERT INTO pi_durable_document_revisions
            (tenant_id, session_id, document_id, seq, kind, version, content)
          SELECT $1, $2, r.document_id, r.seq, r.kind, r.version, r.content
@@ -694,6 +714,9 @@ export class PostgresPendingWrites {
         ]
       );
     }
+
+    if (header) append(header.sql, header.params);
+    if (commands.length) await client.query(`WITH ${commands.join(",\n")} SELECT 1`, values);
 
     this.recordIds.clear();
     this.conversations.length = 0;

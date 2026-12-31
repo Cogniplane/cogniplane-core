@@ -293,3 +293,33 @@ test("a refused export drops the displayed edition before the next scheduled che
   await screen.findByText("Report withdrawn");
   expect(screen.queryByText("120,000")).toBeNull();
 });
+
+test("chat displays only matching published results and hides values after access is revoked", async () => {
+  const { PublishedReports } = await import("../session-command-result");
+  action.mockResolvedValueOnce([
+    { reportId: "weekly", timing: available.timing, latest: result },
+    { reportId: "other", timing: available.timing, latest: { ...result, title: "Other result" } }
+  ]);
+  render(<QueryClientProvider client={new QueryClient()}>
+    <PublishedReports title="Weekly revenue" />
+  </QueryClientProvider>);
+  await screen.findByText("120,000");
+  expect(screen.queryByText("Other result")).toBeNull();
+  expect(screen.getByText("Refresh failed")).toBeTruthy();
+  action.mockRejectedValueOnce(new Error("Access revoked"));
+  fireEvent.focus(window);
+  await screen.findByText(/Reports unavailable/);
+  expect(screen.queryByText("120,000")).toBeNull();
+});
+
+test("a withdrawn latest edition cannot surface a value in chat", async () => {
+  const { PublishedReports } = await import("../session-command-result");
+  action.mockResolvedValueOnce([{
+    reportId: "weekly", timing: { ...available.timing, state: "latest_withdrawn" }, latest: result
+  }]);
+  render(<QueryClientProvider client={new QueryClient()}>
+    <PublishedReports title="" />
+  </QueryClientProvider>);
+  await screen.findByText("Latest result withdrawn");
+  expect(screen.queryByText("120,000")).toBeNull();
+});
